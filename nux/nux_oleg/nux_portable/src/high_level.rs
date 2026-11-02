@@ -1360,6 +1360,23 @@ impl Parser {
                 self.advance();
                 if self.current_token != Token::LParen { return self.error("Expected (".to_string()); }
                 self.advance();
+                if self.current_token != Token::RParen {
+                    if let Token::String(s) = &self.current_token {
+                        for c in s.chars() {
+                            out.push_str(&format!("PUSH {}\nPRINT_CHAR\n", c as u32));
+                        }
+                        self.advance();
+                    } else {
+                        let mut sub_out = String::new();
+                        let (t, _) = self.parse_expression(&mut sub_out)?;
+                        out.push_str(&sub_out);
+                        if t == Type::Float {
+                            out.push_str("PRINT_FLOAT\n");
+                        } else {
+                            out.push_str("PRINT_VAL\n");
+                        }
+                    }
+                }
                 if self.current_token != Token::RParen { return self.error("Expected )".to_string()); }
                 self.advance();
                 if expect_semi {
@@ -1370,7 +1387,7 @@ impl Parser {
                     }
                     self.advance();
                 } else if self.current_token == Token::SemiColon { self.advance(); }
-                out.push_str("INPUT\n");
+                out.push_str("INPUT\nPOP\n");
              },
              Token::Free => {
                   self.advance();
