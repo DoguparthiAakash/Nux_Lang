@@ -1,6 +1,7 @@
 mod compiler;
 mod vm;
 mod lexer;
+mod owned;
 mod high_level;
 mod editor;
 mod transpiler;
@@ -403,6 +404,12 @@ fn main() {
                  _ => println!("Unknown target: {}. Supported: c, asm, micro", target_str),
              }
         },
+        "build-owned" => {
+            if let Err(error) = owned::build(&args[2..]) {
+                eprintln!("{}", error);
+                std::process::exit(1);
+            }
+        }
         "build-native" => {
             if args.len() < 3 {
                 println!("Usage: nux build-native <source.nux> [output_binary] [--profile std|embedded|webwasm]");
@@ -568,6 +575,7 @@ fn print_usage() {
     println!("  nux deploy <source.nux> --arch <arch> --port <port> - Compile to native machine code & flash over serial");
     println!("  nux build <source.nux> [output.nuxi]  - Compile (Auto-detects HighLevel/ASM)");
     println!("  nux build-native <src> [out] [--profile] - Compile direct to machine code via C transpiler");
+    println!("  nux build-owned <src> <out> - Borrow-checked native compilation via rustc (typed subset)");
     println!("  nux run   <source.nux>                - Compile & run (no binary saved)");
     println!("  nux run   <source.nux> bin            - Compile, save binary & run");
     println!("  nux run   <source.nux> bin -fis       - Compile, save with versioning & run");

@@ -1,0 +1,11 @@
+struct Budget { var allowed:bool; var remaining:u32; };
+# Discrete token bucket. Caller persists remaining and accounts for elapsed ticks once.
+func take_tokens(tokens:u32,capacity:u32,rate:u32,elapsed:u32,cost:u32) -> Budget {
+    var available=min(tokens,capacity);
+    if (rate!=0) {
+        if (elapsed>(capacity-available)/rate) { available=capacity; }
+        else { available+=elapsed*rate; }
+    }
+    if (cost>available) { return Budget(false,available); }
+    return Budget(true,available-cost);
+}

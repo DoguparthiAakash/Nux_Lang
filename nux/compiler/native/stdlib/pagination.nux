@@ -1,0 +1,10 @@
+struct Page { var ok:bool; var offset:u32; var count:u32; var more:bool; };
+# Zero-based page index. An empty collection has one valid empty page.
+func page_slice(total:u32,index:u32,size:u32) -> Page {
+    if (size==0) { return Page(false,0,0,false); }
+    if (total==0) { return Page(index==0,0,0,false); }
+    if (index>(total-as_u32(1))/size) { return Page(false,0,0,false); }
+    let offset=index*size;
+    let remaining=total-offset;
+    return Page(true,offset,min(size,remaining),remaining>size);
+}

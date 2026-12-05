@@ -1,0 +1,9 @@
+# Signed Q1.15 with saturation. Products truncate toward zero.
+func saturate(x:i32) -> i16 {
+    if (x>32767) { return 32767; }
+    if (x< -32768) { return -32768; }
+    return as_i16(x);
+}
+func add(a:i16,b:i16) -> i16 { return saturate(as_i32(a)+as_i32(b)); }
+func sub(a:i16,b:i16) -> i16 { return saturate(as_i32(a)-as_i32(b)); }
+func mul(a:i16,b:i16) -> i16 { return saturate(as_i32(a)*as_i32(b)/as_i32(32768)); }

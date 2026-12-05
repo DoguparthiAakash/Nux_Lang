@@ -1,0 +1,13 @@
+func status_class(status:u16) -> u16 {
+    if (status<100 || status>599) { return 0; }
+    return status/as_u16(100);
+}
+func http_ok(status:u16) -> bool { return status_class(status)==2; }
+# Conservative single-line ASCII value, excluding controls and DEL.
+func header_value_ok(&bytes) -> bool {
+    for i in 0..len(bytes) {
+        let c:u8=bytes[i];
+        if (c<32 || c>126) { return false; }
+    }
+    return true;
+}

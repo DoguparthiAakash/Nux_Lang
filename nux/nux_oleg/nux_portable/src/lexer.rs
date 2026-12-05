@@ -104,6 +104,7 @@ pub struct Span {
 }
 
 pub struct Lexer {
+    strict_numbers: bool,
     input: Vec<char>,
     pos: usize,
     line: usize,
@@ -111,8 +112,13 @@ pub struct Lexer {
 }
 
 impl Lexer {
+    pub fn owned(input: &str) -> Self {
+        Self { strict_numbers: true, ..Self::new(input) }
+    }
+
     pub fn new(input: &str) -> Self {
         Self {
+            strict_numbers: false,
             input: input.chars().collect(),
             pos: 0,
             line: 1,
@@ -288,7 +294,12 @@ impl Lexer {
         if is_float {
             (Token::Float(s.parse().unwrap_or(0.0)), start_span)
         } else {
-            (Token::Number(s.parse().unwrap_or(0)), start_span)
+            match s.parse() {
+                Ok(n) => (Token::Number(n), start_span),
+                Err(_) if self.strict_numbers =>
+                    (Token::Identifier("integer literal out of range".into()), start_span),
+                Err(_) => (Token::Number(0), start_span),
+            }
         }
     }
 

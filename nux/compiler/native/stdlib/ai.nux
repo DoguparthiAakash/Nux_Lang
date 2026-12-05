@@ -1,0 +1,29 @@
+use math;
+struct Ai4 { var a: i8; var b: i8; var c: i8; var d: i8; };
+
+# Signed, symmetric int8 inputs. Widen before multiplication.
+func ai_dot4(x: Ai4, w: Ai4) -> i32 {
+    return as_i32(x.a)*w.a + as_i32(x.b)*w.b + as_i32(x.c)*w.c + as_i32(x.d)*w.d;
+}
+
+func ai_relu(x: i32) -> i32 {
+    var y = x;
+    if (x < 0) { y = 0; }
+    return y;
+}
+
+# A quantized dense neuron. Divide toward zero and saturate to int8.
+func ai_dense4(x: Ai4, w: Ai4, bias: i16, divisor: u16) -> i8 {
+    assert(divisor > 0);
+    var score = (ai_dot4(x, w) + bias) / as_i32(divisor);
+    return as_i8(math_clamp(score, -128, 127));
+}
+
+func ai_argmax4(x: Ai4) -> u8 {
+    var best = x.a;
+    var index: u8 = 0;
+    if (x.b > best) { best = x.b; index = 1; }
+    if (x.c > best) { best = x.c; index = 2; }
+    if (x.d > best) { index = 3; }
+    return index;
+}

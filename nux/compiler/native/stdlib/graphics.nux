@@ -1,0 +1,18 @@
+struct GfxRect { var x: i16; var y: i16; var width: u16; var height: u16; };
+
+# Half-open edges. Widen to avoid coordinate wraparound.
+func gfx_contains(r: GfxRect, x: i32, y: i32) -> bool {
+    return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
+}
+
+func gfx_rgb565(red: u8, green: u8, blue: u8) -> u16 {
+    var r = shl(as_u16(shr(red, 3)), 11);
+    var g = shl(as_u16(shr(green, 2)), 5);
+    return bit_or(bit_or(r, g), as_u16(shr(blue, 3)));
+}
+
+func gfx_blend(src: u8, dst: u8, alpha: u8) -> u8 {
+    const full: u32 = 255;
+    const half: u32 = 127;
+    return as_u8((as_u32(src)*alpha + dst*(full-alpha) + half) / full);
+}

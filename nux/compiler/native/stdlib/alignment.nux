@@ -1,0 +1,14 @@
+struct Aligned { var ok:bool; var value:u32; };
+func valid_alignment(boundary:u32) -> bool {
+    return boundary!=0 && (boundary & (boundary-as_u32(1)))==0;
+}
+func align_down(offset:u32,boundary:u32) -> Aligned {
+    if (!valid_alignment(boundary)) { return Aligned(false,0); }
+    return Aligned(true,offset & ~(boundary-as_u32(1)));
+}
+func align_up(offset:u32,boundary:u32) -> Aligned {
+    if (!valid_alignment(boundary)) { return Aligned(false,0); }
+    let mask=boundary-as_u32(1);
+    if (offset> ~mask) { return Aligned(false,0); }
+    return Aligned(true,(offset+mask) & ~mask);
+}

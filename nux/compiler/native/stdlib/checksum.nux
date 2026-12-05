@@ -1,0 +1,25 @@
+# CRC-32/ISO-HDLC. Feed a previous finalized checksum to continue.
+func crc32_update(previous:u32, &bytes) -> u32 {
+    var state = bit_xor(previous,4294967295);
+    for i in 0..len(bytes) {
+        let octet:u8 = bytes[i];
+        state = bit_xor(state,as_u32(octet));
+        for j in 0..8 {
+            let carry = bit_and(state,1);
+            state = shr(state,1);
+            if (carry != 0) { state = bit_xor(state,3988292384); }
+        }
+    }
+    return bit_xor(state,4294967295);
+}
+func crc32(&bytes) -> u32 { return crc32_update(0,bytes); }
+func adler32(&bytes) -> u32 {
+    var a:u32 = 1;
+    var b:u32 = 0;
+    for i in 0..len(bytes) {
+        let octet:u8 = bytes[i];
+        a = (a + as_u32(octet)) % as_u32(65521);
+        b = (b + a) % as_u32(65521);
+    }
+    return bit_or(shl(b,16),a);
+}

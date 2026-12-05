@@ -1,0 +1,10 @@
+use graphics;
+func rgb(r: u8, g: u8, b: u8) -> i32 {
+    return as_i32(bit_or(shl(as_u32(r),16), bit_or(shl(as_u32(g),8), b)));
+}
+func red(color: i32) -> u8 { return as_byte(bit_and(shr(as_u32(color),16),255)); }
+func green(color: i32) -> u8 { return as_byte(bit_and(shr(as_u32(color),8),255)); }
+func blue(color: i32) -> u8 { return as_byte(bit_and(shr(as_u32(color),0),255)); }
+func mix_color(a: i32, b: i32, t: u8) -> i32 {
+    return rgb(gfx_blend(red(b),red(a),t), gfx_blend(green(b),green(a),t), gfx_blend(blue(b),blue(a),t));
+}

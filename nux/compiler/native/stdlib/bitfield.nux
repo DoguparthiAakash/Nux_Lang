@@ -1,0 +1,21 @@
+# Fields count from the least significant bit. Reject truncation.
+func low_mask(width:u32) -> u32 {
+    assert(width<=32);
+    if (width==32) { return 4294967295; }
+    return (as_u32(1)<<width)-as_u32(1);
+}
+func extract_bits(word:u32,start:u32,width:u32) -> u32 {
+    assert(start<32 && width<=as_u32(32)-start);
+    return (word>>start) & low_mask(width);
+}
+func replace_bits(word:u32,start:u32,width:u32,value:u32) -> u32 {
+    assert(start<32 && width<=as_u32(32)-start);
+    let mask=low_mask(width);
+    assert(value<=mask);
+    return (word & ~(mask<<start)) | (value<<start);
+}
+func rotate_left(word:u32,count:u32) -> u32 {
+    let n=count & 31;
+    if (n==0) { return word; }
+    return (word<<n) | (word>>(as_u32(32)-n));
+}

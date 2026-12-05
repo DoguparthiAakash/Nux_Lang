@@ -1,0 +1,15 @@
+# Host ABI v1. Colors are packed RGB integers.
+func clear(color: i32) { app_call(0,0,0,0,0,color); }
+func line(x: i32,y: i32,x2: i32,y2: i32,color: i32) { app_call(1,x,y,x2,y2,color); }
+func rect(x: i32,y: i32,w: i32,h: i32,color: i32) { app_call(2,x,y,w,h,color); }
+func circle(x: i32,y: i32,r: i32,color: i32) { app_call(3,x,y,r,0,color); }
+func width() -> i32 { return app_call(5,0,0,0,0,0); }
+func height() -> i32 { return app_call(6,0,0,0,0,0); }
+func frame() -> i32 { return app_call(7,0,0,0,0,0); }
+func mouse_x() -> i32 { return app_call(8,0,0,0,0,0); }
+func mouse_y() -> i32 { return app_call(9,0,0,0,0,0); }
+func mouse_down() -> bool { return app_call(10,0,0,0,0,0) != 0; }
+func key_down(key: i32) -> bool { return app_call(11,key,0,0,0,0) != 0; }
+func animate() { app_call(12,0,0,0,0,0); }
+func recall(slot: u8) -> i32 { return app_call(13,slot,0,0,0,0); }
+func remember(slot: u8, value: i32) { app_call(14,slot,value,0,0,0); }

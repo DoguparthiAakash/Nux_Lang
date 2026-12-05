@@ -1,0 +1,17 @@
+# One sorted input tree, one output stream, one loaded file at a time.
+func file_count() -> u32 { return as_u32(builder_io(0,0,0)); }
+func name_size(index:u32) -> u32 { return as_u32(builder_io(1,index,0)); }
+func file_size(index:u32) -> u32 { return as_u32(builder_io(2,index,0)); }
+func load_file(index:u32) { builder_io(3,index,0); }
+# Little-endian, zero padded at the end of the loaded file.
+func read_word(offset:u32) -> u64 { return builder_io(4,offset,0); }
+func emit_name(index:u32) { builder_io(5,index,0); }
+func emit_file() { builder_io(6,0,0); }
+func emit8(value:u8) { builder_io(7,1,value); }
+func emit16(value:u16) { builder_io(7,2,value); }
+func emit32(value:u32) { builder_io(7,4,value); }
+func emit64(value:u64) { builder_io(7,8,value); }
+func position() -> u32 { return as_u32(builder_io(8,0,0)); }
+func save_tag(index:u32,value:u64) { builder_io(9,index,value); }
+func file_tag(index:u32) -> u64 { return builder_io(10,index,0); }
+func name_byte(index:u32,offset:u32) -> byte { return as_byte(builder_io(11,index,offset)); }

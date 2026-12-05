@@ -1,0 +1,36 @@
+struct Vec2 { var x: f64; var y: f64; };
+func v2_add(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2(a.x + b.x, a.y + b.y);
+}
+func v2_sub(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2(a.x - b.x, a.y - b.y);
+}
+func v2_scale(a: Vec2, k: f64) -> Vec2 {
+    return Vec2(a.x * k, a.y * k);
+}
+func v2_dot(a: Vec2, b: Vec2) -> f64 {
+    return a.x * b.x + a.y * b.y;
+}
+func v2_length(a: Vec2) -> f64 { return sqrt(v2_dot(a, a)); }
+func v2_unit(a: Vec2) -> Vec2 {
+    var length = v2_length(a);
+    assert(length > 0.0);
+    return v2_scale(a, 1.0 / length);
+}
+func v2_lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    return v2_add(a, v2_scale(v2_sub(b, a), t));
+}
+func v2_perp(v: Vec2) -> Vec2 { return Vec2(-v.y,v.x); }
+func v2_distance(a: Vec2,b: Vec2) -> f64 { return v2_length(v2_sub(a,b)); }
+func v2_turn(v: Vec2,cosine: f64,sine: f64) -> Vec2 {
+    return Vec2(v.x*cosine-v.y*sine,v.x*sine+v.y*cosine);
+}
+func disks_touch(a: Vec2,r: f64,b: Vec2,s: f64) -> bool {
+    assert(r>=0.0 && s>=0.0);
+    var delta=v2_sub(a,b);
+    return v2_dot(delta,delta)<=(r+s)*(r+s);
+}
+func v2_reflect(v: Vec2, normal: Vec2) -> Vec2 {
+    var n=v2_unit(normal);
+    return v2_sub(v,v2_scale(n,2.0*v2_dot(v,n)));
+}

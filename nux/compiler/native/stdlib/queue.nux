@@ -1,0 +1,14 @@
+# Single-threaded ring buffer. Initialize head and count to zero.
+func queue_push(&mut data, head: usize, &mut count: usize, value) -> bool {
+    if (head >= len(data) || count >= len(data)) { return false; }
+    data[(head+count)%len(data)] = value;
+    count += 1;
+    return true;
+}
+func queue_pop(&data, &mut head: usize, &mut count: usize, &mut out) -> bool {
+    if (head >= len(data) || count == as_usize(0) || count > len(data)) { return false; }
+    out = data[head];
+    head = (head+as_usize(1))%len(data);
+    count -= 1;
+    return true;
+}

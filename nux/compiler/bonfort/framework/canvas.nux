@@ -1,0 +1,14 @@
+use nuxe;
+use palette;
+func triangle(x: i32,y: i32,bx: i32,by: i32,cx: i32,cy: i32,color: i32) {
+    line(x,y,bx,by,color);
+    line(bx,by,cx,cy,color);
+    line(cx,cy,x,y,color);
+}
+func button(x: i32,y: i32,w: i32,h: i32,color: i32) -> bool {
+    var inside = mouse_x() >= x && mouse_x() < x+w && mouse_y() >= y && mouse_y() < y+h;
+    var shade = color;
+    if (inside) { shade = mix_color(color,0xffffff,48); }
+    rect(x,y,w,h,shade);
+    return inside && mouse_down();
+}

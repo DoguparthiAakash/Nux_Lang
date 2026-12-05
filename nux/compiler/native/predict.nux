@@ -1,0 +1,8 @@
+use inference;
+
+# Example weights only. This model is not trained for deployment.
+export func predict(input: i32) -> i32 {
+    let x: [i8; 2] = [as_i8(clamp(input,-128,127)), 1];
+    let weights: [i8; 2] = [3, -2];
+    return dense_score(x,weights,0);
+}

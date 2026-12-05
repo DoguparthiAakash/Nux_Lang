@@ -1,0 +1,32 @@
+struct SysAddress { var ok: bool; var address: u32; };
+
+# Align a 32-bit address to a power of two without wrapping.
+func sys_align(address: u32, alignment: u32) -> SysAddress {
+    var result = SysAddress(false, 0);
+    const one: u32 = 1;
+    const maximum: u32 = 4294967295;
+    if (alignment != 0) {
+        var mask = alignment - one;
+        if (bit_and(alignment, mask) == 0 && address <= maximum - mask) {
+            result = SysAddress(true, bit_and(address + mask, bit_xor(maximum, mask)));
+        }
+    }
+    return result;
+}
+
+# Valid when elapsed ticks are less than one complete counter period.
+func sys_elapsed(start: u32, now: u32) -> u32 {
+    var elapsed: u32 = 0;
+    if (now >= start) { elapsed = now - start; }
+    else {
+        const maximum: u32 = 4294967295;
+        const one: u32 = 1;
+        elapsed = maximum - start + now + one;
+    }
+    return elapsed;
+}
+
+# Validate a slice before touching memory. Empty end slices are valid.
+func sys_in_bounds(offset: usize, length: usize, capacity: usize) -> bool {
+    return offset <= capacity && length <= capacity - offset;
+}

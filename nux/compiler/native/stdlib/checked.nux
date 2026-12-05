@@ -1,0 +1,23 @@
+# Arithmetic with recoverable failures. Always check ok before using value.
+struct CheckedInt { var ok:bool; var value:i32; };
+func checked_int(value:int) -> CheckedInt {
+    if (value < -2147483648 || value > 2147483647) {
+        return CheckedInt(false,0);
+    }
+    return CheckedInt(true,as_i32(value));
+}
+func try_add(a:i32,b:i32) -> CheckedInt {
+    return checked_int(as_int(a)+as_int(b));
+}
+func try_subtract(a:i32,b:i32) -> CheckedInt {
+    return checked_int(as_int(a)-as_int(b));
+}
+func try_multiply(a:i32,b:i32) -> CheckedInt {
+    return checked_int(as_int(a)*as_int(b));
+}
+func try_divide(a:i32,b:i32) -> CheckedInt {
+    if (b==0 || (a== -2147483648 && b== -1)) {
+        return CheckedInt(false,0);
+    }
+    return CheckedInt(true,a/b);
+}

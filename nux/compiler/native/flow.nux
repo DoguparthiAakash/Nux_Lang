@@ -1,0 +1,33 @@
+func find(&items, key: int) -> int {
+    for i in 0..len(items) {
+        if (items[i] == key) { return as_int(i); }
+    }
+    return -1;
+}
+
+func classify(n: int) -> int {
+    if (n < 0) { return -1; }
+    else if (n == 0) { return 0; }
+    else { return 1; }
+}
+
+func main() {
+    let items = [4, 7, 2];
+    assert(find(items, 7) == 1);
+    assert(find(items, 9) == -1);
+    assert(classify(-1) == -1 && classify(0) == 0 && classify(8) == 1);
+    var sum = 0;
+    for i in 0..10 {
+        if (i == 1) { continue; }
+        if (i == 4) { break; }
+        var j = 0;
+        while (true) {
+            j += 1;
+            if (j < 2) { continue; }
+            sum += i;
+            break;
+        }
+    }
+    assert(sum == 5);
+    println(sum);
+}

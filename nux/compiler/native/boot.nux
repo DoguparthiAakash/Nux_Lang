@@ -1,0 +1,13 @@
+use mmio;
+use inference;
+
+func main() {
+    # Exercise scratch SRAM only. No peripheral configuration or external hooks.
+    volatile_write32(0x2000_0004, 0x1234);
+    reg_update(0x2000_0004,0xff,0x56);
+    assert(reg_poll(0x2000_0004,0xffff,0x1256,4));
+    let sample = as_i8(volatile_read8(0x2000_0004));
+    let inputs: [i8; 3] = [sample,2,-1];
+    let weights: [i8; 3] = [2,3,4];
+    volatile_write32(0x2000_0008,as_u32(dense_score(inputs,weights,1)));
+}

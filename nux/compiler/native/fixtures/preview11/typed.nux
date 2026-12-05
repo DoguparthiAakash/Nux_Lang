@@ -1,0 +1,29 @@
+struct Reading { var low: i16; var high: u16; };
+func combine(left: i16, right: u16) -> i32 {
+    return left + right;
+}
+func describe(&label: string, total: int) -> void {
+    print(label);
+    println(total);
+}
+func main() {
+    const label: string = "total=";
+    var low: i16 = -5;
+    var high: u16 = 65535;
+    var pair = Reading(low, high);
+    var total = combine(pair.low, pair.high);
+    describe(label, total);
+    var rate: f32 = 1.25;
+    var result: float = rate + total;
+    var ready = true && false;
+    ready = result > 6.5e4;
+    println(ready);
+    var data: bytes = buffer();
+    push(data, as_byte(255));
+    var first = at(data, 0);
+    println(value_or(first, as_byte(0)));
+    println(present(at(data, 3)));
+    var maximum: u64 = 18446744073709551615;
+    println(maximum);
+    println(char(65));
+}

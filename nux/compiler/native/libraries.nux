@@ -1,0 +1,65 @@
+use ai;
+use math;
+use graphics;
+use system;
+use integrity;
+
+# Flip one of the 72 message bits, or pass -1 for the original.
+func checksum(fault: int) -> u16 {
+    var state: u16 = 65535;
+    var index = 0;
+    while (index < 9) {
+        var digit = as_u8(49 + index);
+        if (fault >= 0 && index == fault / 8) {
+            digit = bit_xor(digit, shl(as_u8(1), as_u8(fault % 8)));
+        }
+        state = crc16_step(state, digit);
+        index = index + 1;
+    }
+    return state;
+}
+
+func main() {
+    assert(math_gcd(48,18) == 6);
+    assert(math_isqrt(4294967295) == 65535);
+    var i = 0;
+    while (i < 1024) {
+        var root = as_int(math_isqrt(as_u32(i)));
+        assert(root * root <= i && (root+1)*(root+1) > i);
+        i = i + 1;
+    }
+    var x = Ai4(-128,-128,-128,-128);
+    assert(ai_dot4(x,x) == 65536);
+    assert(ai_dense4(x,x,0,1) == 127);
+    assert(ai_dense4(x,Ai4(127,127,127,127),0,1) == -128);
+    assert(ai_argmax4(Ai4(0,8,8,1)) == 1);
+    assert(ai_relu(-1) == 0);
+    assert(gfx_rgb565(255,255,255) == 65535);
+    assert(gfx_blend(255,0,128) == 128);
+    assert(gfx_contains(GfxRect(32767,-1,65535,2),90000,0));
+    assert(!gfx_contains(GfxRect(0,0,2,2),2,1));
+    assert(sys_align(4097,4096).address == 8192);
+    assert(!sys_align(4294967295,2).ok);
+    assert(!sys_align(0,3).ok);
+    assert(!sys_align(0,0).ok);
+    assert(sys_elapsed(4294967294,2) == 4);
+    assert(!sys_in_bounds(9,1,8));
+    assert(sys_in_bounds(8,0,8));
+    var good = Sample(true,42);
+    var bad = Sample(false,42);
+    var other = Sample(true,1);
+    assert(vote3(good,good,good).unanimous);
+    assert(!vote3(good,bad,good).unanimous);
+    assert(vote3(other,good,good).value == 42);
+    assert(vote3(good,other,good).ok);
+    assert(vote3(good,good,bad).ok);
+    assert(!vote3(bad,bad,good).ok);
+    assert(!vote3(good,other,Sample(true,2)).ok);
+    assert(checksum(-1) == 10673);
+    i = 0;
+    while (i < 72) {
+        assert(checksum(i) != 10673);
+        i = i + 1;
+    }
+    println("Library and fault tests passed");
+}

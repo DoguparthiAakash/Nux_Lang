@@ -1,0 +1,14 @@
+use spatial;
+use nuxe;
+func edge3(a: Vec3, b: Vec3, focal: f64, color: i32) {
+    if (a.z > 0.0 && b.z > 0.0) {
+        var cx = width() / as_i32(2);
+        var cy = height() / as_i32(2);
+        var p = project(a,cx,cy,focal);
+        var q = project(b,cx,cy,focal);
+        line(p.x,p.y,q.x,q.y,color);
+    }
+}
+func face3(a: Vec3, b: Vec3, c: Vec3, focal: f64, color: i32) {
+    edge3(a,b,focal,color); edge3(b,c,focal,color); edge3(c,a,focal,color);
+}

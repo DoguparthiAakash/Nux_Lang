@@ -1,0 +1,37 @@
+# Stable ascending insertion sort for small scalar arrays.
+func sort(&mut values) {
+    const one: usize = 1;
+    for i in 1..len(values) {
+        var item = values[i];
+        var j = i;
+        while (j >= one && values[j-one] > item) {
+            values[j] = values[j-one];
+            j -= one;
+        }
+        values[j] = item;
+    }
+}
+
+# First insertion point in a sorted array.
+func lower_bound(&values, key) -> usize {
+    var lo: usize = 0;
+    var hi = len(values);
+    while (lo < hi) {
+        var mid = lo + shr(hi-lo,1);
+        if (values[mid] < key) { lo = mid + as_usize(1); }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+# Last insertion point in a sorted array.
+func upper_bound(&values, key) -> usize {
+    var lo: usize = 0;
+    var hi = len(values);
+    while (lo < hi) {
+        var mid = lo + shr(hi-lo,1);
+        if (values[mid] <= key) { lo = mid + as_usize(1); }
+        else { hi = mid; }
+    }
+    return lo;
+}

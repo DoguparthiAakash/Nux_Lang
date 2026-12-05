@@ -1,0 +1,163 @@
+# Streaming native translator. readbyte returns zero at end of file.
+func letter(c) {
+    if (c >= 65 && c <= 90) { return 1; }
+    if (c >= 97 && c <= 122) { return 1; }
+    if (c == 95) { return 1; }
+    return 0;
+}
+
+func digit(c) {
+    if (c >= 48 && c <= 57) { return 1; }
+    return 0;
+}
+
+# Short keywords are packed in base 128. Longer names stream unchanged.
+func keyword(k) {
+    if (k == 3982749430260) { print("struct "); return 1; }
+    if (k == 64623857333336677) { print("nx_readtyped "); return 1; }
+    if (k == 215840611) { print("auto "); return 1; }
+    if (k == 1945842) { print("NX_BIND("); return 1; }
+    if (k == 26809711092) { print("const NX_BIND("); return 1; }
+    if (k == 13542) { print("if "); return 1; }
+    if (k == 213596645) { print("else "); return 1; }
+    if (k == 32163657317) { print("while "); return 1; }
+    if (k == 3944367356270) { print("return "); return 1; }
+    if (k == 26547417323) { print("break "); return 1; }
+    if (k == 56224039483194085) { print("continue "); return 1; }
+    if (k == 245152485) { print("nx_bool(true) "); return 1; }
+    if (k == 27585624549) { print("nx_bool(false) "); return 1; }
+    if (k == 1734516) { print("nx_int "); return 1; }
+    if (k == 3982749235047) { print("Text "); return 1; }
+    if (k == 207353836) { print("nx_bool "); return 1; }
+    return 0;
+}
+
+func translate() {
+    var c = readbyte();
+    var header = 0;
+    # binding 1 expects a name, 2 an optional annotation, 3 a type.
+    var binding = 0;
+    var borrowed = 0;
+    var infer = 0;
+    var k=0; var scale=0; var count=0; var special=0; var second=0;
+    while (c > 0) {
+        if (binding == 2 && c > 32 && c != 35 && c != 58) {
+            if (header == 0 && c == 61) { infer = 1; }
+            print(",auto");
+            if (borrowed == 1) { print("&"); }
+            print(") ");
+            binding = 0;
+            borrowed = 0;
+        }
+        if (infer == 1) {
+            print("= NuxInfer(");
+            infer = 2;
+            c = readbyte();
+        } else if (infer == 2 && c == 59) {
+            print(");");
+            infer = 0;
+            c = readbyte();
+        } else if (c == 58 && binding == 2) {
+            print(",");
+            binding = 3;
+            c = readbyte();
+        } else if (c == 35) {
+            while (c > 0 && c != 10) { c = readbyte(); }
+        } else if (letter(c) == 1) {
+            k = 0;
+            scale = 1;
+            count = 0;
+            while ((letter(c) == 1 || digit(c) == 1) && count < 8) {
+                k = k * 128 + c;
+                scale = scale * 128;
+                count = count + 1;
+                c = readbyte();
+            }
+            special = 0;
+            if (letter(c) == 0 && digit(c) == 0) {
+                special = keyword(k);
+                # mut following a borrowed parameter marker
+                if (header == 3 && k == 1800948) {
+                    header = 4;
+                    special = 1;
+                }
+                if (k == 215840611) { header = 1; }
+                if (k == 1945842 || k == 26809711092) { binding = 1; }
+            }
+            if (special == 0) {
+                if (header >= 2 && binding == 0) {
+                    if (header == 3) { print("const "); }
+                    if (header >= 3) { borrowed = 1; }
+                    print("NX_BIND(");
+                    binding = 1;
+                    header = 2;
+                }
+                if (binding == 1) { binding = 2; }
+                print("nx_");
+                while (scale > 1) {
+                    scale = scale / 128;
+                    emit(k / scale);
+                    k = k % scale;
+                }
+                while (letter(c) == 1 || digit(c) == 1) {
+                    emit(c);
+                    c = readbyte();
+                }
+                print(" ");
+            }
+            if (binding == 3) {
+                if (borrowed == 1) { print("&"); }
+                print(") ");
+                binding = 0;
+                borrowed = 0;
+            }
+        } else if (c == 38 && header == 2) {
+            header = 3;
+            c = readbyte();
+        } else if (digit(c) == 1) {
+            while (c == 48) { c = readbyte(); }
+            if (digit(c) == 0) { print("0"); }
+            while (digit(c) == 1) { emit(c); c = readbyte(); }
+            if (c == 46) {
+                emit(c);
+                c = readbyte();
+                if (digit(c) == 0) { return 1; }
+                while (digit(c) == 1) { emit(c); c = readbyte(); }
+            }
+            if (c == 101 || c == 69) {
+                emit(c);
+                c = readbyte();
+                if (c == 43 || c == 45) { emit(c); c = readbyte(); }
+                if (digit(c) == 0) { return 1; }
+                while (digit(c) == 1) { emit(c); c = readbyte(); }
+            }
+            print("_nx ");
+        } else if (c == 34) {
+            print("Text(");
+            emit(34);
+            c = readbyte();
+            while (c != 34) {
+                if (c < 32) { return 1; }
+                if (c == 92) { emit(92); }
+                emit(c);
+                c = readbyte();
+            }
+            emit(34);
+            print(") ");
+            c = readbyte();
+        } else {
+            if (c == 40 && header == 1) { header = 2; }
+            if (c == 41) { header = 0; }
+            if (c == 38 || c == 124) {
+                second = readbyte();
+                if (second != c) { return 1; }
+                emit(c);
+            } else if (c != 9 && c != 10 && c != 13 && c != 32 && c != 33 && c != 37 && c != 40 && c != 41 && c != 42 && c != 43 && c != 44 && c != 45 && c != 46 && c != 47 && c != 59 && c != 60 && c != 61 && c != 62 && c != 123 && c != 125) {
+                return 1;
+            }
+            emit(c);
+            c = readbyte();
+        }
+    }
+    return 0;
+}

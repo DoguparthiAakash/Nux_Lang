@@ -1,0 +1,21 @@
+struct LineFit { var ok:bool; var slope:f64; var intercept:f64; };
+# Centered online least squares. Inputs must be finite and well scaled.
+func fit_line(&x,&y) -> LineFit {
+    if (len(x)!=len(y) || len(x)<as_usize(2)) { return LineFit(false,0.0,0.0); }
+    var mx=0.0; var my=0.0; var xx=0.0; var xy=0.0; var n=0.0;
+    for i in 0..len(x) {
+        n+=1.0;
+        let dx=as_f64(x[i])-mx;
+        let dy=as_f64(y[i])-my;
+        mx+=dx/n; my+=dy/n;
+        xx+=dx*(as_f64(x[i])-mx);
+        xy+=dx*(as_f64(y[i])-my);
+    }
+    if (xx<=0.0) { return LineFit(false,0.0,0.0); }
+    let slope=xy/xx;
+    return LineFit(true,slope,my-slope*mx);
+}
+func predict_line(model:LineFit,x:f64) -> f64 {
+    assert(model.ok);
+    return model.slope*x+model.intercept;
+}

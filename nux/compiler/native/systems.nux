@@ -1,0 +1,24 @@
+use bitfield;
+use alignment;
+use ascii;
+use ipv4;
+use ticks;
+func main(){
+    var flags:u8=1;
+    flags |= 6; flags &= 3; flags ^= 1;
+    assert(flags==2 && (~flags)==253 && flags << as_u8(1)+as_u8(1) == 8);
+    assert((as_u64(1)<<63)>>63==as_u64(1));
+    assert(low_mask(32)==4294967295 && low_mask(0)==0);
+    assert(extract_bits(replace_bits(255,4,4,2),4,4)==2);
+    assert(rotate_left(2147483648,33)==1 && rotate_left(7,32)==7);
+    assert(align_up(17,8).value==24 && align_down(17,8).value==16);
+    assert(!align_up(4294967295,2).ok && !align_down(1,3).ok && !valid_alignment(0));
+    assert(hex_value(70)==15 && hex_value(103)== -1 && hex_value(48)==0);
+    assert(ascii_space(9) && ascii_upper(97)==65 && ascii_lower(255)==255);
+    let ip=address4(192,168,1,2);
+    assert(in_subnet(ip,address4(192,168,1,0),24));
+    assert(!in_subnet(ip,0,32) && in_subnet(ip,0,0));
+    assert(ticks_elapsed(2,4294967295)==3 && ticks_after(4294967295,3)==2);
+    assert(ticks_due(1,4294967295) && !ticks_due(4294967295,1));
+}
+

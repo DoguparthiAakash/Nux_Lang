@@ -1,0 +1,10 @@
+# Deterministic simulation generator. Nonzero seed, never use for secrets.
+func random_next(seed: u32) -> u32 {
+    assert(seed != 0);
+    var x = bit_xor(seed,shl(seed,13));
+    x = bit_xor(x,shr(x,17));
+    return bit_xor(x,shl(x,5));
+}
+func random_fraction(word: u32) -> f64 {
+    return as_float(word) / 4294967296.0;
+}

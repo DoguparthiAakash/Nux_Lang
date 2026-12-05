@@ -1,0 +1,12 @@
+struct MomentumStep { var weight:f64; var velocity:f64; };
+func clip_gradient(g:f64,limit:f64) -> f64 {
+    assert(limit>=0.0);
+    if (g>limit) { return limit; }
+    if (g< -limit) { return -limit; }
+    return g;
+}
+func momentum_step(weight:f64,velocity:f64,gradient:f64,rate:f64,decay:f64) -> MomentumStep {
+    assert(rate>=0.0 && decay>=0.0 && decay<1.0);
+    let next=decay*velocity+gradient;
+    return MomentumStep(weight-rate*next,next);
+}

@@ -1,0 +1,84 @@
+use builder;
+
+func crc_table() -> [u32;256] {
+    var table: [u32;256] = [0;256];
+    for i in 0..256 {
+        var value = as_u32(i);
+        for bit in 0..8 {
+            let low = bit_and(value,1);
+            value = shr(value,1);
+            if (low != 0) { value = bit_xor(value,0xedb8_8320); }
+        }
+        table[i] = value;
+    }
+    return table;
+}
+
+func loaded_crc32(size:u32, &table:[u32;256]) -> u32 {
+    var crc:u32 = 0xffff_ffff;
+    var offset:u32 = 0;
+    while (offset < size) {
+        var word = read_word(offset);
+        let count = min(size-offset,8);
+        for i in 0..count {
+            let octet = as_u32(bit_and(word,255));
+            let bucket = bit_and(bit_xor(crc,octet),255);
+            crc = bit_xor(shr(crc,8),table[bucket]);
+            word = shr(word,8);
+        }
+        offset += count;
+    }
+    return bit_xor(crc,0xffff_ffff);
+}
+
+# Shared local and central fields. UTF-8, stored data, 1980-01-01.
+func zip_fields(i:u32, crc:u32) {
+    emit16(20);
+    emit16(0x0800);
+    emit16(0);
+    emit16(0);
+    emit16(33);
+    emit32(crc);
+    emit32(file_size(i));
+    emit32(file_size(i));
+    emit16(as_u16(name_size(i)));
+    emit16(0);
+}
+
+func zip_archive() -> i32 {
+    let count = file_count();
+    if (count == 0 || count >= 65535) { return 1; }
+    let table = crc_table();
+    for i in 0..count {
+        load_file(i);
+        let crc = loaded_crc32(file_size(i),table);
+        save_tag(i,bit_or(shl(as_u64(position()),32),crc));
+        emit32(0x0403_4b50);
+        zip_fields(i,crc);
+        emit_name(i);
+        emit_file();
+    }
+    let start = position();
+    for i in 0..count {
+        let tag = file_tag(i);
+        emit32(0x0201_4b50);
+        emit16(20);
+        zip_fields(i,as_u32(bit_and(tag,0xffff_ffff)));
+        emit16(0);
+        emit16(0);
+        emit16(0);
+        emit32(0);
+        emit32(as_u32(shr(tag,32)));
+        emit_name(i);
+    }
+    let size = position()-start;
+    emit32(0x0605_4b50);
+    emit16(0);
+    emit16(0);
+    emit16(as_u16(count));
+    emit16(as_u16(count));
+    emit32(size);
+    emit32(start);
+    emit16(0);
+    return 0;
+}

@@ -1,0 +1,44 @@
+struct Vec3 { var x: f64; var y: f64; var z: f64; };
+func v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+func v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+func v3_scale(a: Vec3, k: f64) -> Vec3 {
+    return Vec3(a.x * k, a.y * k, a.z * k);
+}
+func v3_dot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+func v3_length(a: Vec3) -> f64 { return sqrt(v3_dot(a, a)); }
+func v3_unit(a: Vec3) -> Vec3 {
+    var length = v3_length(a);
+    assert(length > 0.0);
+    return v3_scale(a, 1.0 / length);
+}
+func v3_lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    return v3_add(a, v3_scale(v3_sub(b, a), t));
+}
+func v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x);
+}
+func v3_turn_y(p: Vec3, cosine: f64, sine: f64) -> Vec3 {
+    return Vec3(p.x*cosine+p.z*sine, p.y, p.z*cosine-p.x*sine);
+}
+struct ScreenPoint { var x: i32; var y: i32; };
+func project(p: Vec3, cx: i32, cy: i32, focal: f64) -> ScreenPoint {
+    assert(p.z > 0.0);
+    return ScreenPoint(cx + as_i32(trunc(p.x*focal/p.z)), cy - as_i32(trunc(p.y*focal/p.z)));
+}
+func v3_distance(a: Vec3,b: Vec3) -> f64 { return v3_length(v3_sub(a,b)); }
+func face_normal(a: Vec3,b: Vec3,c: Vec3) -> Vec3 {
+    return v3_unit(v3_cross(v3_sub(b,a),v3_sub(c,a)));
+}
+func camera_space(p: Vec3,eye: Vec3,target: Vec3,up: Vec3) -> Vec3 {
+    var forward=v3_unit(v3_sub(target,eye));
+    var right=v3_unit(v3_cross(up,forward));
+    var vertical=v3_cross(forward,right);
+    var delta=v3_sub(p,eye);
+    return Vec3(v3_dot(delta,right),v3_dot(delta,vertical),v3_dot(delta,forward));
+}

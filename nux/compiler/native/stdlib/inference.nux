@@ -1,0 +1,31 @@
+# Quantized dense kernels. Up to 256 signed byte lanes, i32 accumulator.
+func dense_score(&features, &weights, bias: i16) -> i32 {
+    assert(len(features) == len(weights));
+    var sum = as_i32(bias);
+    for i in 0..len(features) {
+        sum += as_i32(as_i8(features[i])) * as_i32(as_i8(weights[i]));
+    }
+    return sum;
+}
+func quantize(score: i32, scale: u16) -> i8 {
+    assert(scale > 0);
+    return as_i8(clamp(score / as_i32(scale), -128, 127));
+}
+func argmax(&scores) -> usize {
+    var best: usize = 0;
+    for i in 1..len(scores) { if (scores[i] > scores[best]) { best = i; } }
+    return best;
+}
+# One binary perceptron training step. A tie predicts positive.
+func train_step(&features, &mut weights, &mut bias: i16, positive: bool) -> bool {
+    let predicted = dense_score(features,weights,bias) >= 0;
+    if (predicted == positive) { return false; }
+    var direction: i32 = -1;
+    if (positive) { direction = 1; }
+    for i in 0..len(weights) {
+        let next = as_i32(weights[i]) + direction*as_i32(features[i]);
+        weights[i] = as_i8(clamp(next,-128,127));
+    }
+    bias = saturating_add(bias,as_i16(direction));
+    return true;
+}

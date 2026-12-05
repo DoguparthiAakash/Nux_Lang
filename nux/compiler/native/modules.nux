@@ -1,0 +1,32 @@
+use algorithms;
+use checksum as hash;
+use q15 as q;
+use calendar;
+use bitmap;
+
+use geometry as g;
+func add(a:int,b:int) -> int { return a+b; }
+use control;
+use span;
+func main(){
+    assert(schmitt(true,5,3,7) && !schmitt(true,3,3,7));
+    assert(slew(-2147483648,2147483647,4294967295)==2147483647);
+    assert(slew(10,0,3)==7);
+    assert(!fits(4294967295,4294967294,2) && fits(5,5,0));
+    assert(overlaps(3,4,6,1) && !overlaps(3,4,7,1));
+    let v:g::Vec2 = g::Vec2(1.0,2.0);
+    assert(g::v2_add(v,v).x==2.0);
+    let digits:[u8;9]=[49,50,51,52,53,54,55,56,57];
+    assert(hash::crc32(digits)==3421780262 && hash::adler32(digits)==152961502);
+    assert(add(3,2)==5 && q::add(32767,2)==32767);
+    assert(q::sub(-32768,1)==-32768 && q::mul(-32768,-32768)==32767);
+    assert(ordinal(1900,2,29)==0 && iso_weekday(2000,2,29)==2);
+    assert(ordinal(9999,12,31)==3652059);
+    assert(hamming(0,4294967295)==32 && !single_bit(0));
+    let a=[1,2,2,4];
+    assert(lower_bound(a,2)==as_usize(1) && upper_bound(a,2)==as_usize(3));
+    assert(lower_bound(a,0)==as_usize(0) && upper_bound(a,9)==as_usize(4));
+}
+
+
+

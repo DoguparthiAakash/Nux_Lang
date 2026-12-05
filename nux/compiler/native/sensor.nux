@@ -1,0 +1,14 @@
+use integrity;
+
+# Board contract: negative readings signal a failed channel.
+func sample_channel(channel: u32) -> Sample {
+    var raw = device_read(channel);
+    return Sample(raw >= 0 && raw <= 4095, raw);
+}
+
+# Publish one telemetry sample only if two independent channels agree.
+func main() {
+    var reading = vote3(sample_channel(0), sample_channel(1), sample_channel(2));
+    assert(reading.ok);
+    assert(device_write(0, reading.value) == 0);
+}

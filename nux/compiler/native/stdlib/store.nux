@@ -1,0 +1,25 @@
+# Bounded RAM key/value store. Zero keys mark vacant entries.
+func store_find(&keys, key: u32) -> i32 {
+    if (key == 0) { return -1; }
+    for i in 0..len(keys) { if (keys[i] == key) { return as_i32(i); } }
+    return -1;
+}
+func store_put(&mut keys, &mut values, key: u32, value) -> bool {
+    if (key == 0 || len(keys) != len(values)) { return false; }
+    var index = store_find(keys,key);
+    if (index < 0) {
+        for i in 0..len(keys) {
+            if (keys[i] == 0) { index = as_i32(i); break; }
+        }
+    }
+    if (index < 0) { return false; }
+    values[index] = value;
+    keys[index] = key;
+    return true;
+}
+func store_remove(&mut keys, key: u32) -> bool {
+    let index = store_find(keys,key);
+    if (index < 0) { return false; }
+    keys[index] = 0;
+    return true;
+}

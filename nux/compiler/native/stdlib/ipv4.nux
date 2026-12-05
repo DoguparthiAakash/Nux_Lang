@@ -1,0 +1,12 @@
+# Network-order integer. The first octet occupies the high bits.
+func address4(a:u8,b:u8,c:u8,d:u8) -> u32 {
+    return (as_u32(a)<<24) | (as_u32(b)<<16) | (as_u32(c)<<8) | as_u32(d);
+}
+func prefix_mask(length:u32) -> u32 {
+    assert(length<=32);
+    if (length==0) { return 0; }
+    return (~as_u32(0))<<(as_u32(32)-length);
+}
+func in_subnet(address:u32,network:u32,length:u32) -> bool {
+    return ((address ^ network) & prefix_mask(length))==0;
+}

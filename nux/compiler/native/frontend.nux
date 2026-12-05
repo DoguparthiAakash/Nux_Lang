@@ -1,0 +1,113 @@
+# Nux native front-end ABI 1. No allocation or platform calls.
+export func frontend_version() -> i32 { return 1; }
+
+func digit(c: i32) -> bool { return c >= 48 && c <= 57; }
+func letter(c: i32) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+func hex_digit(c: i32) -> bool {
+    return digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+# Positive results consume a byte and set the next state.
+# 0 skips trivia, -1 ends before this byte, -2 ends after it,
+# -3 rejects malformed input. EOF is represented by -1.
+export func scan(state: i32, c: i32, ahead: i32) -> i32 {
+    if (state == 0) {
+        if (c == 32 || (c >= 9 && c <= 13)) { return 0; }
+        if (c == 35) { return 8; }
+        if (c == 34) { return 7; }
+        if (c == 39) { return 13; }
+        if (letter(c)) { return 1; }
+        if (c == 48 && (ahead == 120 || ahead == 88)) { return 9; }
+        if (c == 48 && (ahead == 98 || ahead == 66)) { return 11; }
+        if (digit(c)) { return 2; }
+        let assign = c == 61 || c == 33 || c == 60 || c == 62 || c == 43 ||
+                     c == 45 || c == 42 || c == 47 || c == 37 || c == 38 || c == 94 || c == 124;
+        if ((assign && ahead == 61) || (c == 45 && ahead == 62) ||
+            ((c == 46 || c == 38 || c == 124 || c == 60 || c == 62) && ahead == c)) { return 6; }
+        if (c < 32 || c > 126) { return -3; }
+        return -2;
+    }
+    if (state == 13) {
+        if (c == 92) { return 14; }
+        if (c < 32 || c > 126 || c == 39) { return -3; }
+        return 15;
+    }
+    if (state == 14) {
+        if (c < 32 || c > 126) { return -3; }
+        return 15;
+    }
+    if (state == 15) {
+        if (c == 39) { return -2; }
+        return -3;
+    }
+    if (state == 8) {
+        if (c == 10 || c < 0) { return 0; }
+        return 8;
+    }
+    if (state == 7) {
+        if (c < 32) { return -3; }
+        if (c == 34) { return -2; }
+        return 7;
+    }
+    if (state == 6) { return -2; }
+    if (state == 1 && (letter(c) || digit(c))) { return 1; }
+    if (state == 9) {
+        if (!hex_digit(ahead)) { return -3; }
+        return 10;
+    }
+    if (state == 11) {
+        if (ahead != 48 && ahead != 49) { return -3; }
+        return 12;
+    }
+    if (state == 10 && hex_digit(c)) { return 10; }
+    if (state == 12 && (c == 48 || c == 49)) { return 12; }
+    if (state == 2 && c == 46 && ahead != 46) { return 3; }
+    if ((state == 2 || state == 3) && (c == 101 || c == 69)) { return 4; }
+    if (state == 4 && (c == 43 || c == 45)) { return 5; }
+    if (state >= 2 && state <= 5 && digit(c)) {
+        if (state == 4) { return 5; }
+        return state;
+    }
+    if (c == 95) {
+        if (state == 2 && digit(ahead)) { return 2; }
+        if (state == 10 && hex_digit(ahead)) { return 10; }
+        if (state == 12 && (ahead == 48 || ahead == 49)) { return 12; }
+        return -3;
+    }
+    return -1;
+}
+
+export func precedence(a: i32, b: i32) -> i32 {
+    if (a == 124 && b == 124) { return 1; }
+    if (a == 38 && b == 38) { return 2; }
+    if ((a == 61 || a == 33) && b == 61) { return 3; }
+    if ((a == 60 || a == 62) && (b == 0 || b == 61)) { return 4; }
+    if ((a == 60 || a == 62) && a == b) { return 8; }
+    if (b != 0) { return 0; }
+    if (a == 124) { return 5; }
+    if (a == 94) { return 6; }
+    if (a == 38) { return 7; }
+    if (a == 43 || a == 45) { return 9; }
+    if (a == 42 || a == 47 || a == 37) { return 10; }
+    return 0;
+}
+
+# Kind codes are unsigned 0, signed 1 and floating point 2.
+export func widen(a: i32, width_a: i32, b: i32, width_b: i32) -> i32 {
+    if (a < 0 || a > 2 || b < 0 || b > 2 ||
+        width_a < 1 || width_a > 64 || width_b < 1 || width_b > 64) { return 0; }
+    if (a == 2) {
+        if (b == 2 && width_a <= width_b) { return 1; }
+        return 0;
+    }
+    if (b == 2) {
+        var precision = 53;
+        if (width_b == 32) { precision = 24; }
+        if (width_a-a <= precision) { return 1; }
+        return 0;
+    }
+    if (a <= b && width_a-a <= width_b-b) { return 1; }
+    return 0;
+}

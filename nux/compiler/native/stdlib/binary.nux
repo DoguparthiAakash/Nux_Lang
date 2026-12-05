@@ -1,0 +1,25 @@
+func pack_le32(word: u32) -> [u8; 4] {
+    var bytes_out: [u8; 4] = [0; 4];
+    for i in 0..4 {
+        bytes_out[i] = as_byte(bit_and(word, 255));
+        word = shr(word, 8);
+    }
+    return bytes_out;
+}
+
+func unpack_le32(&octets: [u8; 4]) -> u32 {
+    var result: u32 = 0;
+    for i in 0..4 {
+        result = bit_or(shl(result, 8), as_u32(octets[3-i]));
+    }
+    return result;
+}
+
+# Non-cryptographic hash of a byte array.
+func fnv1a32(&octets) -> u32 {
+    var result: u32 = 2166136261;
+    for octet in octets {
+        result = wrapping_mul(bit_xor(result, as_byte(octet)), 16777619);
+    }
+    return result;
+}

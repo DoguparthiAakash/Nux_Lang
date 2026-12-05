@@ -1,0 +1,11 @@
+# For ordinary read/write registers only. Updates are not atomic.
+func reg_update(address: u32, clear_mask: u32, set_mask: u32) {
+    let keep = bit_xor(clear_mask, 0xffff_ffff);
+    volatile_write32(address, bit_or(bit_and(volatile_read32(address),keep),set_mask));
+}
+func reg_poll(address: u32, mask: u32, expected: u32, attempts: u32) -> bool {
+    for i in 0..attempts {
+        if (bit_and(volatile_read32(address),mask) == expected) { return true; }
+    }
+    return false;
+}

@@ -1,0 +1,26 @@
+# Proleptic Gregorian calendar. Invalid dates return zero.
+func leap_year(y:i32) -> bool {
+    return y>=1 && y<=9999 && y%4==0 && (y%100!=0 || y%400==0);
+}
+func month_days(y:i32,m:i32) -> i32 {
+    if (y<1 || y>9999 || m<1 || m>12) { return 0; }
+    if (m==2) {
+        if (leap_year(y)) { return 29; }
+        return 28;
+    }
+    if (m==4 || m==6 || m==9 || m==11) { return 30; }
+    return 31;
+}
+func ordinal(y:i32,m:i32,d:i32) -> i32 {
+    if (d<1 || d>month_days(y,m)) { return 0; }
+    let p = as_int(y)-1;
+    var days = p*365+p/4-p/100+p/400+d;
+    var k:i32 = 1;
+    while (k<m) { days += month_days(y,k); k += as_i32(1); }
+    return as_i32(days);
+}
+func iso_weekday(y:i32,m:i32,d:i32) -> i32 {
+    let day = ordinal(y,m,d);
+    if (day==0) { return 0; }
+    return as_i32((day-1)%7+1);
+}

@@ -1,0 +1,11 @@
+func popcount(word:u32) -> i32 {
+    var bits = word;
+    var count:i32 = 0;
+    while (bits!=0) { bits = bit_and(bits,bits-as_u32(1)); count += as_i32(1); }
+    return count;
+}
+func hamming(a:u32,b:u32) -> i32 { return popcount(bit_xor(a,b)); }
+func single_bit(word:u32) -> bool {
+    if (word==0) { return false; }
+    return bit_and(word,word-as_u32(1))==0;
+}

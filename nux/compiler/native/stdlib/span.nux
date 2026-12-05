@@ -1,0 +1,10 @@
+# Check a half-open span without adding untrusted offsets.
+func fits(size:u32,start:u32,count:u32) -> bool {
+    if (start>size) { return false; }
+    return count<=size-start;
+}
+func overlaps(a:u32,na:u32,b:u32,nb:u32) -> bool {
+    if (na==0 || nb==0) { return false; }
+    if (a<=b) { return b-a<na; }
+    return a-b<nb;
+}

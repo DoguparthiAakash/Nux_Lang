@@ -1,0 +1,27 @@
+func math_clamp(x: i32, lo: i32, hi: i32) -> i32 {
+    assert(lo <= hi);
+    var r = x;
+    if (r < lo) { r = lo; }
+    if (r > hi) { r = hi; }
+    return r;
+}
+
+func math_gcd(a: u32, b: u32) -> u32 {
+    while (b != 0) {
+        var rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+# Binary search with an exclusive upper bound. At most 16 iterations.
+func math_isqrt(n: u32) -> u32 {
+    var lo: u32 = 0;
+    var hi: u32 = 65536;
+    while (hi - lo > 1) {
+        var mid = shr(hi + lo, 1);
+        if (mid * mid <= n) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}

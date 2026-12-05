@@ -1,0 +1,55 @@
+use memory;
+use queue;
+use store;
+use inference;
+use service;
+
+func main() {
+    let digits: [u8;4] = [49,50,51,0];
+    assert(parse_decimal(digits).value==123 && ascii_lower(65)==97);
+    let too_big: [u8;10] = [57;10];
+    assert(!parse_decimal(too_big).ok);
+    var data: [i32;4] = [1,2,3,4];
+    let moved = mem_move(data,1,0,3);
+    assert(moved && data[1]==1 && data[3]==3);
+    let rejected = mem_move(data,3,0,2);
+    assert(!rejected && data[3]==3);
+    var other: [i32;4] = [0;4];
+    let copied = mem_copy(other,0,data,0,4);
+    assert(copied && mem_equal(data,other));
+    mem_fill(other,as_i32(7));
+    assert(other[3]==7);
+
+    var head: usize=3;
+    var count: usize=0;
+    var out: i32=0;
+    for i in 0..4 {
+        let accepted=queue_push(data,head,count,as_i32(i));
+        assert(accepted);
+    }
+    let full=queue_push(data,head,count,as_i32(7));
+    assert(!full);
+    for i in 0..4 {
+        let popped=queue_pop(data,head,count,out);
+        assert(popped && out==i);
+    }
+    let empty=queue_pop(data,head,count,out);
+    assert(!empty);
+
+    var keys: [u32;4]=[0;4];
+    let saved=store_put(keys,data,9,as_i32(42));
+    assert(saved && data[store_find(keys,9)]==42);
+    let removed=store_remove(keys,9);
+    assert(removed && store_find(keys,9)==-1);
+
+    let x: [i8;3]=[2,-1,4];
+    var weights: [i8;3]=[0;3];
+    var bias: i16=0;
+    let updated=train_step(x,weights,bias,false);
+    assert(updated && dense_score(x,weights,bias)==-22);
+    let stable=train_step(x,weights,bias,false);
+    assert(!stable && argmax(x)==as_usize(2));
+    assert(quantize(-999,2)==-128);
+    assert(retry_delay(10,100,999)==100);
+    assert(timeout_due(0xffff_ffff,2,3) && http_retryable(503));
+}

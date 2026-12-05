@@ -1,0 +1,22 @@
+# Checked i64 reduction. Mean truncates toward zero.
+func stats_sum(&values) -> int {
+    var total = 0;
+    for value in values { total += as_int(value); }
+    return total;
+}
+
+func stats_mean(&values) -> int {
+    return stats_sum(values) / as_int(len(values));
+}
+
+func stats_min(&values) {
+    var best = values[0];
+    for value in values { best = min(best, value); }
+    return best;
+}
+
+func stats_max(&values) {
+    var best = values[0];
+    for value in values { best = max(best, value); }
+    return best;
+}

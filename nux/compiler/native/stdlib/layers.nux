@@ -1,0 +1,17 @@
+# One valid, unpadded window of a quantized 1D cross-correlation.
+func conv1d_at(&input,&kernel,start:usize,bias:i16) -> i32 {
+    assert(start<len(input) && len(kernel)<=len(input)-start);
+    var acc=as_i32(bias);
+    for j in 0..len(kernel) {
+        let x:i8=input[start+j];
+        let w:i8=kernel[j];
+        acc+=as_i32(x)*as_i32(w);
+    }
+    return acc;
+}
+func max_pool_at(&input,start:usize,width:usize) {
+    assert(width>as_usize(0) && start<len(input) && width<=len(input)-start);
+    var best=input[start];
+    for i in 0..width { best=max(best,input[start+i]); }
+    return best;
+}

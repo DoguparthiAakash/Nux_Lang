@@ -1,0 +1,9 @@
+# Deterministic loop with a dependency between iterations.
+func main() {
+    var x: u32 = 1;
+    for i in 0..50000000 {
+        x = rotate_left(wrapping_mul(x, 1664525), 7);
+        x = wrapping_add(x, 1013904223);
+    }
+    println(x);
+}

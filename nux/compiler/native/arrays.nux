@@ -1,0 +1,16 @@
+use stats;
+use signal;
+use binary;
+
+func main() {
+    var readings: [i16; 4] = [3, -1, 4, 2];
+    println(stats_mean(readings));
+    println(signal_energy(readings));
+    signal_accumulate(readings);
+    for value in readings { println(value); }
+
+    var packet = pack_le32(305419896);
+    assert(packet[0] == 120);
+    assert(unpack_le32(packet) == 305419896);
+    println(popcount(packet[0]));
+}

@@ -1,0 +1,14 @@
+struct Partition { var start:u32; var count:u32; };
+# Contiguous balanced ranges. First total%workers workers receive one extra item.
+func partition(total:u32,workers:u32,index:u32) -> Partition {
+    assert(workers>0 && index<workers);
+    let base=total/workers;
+    let extra=total%workers;
+    var count=base;
+    if (index<extra) { count+=as_u32(1); }
+    return Partition(index*base+min(index,extra),count);
+}
+func shard_for(hash:u32,workers:u32) -> u32 {
+    assert(workers>0);
+    return hash%workers;
+}

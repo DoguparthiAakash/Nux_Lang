@@ -1,0 +1,123 @@
+{
+  "name": "nux-lang",
+  "publisher": "NuxLanguage",
+  "displayName": "Nux Language",
+  "version": "0.18.0",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "main": "./extension.js",
+  "icon": "icons/logo.png",
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:nux"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "nux",
+        "aliases": [
+          "Nux"
+        ],
+        "extensions": [
+          ".nux"
+        ],
+        "configuration": "./language.json",
+        "icon": {
+          "light": "icons/nux_file_icon.png",
+          "dark": "icons/nux_file_icon.png"
+        }
+      },
+      {
+        "id": "nux-compiled",
+        "extensions": [
+          ".nuxc"
+        ]
+      }
+    ],
+    "grammars": [
+      {
+        "language": "nux",
+        "scopeName": "source.nux",
+        "path": "./grammar.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "nux",
+        "path": "./snippets.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "nux.check",
+        "category": "Nux",
+        "title": "Check"
+      },
+      {
+        "command": "nux.build",
+        "category": "Nux",
+        "title": "Build"
+      },
+      {
+        "command": "nux.run",
+        "category": "Nux",
+        "title": "Run",
+        "icon": "$(play)"
+      },
+      {
+        "command": "nux.inspect",
+        "category": "Nux",
+        "title": "Inspect"
+      },
+      {
+        "command": "nux.test",
+        "category": "Nux",
+        "title": "Test"
+      },
+      {
+        "command": "nux.play",
+        "category": "Nux",
+        "title": "Play"
+      },
+      {
+        "command": "nux.doctor",
+        "category": "Nux",
+        "title": "Doctor"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "nux.run",
+          "when": "editorLangId == nux",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Nux",
+      "properties": {
+        "nux.compilerPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the trusted SDK launcher."
+        },
+        "nux.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check saved code and update Problems."
+        }
+      }
+    }
+  }
+}

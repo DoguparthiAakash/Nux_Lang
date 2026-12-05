@@ -1,0 +1,31 @@
+use canvas;
+use wireframe;
+use animation;
+
+func main() {
+    clear(0x101827);
+    var mint: i32 = 0x57e5c4;
+    var blue: i32 = 0x82aaff;
+    app_text(24,18,mint,"NUX    /    ORBIT STUDY");
+    line(24,55,616,55,0x304056);
+    var phase = recall(0);
+    var pause = button(24,346,155,34,0x30577c);
+    app_text(37,351,0xffffff,"Hold to pause");
+    if (!pause) { phase = (phase + as_i32(1)) % as_i32(360); }
+    remember(0,phase);
+    var t = 2.0 * smoothstep(ping_pong(as_u32(phase),360)) - 1.0;
+    var cosine = (1.0-t*t)/(1.0+t*t);
+    var sine = 2.0*t/(1.0+t*t);
+    var center = Vec3(0.0,0.0,5.0);
+    var a = v3_add(center,v3_turn_y(Vec3(-1.2,-0.7,-0.7),cosine,sine));
+    var b = v3_add(center,v3_turn_y(Vec3(1.2,-0.7,-0.7),cosine,sine));
+    var c = v3_add(center,v3_turn_y(Vec3(0.0,-0.7,1.3),cosine,sine));
+    var tip = Vec3(0.0,1.3,5.0);
+    face3(a,b,c,440.0,blue);
+    edge3(a,tip,440.0,mint);
+    edge3(b,tip,440.0,mint);
+    edge3(c,tip,440.0,mint);
+    circle(320,86,5,0xffce75);
+    app_text(444,351,blue,"Perspective   /   3D");
+    animate();
+}

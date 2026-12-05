@@ -1,0 +1,12 @@
+func lerp(a: f64, b: f64, t: f64) -> f64 { return a + (b-a)*t; }
+func smoothstep(t: f64) -> f64 {
+    var x = t;
+    if (x < 0.0) { x = 0.0; }
+    if (x > 1.0) { x = 1.0; }
+    return x*x*(3.0-2.0*x);
+}
+func ping_pong(frame: u32, period: u32) -> f64 {
+    assert(period > 0);
+    var phase = as_float(frame % period) / as_float(period);
+    return 1.0 - abs(2.0*phase - 1.0);
+}

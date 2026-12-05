@@ -1,0 +1,27 @@
+# CRC-16/IBM-3740 (CCITT-FALSE), initial state 65535, no final XOR.
+func crc16_step(state: u16, octet: u8) -> u16 {
+    var crc = bit_xor(state, shl(as_u16(octet), 8));
+    var i: u8 = 0;
+    const one: u8 = 1;
+    while (i < 8) {
+        var high = bit_and(crc, 32768);
+        crc = shl(crc, 1);
+        if (high != 0) { crc = bit_xor(crc, 4129); }
+        i = i + one;
+    }
+    return crc;
+}
+
+struct Sample { var valid: bool; var value: i32; };
+struct Vote { var ok: bool; var unanimous: bool; var value: i32; };
+
+# Only two or more valid, identical samples establish agreement.
+func vote3(a: Sample, b: Sample, c: Sample) -> Vote {
+    var ab = a.valid && b.valid && a.value == b.value;
+    var ac = a.valid && c.valid && a.value == c.value;
+    var bc = b.valid && c.valid && b.value == c.value;
+    var result = Vote(false, false, 0);
+    if (ab || ac) { result = Vote(true, ab && ac, a.value); }
+    else { if (bc) { result = Vote(true, false, b.value); } }
+    return result;
+}

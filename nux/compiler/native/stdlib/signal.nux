@@ -1,0 +1,20 @@
+# Checked fixed-point multiply-accumulate.
+func signal_dot(&samples, &weights) -> int {
+    assert(len(samples) == len(weights));
+    var result = 0;
+    for i in 0..len(samples) {
+        result += as_int(samples[i]) * as_int(weights[i]);
+    }
+    return result;
+}
+
+func signal_energy(&samples) -> int {
+    return signal_dot(samples, samples);
+}
+
+# In-place inclusive prefix sum in the element type.
+func signal_accumulate(&mut samples) {
+    for i in 1..len(samples) {
+        samples[i] += samples[i - as_usize(1)];
+    }
+}

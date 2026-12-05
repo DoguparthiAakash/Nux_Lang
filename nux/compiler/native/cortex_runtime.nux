@@ -1,0 +1,19 @@
+# AAPCS32 addresses and size_t occupy one 32-bit register.
+# Volatile accesses prevent optimization into recursive memory libcalls.
+export func memset(dst: u32, value: u32, count: u32) -> u32 {
+    let byte_value = as_u8(bit_and(value,255));
+    for i in 0..count { volatile_write8(dst+i,byte_value); }
+    return dst;
+}
+export func memcpy(dst: u32, src: u32, count: u32) -> u32 {
+    for i in 0..count { volatile_write8(dst+i,volatile_read8(src+i)); }
+    return dst;
+}
+export func memmove(dst: u32, src: u32, count: u32) -> u32 {
+    if (dst <= src) { return memcpy(dst,src,count); }
+    for i in 0..count {
+        let j = count - as_u32(1) - i;
+        volatile_write8(dst+j,volatile_read8(src+j));
+    }
+    return dst;
+}

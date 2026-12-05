@@ -1,0 +1,28 @@
+struct Confusion { var tp:u32; var fp:u32; var tn:u32; var missed:u32; };
+func classify(&actual,&predicted) -> Confusion {
+    assert(len(actual)==len(predicted));
+    var tp:u32=0; var fp:u32=0; var tn:u32=0; var missed:u32=0;
+    for i in 0..len(actual) {
+        if (actual[i]) {
+            if (predicted[i]) { tp+=as_u32(1); } else { missed+=as_u32(1); }
+        } else {
+            if (predicted[i]) { fp+=as_u32(1); } else { tn+=as_u32(1); }
+        }
+    }
+    return Confusion(tp,fp,tn,missed);
+}
+# Zero-denominator convention: return zero.
+func metric_ratio(n:f64,d:f64) -> f64 {
+    if (d==0.0) { return 0.0; }
+    return n/d;
+}
+func precision(c:Confusion) -> f64 {
+    return metric_ratio(as_f64(c.tp),as_f64(c.tp)+as_f64(c.fp));
+}
+func recall(c:Confusion) -> f64 {
+    return metric_ratio(as_f64(c.tp),as_f64(c.tp)+as_f64(c.missed));
+}
+func f1(c:Confusion) -> f64 {
+    let twice=2.0*as_f64(c.tp);
+    return metric_ratio(twice,twice+as_f64(c.fp)+as_f64(c.missed));
+}
