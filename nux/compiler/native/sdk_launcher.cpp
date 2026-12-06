@@ -4,6 +4,10 @@
 #include <string>
 #include <vector>
 #include <windows.h>
+#include <shellapi.h>
+#include <fstream>
+#include <algorithm>
+#pragma comment(lib,"shell32.lib")
 namespace fs = std::filesystem;
 using S = std::wstring;
 
@@ -37,7 +41,7 @@ int wmain(int argc, wchar_t **argv) try {
         id[8] == '0' || id.find_first_not_of(L"0123456789", 8) != S::npos ||
         argc < 3 || argv[2][0] == L'+')
       throw std::runtime_error("expected nux +preview-N <command>");
-    fs::path sibling = id == L"preview-18" ? root : root.parent_path() / id;
+    fs::path sibling = id == L"preview-21" ? root : root.parent_path() / id;
     fs::path exe = sibling / L"nux.exe";
     if (!fs::is_regular_file(exe) || fs::canonical(exe) != exe ||
         !fs::is_regular_file(sibling / L"native/out/nux.exe"))
@@ -56,6 +60,30 @@ int wmain(int argc, wchar_t **argv) try {
     if (rc == -1)
       throw std::runtime_error("cannot start requested SDK");
     return static_cast<int>(rc);
+  }
+  if(cmd==L"docs"){
+    auto page=root/"docs/index.html";
+    if(!fs::is_regular_file(page))throw std::runtime_error("documentation missing from SDK");
+    if(argc==3 && S(argv[2])==L"--path"){std::wcout<<page.wstring()<<L"\n";return 0;}
+    if(argc!=2)throw std::runtime_error("expected nux docs [--path]");
+    if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",page.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+      throw std::runtime_error("cannot open browser. Run nux docs --path");
+    return 0;
+  }
+  if(cmd==L"search"){
+    if(argc!=3||!*argv[2])throw std::runtime_error("expected nux search term");
+    std::ifstream catalog(root/"docs/catalog.tsv");
+    if(!catalog)throw std::runtime_error("library index missing from SDK");
+    auto fold=[](std::string s){for(char& c:s)if(c>='A'&&c<='Z')c+=32;return s;};
+    auto query=fold(fs::path(argv[2]).string());
+    bool found=false;
+    std::string line;
+    while(std::getline(catalog,line))
+      if(fold(line).find(query)!=std::string::npos){
+        found=true;std::cout<<line.substr(0,line.rfind('\t'))<<"\n";
+      }
+    if(!found){std::cerr<<"No matching library\n";return 1;}
+    return 0;
   }
   int first = 1;
   if (_wcsicmp(tool.c_str(), L"nux") == 0) {
@@ -96,7 +124,7 @@ int wmain(int argc, wchar_t **argv) try {
           tool = L"sdk";
     } else if (cmd == L"help" || cmd == L"--help") {
       std::cout
-          << "Nux Preview 18\n  play   Edit, check, run and save Nux code\n  +preview-N <command>  Select installed SDK\n  "
+          << "Nux Preview 21\n  docs [--path] | search <term>\n  run file.nux --limited [--memory-mib N] [--processes N] [--timeout-ms N]\n  object file.nux [app.o] --target unknown [--isa PROFILE]\n  play   Edit, check, run and save Nux code\n  +preview-N <command>  Select installed SDK\n  "
              "build | run | check | test | inspect  (project "
              "or file)\n  doctor | fmt [--check] | fix [--apply] | new | tree "
              "| env\n  run <app.nuxe> [--headless]\n"
@@ -107,6 +135,13 @@ int wmain(int argc, wchar_t **argv) try {
              "  sdk <command>  Original SDK including bytecode builds\n"
              "  deploy | edit | update | uninstall  Original SDK commands\n"
           << std::flush;
+    }
+  }
+  if(cmd==L"run" && tool!=L"native"){
+    for(int i=2;i<argc;++i){
+      S flag=argv[i];
+      if(flag==L"--limited"||flag==L"--memory-mib"||flag==L"--timeout-ms"||flag==L"--processes")
+        throw std::runtime_error("limits require a native source file: nux run file.nux --limited");
     }
   }
   fs::path exe;

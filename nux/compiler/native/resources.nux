@@ -1,0 +1,14 @@
+from.std::use<resources>as<r>;
+func main(){
+    assert(r::worker_count(0,8,100,64,16)==4);
+    assert(r::worker_count(5,8,100,64,16)==0);
+    assert(r::worker_count(2,8,100,64,16)==2);
+    assert(r::batch_count(4294967295,2)==2147483648);
+    let block=r::reserve_block(3,32,8,8);
+    assert(block.ok && block.offset==8 && block.next==16);
+    assert(!r::reserve_block(4294967295,4294967295,1,2).ok);
+    let q=r::acquire_units(1,2,5,3);
+    assert(q.ok && q.used==4 && q.peak==4);
+    assert(!r::release_units(1,2,3).ok);
+    assert(!r::acquire_units(4,4,5,2).ok);
+}

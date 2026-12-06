@@ -1,11 +1,11 @@
 # Run from native after building the Windows hosts.
 $ErrorActionPreference='Stop'
-$dest='out/preview-18'
+$dest='out/preview-21'
 New-Item -Force -ItemType Directory "$dest/native/out","$dest/bonfort","$dest/llvm","$dest/licenses"|Out-Null
-Copy-Item out/launch18.exe "$dest/nux.exe" -Force
-Copy-Item out/compiler18.exe "$dest/native/out/nux.exe" -Force
+Copy-Item out/launch21.exe "$dest/nux.exe" -Force
+Copy-Item out/compiler21.exe "$dest/native/out/nux.exe" -Force
 Copy-Item out/nux-builder.exe,out/nux-service.exe,out/bonfort.exe,out/nuxe.exe,out/wasmtime.dll $dest -Force
-Copy-Item *.hpp,*.inc,compact.nux,families.nux,GROUPS.md,systems.nux,weekday.nux,recover.nux,modules.nux,cortex_runtime.nux,pack.nux,catalog.nux,boot.nux,embedded.nux,predict.nux,frontend.nux,exports.nux,compiler.nux,typed.nux,flow.nux,arrays.nux,libraries.nux,ownership.nux,example.nux,sensor.nux,BUILDERS.md,EMBEDDED.md,WINDOWS.md,README.md "$dest/native" -Force
+Copy-Item *.hpp,*.inc,fields.nux,chip.nux,functions.nux,resources.nux,RESOURCES.md,compact.nux,families.nux,GROUPS.md,systems.nux,weekday.nux,recover.nux,modules.nux,cortex_runtime.nux,pack.nux,catalog.nux,boot.nux,embedded.nux,predict.nux,frontend.nux,exports.nux,compiler.nux,typed.nux,flow.nux,arrays.nux,libraries.nux,ownership.nux,example.nux,sensor.nux,BUILDERS.md,EMBEDDED.md,WINDOWS.md,README.md "$dest/native" -Force
 Copy-Item stdlib "$dest/native" -Recurse -Force
 Copy-Item ../bonfort/framework "$dest/bonfort" -Recurse -Force
 Copy-Item ../bonfort/window.nux,../bonfort/README.md "$dest/bonfort" -Force
@@ -43,3 +43,7 @@ Copy-Item LEGACY.md $dest -Force
 Copy-Item EDITORS.md $dest -Force; Copy-Item EDITORS.md "$dest/native" -Force
 
 Copy-Item GROUPS.md $dest -Force
+
+Copy-Item RESOURCES.md $dest -Force
+
+Copy-Item docs $dest -Recurse -Force

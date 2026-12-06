@@ -1,6 +1,8 @@
-# Nux Preview 18 for Windows x64
+# Nux Preview 21 for Windows x64
 
 See [Library groups](GROUPS.md) for API, cloud, AI and systems examples.
+
+See [Resource controls](RESOURCES.md) for functions, run limits and chip targets.
 
 ## Write and test a program
 
@@ -249,7 +251,7 @@ tree. It expects the previous compiler and Orbit bundle in out,
 and pinned native inputs in out/vendor. These are Wasmtime 51.0.0
 x86_64 Windows C API (wt.zip), toml++ 3.4.0 (toml.hpp) and
 nlohmann/json 3.11.3 (json.hpp), plus dependency license notices.
-The script checks input hashes, builds the tools and stages out/preview-18.
+The script checks input hashes, builds the tools and stages out/preview-21.
 
 The SDK and desktop engine have substantial resource requirements.
 Use freestanding object builds and measured board-specific startup

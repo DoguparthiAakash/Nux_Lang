@@ -1,0 +1,15 @@
+func increment(&mut n:i32) -> i32 { n+=as_i32(1); return n; }
+func forward(&mut n:i32) -> i32 { return increment(n); }
+func greet(&name:string) -> string {
+    var message="Hello "+name;
+    return move(message);
+}
+func copy_name(&name:string) -> string { return clone(name); }
+func main(){
+    var n:i32=1;
+    let answer=forward(n);
+    assert(answer==2 && n==2);
+    let name="Nux";
+    let copy=copy_name(name);
+    println(greet(copy));
+}

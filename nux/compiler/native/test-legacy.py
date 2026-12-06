@@ -5,7 +5,7 @@ sys.path.insert(0,"out/emutools")
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_INTR
 from unicorn.x86_const import *
 from elftools.elf.elffile import ELFFile
-sdk=Path('out/preview-18/nux.exe').resolve()
+sdk=Path('out/preview-21/nux.exe').resolve()
 
 def emulate(file,expected,status):
     cpu=Uc(UC_ARCH_X86,UC_MODE_32)

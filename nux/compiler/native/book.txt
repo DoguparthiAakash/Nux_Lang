@@ -1,0 +1,359 @@
+start|Start here|Your first Nux program|Write a small program, check its types and compile a native executable.
+## Check your setup
+
+Open Nux Terminal from the Start menu, or open PowerShell if Nux is on your PATH. Run these commands in a writable folder.
+
+S
+nux version
+nux doctor
+
+## Write hello.nux
+
+Save the following as plain text. The program starts in main. Braces group statements and a semicolon ends each instruction.
+
+N
+func main() {
+    println("Hello, Nux!");
+}
+
+## Check, run and build
+
+S
+nux check hello.nux
+nux run hello.nux
+nux build hello.nux hello.exe
+.\hello.exe
+
+Both runs print <code>Hello, Nux!</code>. Change the message and run again. Rebuild to update the saved executable.
+
+Continue with <a href="#types">values and types</a>, build a <a href="#shop">stock checker</a> or explore the <a href="#catalog">library catalog</a>. If a command fails, start with <a href="#help">troubleshooting</a>.
+%%
+setup|Start here|Install and edit|The development SDK runs on modern Windows x64. Generated programs can target other machines.
+## Choose an installation
+
+Use the Preview 21 offline setup on Windows 10 or newer. Open Nux Terminal from Start. The installer leaves global PATH alone. For a portable copy, extract the entire ZIP and invoke <code>.\nux.exe</code> from its root. Keep the native, llvm and bonfort folders together.
+
+## Try the interactive compiler
+
+Run <code>nux play</code>. Enter the following at the Nux prompt. Save to a fresh filename.
+
+S
+= 2 + 3
+:demo
+:show
+:check
+:run
+:save example.nux
+:quit
+
+The first expression prints 5. Each run starts over. Use <code>:replace 3 text</code> to change a line, <code>:undo</code> to remove the last line and <code>:clear</code> to discard the buffer. Quitting discards unsaved changes.
+
+## Editors
+
+In VS Code install the Nux VSIX, reload, open a trusted folder and save a .nux file. Choose Nux Run. If discovery fails, set nux.compilerPath in User Settings to the absolute SDK launcher path.
+
+In Eclipse install the Nux JAR in dropins and restart with -clean. Merge the SDK eclipse/project.xml buildCommand into your project's .project file. Set NUX_ECLIPSE_COMPILER to the absolute launcher path before starting Eclipse. See EDITORS.md in the SDK.
+%%
+types|Language|Values and types|Use inference for local values and explicit widths at hardware, storage and API boundaries.
+## Names and numbers
+
+N
+type Count = u16;
+func main() {
+    let limit: Count = 12;
+    var current: u16 = 10;
+    current += as_u16(2);
+    assert(current == limit);
+    println('A');
+}
+
+let and const create immutable bindings. var permits assignment. Use i8, i16, i32, i64 or u8, u16, u32, u64 for integer widths. int is signed 64-bit. usize follows the target pointer width. Floating-point values use f32 or f64.
+
+## Conversions and literals
+
+Nux rejects lossy implicit conversions. Use an explicit conversion such as as_u16 after checking the range. Use true and false for bool, single quotes for ASCII char literals and double quotes for strings. Character escapes include \n and \t. Backslashes in strings are literal. A # comment ends at the next line.
+
+## Operators
+
+From tightest to loosest, binary operators are multiplication, division and remainder, addition and subtraction, shifts, bitwise AND, XOR, OR, ordering, equality, logical AND and logical OR. Use parentheses for clarity. Unsigned shifts require a count smaller than the bit width. Logical operators short-circuit.
+
+FILE systems.nux
+%%
+flow|Language|Loops and decisions|Conditions require bool. A range includes its first value and excludes its upper bound.
+N
+func main() {
+    var total = 0;
+    for i in 0..5 {
+        if (i == 2) { continue; }
+        total += as_int(i);
+    }
+    while (total < 10) { total += 1; }
+    if (total == 10) { println("done"); } else { println("unexpected"); }
+}
+
+continue skips an iteration. break leaves the nearest loop. Use return to leave a function. Try replacing continue with break and print total before the while loop.
+%%
+functions|Language|Functions and ownership|Parameters can take values, borrow read-only data or borrow a mutable binding.
+FILE functions.nux
+
+## Follow the value
+
+forward passes its mutable borrow to increment. The caller's n becomes 2. A mutable call must stand alone or occupy a complete assignment or return expression.
+
+The name is borrowed. clone makes an independent copy. move transfers a mutable string and empties its old binding. Fresh string expressions can also be returned. Owned locals are cleaned up when their scope ends.
+
+## Rules to remember
+
+Borrowed parameters require exact types. Never pass the same binding as both a mutable and a shared borrow. Typed value-returning functions need a return on every path. Generic functions infer unannotated parameter types when used. Recursive calls are unsupported.
+%%
+records|Language|Arrays and records|Use fixed-size arrays for bounded storage and structs to return related values.
+N
+struct Reading { var low:i32; var high:i32; };
+func main() {
+    var samples:[i32;3]=[2,5,8];
+    samples[1]=6;
+    let range=Reading(samples[0],samples[2]);
+    assert(range.low==2 && range.high==8);
+    println(len(samples));
+}
+
+Array lengths run from 1 through 256. Indexing starts at zero and is bounds checked. Use [0;8] to repeat a value. Struct constructors take fields in declaration order. Access fields with a dot. The struct declaration ends with a semicolon.
+%%
+imports|Language|Imports and aliases|Import an individual library or a field group. The same syntax works on one line.
+FILE compact.nux
+
+This prints 6. Classic <code>use math as sp;</code> is equivalent. Omit the alias to call math_gcd directly. Use <code>use&lt;name&gt;as&lt;alias&gt;;</code> for local dependencies. from.std requires a bundled dependency in Bonfort.
+
+## Groups
+
+N
+use cloud as c;
+func main(){
+    let page:c::Page=c::page_slice(23,2,10);
+    if (page.ok) { println(page.count); }
+}
+
+This prints 3. A group exposes functions and types from its bare imports. Aliases avoid collisions. Project source must declare direct imports with nux add even if another dependency already imports them.
+
+Browse <a href="#catalog">all categories</a> or try <code>nux search pagination</code>.
+%%
+errors|Language|Handling failures|Choose between a recoverable result and a requirement that stops the program.
+FILE recover.nux
+
+The first call reports a zero divisor. The second prints 4. Check the ok field before accessing value. The <a href="#lib-checked">checked library</a> handles signed 32-bit arithmetic.
+
+Use assert(condition) for invariants. On console targets assert(condition,"message") prints the message on failure and stops. Message expressions are evaluated even on success. Firmware has no console. Check external inputs before indexing arrays or performing arithmetic.
+%%
+tasks|Practice|Three small tasks|Predict the output, run each program separately and change one input.
+## Count observations
+
+N
+use analytics;
+func main(){
+    let values=[1,2,2,4];
+    println(count_range(values,2,4));
+}
+
+Expect 2. Change the upper bound to 5. The count becomes 3 because the upper endpoint is excluded.
+
+## Model a moving object
+
+N
+use science;
+func main(){
+    let end=advance_motion(Motion(0.0,1.0),2.0,3.0);
+    assert(end.position==12.0);
+    assert(end.velocity==7.0);
+}
+
+This exits silently. Change acceleration to zero and update the assertions. Position becomes 3 and velocity stays 1.
+
+## Mix audio samples
+
+N
+use media;
+func main(){
+    println(mix16(30000,6000));
+}
+
+Expect 32767. Try two negative samples whose sum is below -32768. Saturation preserves the minimum representable value.
+%%
+shop|Projects|Build a stock checker|Create a Bonfort project with a dependency, a test and a native build.
+## Create the project
+
+S
+nux new stockcheck
+cd stockcheck
+nux add commerce
+
+## Replace src/main.nux
+
+N
+use commerce;
+func main(){
+    let order=dispatch(12,3);
+    if (order.ok) {
+        println(order.stock);
+        println(line_total(discounted(500,1000),3));
+    } else { println("Insufficient stock"); }
+}
+
+Prices use nonnegative minor units. A discount of 1000 basis points is 10%. The program prints 9 units remaining and a total of 1350.
+
+## Add tests/order.nux
+
+N
+use commerce;
+func main(){
+    assert(!dispatch(2,3).ok);
+    assert(discounted(500,1000)==450);
+    assert(portion(1,5000)==1);
+}
+
+## Verify and build
+
+S
+nux check
+nux test
+nux run
+nux build
+.\target\stockcheck.exe
+
+Commit the source, tests, Bonfort.toml and Bonfort.lock. Try ordering 13 units and confirm the error branch runs.
+%%
+library|Projects|Share a local library|Build a reusable Nux package and consume it from a sibling project.
+## Create two projects
+
+S
+nux new unitsdemo --lib
+nux new client
+
+Append this function to unitsdemo/src/lib.nux. Keep the generated function so the generated test still works.
+
+N
+func twice(n:int) -> int { return n*2; }
+
+## Declare the dependency
+
+S
+cd client
+nux add unitsdemo --path ../unitsdemo
+
+Replace client/src/main.nux with the following.
+
+N
+use unitsdemo as u;
+func main(){ println(u::twice(21)); }
+
+S
+nux tree
+nux run
+
+Expect 42. After editing the library, review the diff and run nux lock in the client to accept the new checksum. Distribute the source, manifest, tests and license together. Bonfort supports bundled and local packages. A hosted public registry is outside this SDK.
+%%
+apps|Projects|Build a window app|The optional Nuxe framework packages a portable application for the Nux engine.
+S
+nux new orbit --window
+cd orbit
+nux test
+nux build
+nux run target\orbit.nuxe --headless
+
+Remove --headless to open the window. Edit the title or a drawing coordinate in src/main.nux, rebuild and run again. See <a href="#lib-canvas">canvas</a> and <a href="#lib-wireframe">wireframe</a>. The destination needs a compatible Nuxe engine. The supplied desktop host uses Win32 and Wasmtime.
+%%
+cli|Reference|Command guide|Use a source filename for standalone programs. Inside a Bonfort project, omit the filename.
+## Standalone
+
+S
+nux help
+nux check hello.nux
+nux inspect hello.nux
+nux run hello.nux --limited
+nux build hello.nux hello.exe
+nux list
+nux search variance
+nux docs --path
+
+## Bonfort
+
+S
+nux doctor
+nux tree
+nux env
+nux fmt --check
+nux fix
+nux test
+nux build
+
+fmt without --check rewrites formatting. fix previews supported repairs. Review before using --apply. env verifies the isolated module environment. lock deliberately refreshes dependency hashes.
+
+## Compatibility
+
+Use nux +preview-20 run hello.nux to select an installed sibling SDK. Preview 13 is required for retired readable syntax. Original bytecode requires the separately installed original SDK. The modern compiler bundles LLVM. Rebuilding the full host still requires C++.
+%%
+limits|Reference|Memory and process limits|Control Windows native source-file runs with an operating-system job budget.
+S
+nux run hello.nux --limited
+nux run hello.nux --memory-mib 32 --processes 1 --timeout-ms 2000
+
+Any limit flag enables all defaults unless overridden. Defaults are 64 MiB committed memory, one active process and five seconds. Timeout exits with code 124. Compilation, project runs, saved executables and Nuxe are outside this budget. These controls do not restrict file or network access.
+
+Use --tiny to reject heap operations. The <a href="#lib-resources">resources group</a> helps plan worker counts and aligned reservations. It does not launch threads or enforce quotas.
+%%
+targets|Reference|CPU targets and firmware|Cross-compile a function to relocatable objects or build firmware for a supported board.
+## Save as chip.nux
+
+FILE chip.nux
+
+S
+nux targets
+nux object chip.nux chip.o --target unknown
+nux object chip.nux rv.o --target unknown --isa rv32i
+
+The first build creates chip_targets with a folder per profile and a targets.tsv report. Choose a fresh output name for repeats. A partial failure returns nonzero and keeps successes. The second build selects one freestanding profile. Neither command detects hardware.
+
+## Firmware
+
+S
+nux boards
+nux firmware boot.nux boot.bin --board stm32f103c8
+
+Use boot.nux from the SDK native folder. Check the exact board, memory map and startup requirements before deployment. Other objects need linking and platform hooks. Emulation does not certify hardware safety. See EMBEDDED.md and LEGACY.md in the SDK.
+%%
+help|Reference|Troubleshooting|Start with the first error. Reproduce it in a small file before changing your project or SDK.
+## Command missing or wrong version
+
+S
+Get-Command nux -All
+nux version
+nux doctor
+
+Open Nux Terminal or use the full path to the SDK launcher. If LLVM or the frontend is missing, extract the whole SDK again from a trusted archive. Remove stale NUX_LLVM_BIN or NUX_COMPILER overrides for the current terminal. Run nux verify-frontend.
+
+## Undeclared import or stale lockfile
+
+Run nux tree. Add the directly imported module with nux add NAME. For local libraries check the relative path. Review changed dependencies before nux lock. Use an alias when groups expose the same name.
+
+## Expected semicolon or unknown function
+
+Check the previous statement and closing braces. Run nux inspect file.nux. Compare spelling, argument order and alias qualification with the <a href="#catalog">reference</a>. In projects nux fix previews simple repairs.
+
+## Lossy conversion or conflicting borrow
+
+Match the parameter width, use var for mutable arguments and pass distinct bindings. Move a mutable call into its own assignment. See <a href="#functions">ownership</a>.
+
+## A program stops or times out
+
+Check array indices, assertions, division and shift counts. Exit 124 under --limited means elapsed time expired. Check for infinite loops before raising limits. Review the <a href="#limits">budget</a>.
+
+## Build or editor fails
+
+Close running executables before rebuilding. Check targets.tsv for failed profiles and review linker output for missing helpers. Ensure the editor uses the same launcher as your terminal. Save all project files and run nux check outside the editor.
+
+## Damaged ZIP or antivirus alert
+
+Compare Get-FileHash output with a trusted release checksum. A match establishes integrity only. Keep suspicious files quarantined and request antivirus vendor review. Avoid broad exclusions.
+
+## Report a reproducible issue
+
+Record the SDK version, target, exact command, smallest failing source, expected output and actual diagnostic. Remove credentials and private paths before sharing.

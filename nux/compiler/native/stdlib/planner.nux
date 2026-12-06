@@ -1,0 +1,13 @@
+# requested=0 selects automatically. Explicit counts must fit every budget.
+func worker_count(requested:u32,cores:u32,tasks:u32,memory:u32,per_worker:u32) -> u32 {
+    if (per_worker==0) { return 0; }
+    let available=min(min(cores,tasks),memory/per_worker);
+    if (requested==0) { return available; }
+    if (requested>available) { return 0; }
+    return requested;
+}
+func batch_count(total:u32,size:u32) -> u32 {
+    assert(size!=0);
+    if (total==0) { return 0; }
+    return (total-as_u32(1))/size+as_u32(1);
+}

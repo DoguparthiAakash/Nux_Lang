@@ -15,7 +15,7 @@ from elftools.elf.elffile import ELFFile
 compiler = (
     Path(sys.argv[1]).resolve()
     if len(sys.argv) > 1
-    else base / "out/preview-18/nux.exe"
+    else base / "out/preview-21/nux.exe"
 )
 flash, ram = 0x08000000, 0x20000000
 with TemporaryDirectory() as temp:

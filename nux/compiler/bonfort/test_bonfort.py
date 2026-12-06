@@ -11,7 +11,7 @@ from bonfort import HOME, SDK
 def cli(cwd, *args, error=None):
     r = subprocess.run(
         (
-            [SDK / "out/preview-18/bonfort.exe", *args]
+            [SDK / "out/preview-21/bonfort.exe", *args]
             if "--native" in sys.argv
             else [sys.executable, HOME / "bonfort.py", *args]
         ),

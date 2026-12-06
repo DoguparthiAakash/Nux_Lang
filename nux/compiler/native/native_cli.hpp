@@ -1,13 +1,17 @@
 #include "legacy_ir.hpp"
 #include "lower.hpp"
 #include "machine.hpp"
+#include "multi_target.hpp"
 
 #include "firmware.hpp"
+#include "limits.hpp"
 
 int nativeBuild(int argc, wchar_t **argv) {
   std::wstring cmd = argv[1];
   bool run = cmd == L"run", object = cmd == L"object";
   bool analyze = cmd == L"check" || cmd == L"inspect";
+  RunLimits limits;
+  limits.parse(argc, argv, run);
   bool tiny = false;
   for (int i = 3; i < argc; ++i) {
     if (std::wstring(argv[i]) != L"--tiny")
@@ -37,6 +41,24 @@ int nativeBuild(int argc, wchar_t **argv) {
     tiny = true;
     argc = 4;
   }
+  if (argc >= 5 && std::wstring(argv[argc - 2]) == L"--target" &&
+      std::wstring(argv[argc - 1]) == L"unknown") {
+    if (!object)
+      throw std::runtime_error(
+          "use nux object file.nux --target unknown for all profiles");
+    return allObjects(argc - 2, argv, tiny);
+  }
+  bool unknown = argc >= 7 && std::wstring(argv[argc - 4]) == L"--target" &&
+                 std::wstring(argv[argc - 3]) == L"unknown" &&
+                 std::wstring(argv[argc - 2]) == L"--isa";
+  if (unknown) {
+    if (!object && !analyze)
+      throw std::runtime_error(
+          "unknown board requires object, check or inspect");
+    argv[argc - 3] = argv[argc - 1];
+    argc -= 2;
+    tiny = true;
+  }
   if (argc >= 5 && std::wstring(argv[argc - 2]) == L"--target") {
     t = nullptr;
     for (auto &candidate : targets)
@@ -44,12 +66,17 @@ int nativeBuild(int argc, wchar_t **argv) {
         t = &candidate;
     if (!t)
       throw std::runtime_error(
-          "unknown target. Run targets for supported names.");
+          "unknown target. Use --target unknown --isa PROFILE with a "
+          "freestanding profile from nux targets.");
     argc -= 2;
   }
   bool linux32 = std::string(t->name) == "linux-i386";
   bool mac = std::string(t->name) == "macos-x64";
   bool legacy = linux32 || std::string(t->name) == "windows-x86";
+  if (unknown &&
+      (t->machine || mac || linux32 || std::string(t->arch) == "WebAssembly"))
+    throw std::runtime_error(
+        "unknown board requires a freestanding ISA profile");
   if (legacy || mac) {
     tiny = true;
     if (!analyze && !object && cmd != L"build" && cmd != L"build-native")
@@ -78,14 +105,19 @@ int nativeBuild(int argc, wchar_t **argv) {
       lower.builder || cmd == L"library" || cmd == L"service-library";
   lower.allowLibrary = object || analyze;
   lower.portable = std::string(t->arch) == "WebAssembly";
-  auto ir =
-      lower.compile(source, t->machine != nullptr,
-                    legacy || lower.portable || std::string(t->arch) == "ARM");
+  auto ir = lower.compile(source, t->machine != nullptr,
+                          t->narrow || legacy || lower.portable ||
+                              std::string(t->arch) == "ARM");
   if (legacy || mac) {
-    if (lower.library)
-      throw std::runtime_error("legacy targets require main");
+
     std::string prefix = (mac || linux32) ? deviceIR : windowsIR;
-    ir.replace(0, prefix.size(), mac ? macIR : linux32 ? linux32IR : win32IR);
+    std::string runtime = mac ? macIR : linux32 ? linux32IR : win32IR;
+    if (linux32 && lower.library) {
+      auto start = runtime.find("define void @_start");
+      runtime.erase(start,
+                    runtime.find("define internal void @nux_exit") - start);
+    }
+    ir.replace(0, prefix.size(), runtime);
   }
   if (board) {
     std::string decl = "declare void @nux_exit(i32) noreturn nounwind";
@@ -140,7 +172,7 @@ int nativeBuild(int argc, wchar_t **argv) {
   }
   if (mac && !object) {
     auto ld = llvm.bin / "lld.exe", stub = temp.dir / "libSystem.tbd";
-    std::ofstream(stub,std::ios::binary) << R"(--- !tapi-tbd
+    std::ofstream(stub, std::ios::binary) << R"(--- !tapi-tbd
 tbd-version: 4
 targets: [ x86_64-macos ]
 install-name: '/usr/lib/libSystem.B.dylib'
@@ -165,6 +197,8 @@ exports:
           "Linux link failed. Check for unsupported runtime helpers");
   } else if (!object)
     llvm.link(*t, temp.dir, lower.library);
+  if (run && limits.enabled)
+    return limits.execute(exe);
   if (run)
     return static_cast<int>(
         _wspawnl(_P_WAIT, exe.c_str(), quoted(exe).c_str(), nullptr));
@@ -181,4 +215,3 @@ exports:
                 fs::copy_options::overwrite_existing);
   return 0;
 }
-

@@ -2,6 +2,7 @@
 struct Target {
   const char *name, *arch, *triple, *cpu, *features;
   const wchar_t *machine;
+  bool narrow = false;
 };
 inline const Target targets[] = {
     {"windows-x64", "X86", "x86_64-pc-windows-msvc", "x86-64", "",
@@ -15,6 +16,28 @@ inline const Target targets[] = {
      L"/machine:x86"},
     {"wasm32-nuxe", "WebAssembly", "wasm32-unknown-unknown", "generic",
      "+bulk-memory", nullptr},
+    {"cortex-m0", "ARM", "thumbv6m-none-eabi", "cortex-m0", "", nullptr, true},
+    {"cortex-m7", "ARM", "thumbv7em-none-eabi", "cortex-m7", "", nullptr, true},
+    {"cortex-m33", "ARM", "thumbv8m.main-none-eabi", "cortex-m33", "", nullptr,
+     true},
+    {"armv7a-none", "ARM", "armv7a-none-eabi", "cortex-a9", "", nullptr, true},
+    {"riscv32-none", "RISCV", "riscv32-unknown-elf", "generic-rv32", "+m,+a,+c",
+     nullptr, true},
+    {"rv32i", "RISCV", "riscv32-unknown-elf", "generic-rv32", "", nullptr,
+     true},
+    {"rv64i", "RISCV", "riscv64-unknown-elf", "generic-rv64", "", nullptr,
+     false},
+    {"i386-none", "X86", "i386-unknown-none-elf", "i386", "", nullptr, true},
+    {"ppc32-none", "PowerPC", "powerpc-unknown-none", "generic", "", nullptr,
+     true},
+    {"ppc64le-none", "PowerPC", "powerpc64le-unknown-none", "pwr8", "", nullptr,
+     false},
+    {"mipsel-none", "Mips", "mipsel-unknown-none", "mips32r2", "", nullptr,
+     true},
+    {"sparc-none", "Sparc", "sparc-unknown-none", "v8", "", nullptr, true},
+    {"s390x-none", "SystemZ", "s390x-unknown-none", "z10", "", nullptr, false},
+    {"loongarch64-none", "LoongArch", "loongarch64-unknown-none",
+     "generic-la64", "+f,+d", nullptr, false},
     {"cortex-m3", "ARM", "thumbv7m-none-eabi", "cortex-m3", "", nullptr},
     {"cortex-m4", "ARM", "thumbv7em-none-eabi", "cortex-m4", "", nullptr},
     {"aarch64-none", "AArch64", "aarch64-none-elf", "generic", "", nullptr},

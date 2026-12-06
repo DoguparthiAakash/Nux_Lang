@@ -21,7 +21,7 @@ static std::wstring quoted(const fs::path& path) {
 int wmain(int argc, wchar_t** argv) try {
     std::wstring cmd = argc > 1 ? argv[1] : L"help";
     if(cmd==L"play" && argc==2)return play();
-    if (cmd == L"version") { std::cout << "Nux native preview 18\n"; return 0; }
+    if (cmd == L"version") { std::cout << "Nux native preview 21\n"; return 0; }
     if(cmd==L"verify-frontend" && argc==2)return verifyFrontend();
     if(cmd==L"rebuild-frontend"){
         if(argc!=3)throw std::runtime_error("usage: rebuild-frontend <new.dll>");

@@ -1,0 +1,14 @@
+# Signed 16-bit PCM. Saturating mix and peak amplitude including -32768.
+func mix16(a:i16,b:i16) -> i16 {
+    return as_i16(clamp(as_i32(a)+as_i32(b),-32768,32767));
+}
+func peak16(&samples) -> i32 {
+    var peak:i32=0;
+    for i in 0..len(samples) {
+        let sample:i16=samples[i];
+        var magnitude=as_i32(sample);
+        if (magnitude<0) { magnitude= -magnitude; }
+        peak=max(peak,magnitude);
+    }
+    return peak;
+}

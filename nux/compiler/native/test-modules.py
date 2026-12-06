@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import os, subprocess
 
-sdk = Path("out/preview-18").resolve()
+sdk = Path("out/preview-21").resolve()
 exe = sdk / "nux.exe"
 sample = sdk / "native/modules.nux"
 with TemporaryDirectory() as temp:

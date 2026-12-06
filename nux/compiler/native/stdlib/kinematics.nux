@@ -1,0 +1,11 @@
+# One-dimensional constant acceleration. Use consistent SI units.
+struct Motion { var position:f64; var velocity:f64; };
+func advance_motion(state:Motion,acceleration:f64,seconds:f64) -> Motion {
+    assert(seconds>=0.0);
+    let change=acceleration*seconds;
+    return Motion(state.position+(state.velocity+0.5*change)*seconds,state.velocity+change);
+}
+func kinetic_energy(mass:f64,speed:f64) -> f64 {
+    assert(mass>=0.0);
+    return 0.5*mass*speed*speed;
+}

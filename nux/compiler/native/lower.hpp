@@ -579,6 +579,7 @@ struct Lower {
     for (size_t i = 0; i < args.size(); ++i) {
       auto p = f.args[i];
       if (p.borrow) {
+        need(p.type.empty()||args[i].type==p.type,"borrow type mismatch in "+n+" parameter "+p.name);
         need(p.borrow != 2 || statement,
              "mutable calls must be standalone statements");
         int &prev = borrows[args[i].slot];
@@ -604,7 +605,7 @@ struct Lower {
     active.erase(n);
     locals = std::move(saved);
     pos = resume;
-    return r;
+    return data(r.type)?temp(r.type,r.ir):r;
   }
   unsigned nesting=0;
   struct Depth {
@@ -833,11 +834,9 @@ struct Lower {
       } else if (eat("return")) {
         Value value;
         if (peek() != ";")
-          value = arrays.count(frame->type) && eat("[")
-                      ? arrayLiteral(frame->type)
-                      : expr();
+          value = rhs(frame->type);
         expect(";");
-        need(!data(value.type), "owned returns unsupported");
+        if(data(value.type))consume(value);
         if (frame->type.empty())
           frame->type = value.type;
         value = cast(value, frame->type);
@@ -939,6 +938,7 @@ struct Lower {
           do {
             int borrow = eat("&") ? (eat("mut") ? 2 : 1) : 0;
             S key = name(), t = eat(":") ? annotation() : "";
+            for(auto &arg:f.args)need(arg.name!=key,"duplicate parameter "+key+" in "+n);
             f.args.push_back({key, t, borrow});
           } while (eat(","));
           expect(")");
@@ -988,6 +988,7 @@ struct Lower {
         args.push_back({p.type, "zeroinitializer", p.borrow ? slot(p.type) : "",
                         "", true});
       call(n, args, true);
+      temps.clear();
       code.clear();
       allocas.clear();
     }

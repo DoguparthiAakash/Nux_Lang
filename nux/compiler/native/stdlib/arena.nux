@@ -1,0 +1,10 @@
+use alignment;
+struct Reservation { var ok:bool; var offset:u32; var next:u32; };
+# Offset planner only. No pointer allocation. Preserve cursor on failure.
+func reserve_block(cursor:u32,capacity:u32,size:u32,boundary:u32) -> Reservation {
+    let pos=align_up(cursor,boundary);
+    if (!pos.ok || pos.value>capacity || size>capacity-pos.value) {
+        return Reservation(false,0,cursor);
+    }
+    return Reservation(true,pos.value,pos.value+size);
+}

@@ -1,0 +1,19 @@
+# Independent component success probabilities only.
+func series_success(&probabilities) -> f64 {
+    var p=1.0;
+    for i in 0..len(probabilities) {
+        let x:f64=probabilities[i];
+        assert(x>=0.0 && x<=1.0);
+        p=p*x;
+    }
+    return p;
+}
+func parallel_success(&probabilities) -> f64 {
+    var p=0.0;
+    for i in 0..len(probabilities) {
+        let x:f64=probabilities[i];
+        assert(x>=0.0 && x<=1.0);
+        p=p+(1.0-p)*x;
+    }
+    return p;
+}

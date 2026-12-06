@@ -1,0 +1,14 @@
+# Supply finite, well-scaled coordinates. interpolate extrapolates outside [0,1].
+func interpolate(a:f64,b:f64,t:f64) -> f64 { return (1.0-t)*a+t*b; }
+func fraction(a:f64,b:f64,x:f64) -> f64 {
+    assert(a!=b);
+    return (x-a)/(b-a);
+}
+func smooth_step(a:f64,b:f64,x:f64) -> f64 {
+    assert(b>a);
+    if (x<=a) { return 0.0; }
+    if (x>=b) { return 1.0; }
+    let t=fraction(a,b,x);
+    return t*t*(3.0-2.0*t);
+}
+

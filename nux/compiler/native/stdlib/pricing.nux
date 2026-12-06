@@ -1,0 +1,10 @@
+# Nonnegative minor units. 10000 basis points = 100%. Round half up.
+func portion(amount:u32,bps:u32) -> u32 {
+    assert(bps<=10000);
+    let scale=as_u32(10000);
+    let whole=(amount/scale)*bps;
+    let remainder=((amount%scale)*bps+as_u32(5000))/scale;
+    return whole+remainder;
+}
+func discounted(amount:u32,bps:u32) -> u32 { return amount-portion(amount,bps); }
+func line_total(price:u32,quantity:u32) -> u64 { return as_u64(price)*as_u64(quantity); }

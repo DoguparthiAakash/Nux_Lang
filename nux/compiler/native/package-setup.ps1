@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 Push-Location $PSScriptRoot
 try {
-    $sdk='out/preview-18'
+    $sdk='out/preview-21'
     Copy-Item LEGACY.md $sdk -Force
     foreach($pair in 'windows-x86:Nux-Test-x86.exe','linux-i386:Nux-Test-i386.elf','macos-x64:Nux-Test-Intel.macho'){
         $target,$name=$pair.Split(':')
@@ -13,11 +13,11 @@ try {
     if($LASTEXITCODE){throw 'legacy installer failed'}
     & "$pf/Inno Setup 6/ISCC.exe" /Q setup.iss
     if($LASTEXITCODE){throw 'SDK installer failed'}
-    $zip="$pwd/out/Nux-18-Windows-x64.zip"
+    $zip="$pwd/out/Nux-21-Windows-x64.zip"
     $temp="$pwd/out/$([guid]::NewGuid()).zip"
     [IO.Compression.ZipFile]::CreateFromDirectory("$pwd/$sdk",$temp,[IO.Compression.CompressionLevel]::Optimal,$false)
     Move-Item $temp $zip -Force
-    Get-FileHash $zip,out/Nux-18*.exe,out/Nux-Test-*,out/org.nux.compiler_*.jar |
-      ForEach-Object {"$($_.Hash)  $(Split-Path $_.Path -Leaf)"} | Set-Content out/SHA256SUMS-18.txt -Encoding ascii
+    Get-FileHash $zip,out/Nux-21*.exe,out/Nux-Test-*,out/org.nux.compiler_*.jar |
+      ForEach-Object {"$($_.Hash)  $(Split-Path $_.Path -Leaf)"} | Set-Content out/SHA256SUMS-21.txt -Encoding ascii
 } finally {Pop-Location}
 

@@ -1,0 +1,12 @@
+struct Usage { var ok:bool; var used:u32; var peak:u32; };
+func acquire_units(used:u32,peak:u32,limit:u32,count:u32) -> Usage {
+    if (used>limit || count>limit-used || peak<used) {
+        return Usage(false,used,peak);
+    }
+    let next=used+count;
+    return Usage(true,next,max(next,peak));
+}
+func release_units(used:u32,peak:u32,count:u32) -> Usage {
+    if (count>used || peak<used) { return Usage(false,used,peak); }
+    return Usage(true,used-count,peak);
+}

@@ -1,7 +1,7 @@
 Unicode true
 RequestExecutionLevel user
 Name "Nux Legacy Console Test"
-OutFile "out\Nux-18-Legacy-Test-Setup-x86.exe"
+OutFile "out\Nux-21-Legacy-Test-Setup-x86.exe"
 InstallDir "$LOCALAPPDATA\NuxLegacyTest"
 Page directory
 Page instfiles

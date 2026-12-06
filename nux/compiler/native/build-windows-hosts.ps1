@@ -23,11 +23,11 @@ try {
     if($LASTEXITCODE){throw 'builder host failed'}
     cl @flags service_host.cpp /Foout/service.obj /Feout/nux-service.exe ws2_32.lib winsqlite3.lib
     if($LASTEXITCODE){throw 'service build failed'}
-    cl @flags sdk_launcher.cpp /Foout/launch18.obj /Feout/launch18.exe
+    cl @flags sdk_launcher.cpp /Foout/launch21.obj /Feout/launch21.exe
     if($LASTEXITCODE){throw 'launcher build failed'}
-    .\out\nux.exe self-build out/compiler18.exe
+    .\out\nux.exe self-build out/compiler21.exe
     if($LASTEXITCODE){throw 'compiler build failed'}
-    .\out\compiler18.exe rebuild-frontend out/next-frontend.dll
+    .\out\compiler21.exe rebuild-frontend out/next-frontend.dll
     if($LASTEXITCODE){throw 'frontend build failed'}
     Move-Item out/next-frontend.dll out/frontend.dll -Force
     .\stage-windows.ps1

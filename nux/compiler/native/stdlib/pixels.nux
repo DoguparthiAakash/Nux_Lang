@@ -1,0 +1,11 @@
+# Packed RGB in the low 24 bits. Integer luma approximation.
+func rgb24(r:u8,g:u8,b:u8) -> u32 {
+    return (as_u32(r)<<16)|(as_u32(g)<<8)|as_u32(b);
+}
+func red8(rgb:u32) -> u8 { return as_u8((rgb>>16)&255); }
+func green8(rgb:u32) -> u8 { return as_u8((rgb>>8)&255); }
+func blue8(rgb:u32) -> u8 { return as_u8(rgb&255); }
+func gray8(rgb:u32) -> u8 {
+    let sum=as_u32(red8(rgb))*as_u32(77)+as_u32(green8(rgb))*as_u32(150)+as_u32(blue8(rgb))*as_u32(29);
+    return as_u8((sum+as_u32(128))>>8);
+}

@@ -1,0 +1,13 @@
+struct StockChange { var ok:bool; var stock:u32; };
+func receive(stock:u32,quantity:u32,capacity:u32) -> StockChange {
+    if (stock>capacity || quantity>capacity-stock) { return StockChange(false,stock); }
+    return StockChange(true,stock+quantity);
+}
+func dispatch(stock:u32,quantity:u32) -> StockChange {
+    if (quantity>stock) { return StockChange(false,stock); }
+    return StockChange(true,stock-quantity);
+}
+func reorder_amount(stock:u32,incoming:u32,target:u32) -> u32 {
+    if (stock>=target || incoming>=target-stock) { return 0; }
+    return target-stock-incoming;
+}
