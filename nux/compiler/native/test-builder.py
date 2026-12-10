@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import zipfile
 
-sdk = Path(__file__).resolve().parent / "out/preview-21"
+sdk = Path(__file__).resolve().parent / "out/preview-26"
 with tempfile.TemporaryDirectory(prefix="nux builder ") as tmp:
     root = Path(tmp)
     env = dict(os.environ, PATH=os.environ["SystemRoot"] + r"\System32")

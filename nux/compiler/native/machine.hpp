@@ -23,6 +23,7 @@ inline const Target targets[] = {
     {"armv7a-none", "ARM", "armv7a-none-eabi", "cortex-a9", "", nullptr, true},
     {"riscv32-none", "RISCV", "riscv32-unknown-elf", "generic-rv32", "+m,+a,+c",
      nullptr, true},
+    {"esp32c3","RISCV","riscv32-unknown-elf","generic-rv32","+m,+c",nullptr,true},
     {"rv32i", "RISCV", "riscv32-unknown-elf", "generic-rv32", "", nullptr,
      true},
     {"rv64i", "RISCV", "riscv64-unknown-elf", "generic-rv64", "", nullptr,
@@ -137,7 +138,7 @@ struct LLVM {
           << "LIBRARY "
              "KERNEL32."
              "dll\nEXPORTS\nGetStdHandle\nWriteFile\nExitProcess\n"
-             "GetProcessHeap\nHeapAlloc\nHeapFree\n";
+             "GetProcessHeap\nHeapAlloc\nHeapFree\nLoadLibraryExW\nGetProcAddress\nFreeLibrary\n";
       if (_wspawnl(_P_WAIT, linker.c_str(), quoted(linker).c_str(), L"-flavor",
                    L"link", L"/lib", t.machine,
                    (L"/def:" + quoted(def)).c_str(),

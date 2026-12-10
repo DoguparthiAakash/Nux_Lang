@@ -13,3 +13,12 @@ func slew(current:i32,target:i32,step:u32) -> i32 {
     if (delta< -limit) { return as_i32(as_int(current)-limit); }
     return target;
 }
+
+# Integer smoothing. Weight is in 256ths, rounded away from zero so
+# repeated samples converge even when the remaining error is one unit.
+func smooth_i32(previous:i32,sample:i32,weight:u16) -> i32 {
+    assert(weight<=256);
+    let scaled=(as_int(sample)-as_int(previous))*as_int(weight);
+    if (scaled<0) { return as_i32(as_int(previous)+(scaled-255)/256); }
+    return as_i32(as_int(previous)+(scaled+255)/256);
+}

@@ -1,0 +1,11 @@
+# Three-sample median. Comparisons avoid overflow even at the i32 limits.
+func median3_i32(a:i32,b:i32,c:i32) -> i32 {
+    return max(min(a,b),min(max(a,b),c));
+}
+struct MedianWindow { var count:u8; var older:i32; var latest:i32; var value:i32; };
+func median_start() -> MedianWindow { return MedianWindow(0,0,0,0); }
+# Pass through the first two readings, then return the trailing median.
+func median_feed(s:MedianWindow,x:i32) -> MedianWindow {
+    if (s.count<2) { return MedianWindow(s.count+as_u8(1),s.latest,x,x); }
+    return MedianWindow(2,s.latest,x,median3_i32(s.older,s.latest,x));
+}

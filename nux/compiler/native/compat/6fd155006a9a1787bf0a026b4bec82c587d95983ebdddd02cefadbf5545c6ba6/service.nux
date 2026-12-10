@@ -1,0 +1,13 @@
+use system;
+# Saturating exponential retry delay; bounded even for very large attempt counts.
+func retry_delay(base: u32, cap: u32, attempt: u32) -> u32 {
+    var delay = min(base,cap);
+    for i in 0..min(attempt,32) { delay = min(saturating_add(delay,delay),cap); }
+    return delay;
+}
+func timeout_due(start: u32, now: u32, duration: u32) -> bool {
+    return sys_elapsed(start,now) >= duration;
+}
+func http_retryable(status: u16) -> bool {
+    return status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
+}

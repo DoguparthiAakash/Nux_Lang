@@ -1,0 +1,10 @@
+use ticks;
+# Wrapping sequence numbers. Half-cycle ambiguity is rejected.
+func newer_sequence(candidate:u32,last:u32) -> bool {
+    let delta=ticks_elapsed(candidate,last);
+    return delta!=0 && delta<2147483648;
+}
+func sequence_gap(candidate:u32,last:u32) -> u32 {
+    assert(newer_sequence(candidate,last));
+    return ticks_elapsed(candidate,last)-as_u32(1);
+}

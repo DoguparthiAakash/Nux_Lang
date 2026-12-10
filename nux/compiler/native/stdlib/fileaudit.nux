@@ -1,0 +1,14 @@
+use datafiles;
+use filechart;
+# Paths may be absolute or relative to the running program's working directory.
+func list_files(path:string) -> string { return data_host_call(8,path,""); }
+func file_info(path:string) -> string { return data_host_call(9,path,""); }
+func csv_columns(path:string) -> string { return data_host_call(10,path,""); }
+func csv_profile(path:string) -> string { return data_host_call(11,path,""); }
+func csv_profile_missing(path:string,marker:string) -> string { return data_host_call(11,path,marker); }
+# Zero-based first data row. Every page includes the header.
+func csv_rows(path:string,first:int,count:int) -> string {
+    assert(first>=0 && count>=0 && count<=10000);
+    return data_host_call(12,path,positive_text(first)+","+positive_text(count));
+}
+func csv_export_rows(path:string,destination:string) -> string { return data_host_call(13,path,destination); }

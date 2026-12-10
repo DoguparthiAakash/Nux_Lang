@@ -14,3 +14,13 @@ func sample_variance(state:Moments) -> f64 {
     assert(state.count>1);
     return state.m2/as_f64(state.count-as_u32(1));
 }
+
+# Combine independent Welford accumulators without replaying samples.
+func merge_moments(a:Moments,b:Moments) -> Moments {
+    if (a.count==0) { return b; }
+    if (b.count==0) { return a; }
+    let n=a.count+b.count;
+    let delta=b.mean-a.mean;
+    let share=as_f64(b.count)/as_f64(n);
+    return Moments(n,a.mean+delta*share,a.m2+b.m2+delta*delta*as_f64(a.count)*share);
+}

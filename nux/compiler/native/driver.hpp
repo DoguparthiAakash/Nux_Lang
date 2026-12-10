@@ -7,7 +7,7 @@ namespace fs = std::filesystem;
 
 struct Scratch {
     fs::path dir = fs::temp_directory_path() / ("nux-" + std::to_string(GetCurrentProcessId()));
-    Scratch() { if (!fs::create_directory(dir)) throw std::runtime_error("temporary directory exists"); }
+    explicit Scratch(const char* suffix = "") { dir += suffix; if (!fs::create_directory(dir)) throw std::runtime_error("temporary directory exists"); }
     ~Scratch() { std::error_code ec; fs::remove_all(dir, ec); }
 };
 
@@ -17,11 +17,13 @@ static std::wstring quoted(const fs::path& path) {
 
 #include "native_cli.hpp"
 #include "play.hpp"
+#include "devices.hpp"
 #include "verify_frontend.hpp"
 int wmain(int argc, wchar_t** argv) try {
     std::wstring cmd = argc > 1 ? argv[1] : L"help";
+    if(cmd==L"device")return deviceCLI(argc,argv);
     if(cmd==L"play" && argc==2)return play();
-    if (cmd == L"version") { std::cout << "Nux native preview 21\n"; return 0; }
+    if (cmd == L"version") { std::cout << "Nux native preview 26\n"; return 0; }
     if(cmd==L"verify-frontend" && argc==2)return verifyFrontend();
     if(cmd==L"rebuild-frontend"){
         if(argc!=3)throw std::runtime_error("usage: rebuild-frontend <new.dll>");

@@ -27,6 +27,7 @@ S quote(const S &s) {
   return out + S(2 * slashes, L'\\') + L"\"";
 }
 
+#include "terminal.hpp"
 int wmain(int argc, wchar_t **argv) try {
   wchar_t buf[32768];
   auto size = GetModuleFileNameW(nullptr, buf, 32768);
@@ -41,7 +42,7 @@ int wmain(int argc, wchar_t **argv) try {
         id[8] == '0' || id.find_first_not_of(L"0123456789", 8) != S::npos ||
         argc < 3 || argv[2][0] == L'+')
       throw std::runtime_error("expected nux +preview-N <command>");
-    fs::path sibling = id == L"preview-21" ? root : root.parent_path() / id;
+    fs::path sibling = id == L"preview-26" ? root : root.parent_path() / id;
     fs::path exe = sibling / L"nux.exe";
     if (!fs::is_regular_file(exe) || fs::canonical(exe) != exe ||
         !fs::is_regular_file(sibling / L"native/out/nux.exe"))
@@ -61,6 +62,23 @@ int wmain(int argc, wchar_t **argv) try {
       throw std::runtime_error("cannot start requested SDK");
     return static_cast<int>(rc);
   }
+  if(cmd==L"opencv" || cmd==L"camera"){
+    if(argc!=5 && !(cmd==L"camera" && argc==6 && S(argv[3])==L"--video"))throw std::runtime_error("usage: nux camera pipeline.nux INDEX new.png or nux camera pipeline.nux --video file new.png or nux opencv pipeline.nux input.png new-output.png");
+    auto overridePath=_wgetenv(L"NUX_OPENCV_PYTHON");
+    auto localApp=_wgetenv(L"LOCALAPPDATA");
+    fs::path python=overridePath?fs::path(overridePath):
+        (localApp?fs::path(localApp):fs::path{})/"Nux/addons/opencv/Scripts/python.exe";
+    if(!python.is_absolute()||!fs::is_regular_file(python))
+      throw std::runtime_error("OpenCV host missing. Open nux docs and search for OpenCV setup.");
+    auto host=root/"native/vision_host.py";
+    if(!fs::is_regular_file(host))throw std::runtime_error("OpenCV adapter missing from SDK");
+    auto rc=_wspawnl(_P_WAIT,python.c_str(),quote(python.wstring()).c_str(),L"-I",
+      quote(host.wstring()).c_str(),quote((root/"nux.exe").wstring()).c_str(),
+      quote(argv[2]).c_str(),quote(argv[argc-2]).c_str(),quote(argv[argc-1]).c_str(),cmd==L"opencv"?L"image":argc==6?L"video":L"camera",nullptr);
+    if(rc==-1)throw std::runtime_error("cannot start OpenCV host");
+    return static_cast<int>(rc);
+  }
+
   if(cmd==L"docs"){
     auto page=root/"docs/index.html";
     if(!fs::is_regular_file(page))throw std::runtime_error("documentation missing from SDK");
@@ -88,7 +106,8 @@ int wmain(int argc, wchar_t **argv) try {
   int first = 1;
   if (_wcsicmp(tool.c_str(), L"nux") == 0) {
     tool = L"native";
-    if (cmd == L"pack" || cmd == L"builder") {
+    if (cmd == L"data") { tool=L"nux-data"; first=2; }
+    else if (cmd == L"pack" || cmd == L"builder") {
       tool = cmd == L"builder" && argc == 4 ? L"bonfort" : L"nux-builder";
     } else if (cmd == L"serve") {
       tool = L"nux-service";
@@ -98,7 +117,7 @@ int wmain(int argc, wchar_t **argv) try {
       first = 2;
     } else if (cmd == L"doctor" || cmd == L"fmt" || cmd == L"fix" ||
                cmd == L"test" || cmd == L"new" || cmd == L"tree" ||
-               cmd == L"env" || cmd == L"add" || cmd == L"remove" ||
+               cmd == L"env" || cmd == L"history" || cmd == L"pkg" || cmd == L"add" || cmd == L"remove" ||
                cmd == L"lock" || cmd == L"list" ||
                ((cmd == L"build" || cmd == L"run" || cmd == L"check" ||
                  cmd == L"inspect") &&
@@ -123,18 +142,7 @@ int wmain(int argc, wchar_t **argv) try {
         if (S(argv[i]) == L"--profile")
           tool = L"sdk";
     } else if (cmd == L"help" || cmd == L"--help") {
-      std::cout
-          << "Nux Preview 21\n  docs [--path] | search <term>\n  run file.nux --limited [--memory-mib N] [--processes N] [--timeout-ms N]\n  object file.nux [app.o] --target unknown [--isa PROFILE]\n  play   Edit, check, run and save Nux code\n  +preview-N <command>  Select installed SDK\n  "
-             "build | run | check | test | inspect  (project "
-             "or file)\n  doctor | fmt [--check] | fix [--apply] | new | tree "
-             "| env\n  run <app.nuxe> [--headless]\n"
-             "  pack <folder> <new.zip>\n  builder <source.nux> <folder> "
-             "<new-output>\n  serve <source.nux> <port> [history.db]\n  "
-             "bonfort <command> | "
-             "nuxe <app.nuxe>\n"
-             "  sdk <command>  Original SDK including bytecode builds\n"
-             "  deploy | edit | update | uninstall  Original SDK commands\n"
-          << std::flush;
+      guide(); return 0;
     }
   }
   if(cmd==L"run" && tool!=L"native"){
@@ -166,11 +174,17 @@ int wmain(int argc, wchar_t **argv) try {
   for (auto &arg : args)
     raw.push_back(arg.c_str());
   raw.push_back(nullptr);
+  bool ui=decorated() && (cmd==L"run"||cmd==L"build"||cmd==L"check"||
+      cmd==L"test"||cmd==L"device"||cmd==L"object"||cmd==L"firmware"||cmd==L"doctor");
+  if(cmd==L"play")welcome("play");
+  if(ui)commandStart(cmd,cmd==L"run" && tool==L"native");
+  const auto started=GetTickCount64();
   auto rc = _wspawnv(_P_WAIT, exe.c_str(), raw.data());
   if (rc == -1) {
     std::wcerr << L"Cannot launch " << exe << L"\n";
     return 1;
   }
+  if(ui)commandEnd(cmd,rc,GetTickCount64()-started);
   return static_cast<int>(rc);
 } catch (const std::exception &e) {
   std::cerr << e.what() << "\n";

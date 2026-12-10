@@ -1,0 +1,15 @@
+# Stateful hysteresis. Equality at either threshold changes state.
+func schmitt(previous:bool,x:i32,low:i32,high:i32) -> bool {
+    assert(low<high);
+    if (x>=high) { return true; }
+    if (x<=low) { return false; }
+    return previous;
+}
+# Move toward target by at most step, even across the signed boundary.
+func slew(current:i32,target:i32,step:u32) -> i32 {
+    let delta = as_int(target)-as_int(current);
+    let limit = as_int(step);
+    if (delta>limit) { return as_i32(as_int(current)+limit); }
+    if (delta< -limit) { return as_i32(as_int(current)-limit); }
+    return target;
+}

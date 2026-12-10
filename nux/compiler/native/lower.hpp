@@ -12,6 +12,15 @@ struct Token {
   S text;
   int line;
   S module;
+  size_t offset = S::npos;
+};
+struct SourceError : std::runtime_error {
+  Token token;
+  S reason;
+  SourceError(const Token& at, const S& message)
+      : std::runtime_error((at.module.empty() ? S{} : at.module+".nux ")+
+                           "line "+to_string(at.line)+": "+message),
+        token(at), reason(message) {}
 };
 struct Value {
   S type = "void", ir = "", slot = "", literal = "";
@@ -31,6 +40,7 @@ struct Lower {
 #ifdef NUX_BOOTSTRAP_FRONTEND
 #include "bootstrap_frontend.inc"
 #endif
+  std::wstring dataRuntimePath;
   bool library = false, allowLibrary = false;
   std::set<S> exports;
   bool narrow = false, tiny = false, device = false;
@@ -49,8 +59,7 @@ struct Lower {
   std::set<S> active, intrinsics;
   std::vector<S> owned, temps;
   [[noreturn]] void fail(S why) {
-    throw std::runtime_error((tokens.at(pos).module.empty()?S{}:tokens.at(pos).module+".nux ") + "line " +
-                             to_string(tokens.at(pos).line) + ": " + why);
+    throw SourceError(tokens.at(pos), why);
   }
   void need(bool ok, S why) {
     if (!ok)
@@ -81,7 +90,7 @@ struct Lower {
     return n;
   }
 #ifndef NUX_BOOTSTRAP_FRONTEND
-  void lex(const S &s) {
+  void lex(const S &s,const S &module={}) {
     auto scan = Frontend::get().scan;
     int state = 0, line = 1;
     size_t i = 0, start = 0;
@@ -93,17 +102,16 @@ struct Lower {
         start = i;
       int c = byte(i), step = scan(state, c, byte(i + 1));
       if (step == -3)
-        throw std::runtime_error("line " + to_string(line) +
-                                 ": malformed token or unterminated string");
+        throw SourceError({{},line,module,start},"malformed token or unterminated string");
       if (step != -1 && c >= 0)
         ++i;
       if (step == -1 || step == -2)
-        tokens.push_back({s.substr(start, i - start), line});
+        tokens.push_back({s.substr(start, i - start), line,module,start});
       if (step == 0 && c == 10)
         ++line;
       state = step > 0 ? step : 0;
     }
-    tokens.push_back({"", line});
+    tokens.push_back({"", line,module,s.size()});
   }
 #endif
   S id() {
@@ -388,6 +396,7 @@ struct Lower {
           b = args.size() < 2 ? Value{} : args[1];
     need(!tiny || (n != "buffer" && n != "push" && n != "clone"),
          "--tiny forbids heap operations");
+#include "data_lower.inc"
     if (n == "builder_io") {
       need(builder && modules.count("builder"),
            "builder_io requires a builder project");
@@ -894,7 +903,7 @@ struct Lower {
            "duplicate or reserved name");
       if (exported) {
         static const std::set<S> reserved = {
-            "assert", "bit_xor",  "bit_and",   "bit_or",      "shl",
+            "data_host_lf","data_i32_at","data_host_column","data_host_call","data_host_status","assert", "bit_xor",  "bit_and",   "bit_or",      "shl",
             "shr",    "app_call", "app_text",  "device_read", "device_write",
             "print",  "println",  "codepoint", "buffer",      "push",
             "at",     "len",      "present",   "value_or",    "clone",

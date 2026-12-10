@@ -1,0 +1,37 @@
+use sequence;
+use extrema;
+use control;
+use debounce;
+struct SensorPolicy {
+    var minimum:i32; var maximum:i32;
+    var low:i32; var high:i32;
+    var weight:u16; var confirm:u32;
+};
+struct SensorState {
+    var accepted:bool; var serial:u32; var value:i32;
+    var raw:Extrema; var alarm:SwitchState; var missing:u32;
+};
+func sensor_start() -> SensorState {
+    return SensorState(false,0,0,range_empty(),SwitchState(false,0),0);
+}
+# Rejected packets leave the last accepted reading intact.
+func sensor_feed(s:SensorState,p:SensorPolicy,serial:u32,sample:i32) -> SensorState {
+    assert(p.minimum<=p.low && p.low<p.high && p.high<=p.maximum);
+    assert(p.weight>0 && p.weight<=256 && p.confirm>0);
+    if (sample<p.minimum || sample>p.maximum ||
+        (s.raw.ready && !newer_sequence(serial,s.serial))) {
+        return SensorState(false,s.serial,s.value,s.raw,s.alarm,s.missing);
+    }
+    var value=sample;
+    var missing=s.missing;
+    var alarm=s.alarm;
+    if (s.raw.ready) {
+        let gap=sequence_gap(serial,s.serial);
+        missing=saturating_add(missing,gap);
+        if (gap!=0) { alarm=SwitchState(alarm.on,0); }
+        value=smooth_i32(s.value,sample,p.weight);
+    }
+    let wanted=schmitt(alarm.on,value,p.low,p.high);
+    return SensorState(true,serial,value,range_add(s.raw,sample),
+        debounce_step(alarm,wanted,p.confirm),missing);
+}

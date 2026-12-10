@@ -1,6 +1,6 @@
 import csv,subprocess,tempfile
 from pathlib import Path
-sdk=Path("out/preview-21/nux.exe").resolve()
+sdk=Path("out/preview-26/nux.exe").resolve()
 with tempfile.TemporaryDirectory(prefix="multi test ") as tmp:
     root=Path(tmp)
     def run(*args,ok=True):

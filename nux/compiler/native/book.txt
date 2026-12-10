@@ -1,7 +1,7 @@
 start|Start here|Your first Nux program|Write a small program, check its types and compile a native executable.
 ## Check your setup
 
-Open Nux Terminal from the Start menu, or open PowerShell if Nux is on your PATH. Run these commands in a writable folder.
+New here? <a href="#install">Install Nux on Windows</a> first. Open Nux Terminal from the Start menu, or open PowerShell if Nux is on your PATH. Run these commands in a writable folder.
 
 S
 nux version
@@ -28,10 +28,58 @@ Both runs print <code>Hello, Nux!</code>. Change the message and run again. Rebu
 
 Continue with <a href="#types">values and types</a>, build a <a href="#shop">stock checker</a> or explore the <a href="#catalog">library catalog</a>. If a command fails, start with <a href="#help">troubleshooting</a>.
 %%
+install|Start here|Install Nux on Windows|Choose the offline installer or keep a portable copy in its own folder.
+## Before you install
+
+The development SDK needs 64-bit Intel or AMD Windows 10 or newer. Use the full SDK setup. The separate legacy x86 installer only contains a demo. No separate Python, Rust, C compiler or LLVM installation is needed to build native Nux programs.
+
+Compare the hash with a trusted copy of SHA256SUMS-26.txt. This release is unsigned. A matching hash checks integrity and cannot establish safety or publisher identity.
+
+S
+Get-FileHash .\Nux-26-Setup-x64.exe -Algorithm SHA256
+Get-AuthenticodeSignature .\Nux-26-Setup-x64.exe
+
+## Install for your account
+
+Run the verified installer and keep the default folder. Open Nux Terminal from Start. Nux Play opens the interactive prompt and Nux Documentation opens this handbook. Setup leaves the global PATH alone.
+
+S
+nux version
+nux doctor
+nux run native\weekday.nux
+
+Expect Preview 26 and Tuesday. Keep your own projects outside the SDK directory. Uninstall the setup copy through Windows Installed Apps.
+
+## Portable alternative
+
+Verify and extract the whole Nux-26-Windows-x64.zip into a new folder. Open PowerShell there. Use the explicit launcher path to avoid selecting an older installation.
+
+S
+.\nux.exe doctor
+.\nux.exe docs
+.\nux.exe run native\weekday.nux
+
+## Norton or another antivirus flags a file
+
+Leave the item quarantined. Record the exact threat name, path and detection time from Security History. Compare the affected file with BINARY-SHA256.txt from a trusted SDK copy if it is still available. Do not exclude the SDK folder, temporary directory or all generated executables.
+
+Ask the publisher to investigate. If you have permission to share the binary, request review through <a href="https://submissions.norton.com/submitsample" target="_blank" rel="noopener noreferrer">Norton's sample review portal</a>. Avoid uploading private code or secrets. Logos and version metadata cannot establish that a file is safe.
+
+## Prefer quieter output?
+
+Set these in PowerShell for the current session. NO_COLOR keeps the ASCII layout. NUX_PLAIN removes decorations. Redirected output is plain automatically.
+
+S
+$env:NO_COLOR = "1"
+$env:NUX_PLAIN = "1"
+nux help
+
+Remove the settings with Remove-Item Env:NO_COLOR,Env:NUX_PLAIN. Native file runs use a temporary executable. nux build keeps the output.
+%%
 setup|Start here|Install and edit|The development SDK runs on modern Windows x64. Generated programs can target other machines.
 ## Choose an installation
 
-Use the Preview 21 offline setup on Windows 10 or newer. Open Nux Terminal from Start. The installer leaves global PATH alone. For a portable copy, extract the entire ZIP and invoke <code>.\nux.exe</code> from its root. Keep the native, llvm and bonfort folders together.
+Use the Preview 26 offline setup on Windows 10 or newer. Open Nux Terminal from Start. The installer leaves global PATH alone. For a portable copy, extract the entire ZIP and invoke <code>.\nux.exe</code> from its root. Keep the native, llvm and bonfort folders together.
 
 ## Try the interactive compiler
 
@@ -178,6 +226,209 @@ func main(){
 
 Expect 32767. Try two negative samples whose sum is below -32768. Saturation preserves the minimum representable value.
 %%
+model|Practice|Fit and evaluate a model|Fit a straight line and compare predictions with known observations.
+N
+use ml;
+use loss;
+func main(){
+    let x=[1.0,2.0,3.0];
+    let y=[3.0,5.0,7.0];
+    let model=fit_line(x,y);
+    assert(model.ok);
+    let prediction=predict_line(model,4.0);
+    assert(prediction==9.0);
+    let forecast=[8.0,10.0];
+    let actual=[9.0,9.0];
+    assert(mean_squared_error(actual,forecast)==1.0);
+}
+
+This exits silently. Try identical x values. The model becomes invalid because the slope is undefined. For real data, evaluate on separate observations and use a tolerance for floating-point comparisons. The <a href="#lib-dl">dl group</a> provides local numerical kernels. It does not supply automatic differentiation or GPU training.
+%%
+data-lab|Projects|Mine a dataset and train a model|Use fixed-size numeric columns for grouping, clustering, association rules and small dense models.
+FILE data_lab.nux
+
+## Tables and missing data
+
+The dataframe group uses parallel arrays. Each position is one row. Supply an equally sized boolean validity mask. summarize_column reports zero count and zero statistics when every row is missing. group_sum reduces one key at a time. filter_indices returns a count and writes that many positions into the caller's output array.
+
+## Mining
+
+strongest_pair enumerates pairs among up to 32 items encoded in a transaction mask. A count of zero means no pair occurred. score_rule takes disjoint item masks and returns support, confidence and lift. Check defined before interpreting confidence and lift. lloyd_step runs one two-dimensional k-means update and returns the squared error against the old centers. Supply separate output buffers, then repeat until the centers stabilize. Empty clusters retain their prior centers.
+
+## Tensors and models
+
+matmul accepts flattened row-major matrices and checks dimensions. relu_inplace applies the activation. linear_train computes one exact batch gradient update for a one-feature linear model with bias. Use fit_scale on the training observations and reuse the fitted range for inference. Supply finite, well-scaled numeric inputs.
+
+Native arrays hold 1 through 256 elements per array. These CPU modules supply selected operations familiar from pandas, TensorFlow and PyTorch. Those packages have separate APIs, execution engines and model formats. New bundled revisions of analytics, ml and dl expose the relevant helpers. Review an existing lock before nux lock.
+%%
+opencv|Projects|Process images with OpenCV|Write a pipeline in Nux and execute it through the optional CPU OpenCV host on Windows.
+## Set up the optional host
+
+Use a Windows x64 Python installation with pip and compatible OpenCV and NumPy wheels. The SDK detects an environment under your local Nux add-ons directory.
+
+S
+python -m venv "$env:LOCALAPPDATA\Nux\addons\opencv"
+& "$env:LOCALAPPDATA\Nux\addons\opencv\Scripts\python.exe" -m pip install opencv-python-headless
+
+For an existing environment set NUX_OPENCV_PYTHON to its absolute python.exe path. Core Nux commands and native data libraries work independently of this optional host.
+
+## Run an edge detector
+
+FILE vision_edges.nux
+
+S
+nux opencv vision_edges.nux input.png edges.png
+
+<img src="facet-edges.png" alt="Edges extracted from the Facet crystal viewer using the Nux edge detector" style="max-width:100%;height:auto">
+
+The command compiles a trusted standalone Nux program, reads its stage list and runs OpenCV on a decoded 8-bit BGR image. Gray, Gaussian blur, binary threshold, Canny edges, resize and horizontal flip are supported. Threshold and Canny convert color inputs to grayscale. Resize uses linear interpolation. The host requires a fresh PNG output filename and limits input to 32 MiB and 4096 by 4096 pixels. Alpha is discarded on decode.
+
+See the SDK's native/vision_edges.nux and the <a href="#lib-opencv">OpenCV module</a> for the callable API. Pipeline stdout is reserved for stage instructions. The host handles image files and intermediate storage. Standard-library projects may use nux add opencv for compile-time recipe generation.
+
+%%
+file-audit|Projects|Profile large CSV files from Nux|Use fileaudit to inventory a directory, list rows and measure each column.
+## File paths and inventory
+
+Absolute Windows paths can use forward slashes, including paths with spaces. Relative paths use the process working directory. list_files(directory) returns CSV with the full path, byte size and UTC modification time of immediate files. file_info(path) returns that information for one file. Check data_ok() after every operation.
+
+## Measurements and rows
+
+csv_columns(path) returns column indexes and names. csv_profile(path) scans every data row once and reports each column's total rows, missing, numeric and text counts, minimum, maximum, mean and population standard deviation. An empty field is missing. Numeric statistics cover finite numeric fields only. A column without numeric values has blank statistics. csv_profile_missing(path, marker) also treats the specified marker as missing. Decimal equivalents such as -1 and -1.0 match a numeric marker. Zero-based indexes distinguish duplicate headers.
+
+csv_rows(path, first, count) returns a CSV page including the header, with a maximum of 10000 data rows and 32 MiB of returned text. Pages scan from the beginning of the file. To list every row in one sequential pass, csv_export_rows(path, new_path) writes a new CSV, preserving column and row order and quoting fields. Embedded newlines are normalized to LF. Files can exceed 32 MiB for streaming profiling and export. Records may contain up to 8 Mi characters. The new output appears after successful completion.
+
+## Run the example
+
+S
+nux run archive_profile.nux
+
+The SDK example native/archive_profile.nux expects train.csv in your working directory. Replace its relative path with an absolute path to profile another file.
+
+%%
+project-env|Projects|Isolate packages and recover a project revision|Freeze a Bonfort package graph for builds and tests, and keep local revisions of project code.
+## Named environments
+
+S
+nux new demo
+cd demo
+nux add versions
+nux env create dev
+nux env packages dev
+nux env exec dev test
+nux env exec dev run
+
+Create an environment from a project with a current Bonfort.lock. It freezes the manifest, lockfile and direct and transitive module contents, including path dependencies. Source edits take effect on the next run. Each environment builds under .bonfort/envs/NAME/target. Use env list to see names. To select a different dependency set, change the project's dependencies and create another name. The Nux compiler and operating system are shared. Programs retain normal user file and network access.
+
+## Interactive work and offline packages
+
+S
+nux env shell dev
+nux test
+exit
+nux pkg vendor ../demo-packages
+nux env import offline ../demo-packages
+nux env exec offline build
+
+The shell is a child Windows PowerShell session. Exit returns to the original shell. Project commands verify the module hashes and load frozen packages. Vendor copies the packages selected by the current project manifest and lockfile into a new directory. Import requires the same project manifest. A transferred bundle supplies local and bundled modules even when their original sources are unavailable. Build artifacts, the compiler and external tools are separate.
+
+## Local revision history
+
+S
+nux history status
+nux history commit "First working build"
+nux history log
+nux history restore FULL_REVISION_ID ../recovered-demo
+
+Commits store exact file bytes under src and tests plus Bonfort.toml and Bonfort.lock. Status reports additions, modifications and deletions. Restore verifies SHA-256 checksums and writes into a new directory, leaving the working project intact. Vendor external dependencies separately when a recovered project needs to build offline. Root-level assets and other directories are outside the tracked set. History is local and linear. A commit records the working files as they are; run your tests before committing a release.
+
+%%
+first-chart|Projects|Read your first chart program|Use a short program to turn four numbers into an image.
+## From numbers to a chart
+
+S
+nux run image_chart.nux
+
+Copy native/image_chart.nux from the SDK into a writable folder. Run it there to create scores.png. The first line, use charts;, imports the library. Execution starts inside the braces of func main(). The let statement gives the four numbers a name. The compiler infers the array type and length. The last statement passes the output path and those numbers to save_bar_chart.
+
+Both typed declarations and inferred declarations use the same compiler. Use the charts helper when a failed export should stop the program with a diagnostic. Use imageplot and data_ok() when your program needs to recover from an error. Choose a fresh filename for each export.
+
+%%
+data-code|Projects|Use data files in Nux programs|Import datafiles and filechart in a normal Windows x64 Nux program.
+## Run the complete example
+
+Copy native/data_program.nux from the SDK to a writable directory. Run the example in an empty working directory. It creates readings.csv, ranks the rows in ranked.csv and saves scores.svg.
+
+S
+nux run data_program.nux
+nux build data_program.nux analysis.exe
+
+## File operations
+
+read_text(path) reads UTF-8 text. write_new_text(path, content) creates a new UTF-8 file. line_break() supplies a newline when building text. read_data(path) extracts Word paragraphs, first-sheet Excel CSV, SafeTensors metadata, ZIP-based PyTorch member listings, or supported image, audio and video metadata. Use read_sheet(path, sheet) for a particular Excel worksheet and read_tensor(path, name) for flat tensor values as CSV. sort_csv(path, column) returns sorted CSV text. fetch_new(https_url, path) downloads into a new file.
+
+Check data_ok() immediately after each file operation. On failure the returned text contains the diagnostic. Successful write and fetch operations return empty text. File creation preserves existing files. Text and captured output are limited to 32 MiB. Function arguments follow normal Nux ownership rules. Use clone(value) when passing an existing owned string by value.
+
+## Integer columns and charts
+
+read_i32_column(path, column) returns an owned byte buffer for up to 256 signed 32-bit samples. Check data_ok() before using column_count(buffer) or column_i32(buffer, index). save_column_chart(path, buffer) writes a new SVG from nonnegative samples.
+
+## Runtime
+
+The file adapter is available for hosted Windows x64 builds. Built executables refer to the runtime in the SDK directory used at compile time. Rebuild after moving that SDK. Structured formats and HTTPS use the same Windows .NET adapter as the engine commands. Text file reads and writes use Windows file APIs directly.
+
+%%
+data-files|Projects|Read files and analyze columns|Use the optional Windows .NET Framework adapter for file access and run numeric analysis in Nux.
+## Retrieve and analyze a local table
+
+S
+nux data fetch https://example.org/data.csv new-data.csv
+nux data sort scores.csv score
+nux data apply scores.csv score data_column.nux
+
+The fetch URL illustrates the command syntax. Supply an HTTPS endpoint returning 200 directly and a new destination filename. Downloads and CSV inputs are limited to 32 MiB. Sorting accepts decimal keys and preserves ties. Apply passes one to 256 signed i32 values to your Nux analyze function. The SDK includes native/data_column.nux and native/table_chart.nux. Run the chart and pipe the output to Set-Content chart.svg -Encoding utf8 in Windows PowerShell.
+
+## Office documents and model files
+
+S
+nux data read report.docx
+nux data read results.xlsx Sheet1
+nux data read weights.safetensors
+nux data tensor weights.safetensors weights
+nux data read checkpoint.pt
+
+Word returns main-document paragraphs. Excel returns CSV for the named or first worksheet, preserving interior empty columns. It uses stored cell values and cached formula results; dates appear as serial numbers. Empty worksheet row gaps are omitted. SafeTensors returns tensor names, data types, shapes and byte ranges from the header. The tensor command exports a named F32, F64 or signed/unsigned 8/16/32/64-bit integer tensor as flat index,value CSV, up to 65536 elements. ZIP-based PyTorch .pt and .pth files return member names and sizes without executing pickle or loading the model. Binary .doc and .xls are unsupported.
+
+## Media files
+
+S
+nux data read photo.png
+nux data read sample.wav
+nux data read clip.mp4
+
+PNG, JPEG, GIF, BMP and TIFF report image dimensions and pixel format. RIFF/WAVE reports audio format fields and data length. MP4 and MOV report the container brand and duration in seconds when a movie header provides it. For video frame processing, use the camera command with --video and the optional OpenCV add-on.
+
+%%
+device-lab|Projects|Train a sensor and capture camera frames|Use the device_lab project in the SDK examples folder to train on labeled samples and run inference over a recording or USB serial port.
+## Run a sensor project
+
+Copy examples/device_lab into a writable folder. From that folder run the following commands in PowerShell.
+
+S
+nux lock
+nux test
+nux build
+.\target\device_lab.exe | Set-Content classifier.nux -Encoding ascii
+nux device classifier.nux --replay samples.txt
+nux device list
+nux device classifier.nux --port COM3 --count 16
+
+Use nux device stats samples.txt to check how many lines are valid and to see the observed range. A malformed line or an empty recording returns exit code 1. The spikefilter library provides a trailing median for noisy readings. Each valid sensor line produces a reading,prediction pair. The README includes instructions for the ESP32-C3 ADC firmware and the OpenCV camera add-on. Use a new output filename for each snapshot.
+
+S
+nux camera capture.nux 0 snapshot.png
+nux camera capture.nux --video recording.avi first-frame.png
+
+%%
 shop|Projects|Build a stock checker|Create a Bonfort project with a dependency, a test and a native build.
 ## Create the project
 
@@ -250,6 +501,74 @@ nux tree
 nux run
 
 Expect 42. After editing the library, review the diff and run nux lock in the client to accept the new checksum. Distribute the source, manifest, tests and license together. Bonfort supports bundled and local packages. A hosted public registry is outside this SDK.
+%%
+telemetry|Projects|Monitor a sensor stream|Keep a bounded record of accepted readings, missing packets and a confirmed alarm.
+## Set the policy
+
+SensorPolicy takes the valid minimum and maximum, low and high alarm thresholds, smoothing weight in 256ths and number of consecutive confirmations. Weight 256 disables smoothing. Weight 128 moves halfway toward the sample, rounding the step away from zero.
+
+FILE sensor_pipeline.nux
+
+The filtered readings are 40, 70, 85 and 82. Two consecutive high readings turn the alarm on. Two low readings turn it off. The raw extrema include accepted samples only.
+
+## Connect your input
+
+In Bonfort run nux add telemetry. Keep one SensorState per stream and assign each sensor_feed result back to it. Check accepted after every update. Rejected samples preserve the last accepted sequence number. Gaps reset pending confirmations and increase the saturating missing count. A restarted sequence may need sensor_start.
+
+Serial numbers wrap at 32 bits. Distances of half a cycle or more are rejected. This pipeline has no device driver or sampling clock. The caller supplies readings and decides what an alarm means.
+
+See <a href="#lib-telemetry">telemetry</a> and <a href="#lib-control">control</a> for the state and filtering functions.
+%%
+requests|Projects|Coordinate service retries|Drive a serial request with bounded backoff and a circuit breaker.
+## Simulate a service
+
+RetryPolicy takes replay safety, maximum attempts including the first, base delay, delay cap, failure threshold and circuit cooldown. All times use the same caller-selected tick unit.
+
+FILE request_flow.nux
+
+This prints 0, 10 and 110. Two failures open the circuit. The third attempt waits for the longer cooldown and a successful response closes the circuit.
+
+## Connect a transport
+
+In Bonfort run nux add serviceflow. Keep one circuit per endpoint and one in-flight operation per circuit. Start with request_start. Poll request_ready with the real clock. When ready, call request_send, perform the actual I/O and pass the final status to request_reply. Always keep the returned state. Use zero for transport failure or timeout. When done, retain r.circuit for the next operation.
+
+Only set replay_safe for requests that can safely be repeated. Retryable responses are 408, 429, 502, 503 and 504. Other server errors count against the circuit without retrying. Success requires a 2xx response.
+
+The caller supplies networking, timeouts, synchronization and response correlation. Use a monotonic wrapping u32 clock and intervals shorter than half a cycle. The example uses a simulated clock and sends no network requests.
+
+## Updating older projects
+
+Previous revisions of control, service, ticks and moments are bundled for existing lockfiles. If an older project cannot find a newly added function, review the dependency changes and run nux lock to update. See <a href="#lib-serviceflow">serviceflow</a> for the full API.
+%%
+facet|Projects|Explore a 3D crystal|Rotate a shaded mesh, change its material and compare solid and wireframe rendering.
+## Run the sample
+
+From Nux Terminal in the SDK folder run the prebuilt app.
+
+S
+nux run examples\facet\target\facet.nuxe
+
+<img src="facet.png" alt="Facet displays a blue crystal and controls for material, surface and motion" style="max-width:100%;height:auto">
+
+Drag across the scene to rotate it. Pause spin to hold an angle. Reset view restores the initial orientation and pauses. Select Tide or Ember to change the material. Wire shows only the visible edges.
+
+## Build and test
+
+Copy examples/facet to a writable folder. Open a terminal there with Nux on PATH.
+
+S
+nux test
+nux build
+nux run target\facet.nuxe --headless
+nux run
+
+## Follow a frame
+
+The vertex function in src/main.nux generates two staggered rings and two tips. Their outward-facing triangles form a convex crystal. The transform function rotates each point and moves the object in front of the camera.
+
+The <a href="#lib-scene3">scene3 group</a> handles rotation, back-face culling, lighting and scan conversion. The spatial library projects each point using perspective. The canvas and palette libraries draw the faces and controls. Try changing the light direction or the focal length in crystal, then rebuild.
+
+The renderer assumes a closed convex mesh entirely in front of the camera. It has no depth buffer or near-plane clipping. The scanline routine clips horizontally. Callers must bound rows. The Nuxe host limits drawing commands per frame. Rotation uses approximate sine and cosine in whole degrees.
 %%
 apps|Projects|Build a window app|The optional Nuxe framework packages a portable application for the Nux engine.
 S
@@ -357,3 +676,4 @@ Compare Get-FileHash output with a trusted release checksum. A match establishes
 ## Report a reproducible issue
 
 Record the SDK version, target, exact command, smallest failing source, expected output and actual diagnostic. Remove credentials and private paths before sharing.
+

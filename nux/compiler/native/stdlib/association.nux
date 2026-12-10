@@ -1,0 +1,38 @@
+# One u32 transaction mask per row. Each rule side is a disjoint set of bits.
+struct RuleScore { var both:u32; var support:f64; var confidence:f64; var lift:f64; var defined:bool; };
+func score_rule(&rows,left:u32,right:u32) -> RuleScore {
+    assert(left!=0 && right!=0 && (left & right)==0);
+    var a:u32=0; var b:u32=0; var both:u32=0;
+    for i in 0..len(rows) {
+        let mask:u32=rows[i];
+        let x=(mask & left)==left; let y=(mask & right)==right;
+        if (x) { a+=as_u32(1); }
+        if (y) { b+=as_u32(1); }
+        if (x && y) { both+=as_u32(1); }
+    }
+    let n=as_f64(len(rows)); let support=as_f64(both)/n;
+    if (a==0 || b==0) { return RuleScore(both,support,0.0,0.0,false); }
+    let confidence=as_f64(both)/as_f64(a);
+    return RuleScore(both,support,confidence,confidence*n/as_f64(b),true);
+}
+
+struct FrequentPair { var first:u32; var second:u32; var count:u32; };
+# Search all distinct pairs among the low item_count bits. Ties prefer lower indices.
+func strongest_pair(&rows,item_count:usize) -> FrequentPair {
+    assert(item_count>=as_usize(2) && item_count<=as_usize(32));
+    var best=FrequentPair(1,2,0);
+    for i in 0..item_count {
+        let first=as_u32(1)<<as_u32(i);
+        for j in i+as_usize(1)..item_count {
+            let second=as_u32(1)<<as_u32(j);
+            let pair=first | second;
+            var count:u32=0;
+            for k in 0..len(rows) {
+                let mask:u32=rows[k];
+                if ((mask & pair)==pair) { count+=as_u32(1); }
+            }
+            if (count>best.count) { best=FrequentPair(first,second,count); }
+        }
+    }
+    return best;
+}

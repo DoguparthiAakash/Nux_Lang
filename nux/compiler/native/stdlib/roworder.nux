@@ -1,0 +1,23 @@
+# Stable index order; equal keys retain input order. Use finite numeric keys.
+func order_rows(&keys,descending:bool,&mut rows) {
+    assert(len(rows)==len(keys));
+    for i in 0..len(keys) {
+        var j=i;
+        while (j>as_usize(0)) {
+            let prev=rows[j-as_usize(1)];
+            if (descending) { if (keys[prev]>=keys[i]) { break; } }
+            else { if (keys[prev]<=keys[i]) { break; } }
+            rows[j]=prev;
+            j-=as_usize(1);
+        }
+        rows[j]=i;
+    }
+}
+# Copy selected rows into a separate output column.
+func take_rows(&values,&indices,&mut output) {
+    assert(len(output)==len(indices));
+    for i in 0..len(indices) {
+        assert(indices[i]<len(values));
+        output[i]=values[indices[i]];
+    }
+}

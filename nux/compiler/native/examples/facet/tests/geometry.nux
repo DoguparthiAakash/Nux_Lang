@@ -1,0 +1,25 @@
+use scene3;
+func main(){
+    let z=rotate_z(Vec3(1.0,0.0,0.0),turn(-270));
+    assert(z.x==0.0 && z.y==1.0);
+    for i in 0..360 {
+        let r=turn(as_i32(i));
+        let norm=r.s*r.s+r.c*r.c;
+        assert(norm>0.9999999 && norm<1.0000001);
+    }
+    let a=ScreenPoint(0,0); let b=ScreenPoint(4,0);
+    let c=ScreenPoint(4,4); let d=ScreenPoint(0,4);
+    for i in 0..4 {
+        let row=as_i32(i);
+        let left=triangle_span(a,c,d,row,4);
+        let right=triangle_span(a,b,c,row,4);
+        assert(left.first==0 && left.limit==right.first && right.limit==4);
+        assert(triangle_span(c,b,a,row,4).first==right.first);
+    }
+    assert(triangle_span(a,b,a,0,4).limit==0);
+    assert(triangle_span(a,b,c,4,4).limit==0);
+    assert(triangle_span(a,b,c,0,2).limit==2);
+    let p=Vec3(0.0,0.0,3.0); let q=Vec3(0.0,1.0,3.0); let s=Vec3(1.0,0.0,3.0);
+    assert(front_face(p,q,s) && !front_face(p,s,q) && !front_face(p,p,s));
+    assert(diffuse(face_normal(p,q,s),Vec3(0.0,0.0,1.0))==0.0);
+}

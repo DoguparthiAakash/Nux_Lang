@@ -10,7 +10,7 @@ import tempfile
 from contextlib import contextmanager
 
 base = Path(__file__).resolve().parent
-sdk = base / "out/preview-21"
+sdk = base / "out/preview-26"
 with tempfile.TemporaryDirectory() as folder:
     env = dict(os.environ, NUX_LLVM_BIN=str(sdk / "llvm"), TEMP=folder, TMP=folder)
     db = Path(folder) / "history.db"

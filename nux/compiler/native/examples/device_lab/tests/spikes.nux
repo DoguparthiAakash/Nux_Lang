@@ -1,0 +1,14 @@
+use spikefilter;
+use adc;
+func main() {
+    let samples:[i32;7]=[100,102,1023,101,99,700,701];
+    let expected:[i32;7]=[100,102,102,102,101,101,700];
+    var state=median_start();
+    for i in 0..len(samples) {
+        assert(adc_valid(samples[i],10));
+        state=median_feed(state,samples[i]);
+        assert(state.value==expected[i]);
+    }
+    assert(median3_i32(-2147483648,2147483647,0)==0);
+    assert(median3_i32(5,5,-9)==5);
+}

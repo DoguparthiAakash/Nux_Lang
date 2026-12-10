@@ -1,0 +1,16 @@
+# Welford's online mean and sum of squared deviations. Start at Moments(0,0.0,0.0).
+struct Moments { var count:u32; var mean:f64; var m2:f64; };
+func observe(state:Moments,x:f64) -> Moments {
+    let n=state.count+as_u32(1);
+    let delta=x-state.mean;
+    let mean=state.mean+delta/as_f64(n);
+    return Moments(n,mean,state.m2+delta*(x-mean));
+}
+func population_variance(state:Moments) -> f64 {
+    assert(state.count>0);
+    return state.m2/as_f64(state.count);
+}
+func sample_variance(state:Moments) -> f64 {
+    assert(state.count>1);
+    return state.m2/as_f64(state.count-as_u32(1));
+}

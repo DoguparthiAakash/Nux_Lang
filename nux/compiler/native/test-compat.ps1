@@ -1,4 +1,4 @@
-param([string]$Sdk='out/preview-21')
+param([string]$Sdk='out/preview-26')
 $ErrorActionPreference='Stop'
 $exe=(Resolve-Path "$Sdk/nux.exe").Path
 $fixtures=Join-Path $PSScriptRoot 'fixtures/preview11'

@@ -34,6 +34,10 @@ A standalone source can import any bundled library.
 
 | Group | Direct members |
 |---|---|
+| analytics | moments, histogram, regression, stats |
+| science | units, interpolation, kinematics, reliability |
+| commerce | pricing, inventory |
+| media | pcm, pixels, signal |
 | resources | arena, quota, planner, sharding, limiter |
 | util | algorithms, calendar, ascii, checked, span, bitmap, math, stats |
 | api | http, pagination, service, ipv4 |

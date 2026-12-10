@@ -1,0 +1,34 @@
+# Two-dimensional Lloyd clustering over paired finite numeric columns.
+func cluster_distance(x:f64,y:f64,cx:f64,cy:f64) -> f64 {
+    let dx=x-cx; let dy=y-cy;
+    return dx*dx+dy*dy;
+}
+func nearest_center(x:f64,y:f64,&cx,&cy) -> usize {
+    assert(len(cx)==len(cy));
+    var best:usize=0;
+    var distance=cluster_distance(x,y,cx[0],cy[0]);
+    for i in 1..len(cx) {
+        let candidate=cluster_distance(x,y,cx[i],cy[i]);
+        if (candidate<distance) { best=i; distance=candidate; }
+    }
+    return best;
+}
+# Returns the pre-update inertia. Output buffers are distinct from inputs.
+func lloyd_step(&x,&y,&cx,&cy,&mut next_x,&mut next_y) -> f64 {
+    assert(len(x)==len(y) && len(cx)==len(cy));
+    assert(len(next_x)==len(cx) && len(next_y)==len(cx));
+    var counts:[u16;256]=[0;256];
+    for k in 0..len(cx) { next_x[k]=0.0; next_y[k]=0.0; }
+    var inertia=0.0;
+    for i in 0..len(x) {
+        let k=nearest_center(x[i],y[i],cx,cy);
+        next_x[k]+=x[i]; next_y[k]+=y[i];
+        counts[k]+=as_u16(1);
+        inertia+=cluster_distance(x[i],y[i],cx[k],cy[k]);
+    }
+    for k in 0..len(cx) {
+        if (counts[k]==0) { next_x[k]=cx[k]; next_y[k]=cy[k]; }
+        else { next_x[k]=next_x[k]/as_f64(counts[k]); next_y[k]=next_y[k]/as_f64(counts[k]); }
+    }
+    return inertia;
+}

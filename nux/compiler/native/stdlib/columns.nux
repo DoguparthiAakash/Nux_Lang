@@ -1,0 +1,36 @@
+# Nullable numeric columns use a separate validity mask.
+struct Summary { var count:u32; var total:f64; var mean:f64; var low:f64; var high:f64; };
+func summarize_column(&values,&valid) -> Summary {
+    assert(len(values)==len(valid));
+    var count:u32=0; var total=0.0; var low=0.0; var high=0.0; var mean=0.0;
+    for i in 0..len(values) {
+        if (valid[i]) {
+            let x=as_f64(values[i]);
+            if (count==0 || x<low) { low=x; }
+            if (count==0 || x>high) { high=x; }
+            count+=as_u32(1);
+            mean+=(x-mean)/as_f64(count);
+            total+=x;
+        }
+    }
+    return Summary(count,total,mean,low,high);
+}
+func group_sum(&keys,&values,&valid,key) -> f64 {
+    assert(len(keys)==len(values) && len(valid)==len(values));
+    var sum=0.0;
+    for i in 0..len(keys) {
+        if (valid[i] && keys[i]==key) { sum+=as_f64(values[i]); }
+    }
+    return sum;
+}
+func filter_indices(&values,&valid,low:f64,high:f64,&mut indices) -> usize {
+    assert(len(values)==len(valid) && len(indices)>=len(values) && low<=high);
+    var count:usize=0;
+    for i in 0..len(values) {
+        if (valid[i] && as_f64(values[i])>=low && as_f64(values[i])<high) {
+            indices[count]=i;
+            count+=as_usize(1);
+        }
+    }
+    return count;
+}

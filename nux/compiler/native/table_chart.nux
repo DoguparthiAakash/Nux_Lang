@@ -1,0 +1,11 @@
+use roworder;
+use svgplot;
+func main(){
+    let scores:[i32;4]=[12,40,12,7];
+    var rows:[usize;4]=[0;4];
+    order_rows(scores,true,rows);
+    assert(rows[0]==as_usize(1) && rows[1]==as_usize(0) && rows[2]==as_usize(2) && rows[3]==as_usize(3));
+    var ranked:[i32;4]=[0;4];
+    take_rows(scores,rows,ranked);
+    svg_bars(ranked);
+}

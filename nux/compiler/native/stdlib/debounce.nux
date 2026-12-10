@@ -1,0 +1,8 @@
+# Require threshold consecutive contrary samples. Initialize count to zero.
+struct SwitchState { var on:bool; var count:u32; };
+func debounce_step(state:SwitchState,sample:bool,threshold:u32) -> SwitchState {
+    assert(threshold>0);
+    if (sample==state.on) { return SwitchState(sample,0); }
+    if (state.count>=threshold-as_u32(1)) { return SwitchState(sample,0); }
+    return SwitchState(state.on,state.count+as_u32(1));
+}

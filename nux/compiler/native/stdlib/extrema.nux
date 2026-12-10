@@ -1,0 +1,11 @@
+struct Extrema { var ready:bool; var low:i32; var high:i32; };
+func range_empty() -> Extrema { return Extrema(false,0,0); }
+func range_add(s:Extrema,x:i32) -> Extrema {
+    if (!s.ready) { return Extrema(true,x,x); }
+    return Extrema(true,min(s.low,x),max(s.high,x));
+}
+func range_merge(a:Extrema,b:Extrema) -> Extrema {
+    if (!a.ready) { return b; }
+    if (!b.ready) { return a; }
+    return Extrema(true,min(a.low,b.low),max(a.high,b.high));
+}

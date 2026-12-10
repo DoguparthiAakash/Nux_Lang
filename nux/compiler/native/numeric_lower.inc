@@ -37,6 +37,25 @@ Value numericCall(S n, std::vector<Value> args) {
   S T = ty(t), prefix = sign(t) ? "s" : "u";
   for (unsigned i = 1; i < count; ++i)
     args[i] = cast(args[i], t);
+  // Baseline Windows x64 lacks SSE4.1 round instructions and has no libm.
+  // Clear fractional mantissa bits, preserving sign, infinities and NaNs.
+  if (n == "trunc" && !portable) {
+    bool single = t == "f32";
+    S I = single ? "i32 " : "i64 ";
+    S raw = op("bitcast " + typed(args[0]) + " to " + I);
+    S high = op("lshr " + I + raw + (single ? ",23" : ",52"));
+    S exponent = op("and " + I + high + (single ? ",255" : ",2047"));
+    S count = op("sub " + I + (single ? "150," : "1075,") + exponent);
+    S bounded = op("and " + I + count + (single ? ",31" : ",63"));
+    S mask = op("shl " + I + "-1," + bounded);
+    S cut = op("and " + I + raw + "," + mask);
+    S signbit = op("and " + I + raw + (single ? ",2147483648" : ",9223372036854775808"));
+    S fractionOnly = op("icmp ult " + I + exponent + (single ? ",127" : ",1023"));
+    S whole = op("icmp sle " + I + count + ",0");
+    S low = op("select i1 " + fractionOnly + "," + I + signbit + "," + I + cut);
+    S result = op("select i1 " + whole + "," + I + raw + "," + I + low);
+    return {t,op("bitcast " + I + result + " to " + T)};
+  }
   auto intrinsic = [&](S key, std::vector<Value> operands) -> Value {
     S fn = "@llvm." + key + "." + (fp(t) ? t : T), signature, values;
     for (auto v : operands) {
@@ -84,3 +103,4 @@ Value numericCall(S n, std::vector<Value> args) {
   return intrinsic(n == "leading_zeros" ? "ctlz" : "cttz",
                    {a, {"bool", "false"}});
 }
+

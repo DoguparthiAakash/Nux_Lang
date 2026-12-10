@@ -1,0 +1,10 @@
+use fileaudit;
+func main(){
+    # Relative paths resolve from the working directory. Windows absolute paths may use forward slashes.
+    let columns=csv_columns("train.csv");
+    assert(data_ok(),columns);
+    print(columns);
+    let report=csv_profile("train.csv");
+    assert(data_ok(),report);
+    print(report);
+}

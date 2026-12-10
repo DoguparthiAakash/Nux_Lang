@@ -1,0 +1,33 @@
+use datafiles;
+func digit_text(d:int) -> string {
+    if (d==0) { return "0"; } if (d==1) { return "1"; }
+    if (d==2) { return "2"; } if (d==3) { return "3"; }
+    if (d==4) { return "4"; } if (d==5) { return "5"; }
+    if (d==6) { return "6"; } if (d==7) { return "7"; }
+    if (d==8) { return "8"; } return "9";
+}
+func positive_text(x:int) -> string {
+    assert(x>=0);
+    var n=x;
+    var digits=digit_text(n%10);
+    n=n/10;
+    while (n>0) { digits=digit_text(n%10)+digits; n=n/10; }
+    return move(digits);
+}
+# Uses the numeric column returned by read_i32_column. Bar widths are scaled to its maximum.
+func save_column_chart(path:string,&column:bytes) -> string {
+    let count=column_count(column);
+    var peak:int=1;
+    for i in 0..count {
+        let x=as_int(column_i32(column,i));
+        assert(x>=0,"bar chart needs nonnegative values");
+        if (x>peak) { peak=x; }
+    }
+    var svg="<svg xmlns='http://www.w3.org/2000/svg' width='400' height='"+positive_text(as_int(count)*20+8)+"'>";
+    for i in 0..count {
+        let x=as_int(column_i32(column,i)); let y=as_int(i)*20+4;
+        svg=svg+"<rect x='4' y='"+positive_text(y)+"' width='"+positive_text(x*300/peak)+"' height='14' fill='#087e8b'/>";
+        svg=svg+"<text x='312' y='"+positive_text(y+12)+"'>"+positive_text(x)+"</text>";
+    }
+    return write_new_text(clone(path),svg+"</svg>");
+}

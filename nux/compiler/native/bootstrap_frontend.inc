@@ -1,5 +1,5 @@
 // Stage zero only. Production uses frontend.nux.
-void lex(const S &s) {
+void lex(const S &s,const S &module={}) {
   int line = 1;
   for (size_t i = 0; i < s.size();) {
     size_t start = i;

@@ -1,6 +1,6 @@
 from pathlib import Path
 import subprocess,tempfile
-sdk=Path('out/preview-21').resolve()
+sdk=Path('out/preview-26').resolve()
 with tempfile.TemporaryDirectory() as temp:
     root=Path(temp)
     def run(*args,error=None):

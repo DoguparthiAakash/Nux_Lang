@@ -1,0 +1,13 @@
+use sensorlearn;
+func main(){
+    let readings:[i32;6]=[80,880,100,920,120,900];
+    let labels=[0,1,0,1,0,1];
+    let model=train_signal(readings,labels);
+    assert(model.ready && signal_class(model,140)==0 && signal_class(model,860)==1);
+    println("use sensorlearn;");
+    println("export func predict(raw:i32) -> i32 {");
+    println("    if (raw<0 || raw>4095) { return -1; }");
+    print("    return signal_class(SignalModel(true,"); print(model.center0);
+    print(","); print(model.center1); println("),raw);");
+    println("}");
+}

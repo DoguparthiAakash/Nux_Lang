@@ -1,0 +1,15 @@
+from.std::use<serviceflow>;
+func main(){
+    let policy=RetryPolicy(true,3,10,40,2,100);
+    var r=request_start(circuit_start(),0);
+    let responses:[u16;3]=[503,503,200];
+    for i in 0..len(responses) {
+        let now=r.due;
+        assert(request_ready(r,now));
+        println(now);
+        r=request_send(r,now);
+        r=request_reply(r,policy,now,responses[i]);
+    }
+    assert(r.done && r.ok && r.attempts==3 && !r.circuit.open);
+    println("Request completed");
+}

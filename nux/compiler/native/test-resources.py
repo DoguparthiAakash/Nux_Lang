@@ -1,6 +1,6 @@
 import subprocess,tempfile,struct,sys
 from pathlib import Path
-sdk=Path(sys.argv[1] if len(sys.argv)>1 else 'out/preview-21/nux.exe').resolve()
+sdk=Path(sys.argv[1] if len(sys.argv)>1 else 'out/preview-26/nux.exe').resolve()
 with tempfile.TemporaryDirectory() as tmp:
     src=Path(tmp)/'test.nux'
     obj=src.with_suffix('.o')

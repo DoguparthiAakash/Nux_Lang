@@ -1,0 +1,13 @@
+# Modular time on a 32-bit counter. Elapsed intervals must be shorter than one wrap.
+func ticks_elapsed(now:u32,start:u32) -> u32 {
+    if (now>=start) { return now-start; }
+    return (~start)+now+as_u32(1);
+}
+func ticks_after(start:u32,delta:u32) -> u32 {
+    if (delta<= ~start) { return start+delta; }
+    return delta-(~start)-as_u32(1);
+}
+# The deadline must be less than half a counter cycle away.
+func ticks_due(now:u32,deadline:u32) -> bool {
+    return ticks_elapsed(now,deadline)<2147483648;
+}

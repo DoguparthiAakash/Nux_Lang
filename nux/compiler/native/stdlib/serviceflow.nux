@@ -1,0 +1,36 @@
+use breaker;
+use service;
+use http;
+struct RetryPolicy {
+    var replay_safe:bool; var maximum:u32; var base:u32; var cap:u32;
+    var threshold:u32; var cooldown:u32;
+};
+struct Request {
+    var circuit:Circuit; var attempts:u32; var due:u32;
+    var done:bool; var ok:bool; var status:u16;
+};
+func request_start(c:Circuit,now:u32) -> Request {
+    assert(!c.busy);
+    if (c.open && !ticks_due(now,c.until)) { return Request(c,0,c.until,false,false,0); }
+    return Request(c,0,now,false,false,0);
+}
+func request_ready(r:Request,now:u32) -> bool {
+    return !r.done && ticks_due(now,r.due) && circuit_ready(r.circuit,now);
+}
+func request_send(r:Request,now:u32) -> Request {
+    assert(request_ready(r,now));
+    return Request(circuit_enter(r.circuit,now),r.attempts+as_u32(1),now,false,false,0);
+}
+# Caller supplies a final HTTP status, or zero on transport failure.
+func request_reply(r:Request,p:RetryPolicy,now:u32,status:u16) -> Request {
+    assert(status==0 || (status>=200 && status<=599));
+    assert(p.maximum>0 && p.base>0 && p.base<=p.cap && p.cap<2147483648);
+    let healthy=status!=0 && status<500 && !http_retryable(status);
+    let c=circuit_finish(r.circuit,now,healthy,p.threshold,p.cooldown);
+    if (!retry_permitted(status,p.replay_safe,r.attempts,p.maximum)) {
+        return Request(c,r.attempts,now,true,http_ok(status),status);
+    }
+    var delay=retry_delay(p.base,p.cap,r.attempts-as_u32(1));
+    if (c.open) { delay=max(delay,ticks_remaining(now,c.until)); }
+    return Request(c,r.attempts,ticks_after(now,delay),false,false,status);
+}

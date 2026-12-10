@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import _ctypes
 
-sdk = Path(__file__).resolve().parent / "out/preview-21"
+sdk = Path(__file__).resolve().parent / "out/preview-26"
 
 
 def nux(*args, valid=True):

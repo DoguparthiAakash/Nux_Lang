@@ -1,0 +1,22 @@
+use spatial;
+struct Turn { var c:f64; var s:f64; };
+# Degrees. Reduce to +/-45 degrees before evaluating sine and cosine.
+func turn(deg:i32) -> Turn {
+    let d=(deg%as_i32(360)+as_i32(360))%as_i32(360);
+    let q=(d+as_i32(45))/as_i32(90);
+    let x=as_f64(d-q*as_i32(90))*0.017453292519943295;
+    let t=x*x;
+    let s=x*(1.0-t*(1.0/6.0-t*(1.0/120.0-t*(1.0/5040.0-t/362880.0))));
+    let c=1.0-t*(0.5-t*(1.0/24.0-t*(1.0/720.0-t/40320.0)));
+    if (q==1) { return Turn(-s,c); }
+    if (q==2) { return Turn(-c,-s); }
+    if (q==3) { return Turn(s,-c); }
+    return Turn(c,s);
+}
+func rotate_x(p:Vec3,r:Turn) -> Vec3 {
+    return Vec3(p.x,p.y*r.c-p.z*r.s,p.y*r.s+p.z*r.c);
+}
+func rotate_y(p:Vec3,r:Turn) -> Vec3 { return v3_turn_y(p,r.c,r.s); }
+func rotate_z(p:Vec3,r:Turn) -> Vec3 {
+    return Vec3(p.x*r.c-p.y*r.s,p.x*r.s+p.y*r.c,p.z);
+}

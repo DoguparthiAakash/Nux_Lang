@@ -1,0 +1,11 @@
+use ascii;
+func uri_unreserved(c:u8) -> bool {
+    return ascii_digit(c) || (ascii_lower(c)>=97 && ascii_lower(c)<=122)
+        || c==45 || c==46 || c==95 || c==126;
+}
+# Decode two ASCII hex digits following a percent sign. -1 is invalid.
+func percent_value(a:u8,b:u8) -> i32 {
+    let x=hex_value(a); let y=hex_value(b);
+    if (x<0 || y<0) { return -1; }
+    return x*as_i32(16)+y;
+}

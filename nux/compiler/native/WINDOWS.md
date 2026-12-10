@@ -1,4 +1,6 @@
-# Nux Preview 21 for Windows x64
+# Nux Preview 26 for Windows x64
+
+Run `nux docs` for the offline handbook and installation guide. Use `nux search variance` to find functions.
 
 See [Library groups](GROUPS.md) for API, cloud, AI and systems examples.
 
@@ -251,7 +253,7 @@ tree. It expects the previous compiler and Orbit bundle in out,
 and pinned native inputs in out/vendor. These are Wasmtime 51.0.0
 x86_64 Windows C API (wt.zip), toml++ 3.4.0 (toml.hpp) and
 nlohmann/json 3.11.3 (json.hpp), plus dependency license notices.
-The script checks input hashes, builds the tools and stages out/preview-21.
+The script checks input hashes, builds the tools and stages out/preview-26.
 
 The SDK and desktop engine have substantial resource requirements.
 Use freestanding object builds and measured board-specific startup

@@ -11,3 +11,9 @@ func ticks_after(start:u32,delta:u32) -> u32 {
 func ticks_due(now:u32,deadline:u32) -> bool {
     return ticks_elapsed(now,deadline)<2147483648;
 }
+
+# Deadline must be within half a counter cycle of now.
+func ticks_remaining(now:u32,deadline:u32) -> u32 {
+    if (ticks_due(now,deadline)) { return 0; }
+    return ticks_elapsed(deadline,now);
+}

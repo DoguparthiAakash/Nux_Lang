@@ -1,0 +1,20 @@
+use ticks;
+# Serial circuit breaker. At most one request can be in flight.
+struct Circuit { var failures:u32; var open:bool; var until:u32; var busy:bool; };
+func circuit_start() -> Circuit { return Circuit(0,false,0,false); }
+func circuit_ready(c:Circuit,now:u32) -> bool {
+    return !c.busy && (!c.open || ticks_due(now,c.until));
+}
+func circuit_enter(c:Circuit,now:u32) -> Circuit {
+    assert(circuit_ready(c,now));
+    return Circuit(c.failures,c.open,c.until,true);
+}
+func circuit_finish(c:Circuit,now:u32,healthy:bool,threshold:u32,cooldown:u32) -> Circuit {
+    assert(c.busy && threshold>0 && cooldown>0 && cooldown<2147483648);
+    if (healthy) { return circuit_start(); }
+    let failures=saturating_add(c.failures,as_u32(1));
+    if (c.open || failures>=threshold) {
+        return Circuit(failures,true,ticks_after(now,cooldown),false);
+    }
+    return Circuit(failures,false,0,false);
+}

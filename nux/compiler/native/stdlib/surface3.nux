@@ -1,0 +1,12 @@
+use spatial;
+# Camera at origin. Vertices must be wound with outward-facing normals.
+func front_face(a:Vec3,b:Vec3,c:Vec3) -> bool {
+    return v3_dot(v3_cross(v3_sub(b,a),v3_sub(c,a)),a)<0.0;
+}
+# Both arguments are unit vectors. Direction points toward the light.
+func diffuse(normal:Vec3,direction:Vec3) -> f64 {
+    let d=v3_dot(normal,direction);
+    if (d<=0.0) { return 0.0; }
+    if (d>=1.0) { return 1.0; }
+    return d;
+}

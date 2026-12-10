@@ -1,0 +1,19 @@
+# Write a standalone horizontal bar chart to stdout. Values must be nonnegative i32.
+func svg_bars(&values) {
+    var peak:int=1;
+    for i in 0..len(values) {
+        let value=as_int(as_i32(values[i]));
+        assert(value>=0);
+        if (value>peak) { peak=value; }
+    }
+    print("<svg xmlns='http://www.w3.org/2000/svg' width='400' height='");
+    print(as_int(len(values))*20+8); println("'>");
+    for i in 0..len(values) {
+        let value=as_int(as_i32(values[i]));
+        let y=as_int(i)*20+4;
+        print("<rect x='4' y='"); print(y); print("' width='");
+        print(value*300/peak); println("' height='14' fill='#087e8b'/>");
+        print("<text x='312' y='"); print(y+12); print("'>"); print(value); println("</text>");
+    }
+    println("</svg>");
+}

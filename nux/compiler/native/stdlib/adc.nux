@@ -1,0 +1,18 @@
+# Right-aligned unsigned ADC samples with 1..24 significant bits.
+func adc_max_code(bits:u32) -> i32 {
+    assert(bits>=1 && bits<=24);
+    var levels:i32=1;
+    for i in 0..as_int(bits) { levels=levels*as_i32(2); }
+    return levels-as_i32(1);
+}
+func adc_valid(raw:i32,bits:u32) -> bool {
+    if (bits<1 || bits>24 || raw<0) { return false; }
+    return raw<=adc_max_code(bits);
+}
+# Scale between measured endpoints. Round to nearest millivolt, ties upwards.
+func adc_to_mv(raw:i32,zero:i32,full:i32,span_mv:i32) -> i32 {
+    assert(zero>=0 && full>zero && span_mv>=0 && raw>=zero && raw<=full);
+    let width=as_int(full)-as_int(zero);
+    let product=(as_int(raw)-as_int(zero))*as_int(span_mv);
+    return as_i32((product+width/2)/width);
+}

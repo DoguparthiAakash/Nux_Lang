@@ -1,0 +1,17 @@
+# A two-channel Gray-code encoder. Positive order is 00,01,11,10,00.
+struct EncoderStep { var phase:i32; var delta:i32; var valid:bool; };
+func encoder_phase(a:bool,b:bool) -> i32 {
+    if (a) { if (b) { return 3; } return 2; }
+    if (b) { return 1; } return 0;
+}
+func encoder_step(previous:i32,a:bool,b:bool) -> EncoderStep {
+    assert(previous>=0 && previous<=3);
+    let current=encoder_phase(a,b);
+    if (previous==current) { return EncoderStep(current,0,true); }
+    if (previous+current==3) { return EncoderStep(current,0,false); }
+    if ((previous==0 && current==1) || (previous==1 && current==3) ||
+        (previous==3 && current==2) || (previous==2 && current==0)) {
+        return EncoderStep(current,1,true);
+    }
+    return EncoderStep(current,-1,true);
+}

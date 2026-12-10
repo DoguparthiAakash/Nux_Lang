@@ -1,0 +1,22 @@
+use spatial;
+struct PixelSpan { var first:i32; var limit:i32; };
+# Sample at pixel centers, including the left edge and excluding the right.
+func edge_boundary(a:ScreenPoint,b:ScreenPoint,row:i32) -> i32 {
+    let t=(as_f64(row)+0.5-as_f64(a.y))/(as_f64(b.y)-as_f64(a.y));
+    let edge=as_f64(a.x)+t*(as_f64(b.x)-as_f64(a.x))-0.5;
+    let whole=trunc(edge);
+    if (whole<edge) { return as_i32(whole+1.0); }
+    return as_i32(whole);
+}
+func triangle_span(a:ScreenPoint,b:ScreenPoint,c:ScreenPoint,row:i32,width:i32) -> PixelSpan {
+    var lo=a; var mid=b; var hi=c;
+    if (lo.y>mid.y) { let tmp=lo; lo=mid; mid=tmp; }
+    if (mid.y>hi.y) { let tmp=mid; mid=hi; hi=tmp; }
+    if (lo.y>mid.y) { let tmp=lo; lo=mid; mid=tmp; }
+    if (width<=0 || row<lo.y || row>=hi.y) { return PixelSpan(0,0); }
+    let x=edge_boundary(lo,hi,row);
+    var y:i32=0;
+    if (row<mid.y) { y=edge_boundary(lo,mid,row); }
+    else { y=edge_boundary(mid,hi,row); }
+    return PixelSpan(clamp(min(x,y),0,width),clamp(max(x,y),0,width));
+}

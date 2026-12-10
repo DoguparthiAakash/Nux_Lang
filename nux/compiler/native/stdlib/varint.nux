@@ -1,0 +1,18 @@
+# Unsigned base-128 little-endian encoding. No writes if capacity is insufficient.
+func varint_size(value:u32) -> usize {
+    var v=value; var n:usize=1;
+    while (v>=128) { v=v>>7; n+=as_usize(1); }
+    return n;
+}
+func write_varint(&mut bytes,value:u32) -> usize {
+    let n=varint_size(value);
+    if (len(bytes)<n) { return 0; }
+    var v=value;
+    for i in 0..n {
+        var b=as_u8(v & 127);
+        v=v>>7;
+        if (v!=0) { b|=128; }
+        bytes[i]=b;
+    }
+    return n;
+}

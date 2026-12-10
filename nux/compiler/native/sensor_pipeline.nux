@@ -1,0 +1,12 @@
+from.std::use<telemetry>;
+func main(){
+    let policy=SensorPolicy(0,100,40,70,128,2);
+    var s=sensor_start();
+    let readings:[i32;4]=[40,100,100,80];
+    for i in 0..len(readings) {
+        s=sensor_feed(s,policy,as_u32(i),readings[i]);
+        println(s.value);
+    }
+    assert(s.alarm.on && s.raw.low==40 && s.raw.high==100);
+    println("High reading confirmed");
+}

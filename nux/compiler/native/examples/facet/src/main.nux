@@ -1,0 +1,118 @@
+use canvas;
+use scene3;
+
+# Two offset rings and two tips form a closed convex crystal.
+func vertex(index:i32) -> Vec3 {
+    if (index==16) { return Vec3(0.0,1.45,0.0); }
+    if (index==17) { return Vec3(0.0,-1.60,0.0); }
+    let angle=(index%as_i32(8))*as_i32(45);
+    if (index<8) {
+        let r=turn(angle);
+        return Vec3(r.c,0.40,r.s);
+    }
+    let r=turn(angle+as_i32(22));
+    return Vec3(r.c*0.91,-0.38,r.s*0.91);
+}
+func transform(index:i32,yaw:Turn,pitch:Turn) -> Vec3 {
+    let p=rotate_z(rotate_x(rotate_y(vertex(index),yaw),pitch),turn(-19));
+    return v3_add(p,Vec3(0.0,0.0,6.0));
+}
+func crystal(angle:i32,tilt:i32,amber:bool,wire:bool) {
+    let yaw=turn(angle); let pitch=turn(tilt);
+    let light=v3_unit(Vec3(-0.72,0.85,-0.65));
+    let fill=v3_unit(Vec3(0.9,-0.5,-0.35));
+    for f in 0..32 {
+        let i=as_i32(f)%as_i32(8);
+        let j=(i+as_i32(1))%as_i32(8);
+        var ia=i; var ib:i32=16; var ic=j;
+        if (f>=8 && f<16) { ib=j; ic=i+as_i32(8); }
+        if (f>=16 && f<24) { ia=i+as_i32(8); ib=j; ic=j+as_i32(8); }
+        if (f>=24) { ia=i+as_i32(8); ib=j+as_i32(8); ic=17; }
+        let a=transform(ia,yaw,pitch);
+        let b=transform(ib,yaw,pitch);
+        let c=transform(ic,yaw,pitch);
+        if (!front_face(a,b,c)) { continue; }
+        let u=project(a,277,270,655.0);
+        let v=project(b,277,270,655.0);
+        let w=project(c,277,270,655.0);
+        let normal=face_normal(a,b,c);
+        let bright=diffuse(normal,light);
+        let bounce=diffuse(normal,fill);
+        var dark:i32=0x243283; var mid:i32=0x08bcca; var rim:i32=0x9167ff;
+        if (amber) { dark=0x87224c; mid=0xff922a; rim=0xff5488; }
+        let base=mix_color(dark,rim,as_u8(trunc(bounce*190.0)));
+        let surface=mix_color(base,mid,as_u8(trunc(bright*255.0)));
+        let glow=bright*bright*bright*bright;
+        let shade=mix_color(surface,0xeaffff,as_u8(trunc(glow*230.0)));
+        var edge=mix_color(shade,0xeaffff,60);
+        if (!wire) {
+            var row=min(u.y,min(v.y,w.y));
+            let end=max(u.y,max(v.y,w.y));
+            while (row<end) {
+                let span=triangle_span(u,v,w,row,552);
+                if (span.limit>span.first) { rect(span.first,row,span.limit-span.first,1,shade); }
+                row+=as_i32(1);
+            }
+        } else { edge=mix_color(shade,0xffffff,110); }
+        triangle(u.x,u.y,v.x,v.y,w.x,w.y,edge);
+    }
+}
+
+func main(){
+    var angle=recall(0); var tilt=recall(1);
+    var paused=recall(2); var amber=recall(3); var wire=recall(4);
+    let down=mouse_down();
+    let click=down && recall(5)==0;
+    if (down) { remember(5,1); } else { remember(5,0); }
+    let x=mouse_x(); let y=mouse_y();
+    if (click && x>=0 && x<552 && y>=60 && y<468) { remember(6,1); }
+    if (!down) { remember(6,0); }
+    if (recall(6)==1 && !click) {
+        angle+=x-recall(7); tilt=clamp(tilt+y-recall(8),-80,80);
+    }
+    remember(7,x); remember(8,y);
+    clear(0x0c1424);
+    rect(552,0,248,520,0x162239);
+    rect(552,0,1,520,0x34445e);
+    let white:i32=0xf4f7ff; let muted:i32=0xa9bedb; let mint:i32=0x65ebda;
+    app_text(24,17,mint,"NUX    /    FACET");
+    app_text(370,17,muted,"01    Crystal study");
+    rect(24,56,504,1,0x34445e);
+    circle(277,270,188,0x263956);
+    circle(277,270,187,0x101c32);
+    circle(277,270,142,0x152440);
+    for tick in 0..36 {
+        let r=turn(as_i32(tick)*as_i32(10));
+        circle(as_i32(277)+as_i32(trunc(188.0*r.c)),as_i32(270)+as_i32(trunc(188.0*r.s)),2,0x617896);
+    }
+    app_text(24,478,muted,"Drag to rotate");
+    app_text(393,478,muted,"32 triangles");
+    app_text(576,17,white,"Scene controls");
+    app_text(576,76,muted,"MATERIAL");
+    if (button(576,109,95,42,0x22425b) && click) { amber=0; }
+    if (button(681,109,95,42,0x513146) && click) { amber=1; }
+    app_text(599,117,white,"Tide"); app_text(701,117,white,"Ember");
+    app_text(576,184,muted,"SURFACE");
+    if (button(576,217,95,42,0x293c57) && click) { wire=0; }
+    if (button(681,217,95,42,0x293c57) && click) { wire=1; }
+    app_text(597,225,white,"Solid"); app_text(710,225,white,"Wire");
+    app_text(576,292,muted,"MOTION");
+    if (button(576,325,200,44,0x326278) && click) { paused=as_i32(1)-paused; }
+    if (button(576,380,200,42,0x293c57) && click) { angle=0; tilt=0; paused=1; }
+    app_text(635,388,white,"Reset view");
+    if (paused==0) {
+        app_text(625,334,white,"Pause spin");
+        if (recall(6)==0) { angle+=as_i32(1); }
+    } else { app_text(621,334,white,"Resume spin"); }
+    var accent=mint;
+    if (amber==1) { accent=0xffbe72; }
+    rect(as_i32(576)+amber*as_i32(105),148,95,3,accent);
+    rect(as_i32(576)+wire*as_i32(105),256,95,3,accent);
+    circle(585,489,5,accent);
+    app_text(601,476,muted,"Perspective view");
+    angle=angle%as_i32(360);
+    remember(0,angle); remember(1,tilt); remember(2,paused);
+    remember(3,amber); remember(4,wire);
+    crystal(angle,tilt+as_i32(14),amber==1,wire==1);
+    animate();
+}

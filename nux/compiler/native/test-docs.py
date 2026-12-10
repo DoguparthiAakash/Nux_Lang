@@ -1,6 +1,6 @@
 import json,re,html,subprocess,tempfile
 from pathlib import Path
-sdk=Path('out/preview-21').resolve()
+sdk=Path('out/preview-26').resolve()
 data=json.loads((sdk/'docs/data.js').read_text().split('=',1)[1].strip().rstrip(';'))
 examples={p['id']:[html.unescape(code) for code in re.findall('<code class="nux">(.*?)</code>',p['html'],re.S)] for p in data['pages']}
 with tempfile.TemporaryDirectory() as tmp:

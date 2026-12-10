@@ -1,0 +1,22 @@
+use filechart;
+# Save nonnegative signed 32-bit values as a horizontal bar chart.
+func save_bar_image(path:string,&values) -> string {
+    var series="";
+    for i in 0..len(values) {
+        if (i>as_usize(0)) { series=series+","; }
+        let x=as_int(as_i32(values[i]));
+        assert(x>=0,"bar chart needs nonnegative values");
+        series=series+positive_text(x);
+    }
+    return data_host_call(14,path,series);
+}
+func save_column_image(path:string,&column:bytes) -> string {
+    var series="";
+    for i in 0..column_count(column) {
+        if (i>as_usize(0)) { series=series+","; }
+        let x=as_int(column_i32(column,i));
+        assert(x>=0,"bar chart needs nonnegative values");
+        series=series+positive_text(x);
+    }
+    return data_host_call(14,path,series);
+}

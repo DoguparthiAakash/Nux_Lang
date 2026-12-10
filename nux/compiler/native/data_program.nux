@@ -1,0 +1,16 @@
+use datafiles;
+use filechart;
+func main(){
+    let created=write_new_text("readings.csv","sensor,score"+line_break()+"alpha,40"+line_break()+"beta,12"+line_break());
+    if (!data_ok()) { println(created); return; }
+    let ranked=sort_csv("readings.csv","score");
+    if (!data_ok()) { println(ranked); return; }
+    print(ranked);
+    let saved=write_new_text("ranked.csv",clone(ranked));
+    if (!data_ok()) { println(saved); return; }
+    let column=read_i32_column("ranked.csv","score");
+    assert(data_ok() && column_count(column)==as_usize(2));
+    println(column_i32(column,0));
+    let chart=save_column_chart("scores.svg",column);
+    assert(data_ok(),chart);
+}

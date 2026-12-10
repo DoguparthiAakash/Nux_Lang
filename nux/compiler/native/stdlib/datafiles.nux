@@ -1,0 +1,14 @@
+# Windows x64 hosted file operations return owned UTF-8 text.
+# Read data_ok() immediately after each operation. On failure the text is a diagnostic.
+func data_ok() -> bool { return data_host_status()==0; }
+func read_text(path:string) -> string { return data_host_call(0,path,""); }
+func write_new_text(path:string,content:string) -> string { return data_host_call(1,path,content); }
+func read_data(path:string) -> string { return data_host_call(2,path,""); }
+func read_sheet(path:string,sheet:string) -> string { return data_host_call(3,path,sheet); }
+func read_tensor(path:string,name:string) -> string { return data_host_call(4,path,name); }
+func sort_csv(path:string,column:string) -> string { return data_host_call(5,path,column); }
+func fetch_new(url:string,path:string) -> string { return data_host_call(6,url,path); }
+func read_i32_column(path:string,column:string) -> bytes { return data_host_column(7,path,column); }
+func column_count(&column:bytes) -> usize { return len(column)/as_usize(4); }
+func column_i32(&column:bytes,index:usize) -> i32 { return data_i32_at(column,index); }
+func line_break() -> string { return data_host_lf(); }

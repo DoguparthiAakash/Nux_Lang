@@ -1,0 +1,10 @@
+use semver;
+# Half-open version interval [minimum, maximum), for numeric releases.
+func version_in_range(actual:Release,minimum:Release,maximum:Release) -> bool {
+    assert(compare_release(minimum,maximum)<=0);
+    return compare_release(actual,minimum)>=0 && compare_release(actual,maximum)<0;
+}
+# Patch updates within the same major/minor line, including 0.x releases.
+func same_patch_line(actual:Release,minimum:Release) -> bool {
+    return actual.major==minimum.major && actual.minor==minimum.minor && actual.patch>=minimum.patch;
+}

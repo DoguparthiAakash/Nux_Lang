@@ -11,3 +11,9 @@ func timeout_due(start: u32, now: u32, duration: u32) -> bool {
 func http_retryable(status: u16) -> bool {
     return status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
 }
+
+# Zero denotes a transport failure. Never replay unsafe operations.
+func retry_permitted(status:u16,replay_safe:bool,attempts:u32,maximum:u32) -> bool {
+    return replay_safe && attempts>0 && attempts<maximum &&
+        (status==0 || http_retryable(status));
+}

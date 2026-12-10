@@ -1,0 +1,32 @@
+use preprocess;
+use datamining;
+use tensor;
+func main(){
+    let keys=[1,1,2,1]; let values=[2.0,100.0,8.0,4.0]; let valid=[true,false,true,true];
+    let s=summarize_column(values,valid);
+    assert(s.count==3 && s.total==14.0 && s.low==2.0 && s.high==8.0);
+    assert(group_sum(keys,values,valid,1)==6.0);
+    var idx:[usize;4]=[0;4];
+    let count=filter_indices(values,valid,3.0,9.0,idx);
+    assert(count==as_usize(2) && idx[0]==as_usize(2) && idx[1]==as_usize(3));
+    let baskets:[u32;4]=[3,3,1,0];
+    let pair=strongest_pair(baskets,3);
+    assert(pair.first==1 && pair.second==2 && pair.count==2);
+    let scale=fit_scale(values);
+    assert(unit_scale(scale,51.0)==0.5);
+    let rule=score_rule(baskets,1,2);
+    assert(rule.defined && rule.both==2 && rule.support==0.5 && rule.lift>1.33);
+    let x=[0.0,2.0,10.0]; let y=[0.0,0.0,0.0];
+    let cx=[0.0,10.0]; let cy=[0.0,0.0];
+    var nx=[0.0;2]; var ny=[0.0;2];
+    let inertia=lloyd_step(x,y,cx,cy,nx,ny);
+    assert(inertia==4.0 && nx[0]==1.0);
+    let a=[1.0,2.0,-1.0,0.0]; let b=[3.0,4.0]; var out=[0.0;2];
+    matmul(a,b,2,2,1,out);
+    relu_inplace(out);
+    assert(out[0]==11.0 && out[1]==0.0);
+    let features=[-1.0,1.0]; let labels=[-1.0,3.0];
+    let step=linear_train(features,labels,0.0,0.0,0.5);
+    assert(step.loss==5.0 && step.weight==2.0 && step.bias==1.0);
+    println("Data lab passed");
+}

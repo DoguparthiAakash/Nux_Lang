@@ -1,0 +1,16 @@
+# Fit on training rows only. Store and reuse the returned parameters for inference.
+struct Scale { var low:f64; var high:f64; };
+func fit_scale(&values) -> Scale {
+    var low=as_f64(values[0]); var high=low;
+    for i in 1..len(values) {
+        let x=as_f64(values[i]);
+        if (x<low) { low=x; }
+        if (x>high) { high=x; }
+    }
+    return Scale(low,high);
+}
+func unit_scale(scale:Scale,x:f64) -> f64 {
+    assert(scale.high>=scale.low);
+    if (scale.high==scale.low) { return 0.0; }
+    return (x-scale.low)/(scale.high-scale.low);
+}

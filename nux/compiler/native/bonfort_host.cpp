@@ -3,7 +3,8 @@
 #include <io.h>
 #include <sstream>
 #include <toml.hpp>
-P sdk, framework, engine, compiler, llvm, root;
+P sdk, framework, engine, compiler, llvm, root, frozen;
+static void plainEntry(const P&);
 std::map<S, P> bundled;
 using Args = std::vector<P>;
 struct Work {
@@ -175,10 +176,24 @@ struct Project {
   std::map<S, S> modules;
   std::set<S> visiting;
   Project(J manifest, bool refresh = false)
-      : m(validate(manifest)), name(m["package"]["name"]),
+      : m(validate(frozen.empty()?manifest:parse(frozen/"Bonfort.toml"))), name(m["package"]["name"]),
         kind(m["package"]["kind"]) {
     lock = {{"lock", {{"format", 1}, {"direct", names(m["dependencies"])}}},
             {"modules", J::object()}};
+    if(!frozen.empty()){
+      for(auto key:{"Bonfort.toml","Bonfort.lock","modules","seal"})plainEntry(frozen/key);
+      require(read(frozen/"seal",128)==hex(hash(read(frozen/"Bonfort.toml")))+hex(hash(read(frozen/"Bonfort.lock"))),"environment metadata checksum mismatch");
+      lock=parse(frozen/"Bonfort.lock");
+      require(lock.at("lock").at("format")==1 && lock.at("lock").at("direct")==names(m["dependencies"]),"invalid environment lock");
+      for(auto& [n,entry]:lock.at("modules").items()){
+        auto file=frozen/"modules"/(ident(n)+".nux");plainEntry(file);
+        S data=read(file);require(hex(hash(data))==entry.at("sha256").get<S>(),"environment package checksum mismatch: "+n);
+        modules[n]=std::move(data);
+      }
+      for(auto& file:fs::directory_iterator(frozen/"modules"))
+        require(file.path().extension()==".nux" && modules.count(utf(file.path().stem())),"unexpected file in environment");
+      return;
+    }
     if (!refresh && fs::is_regular_file(root / "Bonfort.lock"))
       previous = parse(root / "Bonfort.lock").at("modules");
     visit(m["dependencies"], root);
@@ -250,7 +265,7 @@ struct Project {
     }
   }
   void verify() {
-    require(parse(root / "Bonfort.lock") == lock,
+    require(parse((frozen.empty()?root:frozen) / "Bonfort.lock") == lock,
             "stale lockfile; review dependencies before bonfort lock");
   }
   void save(bool manifest = true) {
@@ -301,7 +316,7 @@ struct Project {
     require(!run(compiler, args), "compilation failed");
     if (analyze || library)
       return;
-    P target = root / "target";
+    P target = (frozen.empty()?root:frozen) / "target";
     if (!test.empty())
       target /= "tests";
     P product = target / (test.empty() ? path(name) : test.stem());
@@ -531,6 +546,7 @@ int edits(Args files, bool fix, bool apply) {
     std::cout << "Formatting is clean.\n";
   return !fix && !apply && !changes.empty();
 }
+#include "project_store.hpp"
 int wmain(int argc, wchar_t **argv) try {
   wchar_t buf[32768];
   auto len = GetModuleFileNameW(nullptr, buf, 32768);
@@ -562,6 +578,13 @@ int wmain(int argc, wchar_t **argv) try {
   Args args;
   for (int i = 2; i < argc; ++i)
     args.emplace_back(argv[i]);
+  if(cmd=="history")return historyCLI(args);
+  if((cmd=="env" && !args.empty()) || cmd=="pkg")return projectEnv(cmd,args,base);
+  auto active=_wgetenv(L"NUX_ENV_NAME"),owner=_wgetenv(L"NUX_ENV_ROOT");
+  if(active && *active && owner && !root.empty() && cmd!="new" && fs::exists(P(owner)) && fs::equivalent(root,P(owner))){
+    frozen=root/".bonfort"/"envs"/ident(utf(active));plainEntry(frozen);
+    require(cmd!="add" && cmd!="remove" && cmd!="lock","pinned environment; exit the environment before editing dependencies");
+  }
   auto take = [&](S flag) {
     auto it = std::find(args.begin(), args.end(), path(flag));
     if (it == args.end())
@@ -670,6 +693,7 @@ int wmain(int argc, wchar_t **argv) try {
       std::cout << utf(f) << "\n";
       return 0;
     }
+    require(frozen.empty() || f.parent_path()==root/"tests","environment test file must belong to this project");
     if (!root.empty() && f.parent_path() == root / "tests")
       Project(parse(root / "Bonfort.toml")).build(cmd, tiny, true, f);
     else {

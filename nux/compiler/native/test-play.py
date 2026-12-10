@@ -1,6 +1,6 @@
 from pathlib import Path
 import tempfile, subprocess
-sdk=Path('out/preview-21').resolve()
+sdk=Path('out/preview-26').resolve()
 exe=sdk/'nux.exe'
 with tempfile.TemporaryDirectory() as folder:
     root=Path(folder)

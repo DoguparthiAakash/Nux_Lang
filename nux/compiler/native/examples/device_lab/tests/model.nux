@@ -1,0 +1,9 @@
+use sensorlearn;
+func main(){
+    let x:[i32;4]=[900,100,920,80]; let y=[0,1,0,1];
+    let model=train_signal(x,y);
+    assert(model.ready && model.center0==910 && model.center1==90);
+    assert(signal_class(model,500)==0 && signal_class(model,499)==1);
+    let missing=[1,1,1,1]; let bad=train_signal(x,missing);
+    assert(!bad.ready && signal_class(bad,12)==-1);
+}

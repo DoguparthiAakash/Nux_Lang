@@ -1,0 +1,17 @@
+# Inputs must be finite, equally sized and well scaled.
+func mean_squared_error(&actual,&predicted) -> f64 {
+    assert(len(actual)==len(predicted));
+    var sum=0.0;
+    for i in 0..len(actual) {
+        let delta=as_f64(actual[i])-as_f64(predicted[i]);
+        sum+=delta*delta;
+    }
+    return sum/as_f64(len(actual));
+}
+func huber(error:f64,delta:f64) -> f64 {
+    assert(delta>0.0);
+    var e=error;
+    if (e<0.0) { e= -e; }
+    if (e<=delta) { return 0.5*e*e; }
+    return delta*(e-0.5*delta);
+}

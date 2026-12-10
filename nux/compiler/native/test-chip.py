@@ -5,7 +5,7 @@ from unicorn import *
 from unicorn.riscv_const import *
 from unicorn.arm_const import *
 from elftools.elf.elffile import ELFFile
-sdk=Path('out/preview-21/nux.exe').resolve()
+sdk=Path('out/preview-26/nux.exe').resolve()
 rng=random.Random(19)
 with tempfile.TemporaryDirectory() as temp:
     obj=Path(temp)/'test.o'

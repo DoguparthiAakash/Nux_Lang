@@ -93,9 +93,10 @@ void expand(S mod, std::vector<Token> input, std::vector<Token> &result) {
       qualifiers[key] = n;
       if (modules.insert(n).second) {
         auto lib = std::make_unique<Lower>();
-        lib->lex(moduleSource(n));
-        for (auto &t : lib->tokens)
-          t.module = n;
+        lib->lex(moduleSource(n),n);
+#ifdef NUX_BOOTSTRAP_FRONTEND
+        for (auto &t : lib->tokens) t.module = n;
+#endif
         expand(n, std::move(lib->tokens), result);
         tokens[0] = tok;
       }

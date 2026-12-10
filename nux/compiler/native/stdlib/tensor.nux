@@ -1,0 +1,32 @@
+# Dense row-major tensors. Check exact storage lengths before writing.
+func matmul(&a,&b,rows:usize,inner:usize,cols:usize,&mut out) {
+    assert(rows>as_usize(0) && inner>as_usize(0) && cols>as_usize(0));
+    assert(rows<=len(a)/inner && rows*inner==len(a));
+    assert(inner<=len(b)/cols && inner*cols==len(b));
+    assert(rows<=len(out)/cols && rows*cols==len(out));
+    for r in 0..rows {
+        for c in 0..cols {
+            var dot=0.0;
+            for k in 0..inner { dot+=as_f64(a[r*inner+k])*as_f64(b[k*cols+c]); }
+            out[r*cols+c]=dot;
+        }
+    }
+}
+func relu_inplace(&mut values) {
+    for i in 0..len(values) {
+        if (values[i]<0.0) { values[i]=0.0; }
+    }
+}
+# Batch gradient descent for a scalar linear model with mean squared loss.
+struct LinearStep { var weight:f64; var bias:f64; var loss:f64; };
+func linear_train(&x,&y,weight:f64,bias:f64,rate:f64) -> LinearStep {
+    assert(len(x)==len(y) && rate>=0.0);
+    var dw=0.0; var db=0.0; var loss=0.0;
+    for i in 0..len(x) {
+        let feature=as_f64(x[i]); let error=weight*feature+bias-as_f64(y[i]);
+        dw+=error*feature; db+=error; loss+=error*error;
+    }
+    let n=as_f64(len(x));
+    return LinearStep(weight-2.0*rate*dw/n,bias-2.0*rate*db/n,loss/n);
+}
+

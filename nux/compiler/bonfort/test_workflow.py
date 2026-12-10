@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(dir=SDK / "out") as temp:
     def cli(*args, ok=True, env=None):
         p = subprocess.run(
             (
-                [SDK / "out/preview-21/bonfort.exe", *args]
+                [SDK / "out/preview-26/bonfort.exe", *args]
                 if "--native" in sys.argv
                 else [sys.executable, HOME / "bonfort.py", *args]
             ),

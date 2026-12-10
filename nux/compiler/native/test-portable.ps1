@@ -7,7 +7,8 @@ $env:NUX_LLVM_BIN=$null
 $env:NUX_COMPILER=$null
 $env:PYTHONHOME='Z:\not-installed'
 if(Get-Command python,py,cargo,rustc,cl,clang -ErrorAction SilentlyContinue){throw 'Unexpected tool available'}
-if(Get-ChildItem $dir -Recurse -File | Where-Object { $_.Name -match '(^python|\.py$|^tk\d|^tcl\d)' }){throw 'Python or Tk in SDK'}
+$optionalAdapter=Join-Path $dir "native\vision_host.py"
+if(Get-ChildItem $dir -Recurse -File | Where-Object { $_.FullName -ne $optionalAdapter -and $_.Name -match '(^python|\.py$|^tk\d|^tcl\d)' }){throw 'Python or Tk in SDK'}
 function Check {
     & $exe @args
     if($LASTEXITCODE){throw "Failed $args"}

@@ -334,6 +334,9 @@ void window(Engine &app, S title, bool test) {
   };
   render();
   if (test) {
+#ifdef NUX_TEST_FACET
+#include "test-facet.inc"
+#endif
     require(app.again && app.draws >= 10 &&
                 GetPixel(app.canvas, 0, 0) == RGB(16, 24, 39),
             "orbit frame mismatch");
@@ -389,3 +392,4 @@ int wmain(int argc, wchar_t **argv) try {
   std::cerr << "nuxe: " << e.what() << "\n";
   return 1;
 }
+

@@ -1,6 +1,7 @@
 #include "legacy_ir.hpp"
 #include "lower.hpp"
 #include "machine.hpp"
+#include "source_diagnostic.hpp"
 #include "multi_target.hpp"
 
 #include "firmware.hpp"
@@ -98,6 +99,11 @@ int nativeBuild(int argc, wchar_t **argv) {
   if (source.starts_with("\xef\xbb\xbf"))
     source.erase(0, 3);
   direct::Lower lower;
+  if (std::string(t->name)=="windows-x64"){
+    wchar_t module[32768];
+    auto size=GetModuleFileNameW(nullptr,module,32768);
+    if(size && size<32768)lower.dataRuntimePath=(fs::path(module).parent_path()/L"nux-data-runtime.dll").wstring();
+  }
   lower.tiny = tiny;
   lower.firmware = board != nullptr;
   lower.builder = cmd == L"builder-library";
@@ -105,9 +111,16 @@ int nativeBuild(int argc, wchar_t **argv) {
       lower.builder || cmd == L"library" || cmd == L"service-library";
   lower.allowLibrary = object || analyze;
   lower.portable = std::string(t->arch) == "WebAssembly";
-  auto ir = lower.compile(source, t->machine != nullptr,
-                          t->narrow || legacy || lower.portable ||
-                              std::string(t->arch) == "ARM");
+  std::string ir;
+  try {
+    ir = lower.compile(source,t->machine != nullptr,
+                       t->narrow || legacy || lower.portable || std::string(t->arch)=="ARM");
+  } catch (const direct::SourceError& e) {
+    if (!decorated() || e.token.offset==std::string::npos) throw;
+    if (e.token.module.empty()) showSourceError(input,source,e);
+    else showSourceError(e.token.module+".nux",lower.moduleSource(e.token.module),e);
+    return 1;
+  }
   if (legacy || mac) {
 
     std::string prefix = (mac || linux32) ? deviceIR : windowsIR;

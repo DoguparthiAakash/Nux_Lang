@@ -1,0 +1,9 @@
+# Index fixed-size slots without allocating storage.
+func slot_count(capacity:u32,stride:u32) -> u32 {
+    assert(stride>0);
+    return capacity/stride;
+}
+func slot_offset(capacity:u32,stride:u32,index:u32) -> u32 {
+    assert(index<slot_count(capacity,stride));
+    return stride*index;
+}
