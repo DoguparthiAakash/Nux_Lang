@@ -1,0 +1,44 @@
+# contracts.nux — Rattle-inspired function contracts in Nux
+#
+# Run: nux run examples/contracts.nux
+# Verify: nux verify examples/contracts.nux
+
+# A total function with a machine-checked postcondition.
+#[total]
+func max(x: i32, y: i32) -> i32
+ensures { result == specs.larger(x, y) }
+{
+    if (x < y) { return y; } else { return x; }
+}
+
+# A bounds-checked-by-contract accessor: no runtime check needed,
+# because every caller must prove the index is in range.
+func at(data: &Vec[i32], n: usize) -> i32
+requires { n < data.len }
+ensures  { result == data.get(n) }
+{
+    return data.get(n);
+}
+
+# The caller proves the precondition implicitly via the `auto` tactic:
+# `i` is freshly bounded by `i < v.len` before the call, so the
+# obligation `i < v.len` is discharged without a hand-written proof.
+func safe_get(v: &Vec[i32], i: usize) -> i32
+requires { i < v.len }
+{
+    return at(v, i);
+}
+
+func main() {
+    var v = Vec.new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+
+    println(max(3, 7));          # 7, postcondition proved
+    println(safe_get(v, 1));     # 20, precondition proved by auto
+
+    # The call below would NOT compile — the obligation `5 < v.len`
+    # is false and cannot be discharged:
+    # println(safe_get(v, 5));
+}
