@@ -1,0 +1,166 @@
+# std/collections — self-hosted data structures for Nux
+# Pure Nux, no foreign runtime. Built on Vec from std/mem.
+
+import "std/mem";
+
+class HashMap[K, V] {
+    var keys: Vec[K];
+    var vals: Vec[V];
+    var used: Vec[bool];
+    var count: usize;
+    var cap: usize;
+
+    func new() -> @own HashMap[K, V] {
+        var m = HashMap[K, V] { };
+        m.cap = 16;
+        m.count = 0;
+        m.keys = Vec.new();
+        m.vals = Vec.new();
+        m.used = Vec.new();
+        var i: usize = 0;
+        while (i < m.cap) {
+            m.used.push(false);
+            m.keys.push(K.zero());
+            m.vals.push(V.zero());
+            i += 1;
+        }
+        return m;
+    }
+
+    func hash_u64(key: K) -> u64 {
+        # FNV-1a — stable, dependency-free, good enough for open addressing
+        var h: u64 = 14695981039346656037;
+        var bytes = mem.as_bytes(key);
+        var i: usize = 0;
+        while (i < bytes.len) {
+            h = h ^ (bytes[i] as u64);
+            h = h * 1099511628211;
+            i += 1;
+        }
+        return h;
+    }
+
+    func slot_for(key: K) -> usize {
+        var idx = (this.hash_u64(key) as usize) % this.cap;
+        while (this.used[idx] && !(this.keys[idx] == key)) {
+            idx = (idx + 1) % this.cap;   # linear probing
+        }
+        return idx;
+    }
+
+    func maybe_grow() {
+        if (this.count * 10 / this.cap < 7) { return; }  # grow at 70% load
+        var old_keys = this.keys;
+        var old_vals = this.vals;
+        var old_used = this.used;
+        this.cap = this.cap * 2;
+        this.count = 0;
+        this.keys = Vec.new();
+        this.vals = Vec.new();
+        this.used = Vec.new();
+        var i: usize = 0;
+        while (i < this.cap) {
+            this.used.push(false);
+            this.keys.push(K.zero());
+            this.vals.push(V.zero());
+            i += 1;
+        }
+        i = 0;
+        while (i < old_used.len) {
+            if (old_used[i]) { this.insert(old_keys[i], old_vals[i]); }
+            i += 1;
+        }
+    }
+
+    func insert(key: K, value: V) {
+        this.maybe_grow();
+        var idx = this.slot_for(key);
+        if (!this.used[idx]) { this.count += 1; this.used[idx] = true; }
+        this.keys[idx] = key;
+        this.vals[idx] = value;
+    }
+
+    func get(key: K) -> Option[V] {
+        var idx = this.slot_for(key);
+        if (this.used[idx]) { return Option.some(this.vals[idx]); }
+        return Option.none();
+    }
+
+    func remove(key: K) -> bool {
+        var idx = this.slot_for(key);
+        if (!this.used[idx]) { return false; }
+        this.used[idx] = false;
+        this.count -= 1;
+        return true;
+    }
+
+    func contains(key: K) -> bool { return this.get(key).is_some(); }
+    func len(&self) -> usize { return this.count; }
+    func is_empty(&self) -> bool { return this.count == 0; }
+}
+
+class Deque[T] {
+    var buf: Vec[T];
+    var head: usize;
+    var tail: usize;
+
+    func new() -> @own Deque[T] {
+        var d = Deque[T] { };
+        d.buf = Vec.new();
+        d.head = 0;
+        d.tail = 0;
+        var i: usize = 0;
+        while (i < 16) { d.buf.push(T.zero()); i += 1; }
+        return d;
+    }
+
+    func len(&self) -> usize { return (this.tail + this.buf.len - this.head) % this.buf.len; }
+    func is_empty(&self) -> bool { return this.head == this.tail; }
+
+    func push_back(v: T) {
+        var next = (this.tail + 1) % this.buf.len;
+        if (next == this.head) { this.grow(); }
+        this.buf[this.tail] = v;
+        this.tail = (this.tail + 1) % this.buf.len;
+    }
+
+    func push_front(v: T) {
+        var prev = (this.head + this.buf.len - 1) % this.buf.len;
+        if (prev == this.tail) { this.grow(); }
+        this.buf[prev] = v;
+        this.head = prev;
+    }
+
+    func pop_front() -> Option[T] {
+        if (this.is_empty()) { return Option.none(); }
+        var v = this.buf[this.head];
+        this.head = (this.head + 1) % this.buf.len;
+        return Option.some(v);
+    }
+
+    func pop_back() -> Option[T] {
+        if (this.is_empty()) { return Option.none(); }
+        var idx = (this.tail + this.buf.len - 1) % this.buf.len;
+        var v = this.buf[idx];
+        this.tail = idx;
+        return Option.some(v);
+    }
+
+    func grow() {
+        var n = this.buf.len;
+        var new_buf = Vec.new();
+        var i: usize = 0;
+        while (i < n * 2) { new_buf.push(T.zero()); i += 1; }
+        var sz = this.len();
+        i = 0;
+        while (i < sz) {
+            new_buf[i] = this.buf[(this.head + i) % n];
+            i += 1;
+        }
+        this.buf = new_buf;
+        this.head = 0;
+        this.tail = sz;
+    }
+}
+
+println("std/collections ready");

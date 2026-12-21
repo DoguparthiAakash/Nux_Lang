@@ -1,0 +1,197 @@
+# std/hash — CRC32 and SHA-256, pure Nux, no lookup-table heap allocation
+# Used by std/json canonicalization, package integrity checks and the
+# content-addressed nux package cache.
+
+import "std/string";
+
+# ---------- CRC32 (IEEE 802.3, zlib-compatible) ----------
+
+class Crc32 {
+    var state: u32;
+
+    func new() -> @own Crc32 {
+        var c = Crc32 { };
+        c.state = 0xFFFFFFFF;
+        return c;
+    }
+
+    func update(&mut self, data: &[u8]) {
+        var i: usize = 0;
+        while (i < data.len) {
+            var crc = self.state ^ (data[i] as u32);
+            var bit: usize = 0;
+            while (bit < 8) {
+                if ((crc & 1) == 1) { crc = (crc >> 1) ^ 0xEDB88320; }
+                else { crc = crc >> 1; }
+                bit += 1;
+            }
+            self.state = crc;
+            i += 1;
+        }
+    }
+
+    func finish(&self) -> u32 {
+        return ~(self.state);
+    }
+}
+
+func crc32(data: &[u8]) -> u32 {
+    var c = Crc32.new();
+    c.update(data);
+    return c.finish();
+}
+
+# ---------- SHA-256 (FIPS 180-4) ----------
+
+class Sha256 {
+    var h0: u32;
+    var h1: u32;
+    var h2: u32;
+    var h3: u32;
+    var h4: u32;
+    var h5: u32;
+    var h6: u32;
+    var h7: u32;
+    var buf: [u8; 64];
+    var buf_len: usize;
+    var total_len: u64;
+
+    func new() -> @own Sha256 {
+        var s = Sha256 { };
+        s.h0 = 0x6a09e667; s.h1 = 0xbb67ae85;
+        s.h2 = 0x3c6ef372; s.h3 = 0xa54ff53a;
+        s.h4 = 0x510e527f; s.h5 = 0x9b05688c;
+        s.h6 = 0x1f83d9ab; s.h7 = 0x5be0cd19;
+        s.buf_len = 0;
+        s.total_len = 0;
+        return s;
+    }
+
+    func update(&mut self, data: &[u8]) {
+        self.total_len += data.len as u64;
+        var i: usize = 0;
+        while (i < data.len) {
+            self.buf[self.buf_len] = data[i];
+            self.buf_len += 1;
+            if (self.buf_len == 64) {
+                self.compress(&self.buf);
+                self.buf_len = 0;
+            }
+            i += 1;
+        }
+    }
+
+    # Returns the 32-byte digest. Pad-then-finalize per FIPS 180-4.
+    func finish(&mut self) -> [u8; 32] {
+        var bit_len_hi = (self.total_len >> 61) as u8;
+        var bit_len_lo = (self.total_len << 3) as u64;
+
+        var pad: [u8; 72];
+        var p: usize = 0;
+        pad[p] = 0x80; p += 1;
+        while (((self.buf_len + p) % 64) != 56) { pad[p] = 0; p += 1; }
+        var j: usize = 0;
+        while (j < 8) {
+            pad[p] = bit_len_hi; p += 1;
+            bit_len_hi = (bit_len_lo >> 56) as u8;
+            bit_len_lo = bit_len_lo << 8;
+            j += 1;
+        }
+
+        var k: usize = 0;
+        while (k < p) {
+            self.buf[self.buf_len] = pad[k];
+            self.buf_len += 1;
+            if (self.buf_len == 64) {
+                self.compress(&self.buf);
+                self.buf_len = 0;
+            }
+            k += 1;
+        }
+
+        var out: [u8; 32];
+        var hs: [u32; 8];
+        hs[0] = self.h0; hs[1] = self.h1; hs[2] = self.h2; hs[3] = self.h3;
+        hs[4] = self.h4; hs[5] = self.h5; hs[6] = self.h6; hs[7] = self.h7;
+        j = 0;
+        while (j < 8) {
+            out[j*4]     = (hs[j] >> 24) as u8;
+            out[j*4 + 1] = (hs[j] >> 16) as u8;
+            out[j*4 + 2] = (hs[j] >> 8)  as u8;
+            out[j*4 + 3] = hs[j] as u8;
+            j += 1;
+        }
+        return out;
+    }
+
+    func compress(&mut self, block: &[u8; 64]) {
+        var w: [u32; 64];
+        var i: usize = 0;
+        while (i < 16) {
+            w[i] = ((block[i*4] as u32) << 24) | ((block[i*4+1] as u32) << 16)
+                 | ((block[i*4+2] as u32) << 8) | (block[i*4+3] as u32);
+            i += 1;
+        }
+        while (i < 64) {
+            var s0 = rotr_u32(w[i-15], 7) ^ rotr_u32(w[i-15], 18) ^ (w[i-15] >> 3);
+            var s1 = rotr_u32(w[i-2], 17) ^ rotr_u32(w[i-2], 19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] +% s0 +% w[i-7] +% s1;
+            i += 1;
+        }
+
+        var a = self.h0; var b = self.h1; var c = self.h2; var d = self.h3;
+        var e = self.h4; var f = self.h5; var g = self.h6; var h = self.h7;
+
+        i = 0;
+        while (i < 64) {
+            var S1 = rotr_u32(e, 6) ^ rotr_u32(e, 11) ^ rotr_u32(e, 25);
+            var ch = (e & f) ^ ((~e) & g);
+            var t1 = h +% S1 +% ch +% K256[i] +% w[i];
+            var S0 = rotr_u32(a, 2) ^ rotr_u32(a, 13) ^ rotr_u32(a, 22);
+            var maj = (a & b) ^ (a & c) ^ (b & c);
+            var t2 = S0 +% maj;
+            h = g; g = f; f = e; e = d +% t1;
+            d = c; c = b; b = a; a = t1 +% t2;
+            i += 1;
+        }
+
+        self.h0 = self.h0 +% a; self.h1 = self.h1 +% b;
+        self.h2 = self.h2 +% c; self.h3 = self.h3 +% d;
+        self.h4 = self.h4 +% e; self.h5 = self.h5 +% f;
+        self.h6 = self.h6 +% g; self.h7 = self.h7 +% h;
+    }
+}
+
+func rotr_u32(x: u32, k: u32) -> u32 {
+    return (x >> k) | (x << (32 - k));
+}
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+func sha256(data: &[u8]) -> [u8; 32] {
+    var s = Sha256.new();
+    s.update(data);
+    return s.finish();
+}
+
+func sha256_hex(data: &[u8]) -> String {
+    var digest = sha256(data);
+    var hex = "0123456789abcdef";
+    var out = String.from("");
+    var i: usize = 0;
+    while (i < 32) {
+        out.push(hex.char_at((digest[i] >> 4) as usize));
+        out.push(hex.char_at((digest[i] & 15) as usize));
+        i += 1;
+    }
+    return out;
+}

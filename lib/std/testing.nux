@@ -1,0 +1,107 @@
+# std/testing — the built-in test framework for Nux
+# Tests are plain functions registered in a TestSuite; no macros, no
+# reflection, no foreign harness. Run with:  nux test <file>
+#
+#   import "std/testing";
+#
+#   func main() {
+#       var t = TestSuite.new("math tests");
+#       t.it("adds two numbers", func() -> Result[bool, String] {
+#           return Result.ok_val(add(2, 2) == 4);
+#       });
+#       t.run();
+#   }
+
+import "std/io";
+import "std/time";
+
+type TestFn = func() -> Result[bool, String];
+
+class TestCase {
+    var name: String;
+    var body: TestFn;
+}
+
+class TestSuite {
+    var label: String;
+    var cases: Vec[TestCase];
+    var passed: usize;
+    var failed: usize;
+
+    func new(label: &str) -> @own TestSuite {
+        var s = TestSuite { };
+        s.label = String.from(label);
+        s.cases = Vec.new();
+        s.passed = 0;
+        s.failed = 0;
+        return s;
+    }
+
+    func it(&mut self, name: &str, body: TestFn) {
+        var c = TestCase { };
+        c.name = String.from(name);
+        c.body = body;
+        self.cases.push(c);
+    }
+
+    func run(&mut self) -> bool {
+        println("== " + self.label + " ==");
+        var i: usize = 0;
+        while (i < self.cases.len) {
+            var c = &self.cases[i];
+            var t = Timer.start();
+            var outcome = (c.body)();
+            var ms = t.elapsed().as_micros();
+            if (outcome.is_ok()) {
+                println("  PASS  " + c.name + " (" + str_from_u64(ms) + "us)");
+                self.passed += 1;
+            } else {
+                println("  FAIL  " + c.name + " (" + str_from_u64(ms) + "us)");
+                println("        -> " + outcome.err_val());
+                self.failed += 1;
+            }
+            i += 1;
+        }
+        println("== " + str_from_u64(self.passed as u64) + " passed, "
+              + str_from_u64(self.failed as u64) + " failed ==");
+        return self.failed == 0;
+    }
+}
+
+# ---------- assertion helpers (return Err with context on failure) ----------
+
+func expect_true(cond: bool, msg: &str) -> Result[bool, String] {
+    if (cond) { return Result.ok_val(true); }
+    return Result.err_val(String.from("expected true: ") + msg);
+}
+
+func expect_false(cond: bool, msg: &str) -> Result[bool, String] {
+    if (!cond) { return Result.ok_val(true); }
+    return Result.err_val(String.from("expected false: ") + msg);
+}
+
+func expect_eq_i64(got: i64, want: i64) -> Result[bool, String] {
+    if (got == want) { return Result.ok_val(true); }
+    return Result.err_val("expected " + str_from_i64(want) + ", got " + str_from_i64(got));
+}
+
+func expect_eq_str(got: &str, want: &str) -> Result[bool, String] {
+    if (got == want) { return Result.ok_val(true); }
+    return Result.err_val("expected \"" + want + "\", got \"" + got + "\"");
+}
+
+func expect_ok[T, E](r: &Result[T, E]) -> Result[bool, String] {
+    if (r.is_ok()) { return Result.ok_val(true); }
+    return Result.err_val(String.from("expected Ok, got Err"));
+}
+
+func expect_err[T, E](r: &Result[T, E]) -> Result[bool, String] {
+    if (r.is_err()) { return Result.ok_val(true); }
+    return Result.err_val(String.from("expected Err, got Ok"));
+}
+
+# exit code contract for CI: 0 all green, 1 at least one failure.
+func exit_code(all_green: bool) -> i32 {
+    if (all_green) { return 0; }
+    return 1;
+}
