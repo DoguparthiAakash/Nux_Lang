@@ -1,0 +1,207 @@
+# std/json — JSON parser & serializer, pure Nux, allocation-aware
+# Values use the tagged Value union; parsing is recursive descent
+# with a bounded depth guard (safety: no stack overflow on hostile input).
+
+class JsonValue {
+    var kind: u8;      # 0=null 1=bool 2=num 3=str 4=array 5=object
+    var b: bool;
+    var n: f64;
+    var s: String;
+    var arr: Vec[JsonValue];
+    var obj_keys: Vec[String];
+    var obj_vals: Vec[JsonValue];
+
+    static func null_val() -> @own JsonValue { var v = JsonValue { }; v.kind = 0; return v; }
+    static func bool_val(b: bool) -> @own JsonValue { var v = JsonValue { }; v.kind = 1; v.b = b; return v; }
+    static func num_val(n: f64) -> @own JsonValue { var v = JsonValue { }; v.kind = 2; v.n = n; return v; }
+    static func str_val(s: String) -> @own JsonValue { var v = JsonValue { }; v.kind = 3; v.s = s; return v; }
+    static func arr_val() -> @own JsonValue { var v = JsonValue { }; v.kind = 4; v.arr = Vec.new(); return v; }
+    static func obj_val() -> @own JsonValue { var v = JsonValue { }; v.kind = 5; v.obj_keys = Vec.new(); v.obj_vals = Vec.new(); return v; }
+
+    func get(key: &str) -> Option[&JsonValue] {
+        if (this.kind != 5) { return Option.none(); }
+        var i: usize = 0;
+        while (i < this.obj_keys.len) {
+            if (this.obj_keys[i] == key) { return Option.some(&this.obj_vals[i]); }
+            i += 1;
+        }
+        return Option.none();
+    }
+
+    func as_str(&self) -> Option[&str] {
+        if (this.kind == 3) { return Option.some(this.s); }
+        return Option.none();
+    }
+
+    func as_f64(&self) -> Option[f64] {
+        if (this.kind == 2) { return Option.some(this.n); }
+        return Option.none();
+    }
+}
+
+class JsonParser {
+    var src: &[u8];
+    var pos: usize;
+    var depth: i32;
+
+    const MAX_DEPTH: i32 = 128;
+
+    func new(src: &[u8]) -> @own JsonParser {
+        var p = JsonParser { };
+        p.src = src;
+        p.pos = 0;
+        p.depth = 0;
+        return p;
+    }
+
+    func peek(&self) -> u8 {
+        if (this.pos < this.src.len) { return this.src[this.pos]; }
+        return 0;
+    }
+
+    func skip_ws() {
+        while (this.pos < this.src.len) {
+            var c = this.src[this.pos];
+            if (c == 32 || c == 9 || c == 10 || c == 13) { this.pos += 1; } else { break; }
+        }
+    }
+
+    func parse() -> Result[@own JsonValue, String] {
+        this.skip_ws();
+        var v = this.parse_value();
+        if (v.is_err()) { return v; }
+        return Result.ok_val(v.unwrap());
+    }
+
+    func parse_value() -> Result[@own JsonValue, String] {
+        if (this.depth >= JsonParser.MAX_DEPTH) {
+            return Result.err_val(String.from("json: nesting too deep"));
+        }
+        this.skip_ws();
+        var c = this.peek();
+        if (c == 123) { this.depth += 1; var r = this.parse_object(); this.depth -= 1; return r; }      # '{'
+        if (c == 91)  { this.depth += 1; var r = this.parse_array();  this.depth -= 1; return r; }      # '['
+        if (c == 34)  { return this.parse_string(); }                                                   # '"'
+        if (c == 116) { this.expect_word("true"); return Result.ok_val(JsonValue.bool_val(true)); }
+        if (c == 102) { this.expect_word("false"); return Result.ok_val(JsonValue.bool_val(false)); }
+        if (c == 110) { this.expect_word("null"); return Result.ok_val(JsonValue.null_val()); }
+        return this.parse_number();
+    }
+
+    func expect_word(&mut self, w: &str) {
+        var i: usize = 0;
+        while (i < w.len) { this.pos += 1; i += 1; }
+    }
+
+    func parse_string() -> Result[@own JsonValue, String] {
+        this.pos += 1;   # opening quote
+        var out = String.from("");
+        while (this.pos < this.src.len) {
+            var c = this.src[this.pos];
+            if (c == 34) { this.pos += 1; return Result.ok_val(JsonValue.str_val(out)); }
+            if (c == 92) {   # backslash escape
+                this.pos += 1;
+                var e = this.src[this.pos];
+                if (e == 110) { out.push('\n'); }
+                else if (e == 116) { out.push('\t'); }
+                else if (e == 114) { out.push('\r'); }
+                else { out.push(e as char); }
+                this.pos += 1;
+                continue;
+            }
+            out.push(c as char);
+            this.pos += 1;
+        }
+        return Result.err_val(String.from("json: unterminated string"));
+    }
+
+    func parse_number() -> Result[@own JsonValue, String] {
+        var start = this.pos;
+        while (this.pos < this.src.len) {
+            var c = this.src[this.pos];
+            if ((c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69) {
+                this.pos += 1;
+            } else { break; }
+        }
+        if (this.pos == start) { return Result.err_val(String.from("json: bad number")); }
+        var text = str_slice(this.src, start, this.pos);
+        var n = str_to_f64(text);
+        return Result.ok_val(JsonValue.num_val(n));
+    }
+
+    func parse_array() -> Result[@own JsonValue, String] {
+        this.pos += 1;   # '['
+        var arr = JsonValue.arr_val();
+        this.skip_ws();
+        if (this.peek() == 93) { this.pos += 1; return Result.ok_val(arr); }   # ']'
+        loop {
+            var item = this.parse_value();
+            if (item.is_err()) { return item; }
+            arr.arr.push(item.unwrap());
+            this.skip_ws();
+            var c = this.peek();
+            if (c == 44) { this.pos += 1; continue; }      # ','
+            if (c == 93) { this.pos += 1; return Result.ok_val(arr); }  # ']'
+            return Result.err_val(String.from("json: expected ',' or ']'"));
+        }
+    }
+
+    func parse_object() -> Result[@own JsonValue, String] {
+        this.pos += 1;   # '{'
+        var obj = JsonValue.obj_val();
+        this.skip_ws();
+        if (this.peek() == 125) { this.pos += 1; return Result.ok_val(obj); }   # '}'
+        loop {
+            this.skip_ws();
+            if (this.peek() != 34) { return Result.err_val(String.from("json: expected key")); }
+            var key_r = this.parse_string();
+            if (key_r.is_err()) { return key_r; }
+            var key = key_r.unwrap().s;
+            this.skip_ws();
+            if (this.peek() != 58) { return Result.err_val(String.from("json: expected ':'")); }
+            this.pos += 1;   # ':'
+            var val = this.parse_value();
+            if (val.is_err()) { return val; }
+            obj.obj_keys.push(key);
+            obj.obj_vals.push(val.unwrap());
+            this.skip_ws();
+            var c = this.peek();
+            if (c == 44) { this.pos += 1; continue; }      # ','
+            if (c == 125) { this.pos += 1; return Result.ok_val(obj); }  # '}'
+            return Result.err_val(String.from("json: expected ',' or '}'"));
+        }
+    }
+}
+
+func json_parse(src: &[u8]) -> Result[@own JsonValue, String] {
+    var p = JsonParser.new(src);
+    return p.parse();
+}
+
+func json_stringify(&v: &JsonValue) -> String {
+    if (v.kind == 0) { return String.from("null"); }
+    if (v.kind == 1) { if (v.b) { return String.from("true"); } return String.from("false"); }
+    if (v.kind == 2) { return f64_to_str(v.n); }
+    if (v.kind == 3) { return "\"" + v.s + "\""; }
+    if (v.kind == 4) {
+        var out = String.from("[");
+        var i: usize = 0;
+        while (i < v.arr.len) {
+            if (i > 0) { out.push(','); }
+            out.push_str(json_stringify(&v.arr[i]));
+            i += 1;
+        }
+        out.push(']');
+        return out;
+    }
+    var out = String.from("{");
+    var i: usize = 0;
+    while (i < v.obj_keys.len) {
+        if (i > 0) { out.push(','); }
+        out.push_str("\"" + v.obj_keys[i] + "\":");
+        out.push_str(json_stringify(&v.obj_vals[i]));
+        i += 1;
+    }
+    out.push('}');
+    return out;
+}

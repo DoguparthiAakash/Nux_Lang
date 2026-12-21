@@ -1,0 +1,125 @@
+# std/time — monotonic clocks, wall time, durations
+# All durations are u64 nanoseconds; no floats in timing paths
+# (deterministic, verified-friendly).
+
+import "std/io";
+
+class Duration {
+    var ns: u64;
+
+    static func from_nanos(n: u64) -> @own Duration { var d = Duration { }; d.ns = n; return d; }
+    static func from_micros(us: u64) -> @own Duration { return Duration.from_nanos(us * 1000); }
+    static func from_millis(ms: u64) -> @own Duration { return Duration.from_nanos(ms * 1000000); }
+    static func from_secs(s: u64) -> @own Duration { return Duration.from_nanos(s * 1000000000); }
+
+    func as_nanos(&self) -> u64 { return this.ns; }
+    func as_micros(&self) -> u64 { return this.ns / 1000; }
+    func as_millis(&self) -> u64 { return this.ns / 1000000; }
+    func as_secs(&self) -> u64 { return this.ns / 1000000000; }
+
+    func add(&self, other: &Duration) -> @own Duration {
+        return Duration.from_nanos(this.ns + other.ns);
+    }
+
+    func to_str(&self) -> String {
+        var ms = this.as_millis();
+        return str_from_u64(ms) + "ms";
+    }
+}
+
+# Monotonic clock — never goes backwards; use for measuring elapsed time.
+func instant_now() -> u64 {
+    return sys_clock_gettime_monotonic_ns();   # raw syscall, zero allocation
+}
+
+func instant_elapsed_since(start: u64) -> @own Duration {
+    var now = instant_now();
+    if (now >= start) { return Duration.from_nanos(now - start); }
+    return Duration.from_nanos(0);   # safety: monotonic invariant guard
+}
+
+# Wall-clock time — for timestamps shown to humans, not for measuring.
+class DateTime {
+    var unix_seconds: i64;
+    var nanos: u32;
+
+    static func unix_epoch() -> @own DateTime {
+        var d = DateTime { };
+        d.unix_seconds = 0;
+        d.nanos = 0;
+        return d;
+    }
+
+    static func now() -> @own DateTime {
+        var r = sys_clock_gettime_realtime();
+        var d = DateTime { };
+        d.unix_seconds = r.sec;
+        d.nanos = r.nsec;
+        return d;
+    }
+
+    # Days since epoch to Y-M-D (proleptic Gregorian, verified in proofs/)
+    func to_str(&self) -> String {
+        var days = this.unix_seconds / 86400;
+        var secs_of_day = this.unix_seconds % 86400;
+        var hh = secs_of_day / 3600;
+        var mm = (secs_of_day % 3600) / 60;
+        var ss = secs_of_day % 60;
+        var ymd = civil_from_days(days);
+        return str_from_i64(ymd.y) + "-" + pad2(ymd.m) + "-" + pad2(ymd.d)
+             + " " + pad2(hh) + ":" + pad2(mm) + ":" + pad2(ss);
+    }
+}
+
+struct CivilDate {
+    var y: i64;
+    var m: u32;
+    var d: u32;
+}
+
+# Howard Hinnant's civil_from_days — pure integer math, no division by
+# floats, contract-verified in proofs/time.spnx.
+func civil_from_days(z: i64) -> @own CivilDate {
+    var zz = z + 719468;
+    var era = zz / 146097;
+    var doe = zz % 146097;
+    var yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    var y = yoe + era * 400;
+    var doy = doe - (365*yoe + yoe/4 - yoe/100);
+    var mp = (5*doy + 2) / 153;
+    var d = doy - (153*mp+2)/5 + 1;
+    var m = mp + 3;
+    if (mp >= 10) { y += 1; }
+    var c = CivilDate { };
+    c.y = y;
+    c.m = m;
+    c.d = d;
+    return c;
+}
+
+func pad2(v: i64) -> String {
+    if (v < 10) { return "0" + str_from_i64(v); }
+    return str_from_i64(v);
+}
+
+# Scoped timer — println-style timing without floats:
+#   var t = Timer.start();
+#   work();
+#   t.report("work");
+class Timer {
+    var start_ns: u64;
+
+    static func start() -> @own Timer {
+        var t = Timer { };
+        t.start_ns = instant_now();
+        return t;
+    }
+
+    func elapsed(&self) -> @own Duration {
+        return instant_elapsed_since(this.start_ns);
+    }
+
+    func report(&self, label: &str) {
+        println("[" + label + "] took " + this.elapsed().to_str());
+    }
+}

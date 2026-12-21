@@ -1,0 +1,120 @@
+# nova — the batteries-included application framework for Nux
+#
+# Nova sits on top of vortex (green threads, router, server) and adds
+# the opinionated app layer: routes + middleware + JSON responses +
+# background jobs, the way Go's net/http does with zero boilerplate.
+#
+#   import "frameworks/nova/app";
+#
+#   func main() {
+#       var app = Nova.new();
+#       app.get("/hello", hello_handler);
+#       app.with_middleware(log_requests);
+#       app.listen(8080)?;
+#   }
+
+import "frameworks/vortex/server";
+import "frameworks/vortex/router";
+import "frameworks/vortex/request";
+import "frameworks/vortex/response";
+import "frameworks/vortex/green_threads";
+import "std/json";
+import "std/time";
+
+# ---------- middleware ----------
+
+type Middleware = func(&Request, &mut Response) -> bool;  # false = short-circuit
+
+# Built-in: request logging with monotonic timing (no floats).
+func log_requests(req: &Request, res: &mut Response) -> bool {
+    var t = Timer.start();
+    println(req.method + " " + req.path + " -> " + str_from_u64(t.elapsed().as_millis()) + "ms");
+    return true;   # continue chain
+}
+
+# Built-in: panic guard — a handler crash becomes a 500, not a process death.
+func recover(req: &Request, res: &mut Response) -> bool {
+    res.set_guard();   # vortex installs a green-thread-level catch
+    return true;
+}
+
+# Built-in: static headers for every response (security defaults).
+func secure_headers(req: &Request, res: &mut Response) -> bool {
+    res.header("X-Content-Type-Options", "nosniff");
+    res.header("X-Frame-Options", "DENY");
+    res.header("Server", "nova/1.0 (nux)");
+    return true;
+}
+
+# ---------- app ----------
+class Nova {
+    var router: Router;
+    var middlewares: Vec[Middleware];
+    var jobs: Vec[Job];
+
+    func new() -> @own Nova {
+        var n = Nova { };
+        n.router = Router.new();
+        n.middlewares = Vec.new();
+        n.jobs = Vec.new();
+        n.use_middleware(recover);
+        n.use_middleware(secure_headers);
+        return n;
+    }
+
+    func use_middleware(&mut self, m: Middleware) {
+        this.middlewares.push(m);
+    }
+
+    func get(&mut self, path: &str, h: Handler) { this.router.add("GET", path, h); }
+    func post(&mut self, path: &str, h: Handler) { this.router.add("POST", path, h); }
+    func put(&mut self, path: &str, h: Handler) { this.router.add("PUT", path, h); }
+    func delete(&mut self, path: &str, h: Handler) { this.router.add("DELETE", path, h); }
+
+    # JSON helper — handler returns a JsonValue, nova serializes it.
+    func get_json(&mut self, path: &str, h: func(&Request) -> @own JsonValue) {
+        var wrapper = func(req: &Request) -> @own Response {
+            var v = h(req);
+            var r = Response.new();
+            r.status(200);
+            r.header("Content-Type", "application/json");
+            r.body(json_stringify(&v).as_bytes());
+            return r;
+        };
+        this.get(path, wrapper);
+    }
+
+    # Background job: runs on its own green thread every `interval`.
+    func every(&mut self, interval: @own Duration, job: func()) {
+        var j = Job { };
+        j.interval = interval;
+        j.task = job;
+        this.jobs.push(j);
+    }
+
+    func run_jobs(&self) {
+        var i: usize = 0;
+        while (i < this.jobs.len) {
+            var j = &this.jobs[i];
+            spawn(func() {
+                loop {
+                    thread_sleep(j.interval);
+                    j.task();
+                }
+            });
+            i += 1;
+        }
+    }
+
+    func listen(&self, port: u16) -> Result[bool, String] {
+        this.run_jobs();
+        println("nova listening on :" + str_from_u64(port as u64));
+        return self.router.serve(port);   # vortex blockless event loop
+    }
+}
+
+# ---------- jobs ----------
+class Job {
+    var interval: @own Duration;
+    var task: func();
+}

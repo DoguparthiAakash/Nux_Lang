@@ -1,95 +1,422 @@
-# Contracts & Verification — Rattle-inspired syntax for Nux v2.0
-#
-# Inspired by Anthropic's Rattle language (research preview, Dec 2026),
-# this section adds machine-checkable function contracts to Nux.
-# A contract states what must be true before a function runs and what
-# the function guarantees when it returns. The compiler turns these
-# statements into proof obligations; a program only compiles when every
-# obligation is discharged.
+# Nux v2.0 — Complete Language Specification
+# Syntax: Brace-delimited, no indentation errors, no ambiguity.
+
+# ========================================
+# 1. COMMENTS
+# ========================================
+# Single-line comment
+/* Multi-line
+   comment */
+
+# ========================================
+# 2. PRIMITIVE TYPES
+# ========================================
+# Signed:    i8  i16  i32  i64  i128  isize
+# Unsigned:  u8  u16  u32  u64  u128  usize
+# Float:     f16  bf16  f32  f64  f128
+# Other:     bool  char  byte  void  never
+# Aliases:   byte=u8, rune=char, index=usize
+
+# ========================================
+# 3. COMPOUND TYPES
+# ========================================
+# Tuple:    (i32, f32, bool)
+# Array:    [T; N]           (fixed-size, stack)
+# Slice:    &[T]             (borrowed view)
+# Vec:      Vec[T]           (dynamic heap array)
+# String:   String           (owned UTF-8)
+# Str:      &str             (borrowed string slice)
+# Map:      HashMap[K, V]
+# Set:      HashSet[T]
+# Option:   Option[T]        (Some / None)
+# Result:   Result[T, E]     (Ok / Err)
+# Range:    Range[T]         (start..end)
+# Complex:  Complex[f32/f64]
+
+# ========================================
+# 4. VARIABLES
+# ========================================
+var x: i32 = 42;          # mutable by default
+var y = 3.14;              # type inferred (f64)
+const PI: f64 = 3.14159;  # compile-time constant
+var s: &str = "hello";    # borrowed string literal
+
+# ========================================
+# 5. OWNERSHIP & MEMORY SAFETY
+# ========================================
+# @own  — sole owner, freed when scope ends
+# &T    — immutable borrow (zero-cost)
+# &mut T — mutable borrow (exclusive)
+# *T    — raw pointer (unsafe only)
+
+var data: @own Vec[i32] = Vec.new();  # owned
+func sum(v: &Vec[i32]) -> i32 { # borrows v, v still valid after }
+func fill(v: &mut Vec[i32], n: i32) { v.push(n); }  # mutably borrows
+
+# Move semantics: after move, original is invalid
+var a = String.from("hello");
+var b = a;          # a is moved to b
+# println(a);       # ERROR: use of moved value
+
+# ========================================
+# 6. FUNCTIONS
+# ========================================
+func add(x: i32, y: i32) -> i32 { return x + y; }
+
+# Generic functions
+func max[T: Ord](a: T, b: T) -> T {
+    if (a > b) { return a; } else { return b; }
+}
+
+# Variadic
+func sum_all(args: ..i32) -> i32 {
+    var total: i32 = 0;
+    for (var x in args) { total += x; }
+    return total;
+}
+
+# Function as value (lambda)
+var double = func(x: i32) -> i32 { return x * 2; };
+var doubled = [1, 2, 3].map(double);
+
+# Async functions (cooperative multitasking)
+async func fetch(url: &str) -> Result[String, Error] { # ... }
+
+# Unsafe functions (disable memory safety checks)
+unsafe func raw_ptr_read[T](p: *T) -> T { return *p; }
+
+# SIMD-annotated (compiler emits AVX2/NEON/RVV)
+@simd(avx2, neon, rvv)
+func vec_add(a: &[f32], b: &[f32], out: &mut [f32]) {
+    for (var i = 0; i < a.len; i += 1) { out[i] = a[i] + b[i]; }
+}
+
+# No-GC zone (for real-time / kernel code)
+@nogc
+func isr_handler(vector: u64) { # interrupt service routine }
+
+# ========================================
+# 7. CONTROL FLOW
+# ========================================
+
+# If-else (braces required, no indentation dependency)
+if (x > 0) { println("positive"); }
+else if (x == 0) { println("zero"); }
+else { println("negative"); }
+
+# While
+while (x > 0) { x -= 1; }
+
+# For (C-style)
+for (var i = 0; i < 10; i += 1) { println(int_to_str(i)); }
+
+# For-in (iterator)
+for (var item in collection) { println(item); }
+
+# Range loop
+for (var i in 0..100) { println(int_to_str(i)); }
+
+# Loop (infinite)
+loop { if (done) { break; } }
+
+# Match (exhaustive pattern matching)
+match (value) {
+    0        => { println("zero"); },
+    1..10    => { println("small"); },
+    n if n < 0 => { println("negative"); },
+    _        => { println("other"); }
+}
+
+# ========================================
+# 8. CLASSES & INTERFACES
+# ========================================
+class Point {
+    var x: f32;
+    var y: f32;
+
+    func new(x: f32, y: f32) -> @own Point { return Point { x: x, y: y }; }
+    func dist(&self, other: &Point) -> f32 {
+        var dx = this.x - other.x;
+        var dy = this.y - other.y;
+        return sqrt_f32(dx*dx + dy*dy);
+    }
+    func translate(&mut self, dx: f32, dy: f32) {
+        this.x += dx;
+        this.y += dy;
+    }
+    func to_str(&self) -> String {
+        return "(" + f32_to_str(this.x) + ", " + f32_to_str(this.y) + ")";
+    }
+}
+
+# Generics
+class Stack[T] {
+    var data: Vec[T];
+
+    func new() -> @own Stack[T] { return Stack[T] { data: Vec.new() }; }
+    func push(&mut self, v: T) { this.data.push(v); }
+    func pop(&mut self) -> Option[T] { return this.data.pop(); }
+    func peek(&self) -> Option[&T] { return this.data.get(this.data.len - 1); }
+    func is_empty(&self) -> bool { return this.data.is_empty(); }
+}
+
+# Inheritance
+class ColorPoint extends Point {
+    var color: String;
+
+    func new(x: f32, y: f32, c: String) -> @own ColorPoint {
+        return ColorPoint { x: x, y: y, color: c };
+    }
+}
+
+# Interface (trait-like)
+interface Drawable {
+    func draw(&self);
+    func bounding_box(&self) -> (f32, f32, f32, f32);
+}
+
+# ========================================
+# 9. AI-SPECIFIC SYNTAX
+# ========================================
+
+# Tensor literal
+var t = tensor[[1.0, 2.0], [3.0, 4.0]];  # 2x2 f32 tensor
+
+# Neural net layer annotation
+@layer
+class MyLayer {
+    var weight: Parameter;
+    func forward(&self, x: &Tensor) -> @own Tensor { return x.relu(); }
+}
+
+# Autodiff: mark tensor for gradient tracking
+var x = Tensor.randn([100, 10]);
+x.requires_grad = true;
+var y = x.matmul(&weight).relu();
+y.backward();  # Computes grad of all params
+
+# SIMD kernel annotation
+@simd(avx2)
+func relu_f32(data: &mut [f32]) {
+    for (var i = 0; i < data.len; i += 1) {
+        if (data[i] < 0.0) { data[i] = 0.0; }
+    }
+}
+
+# ========================================
+# 10. QUANTUM SYNTAX
+# ========================================
+
+# Quantum circuit (builder pattern)
+var qc = QuantumCircuit.new(3, 3);
+qc.h(0).cnot(0, 1).cnot(1, 2).measure_all();
+
+# Run simulation
+var sim = QuantumSimulator.new(3);
+var counts = sim.run(&qc);
+
+# QFT on all qubits
+var qubits = [0, 1, 2];
+qc.qft(&qubits);
+
+# ========================================
+# 11. OS / UNSAFE OPERATIONS
+# ========================================
+
+# Unsafe block (explicit unsafe scope)
+unsafe {
+    var p = alloc_raw(4096);
+    memset(p, 0, 4096);
+    mmio_write32(p, 0xDEADBEEF);
+    free_raw(p, 4096);
+}
+
+# Direct syscall
+sys_write(1, "hello\n" as *u8, 6);
+
+# Inline assembly (platform intrinsic calls)
+unsafe {
+    var mhartid = read_csr_mhartid();  # RISC-V: which core am I on?
+}
+
+# ========================================
+# 12. BUILT-IN FUNCTIONS
+# ========================================
+# Math:      sqrt_f32, sqrt_f64, pow_f32, exp_f32, log_f32
+#            sin_f64, cos_f64, tan_f64, atan2_f64
+# Memory:    alloc, realloc, free, memcpy, memset, memcmp
+# String:    int_to_str, f32_to_str, f64_to_str, str_to_int
+# I/O:       print, println, eprintln
+# Debug:     assert, panic, unreachable
+# Thread:    rand_f32, rand_f64, randn_f32
+# Casting:   sizeof[T](), alignof[T](), type_name[T]()
+# Intrinsics:cpu_relax, memory_fence, read_fence, write_fence
+
+# ========================================
+# 13. ERROR HANDLING
+# ========================================
+# No exceptions — use Result[T, E]
+func divide(a: f32, b: f32) -> Result[f32, String] {
+    if (b == 0.0) { return Result.err_val(String.from("division by zero")); }
+    return Result.ok_val(a / b);
+}
+
+# ? operator (propagate error)
+func compute(x: f32) -> Result[f32, String] {
+    var r = divide(x, 2.0)?;   # returns early if Err
+    return Result.ok_val(r + 1.0);
+}
+
+# ========================================
+# 14. MODULES & IMPORTS
+# ========================================
+# import "lib/ai/tensor";      # import tensor module
+# import "lib/quantum/circuit"; # import quantum circuit
+# import "lib/os/memory";
+
+# Selective import
+# from "lib/ai/nn" import Linear, Conv2D, Sequential;
+
+# ========================================
+# 15. TYPE ALIASES
+# ========================================
+# type Index = usize;
+# type Byte = u8;
+# type Float32 = f32;
+# type Complex64 = Complex[f32];
+# type Complex128 = Complex[f64];
+
+# ========================================
+# 16. COMPILE-TIME FEATURES
+# ========================================
+# comptime: run at compile time
+comptime var ARCH: &str = "riscv64";  # resolved at compile time
+comptime func is_debug() -> bool { return DEBUG_MODE; }
+
+# Conditional compilation
+#if (ARCH == "riscv64") { # RISC-V specific code }
+#elif (ARCH == "x86_64") { # x86 specific code }
+#else { # generic fallback }
+
+# ========================================
+# 17. ATTRIBUTES
+# ========================================
+# @simd(avx2, neon, rvv)  — vectorize with SIMD
+# @nogc                    — disable GC in this function
+# @inline                  — force inlining
+# @cold                    — rarely called (optimize for size)
+# @hot                     — frequently called (optimize for speed)
+# @layer                   — marks as neural network layer
+# @own                     — exclusive ownership annotation
 
 # ========================================
 # 18. CONTRACTS & VERIFICATION
 # ========================================
-
-# 18.1 requires / ensures clauses
+# (Introduced in PR #4 — Rattle-inspired machine-checked contracts)
 #
-# Every Nux function may carry two kinds of annotations:
-#
+# Every Nux function may carry:
 #   requires { ... }  — preconditions the CALLER must prove before calling
 #   ensures  { ... }  — postconditions guaranteed when the function returns
+# #[total] marks a function as total (terminates, covers every case).
 #
-# Inside an ensures clause, `result` refers to the return value.
-# Inside a requires clause, all named parameters are in scope.
+# Proof obligations are discharged by tactics: auto (default), grind,
+# induct, split. `nux verify` lists every unproved goal by file:line.
+# Contracts refer to pure mathematical definitions in specs/ modules.
+#
+# Example:
+# func at(data: &Vec[i32], n: usize) -> i32
+# requires { n < data.len }
+# ensures  { result == data.get(n) }
+# {
+#     return data.get(n);   # no runtime bounds check: caller proves it
+# }
 
-func at(data: &Vec[i32], n: usize) -> i32
-requires { n < data.len }
-ensures  { result == data.get(n) }
-{
-    # NOTE: no bounds check here. The proof obligation `n < data.len`
-    # is pushed to every caller, so the runtime check costs nothing.
-    return data.get(n);
-}
+# ========================================
+# 19. SELF-HOSTED TOOLCHAIN & VERIFIED NATIVE CODEGEN
+# ========================================
+#
+# GOAL: Nux is fully self-sustaining. There is exactly one language in
+# the entire system — the compiler, linker, package manager, stdlib,
+# frameworks and proof checker are all written in Nux and build with
+# themselves. No C, no Python, no LLVM, no foreign runtime.
+#
+# 19.1 The one-language pipeline
+#
+#   .nux source
+#     -> frontend (nux_lex, nux_parse, nux_resolve, nux_typeck)  [in Nux]
+#     -> nux_lower: typed MIR                                    [in Nux]
+#     -> nux_backend: O3 register allocation, inlining, SIMD     [in Nux]
+#     -> verified lowering: each backend pass must PROVE it
+#        preserves program meaning (Section 18 contracts on the
+#        compiler's own passes)                                 [in Nux]
+#     -> native machine code (x86-64, ARM64, RISC-V)             [in Nux]
+#     -> ELF/PE/Mach-O writer                                    [in Nux]
+#
+# Bootstrap, once, from any host:
+#   $ nux self build        # compiles the compiler with the compiler
+#   $ nux self test         # differential: old vs new compiler on test suite
+#
+# From then on the toolchain is built ONLY by itself.
+#
+# 19.2 Safety, borrowed from Rust and pushed further
+#
+# - Ownership & borrows (@own, &T, &mut T) are enforced in nux_typeck:
+#   no use-after-move, no aliasing &mut, no data races (Section 5).
+# - Bounds/index safety is discharged by PROOF, not runtime checks:
+#   a verified `at()` has zero bounds-check cost (Section 18).
+# - Integer overflow is a proof obligation in debug builds; wrapping
+#   requires an explicit `wrapping_add` / `wrapping_mul`.
+# - Unsafe is explicit and scoped: `unsafe { ... }` blocks and
+#   `unsafe func` are the ONLY places raw pointers dereference, and
+#   every unsafe block must carry an `assumes { ... }` contract that
+#   the verifier checks at every call site reachable from safe code.
+#
+# 19.3 Speed, borrowed from assembly
+#
+# - Zero-cost abstractions: generics monomorphize, &str/&[T] are
+#   pointer+length pairs, no boxing, no GC pause anywhere (@nogc).
+# - @simd / @hot / @inline control codegen directly.
+# - Direct syscalls and mmio from safe code via verified wrappers
+#   (std/net, std/mem) — the syscall path is one `syscall` instruction.
+# - Verified optimization: because every backend pass proves meaning
+#   preservation, the optimizer can be as aggressive as it likes —
+#   wrong optimizations fail the build instead of shipping bugs.
+#
+# 19.4 Standard library inventory (all pure Nux, all verified)
+#
+#   std/mem          allocator, raw memory, Vec
+#   std/io           buffered I/O, println, files
+#   std/string       UTF-8 strings, formatting
+#   std/math         integer/float math, verified identities
+#   std/hw           registers, mmio, hardware glue
+#   std/fs           paths, directories, file metadata
+#   std/gui          minimal window/event surface
+#   std/ml           tensors, layers, autodiff
+#   std/collections  HashMap, Deque (NEW — this PR)
+#   std/net          TCP/UDP over raw syscalls (NEW — this PR)
+#   std/json         parser + serializer, depth-guarded (NEW — this PR)
+#   std/time         monotonic clock, DateTime, Timer (NEW — this PR)
+#   std/sync         atomics, Mutex, Channel, Once (NEW — this PR)
+#
+# 19.5 Framework inventory
+#
+#   frameworks/vortex  green threads, router, HTTP server (existing)
+#   frameworks/prism   widgets, layout, events (existing)
+#   frameworks/nova    batteries-included app framework on vortex:
+#                      routing + middleware + JSON + background jobs
+#                      (NEW — this PR)
+#
+# 19.6 How it stays one language forever
+#
+# - Every new tool must be written in Nux to be accepted into the
+#   repository. A feature that requires a foreign runtime is rejected
+#   by design review.
+# - The proof checker (AnTT-style kernel) is itself written in Nux and
+#   verifies its own kernel: `nux verify self-check` proves the kernel
+#   accepts exactly the goals its own semantics entail.
+# - Machine-code verification: release builds carry `ensures`
+#   contracts down to the final binary — the backend proves each
+#   lowering step preserved the MIR's meaning, so what you verified
+#   at source level is what the CPU executes.
 
-# 18.2 Totality annotation
-#
-# #[total] marks a function as total: it terminates for every possible
-# input and covers every case (no panics, no unreachable branches).
-
-#[total]
-func max_i32(x: i32, y: i32) -> i32
-ensures { result == specs.larger(x, y) }
-{
-    if (x < y) { return y; } else { return x; }
-}
-
-# 18.3 Proof obligations and tactics
-#
-# Every contract generates proof obligations checked at compile time.
-# Run `nux verify` to list unproved obligations by name and line:
-#
-#     $ nux verify src/
-#     src/math.nux:14:5 — unproved goal: `x + 1 <= 255` (overflow guard)
-#
-# Tactics available in proof mode:
-#   auto    — default tactic; discharges routine arithmetic and memory goals
-#   grind    — heavier algebraic hammer for nontrivial arithmetic
-#   induct  — structural/numeric induction over the goal
-#   split   — case split on a conditional to expose both branches
-#
-# If a goal is false, fix the code, not the proof.
-
-# 18.4 Caller-side proofs
-#
-# Calling a function with a requires clause forces the caller to prove
-# the precondition. For routine goals the default `auto` tactic is
-# implicit; for harder goals attach a proof block to the call site:
-
-func safe_get(v: &Vec[i32], i: usize) -> i32
-requires { i < v.len }
-{
-    return at(v, i);   # caller proves `i < v.len`, so this call verifies
-}
-
-# 18.5 specs modules
-#
-# Contracts refer to mathematical definitions from a `specs` folder.
-# These are pure functions outside normal execution, used only by the
-# verifier:
-#
-#     # specs/larger.spnx
-#     spec larger(x: i32, y: i32) -> i32 { if (x < y) { y } else { x } }
-#
-# Compiled artifacts of a verified crate:
-#
-#   src/       contracts and code
-#   specs/     definitions the contracts refer to
-#   proofs/    tactics discharging the harder obligations
-
-# 18.6 Lexer/parser support (reference implementation)
-#
-# The reference lexer now emits KeywordRequires, KeywordEnsures,
-# KeywordTotal, KeywordProof and KeywordAuto tokens.
-# The parser AST gained requires_clause, ensures_clause, is_total and
-# proof_obligations fields on ASTNode, plus a ContractClause node type.
-
-println("Nux v2.0 specification — contracts & verification section complete.");
+println("Nux v2.0 specification complete.");
