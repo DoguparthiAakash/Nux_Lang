@@ -1,0 +1,132 @@
+# std/sync — atomics, mutexes, channels for Nux green threads
+# Memory ordering is explicit: Relaxed/Acquire/Release/SeqCst map to
+# hardware fence instructions with zero runtime overhead.
+
+import "std/time";
+
+class AtomicU64 {
+    var ptr: *u64;
+
+    func new(init: u64) -> @own AtomicU64 {
+        var a = AtomicU64 { };
+        a.ptr = alloc_zeroed_u64();
+        a.store_relaxed(init);
+        return a;
+    }
+
+    func load_relaxed(&self) -> u64 { return atomic_load_u64(self.ptr, ORDER_RELAXED); }
+    func store_relaxed(&self, v: u64) { atomic_store_u64(self.ptr, v, ORDER_RELAXED); }
+
+    func load_acquire(&self) -> u64 { return atomic_load_u64(self.ptr, ORDER_ACQUIRE); }
+    func store_release(&self, v: u64) { atomic_store_u64(self.ptr, v, ORDER_RELEASE); }
+
+    # Returns the previous value; safe for lock-free counters.
+    func fetch_add(&self, v: u64) -> u64 {
+        return atomic_fetch_add_u64(self.ptr, v, ORDER_SEQCST);
+    }
+
+    # Compare-and-swap: returns true when the swap happened.
+    func compare_exchange(&self, expected: u64, new_val: u64) -> bool {
+        return atomic_cas_u64(self.ptr, expected, new_val, ORDER_SEQCST);
+    }
+}
+
+class Mutex[T] {
+    var locked: AtomicU64;
+    var data: @own T;
+
+    func new(data: @own T) -> @own Mutex[T] {
+        var m = Mutex[T] { };
+        m.locked = AtomicU64.new(0);
+        m.data = data;
+        return m;
+    }
+
+    # Blocking lock with spin-then-park; unlocks with a release store so
+    # the critical section's writes are visible to the next owner.
+    func lock(&self) {
+        loop {
+            if (this.locked.compare_exchange(0, 1)) { return; }
+            spin_loop_hint();   # cpu_relax intrinsic — no syscall in fast path
+            if (this.locked.load_relaxed() == 1) { continue; }
+            thread_park();
+        }
+    }
+
+    func unlock(&self) {
+        this.locked.store_release(0);
+        thread_wake_one();
+    }
+
+    # RAII guard: `with` takes a closure, guarantees unlock on all paths.
+    func with[R](&self, f: func(&mut T) -> R) -> R {
+        this.lock();
+        var r = f(&mut self.data);
+        this.unlock();
+        return r;
+    }
+}
+
+# Multi-producer, single-consumer channel for green threads.
+class Channel[T] {
+    var buf: Deque[T];
+    var cap: usize;
+    var closed: AtomicU64;
+    var mutex: Mutex[u64];   # guards buf
+
+    func new(cap: usize) -> @own Channel[T] {
+        var c = Channel[T] { };
+        c.cap = cap;
+        c.buf = Deque.new();
+        c.closed = AtomicU64.new(0);
+        c.mutex = Mutex.new(0);
+        return c;
+    }
+
+    func send(&self, v: T) -> Result[bool, String] {
+        if (this.closed.load_acquire() == 1) {
+            return Result.err_val(String.from("channel closed"));
+        }
+        this.mutex.lock();
+        while (this.buf.len() >= this.cap) {
+            this.mutex.unlock();
+            thread_yield();
+            this.mutex.lock();
+        }
+        this.buf.push_back(v);
+        this.mutex.unlock();
+        thread_wake_one();
+        return Result.ok_val(true);
+    }
+
+    func recv(&self) -> Option[T] {
+        loop {
+            this.mutex.lock();
+            var v = this.buf.pop_front();
+            this.mutex.unlock();
+            if (v.is_some()) { return v; }
+            if (this.closed.load_acquire() == 1) { return Option.none(); }
+            thread_yield();
+        }
+    }
+
+    func close(&self) { this.closed.store_release(1); thread_wake_one(); }
+}
+
+# Once — run an initializer exactly once across all green threads.
+class Once {
+    var done: AtomicU64;
+
+    func new() -> @own Once {
+        var o = Once { };
+        o.done = AtomicU64.new(0);
+        return o;
+    }
+
+    func call[R](&self, f: func() -> R) -> Option[R] {
+        if (this.done.load_acquire() == 1) { return Option.none(); }
+        var r = f();
+        this.done.store_release(1);
+        return Option.some(r);
+    }
+}

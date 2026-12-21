@@ -1,0 +1,104 @@
+# std/net — TCP/UDP sockets for Nux
+# Thin, zero-cost wrappers over raw syscalls (sys_socket/sys_accept family).
+# Every fallible call returns Result — no exceptions, ever.
+
+import "std/io";
+
+class TcpStream {
+    var fd: i32;
+
+    func from_fd(f: i32) -> @own TcpStream {
+        var s = TcpStream { };
+        s.fd = f;
+        return s;
+    }
+
+    func connect(host: &str, port: u16) -> Result[@own TcpStream, String] {
+        var fd = sys_socket(SOCK_STREAM);
+        if (fd < 0) {
+            return Result.err_val(String.from("socket() failed"));
+        }
+        var rc = sys_connect(fd, host, port);
+        if (rc < 0) {
+            sys_close(fd);
+            return Result.err_val(String.from("connect failed: ") + str_from_int(rc));
+        }
+        return Result.ok_val(TcpStream.from_fd(fd));
+    }
+
+    func write(&self, data: &[u8]) -> Result[usize, String] {
+        var n = sys_write(self.fd, data.as_ptr(), data.len);
+        if (n < 0) { return Result.err_val(String.from("write failed")); }
+        return Result.ok_val(n as usize);
+    }
+
+    func read(&self, out: &mut [u8]) -> Result[usize, String] {
+        var n = sys_read(self.fd, out.as_mut_ptr(), out.len);
+        if (n < 0) { return Result.err_val(String.from("read failed")); }
+        return Result.ok_val(n as usize);
+    }
+
+    func flush(&self) { }   # raw sockets are unbuffered; kept for API symmetry
+    func close(&self) { sys_close(self.fd); }
+}
+
+class TcpListener {
+    var fd: i32;
+
+    func bind(port: u16) -> Result[@own TcpListener, String] {
+        var fd = sys_socket(SOCK_STREAM);
+        if (fd < 0) { return Result.err_val(String.from("socket() failed")); }
+        sys_setsockopt_reuse(fd);
+        if (sys_bind(fd, port) < 0) {
+            sys_close(fd);
+            return Result.err_val(String.from("bind failed on port") + str_from_int(port as i32));
+        }
+        if (sys_listen(fd, 128) < 0) {
+            sys_close(fd);
+            return Result.err_val(String.from("listen failed"));
+        }
+        var l = TcpListener { };
+        l.fd = fd;
+        return Result.ok_val(l);
+    }
+
+    # Blocks until a client connects. Pairs with vortex green threads:
+    # spawn one thread per connection without blocking the OS.
+    func accept(&self) -> Result[@own TcpStream, String] {
+        var cfd = sys_accept(self.fd);
+        if (cfd < 0) { return Result.err_val(String.from("accept failed")); }
+        return Result.ok_val(TcpStream.from_fd(cfd));
+    }
+
+    func close(&self) { sys_close(self.fd); }
+}
+
+class UdpSocket {
+    var fd: i32;
+
+    func bind(port: u16) -> Result[@own UdpSocket, String] {
+        var fd = sys_socket(SOCK_DGRAM);
+        if (fd < 0) { return Result.err_val(String.from("socket() failed")); }
+        if (sys_bind(fd, port) < 0) {
+            sys_close(fd);
+            return Result.err_val(String.from("udp bind failed"));
+        }
+        var s = UdpSocket { };
+        s.fd = fd;
+        return Result.ok_val(s);
+    }
+
+    func send_to(&self, data: &[u8], host: &str, port: u16) -> Result[usize, String] {
+        var n = sys_sendto(self.fd, data.as_ptr(), data.len, host, port);
+        if (n < 0) { return Result.err_val(String.from("sendto failed")); }
+        return Result.ok_val(n as usize);
+    }
+
+    func recv_from(&self, out: &mut [u8]) -> Result[(usize, String), String] {
+        var r = sys_recvfrom(self.fd, out.as_mut_ptr(), out.len);
+        if (r.n < 0) { return Result.err_val(String.from("recvfrom failed")); }
+        return Result.ok_val((r.n as usize, r.src));
+    }
+
+    func close(&self) { sys_close(self.fd); }
+}
