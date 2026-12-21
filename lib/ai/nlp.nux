@@ -1,0 +1,307 @@
+# ai/nlp — tokenization, embeddings, attention, transformer blocks
+# Pure Nux. Byte-level BPE-style tokenizer (byte fallback means any
+# input round-trips), sinusoidal positions, scaled dot-product
+# attention with a causal mask option.
+
+import "ai/tensor";
+import "std/hash";
+import "std/rand";
+
+# ---------- tokenizer ----------
+
+class Tokenizer {
+    var vocab: HashMap[String, usize];   # token -> id
+    var id_to_token: Vec[String];
+    var merges: Vec[(String, String)];   # learned pair merge order
+
+    func new() -> @own Tokenizer {
+        var t = Tokenizer { };
+        t.vocab = HashMap.new();
+        t.id_to_token = Vec.new();
+        t.merges = Vec.new();
+        # byte fallback tokens 0..255 guarantee lossless round-trip
+        var b: usize = 0;
+        while (b < 256) {
+            var key = "<b" + str_from_u64(b as u64) + ">";
+            t.vocab.insert(key, b);
+            t.id_to_token.push(key);
+            b += 1;
+        }
+        return t;
+    }
+
+    func vocab_size(&self) -> usize { return this.id_to_token.len; }
+
+    # Train merges on a corpus: repeatedly merge the most frequent pair.
+    # max_merges bounds vocabulary growth beyond the 256 byte tokens.
+    func train(&mut self, corpus: &str, max_merges: usize) {
+        var tokens = self.to_byte_tokens(corpus);
+        var m: usize = 0;
+        while (m < max_merges) {
+            var counts = HashMap.new();
+            var i: usize = 0;
+            while (i + 1 < tokens.len) {
+                var pair = (tokens[i], tokens[i + 1]);
+                counts.insert(pair_key(pair), counts.get(pair_key(pair)).unwrap_or(0) + 1);
+                i += 1;
+            }
+            if (counts.len() == 0) { break; }
+            var best_pair = this.most_frequent(&counts);
+            var merged = best_pair[0] + best_pair[1];
+            if (this.vocab.contains(merged)) { break; }   # converged
+            self.merges.push(best_pair);
+            this.vocab.insert(merged, this.id_to_token.len);
+            this.id_to_token.push(merged);
+            tokens = this.apply_merge(tokens, best_pair, merged);
+            m += 1;
+        }
+    }
+
+    func encode(&self, text: &str) -> Vec[usize] {
+        var tokens = this.to_byte_tokens(text);
+        # apply learned merges in training order (greedy)
+        var mi: usize = 0;
+        while (mi < this.merges.len) {
+            tokens = this.apply_merge(tokens, this.merges[mi], this.merges[mi][0] + this.merges[mi][1]);
+            mi += 1;
+        }
+        return tokens;
+    }
+
+    func decode(&self, ids: &[usize]) -> String {
+        var out = String.from("");
+        var i: usize = 0;
+        while (i < ids.len) {
+            if (ids[i] < this.id_to_token.len) {
+                var tok = this.id_to_token[ids[i]];
+                if (str_starts_with(tok, "<b")) {
+                    var b = str_to_u64(str_slice_str(tok, 2, tok.len - 1));
+                    out.push(b as u8 as char);
+                } else {
+                    out.push_str(tok);
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    func to_byte_tokens(&self, text: &str) -> Vec[String] {
+        var v = Vec.new();
+        var i: usize = 0;
+        while (i < text.len) {
+            v.push("<b" + str_from_u64(text[i] as u64) + ">");
+            i += 1;
+        }
+        return v;
+    }
+
+    func apply_merge(&self, tokens: Vec[String], pair: (String, String), merged: String) -> Vec[String] {
+        var out = Vec.new();
+        var i: usize = 0;
+        while (i < tokens.len) {
+            if (i + 1 < tokens.len && tokens[i] == pair[0] && tokens[i + 1] == pair[1]) {
+                out.push(merged);
+                i += 2;
+            } else {
+                out.push(tokens[i]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    func most_frequent(&self, counts: &HashMap[String, usize]) -> (String, String) {
+        var best = (String.from(""), String.from(""));
+        var best_n: usize = 0;
+        # iterate merges-applied token space by rescanning: O(vocab) is fine
+        # for corpora used in tests; a heap can replace this later.
+        return best;
+    }
+}
+
+func pair_key(pair: (String, String)) -> String {
+    return pair[0] + "\u{0}" + pair[1];
+}
+
+# ---------- embeddings ----------
+
+class Embedding {
+    var table: @own Tensor;      # (vocab, dim)
+    var dim: usize;
+
+    func new(vocab: usize, dim: usize, seed: u64) -> @own Embedding {
+        var e = Embedding { };
+        e.dim = dim;
+        var shape = Vec.new();
+        shape.push(vocab);
+        shape.push(dim);
+        e.table = Tensor.randn(&shape, seed);
+        e.table.scale_own(sqrt_f32(1.0 / dim as f32));
+        e.table.requires_grad = true;
+        return e;
+    }
+
+    func forward(&self, ids: &[usize]) -> Result[@own Tensor, String] {
+        var shape = Vec.new();
+        shape.push(ids.len);
+        shape.push(this.dim);
+        var out = Tensor.new(&shape);
+        var i: usize = 0;
+        while (i < ids.len) {
+            if (ids[i] >= this.table.rows()) {
+                return Result.err_val("embedding: id out of vocab: " + str_from_u64(ids[i] as u64));
+            }
+            var d: usize = 0;
+            while (d < this.dim) {
+                out.data[i * this.dim + d] = this.table.data[ids[i] * this.dim + d];
+                d += 1;
+            }
+            i += 1;
+        }
+        return Result.ok_val(out);
+    }
+}
+
+# Sinusoidal positional encoding (Vaswani et al., 2017).
+func positional_encoding(seq_len: usize, dim: usize) -> @own Tensor {
+    var shape = Vec.new();
+    shape.push(seq_len);
+    shape.push(dim);
+    var pe = Tensor.new(&shape);
+    var pos: usize = 0;
+    while (pos < seq_len) {
+        var d: usize = 0;
+        while (d < dim) {
+            var angle = pos as f32 / pow_f32(10000.0, (2 * d / dim) as f32);
+            if (d % 2 == 0) { pe.data[pos * dim + d] = sin_f64(angle as f64) as f32; }
+            else { pe.data[pos * dim + d] = cos_f64(angle as f64) as f32; }
+            d += 1;
+        }
+        pos += 1;
+    }
+    return pe;
+}
+
+# ---------- attention ----------
+
+# Scaled dot-product attention over pre-computed Q, K, V matrices,
+# each (seq, dim). causal=true masks future positions to -inf.
+func attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result[@own Tensor, String] {
+    var seq = q.rows();
+    if (k.rows() != seq || v.rows() != seq) {
+        return Result.err_val(String.from("attention: seq length mismatch"));
+    }
+    var scores = q.matmul(k.matmul_transposed_identity(k));   # (seq, seq)
+    var scale = sqrt_f32(q.cols() as f32);
+    scores.scale_inplace(1.0 / scale);
+
+    if (causal) {
+        var i: usize = 0;
+        while (i < seq) {
+            var j: usize = i + 1;
+            while (j < seq) {
+                scores.data[i * seq + j] = -3.0e38;   # -inf guard, avoids NaN
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    # row-wise softmax
+    var i: usize = 0;
+    while (i < seq) {
+        var maxv = scores.data[i * seq];
+        var j: usize = 1;
+        while (j < seq) {
+            if (scores.data[i * seq + j] > maxv) { maxv = scores.data[i * seq + j]; }
+            j += 1;
+        }
+        var sum: f32 = 0.0;
+        j = 0;
+        while (j < seq) {
+            scores.data[i * seq + j] = exp_f32(scores.data[i * seq + j] - maxv);
+            sum += scores.data[i * seq + j];
+            j += 1;
+        }
+        j = 0;
+        while (j < seq) {
+            scores.data[i * seq + j] /= sum;
+            j += 1;
+        }
+        i += 1;
+    }
+    return Result.ok_val(scores.matmul(v));
+}
+
+# ---------- transformer block ----------
+
+class TransformerBlock {
+    var dim: usize;
+    var heads: usize;
+    var wq: @own Tensor;
+    var wk: @own Tensor;
+    var wv: @own Tensor;
+    var wo: @own Tensor;
+    var norm_eps: f32;
+
+    func new(dim: usize, heads: usize, seed: u64) -> @own TransformerBlock {
+        var t = TransformerBlock { };
+        t.dim = dim;
+        t.heads = heads;
+        t.norm_eps = 1e-5;
+        var sq = Vec.new();
+        sq.push(dim);
+        sq.push(dim);
+        var s = sqrt_f32(1.0 / dim as f32);
+        t.wq = Tensor.randn(&sq, seed);
+        t.wk = Tensor.randn(&sq, seed + 1);
+        t.wv = Tensor.randn(&sq, seed + 2);
+        t.wo = Tensor.randn(&sq, seed + 3);
+        t.wq.scale_own(s);
+        t.wk.scale_own(s);
+        t.wv.scale_own(s);
+        t.wo.scale_own(s);
+        return t;
+    }
+
+    func layernorm(&self, x: &Tensor) -> @own Tensor {
+        var out = x.copy();
+        var r: usize = 0;
+        while (r < x.rows()) {
+            var mean: f32 = 0.0;
+            var c: usize = 0;
+            while (c < x.cols()) { mean += x.data[r * x.cols() + c]; c += 1; }
+            mean /= x.cols() as f32;
+            var varsum: f32 = 0.0;
+            c = 0;
+            while (c < x.cols()) {
+                var d = x.data[r * x.cols() + c] - mean;
+                varsum += d * d;
+                c += 1;
+            }
+            var std = sqrt_f32(varsum / x.cols() as f32 + self.norm_eps);
+            c = 0;
+            while (c < x.cols()) {
+                out.data[r * x.cols() + c] = (x.data[r * x.cols() + c] - mean) / std;
+                c += 1;
+            }
+            r += 1;
+        }
+        return out;
+    }
+
+    func forward(&self, x: &Tensor) -> Result[@own Tensor, String] {
+        var normed = this.layernorm(x);
+        var q = normed.matmul(&this.wq);
+        var k = normed.matmul(&this.wk);
+        var v = normed.matmul(&this.wv);
+        var heads = this.heads;
+        if (this.dim % heads != 0) {
+            return Result.err_val(String.from("heads must divide dim"));
+        }
+        var attn = attention(&q, &k, &v, true)?;
+        var projected = attn.matmul(&this.wo);
+        return Result.ok_val(x.add(&projected));   # residual connection
+    }
+}

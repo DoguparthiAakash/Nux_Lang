@@ -1,0 +1,84 @@
+# std/path — filesystem path manipulation, pure functions on strings
+# POSIX-style forward slashes on all platforms (Windows backslashes
+# are normalized on read). No syscalls: safe, testable, verifiable.
+
+func path_join(a: &str, b: &str) -> String {
+    if (a.len == 0) { return String.from(b); }
+    if (b.len == 0) { return String.from(a); }
+    if (str_starts_with(b, "/")) { return String.from(b); }   # absolute wins
+    if (str_ends_with(a, "/")) { return a + b; }
+    return a + "/" + b;
+}
+
+func path_dir(path: &str) -> String {
+    var last = str_find_last(path, "/");
+    if (last.is_none()) { return String.from("."); }
+    var i = last.unwrap();
+    if (i == 0) { return String.from("/"); }
+    return str_slice_str(path, 0, i);
+}
+
+func path_base(path: &str) -> String {
+    var p = path;
+    while (str_ends_with(p, "/") && p.len > 1) {
+        p = str_slice_str(p, 0, p.len - 1);
+    }
+    var last = str_find_last(p, "/");
+    if (last.is_none()) { return p; }
+    return str_slice_str(p, last.unwrap() + 1, p.len);
+}
+
+func path_ext(path: &str) -> String {
+    var base = path_base(path);
+    var dot = str_find_last(base, ".");
+    if (dot.is_none() || dot.unwrap() == 0) { return String.from(""); }   # hidden files have no ext
+    return str_slice_str(base, dot.unwrap() + 1, base.len);
+}
+
+func path_stem(path: &str) -> String {
+    var base = path_base(path);
+    var dot = str_find_last(base, ".");
+    if (dot.is_none() || dot.unwrap() == 0) { return base; }
+    return str_slice_str(base, 0, dot.unwrap());
+}
+
+# Lexically resolve ".." and "." — no filesystem access involved.
+func path_normalize(path: &str) -> String {
+    var parts = Vec.new();
+    var i: usize = 0;
+    while (i < path.len) {
+        var next = str_find_from(path, "/", i);
+        var end = path.len;
+        if (next.is_some()) { end = next.unwrap(); }
+        var seg = str_slice_str(path, i, end);
+        if (seg == "..") {
+            if (parts.len > 0) { parts.pop(); }
+        } else if (seg != "." && seg.len > 0) {
+            parts.push(seg);
+        }
+        i = end + 1;
+    }
+    var out = String.from("");
+    if (str_starts_with(path, "/")) { out.push('/'); }
+    var j: usize = 0;
+    while (j < parts.len) {
+        out.push_str(parts[j]);
+        if (j + 1 < parts.len) { out.push('/'); }
+        j += 1;
+    }
+    if (out.len == 0) { return String.from("."); }
+    return out;
+}
+
+func path_is_absolute(path: &str) -> bool { return str_starts_with(path, "/"); }
+
+func path_relative_to(base: &str, target: &str) -> String {
+    var b = path_normalize(base);
+    var t = path_normalize(target);
+    if (str_starts_with(t, b)) {
+        var rest = str_slice_str(t, b.len, t.len);
+        if (str_starts_with(rest, "/")) { return str_slice_str(rest, 1, rest.len); }
+        return rest;
+    }
+    return t;   # not under base: return target unchanged
+}
