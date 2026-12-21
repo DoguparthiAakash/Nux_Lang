@@ -1,0 +1,216 @@
+# ai/data — datasets, batching, shuffling, train/test splits (ML plumbing)
+# Column-oriented in-memory dataset; works with std/json for loading
+# and std/rand for deterministic shuffling.
+
+import "ai/tensor";
+import "std/json";
+import "std/rand";
+
+class Dataset {
+    var features: Vec[Vec[f32]];   # rows of feature vectors
+    var labels: Vec[f32];
+
+    func new() -> @own Dataset {
+        var d = Dataset { };
+        d.features = Vec.new();
+        d.labels = Vec.new();
+        return d;
+    }
+
+    func add_row(&mut self, features: &[f32], label: f32) {
+        var row = Vec.new();
+        var i: usize = 0;
+        while (i < features.len) { row.push(features[i]); i += 1; }
+        self.features.push(row);
+        self.labels.push(label);
+    }
+
+    func len(&self) -> usize { return self.features.len; }
+    func feature_dim(&self) -> usize {
+        if (self.features.len == 0) { return 0; }
+        return self.features[0].len;
+    }
+
+    # Deterministic shuffle — same seed reproduces the same split.
+    func shuffle(&mut self, seed: u64) {
+        var rng = Rng.new(seed);
+        var i = self.features.len;
+        while (i > 1) {
+            i -= 1;
+            var j = (rng.below((i + 1) as u64)) as usize;
+            var tmpf = self.features[i];
+            self.features[i] = self.features[j];
+            self.features[j] = tmpf;
+            var tmpl = self.labels[i];
+            self.labels[i] = self.labels[j];
+            self.labels[j] = tmpl;
+        }
+    }
+
+    # Contiguous batch as a (batch, dim) tensor.
+    func batch_tensor(&self, start: usize, size: usize) -> @own Tensor {
+        var shape = Vec.new();
+        var n = size;
+        if (start + size > self.features.len) { n = self.features.len - start; }
+        shape.push(n);
+        shape.push(self.feature_dim());
+        var t = Tensor.new(&shape);
+        var r: usize = 0;
+        while (r < n) {
+            var c: usize = 0;
+            while (c < self.feature_dim()) {
+                t.data[r * self.feature_dim() + c] = self.features[start + r][c];
+                c += 1;
+            }
+            r += 1;
+        }
+        return t;
+    }
+
+    func batch_labels(&self, start: usize, size: usize) -> Vec[f32] {
+        var out = Vec.new();
+        var n = size;
+        if (start + size > self.features.len) { n = self.features.len - start; }
+        var i: usize = 0;
+        while (i < n) { out.push(self.labels[start + i]); i += 1; }
+        return out;
+    }
+
+    # Split into (train, test); test_size rows go to the tail.
+    func train_test_split(&self, test_size: usize) -> (@own Dataset, @own Dataset) {
+        var train = Dataset.new();
+        var test = Dataset.new();
+        var split = self.features.len - test_size;
+        var i: usize = 0;
+        while (i < self.features.len) {
+            if (i < split) { train.add_row(&self.features[i], self.labels[i]); }
+            else { test.add_row(&self.features[i], self.labels[i]); }
+            i += 1;
+        }
+        return (train, test);
+    }
+
+    # Load from JSON of the form [{"x": [...], "y": 0.0}, ...].
+    func from_json_bytes(bytes: &[u8]) -> Result[@own Dataset, String] {
+        var root_r = json_parse(bytes);
+        if (root_r.is_err()) { return Result.err_val(root_r.err_val()); }
+        var root = root_r.unwrap();
+        if (root.kind != 4) { return Result.err_val(String.from("expected JSON array")); }
+
+        var d = Dataset.new();
+        var i: usize = 0;
+        while (i < root.arr.len) {
+            var row = &root.arr[i];
+            var xs = row.get("x");
+            var y = row.get("y");
+            if (xs.is_none() || y.is_none()) {
+                return Result.err_val("row " + str_from_u64(i as u64) + " missing x/y");
+            }
+            var feats = xs.unwrap();
+            if (feats.kind != 4) { return Result.err_val(String.from("x must be an array")); }
+            var fv = Vec.new();
+            var j: usize = 0;
+            while (j < feats.arr.len) {
+                var v = feats.arr[j].as_f64();
+                if (v.is_none()) { return Result.err_val(String.from("x values must be numbers")); }
+                fv.push(v.unwrap() as f32);
+                j += 1;
+            }
+            var label = y.unwrap().as_f64();
+            if (label.is_none()) { return Result.err_val(String.from("y must be a number")); }
+            d.add_row(&fv, label.unwrap() as f32);
+            i += 1;
+        }
+        return Result.ok_val(d);
+    }
+}
+
+# Min-max normalization into [0, 1] per column; returns the scales so
+# inference data can be transformed identically.
+struct Normalizer {
+    var mins: Vec[f32];
+    var maxs: Vec[f32];
+}
+
+func fit_normalizer(ds: &Dataset) -> @own Normalizer {
+    var nz = Normalizer { };
+    nz.mins = Vec.new();
+    nz.maxs = Vec.new();
+    var c: usize = 0;
+    while (c < ds.feature_dim()) {
+        nz.mins.push(ds.features[0][c]);
+        nz.maxs.push(ds.features[0][c]);
+        var r: usize = 1;
+        while (r < ds.features.len) {
+            if (ds.features[r][c] < nz.mins[c]) { nz.mins[c] = ds.features[r][c]; }
+            if (ds.features[r][c] > nz.maxs[c]) { nz.maxs[c] = ds.features[r][c]; }
+            r += 1;
+        }
+        c += 1;
+    }
+    return nz;
+}
+
+func apply_normalizer(nz: &Normalizer, ds: &mut Dataset) {
+    var r: usize = 0;
+    while (r < ds.features.len) {
+        var c: usize = 0;
+        while (c < ds.feature_dim()) {
+            var span = nz.maxs[c] - nz.mins[c];
+            if (span <= 0.0) {
+                ds.features[r][c] = 0.0;
+            } else {
+                ds.features[r][c] = (ds.features[r][c] - nz.mins[c]) / span;
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+# Standard ML training loop: epochs over shuffled mini-batches.
+# Returns the final average loss; caller owns model + optimizer.
+func train_epochs(
+    model: &mut Sequential,
+    optimizer: &mut Adam,
+    loss_fn: &MseLoss,
+    data: &Dataset,
+    epochs: usize,
+    batch: usize,
+    seed: u64,
+) -> f32 {
+    var final_loss: f32 = 0.0;
+    var e: usize = 0;
+    var shuffled = data.copy();
+    while (e < epochs) {
+        shuffled.shuffle(seed + e as u64);
+        var epoch_loss: f32 = 0.0;
+        var nbatches: usize = 0;
+        var start: usize = 0;
+        while (start < shuffled.len()) {
+            var x = shuffled.batch_tensor(start, batch);
+            var ys = shuffled.batch_labels(start, batch);
+            var y = Tensor.from_col(&ys);
+
+            model.zero_grad();
+            var pred_r = model.forward(&x);
+            if (pred_r.is_err()) { return -1.0; }   # shape errors are fatal
+            var pred = pred_r.unwrap();
+            var l = loss_fn.forward(&pred, &y);
+            if (l.is_err()) { return -1.0; }
+            var lv = l.unwrap();
+            epoch_loss += lv[0];
+
+            model.backward(&lv[1]);
+            var params = model.collect_params();
+            optimizer.step(params);
+
+            start += batch;
+            nbatches += 1;
+        }
+        final_loss = epoch_loss / (nbatches as f32);
+        println("epoch " + str_from_u64(e as u64) + "  loss " + f32_to_str(final_loss));
+        e += 1;
+    }
+    return final_loss;
+}
