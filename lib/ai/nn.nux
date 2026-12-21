@@ -1,0 +1,246 @@
+# ai/nn — neural network layers, sequential model, losses (DL)
+# Every layer implements forward/backward/zero_grad; Sequential wires
+# them into a trainable model. No exceptions: forward failures return
+# Result (shape mismatches are explicit errors).
+
+import "ai/tensor";
+import "std/rand";
+
+# ---------- interface ----------
+
+interface Layer {
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String];
+    func backward(&mut self, dout: &Tensor) -> @own Tensor;
+    func zero_grad(&mut self);
+    func params(&mut self) -> Vec[&mut Tensor];
+}
+
+# ---------- layers ----------
+
+class Linear {
+    var w: @own Tensor;    # (in, out)
+    var b: @own Tensor;    # (1, out)
+    var x_cache: @own Tensor;   # saved for backward
+
+    func new(in_features: usize, out_features: usize, seed: u64) -> @own Linear {
+        var l = Linear { };
+        var wshape = Vec.new();
+        wshape.push(in_features);
+        wshape.push(out_features);
+        # He initialization: N(0, sqrt(2/in)) — good default for ReLU nets
+        l.w = Tensor.randn(&wshape, seed);
+        l.w.scale_own(sqrt_f32(2.0 / in_features as f32));
+        l.b = Tensor.zeros([1, out_features]);
+        l.w.requires_grad = true;
+        l.b.requires_grad = true;
+        l.x_cache = Tensor.zeros([1, in_features]);
+        return l;
+    }
+
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String] {
+        if (x.cols() != self.w.rows()) {
+            return Result.err_val("Linear: input dim " + str_from_u64(x.cols() as u64)
+                                 + " != weight dim " + str_from_u64(self.w.rows() as u64));
+        }
+        self.x_cache = x.copy();
+        var z = x.matmul(&self.w);
+        return Result.ok_val(z.add_row_broadcast(&self.b));
+    }
+
+    func backward(&mut self, dout: &Tensor) -> @own Tensor {
+        self.w.matmul_backward(&self.x_cache, dout_transposed_of(dout));
+        self.b.grad_add_colsum(dout);
+        var dx = self.x_cache.matmul_transposed(&self.w);
+        return dx;
+    }
+
+    func zero_grad(&mut self) {
+        self.w.zero_grad();
+        self.b.zero_grad();
+    }
+
+    func params(&mut self) -> Vec[&mut Tensor] {
+        var v = Vec.new();
+        v.push(&mut self.w);
+        v.push(&mut self.b);
+        return v;
+    }
+}
+
+class ReLU {
+    func new() -> @own ReLU { return ReLU { }; }
+
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String] {
+        self.input = x.copy();
+        return Result.ok_val(x.relu());
+    }
+
+    func backward(&mut self, dout: &Tensor) -> @own Tensor {
+        var d = dout.copy();
+        self.input.relu_backward(&d);
+        return self.input.masked_copy();
+    }
+
+    func zero_grad(&mut self) { }   # parameterless
+    func params(&mut self) -> Vec[&mut Tensor] { return Vec.new(); }
+
+    var input: @own Tensor;
+}
+
+class Dropout {
+    var p: f32;           # drop probability, 0.0 <= p < 1.0
+    var rng: @own Rng;
+    var mask: Vec[f32];
+    var training: bool;
+
+    func new(p: f32, seed: u64) -> @own Dropout {
+        var d = Dropout { };
+        d.p = p;
+        d.rng = Rng.new(seed);
+        d.training = true;
+        return d;
+    }
+
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String] {
+        if (!self.training) { return Result.ok_val(x.copy()); }
+        var out = x.copy();
+        self.mask = Vec.new();
+        var keep = 1.0 - self.p;
+        var i: usize = 0;
+        while (i < out.numel()) {
+            var m: f32 = 0.0;
+            if ((self.rng.next_u64() as f32) / 18446744073709551616.0 > self.p) {
+                m = 1.0 / keep;   # inverted dropout preserves expectation
+            }
+            self.mask.push(m);
+            out.data[i] = out.data[i] * m;
+            i += 1;
+        }
+        return Result.ok_val(out);
+    }
+
+    func backward(&mut self, dout: &Tensor) -> @own Tensor {
+        var d = dout.copy();
+        var i: usize = 0;
+        while (i < d.numel()) {
+            d.data[i] = d.data[i] * self.mask[i];
+            i += 1;
+        }
+        return d;
+    }
+
+    func zero_grad(&mut self) { }
+    func params(&mut self) -> Vec[&mut Tensor] { return Vec.new(); }
+}
+
+# ---------- model ----------
+
+class Sequential {
+    var layers: Vec[@own LayerBox];
+
+    func new() -> @own Sequential {
+        var s = Sequential { };
+        s.layers = Vec.new();
+        return s;
+    }
+
+    func add(&mut self, layer: @own LayerBox) {
+        self.layers.push(layer);
+    }
+
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String] {
+        var cur = x.copy();
+        var i: usize = 0;
+        while (i < self.layers.len) {
+            var r = self.layers[i].forward(&cur);
+            if (r.is_err()) { return r; }
+            cur = r.unwrap();
+            i += 1;
+        }
+        return Result.ok_val(cur);
+    }
+
+    func backward(&mut self, dout: &Tensor) -> @own Tensor {
+        var cur = dout.copy();
+        var i = self.layers.len;
+        while (i > 0) {
+            i -= 1;
+            cur = self.layers[i].backward(&cur);
+        }
+        return cur;
+    }
+
+    func zero_grad(&mut self) {
+        var i: usize = 0;
+        while (i < self.layers.len) { self.layers[i].zero_grad(); i += 1; }
+    }
+}
+
+# ---------- losses ----------
+
+# Mean squared error: returns loss and dL/dpred in one pass.
+class MseLoss {
+    func new() -> @own MseLoss { return MseLoss { }; }
+
+    func forward(&self, pred: &Tensor, target: &Tensor) -> Result[(f32, @own Tensor), String] {
+        if (pred.numel() != target.numel()) {
+            return Result.err_val(String.from("mse: shape mismatch"));
+        }
+        var sum: f32 = 0.0;
+        var i: usize = 0;
+        while (i < pred.numel()) {
+            var d = pred.data[i] - target.data[i];
+            sum += d * d;
+            i += 1;
+        }
+        var n = pred.numel() as f32;
+        var loss = sum / (2.0 * n);
+
+        var dloss = pred.copy();   # dL/dpred = (pred - target) / n
+        i = 0;
+        while (i < dloss.numel()) {
+            dloss.data[i] = (pred.data[i] - target.data[i]) / n;
+            i += 1;
+        }
+        return Result.ok_val((loss, dloss));
+    }
+}
+
+# Cross-entropy over logits (softmax fused for numerical stability).
+class CrossEntropyLoss {
+    func new() -> @own CrossEntropyLoss { return CrossEntropyLoss { }; }
+
+    func forward(&self, logits: &Tensor, labels: &[usize]) -> Result[(f32, @own Tensor), String] {
+        if (labels.len != logits.rows()) {
+            return Result.err_val(String.from("ce: batch size mismatch"));
+        }
+        var dloss = logits.copy();
+        var total: f32 = 0.0;
+        var r: usize = 0;
+        while (r < logits.rows()) {
+            # max-shift for stability: exp(x - max)
+            var maxv = logits.get(r, 0);
+            var c: usize = 0;
+            while (c < logits.cols()) {
+                if (logits.get(r, c) > maxv) { maxv = logits.get(r, c); }
+                c += 1;
+            }
+            var sum: f32 = 0.0;
+            c = 0;
+            while (c < logits.cols()) {
+                sum += exp_f32(logits.get(r, c) - maxv);
+                c += 1;
+            }
+            var label = labels[r];
+            total += -((logits.get(r, label) - maxv) - ln_f32(sum));
+            c = 0;
+            while (c < logits.cols()) {
+                var p = exp_f32(logits.get(r, c) - maxv) / sum;
+                dloss.data[r * logits.cols() + c] = p - (if (c == label) { 1.0 } else { 0.0 });
+                c += 1;
+            }
+            r += 1;
+        }
+        return Result.ok_val((total / logits.rows() as f32, dloss));
+    }
+}

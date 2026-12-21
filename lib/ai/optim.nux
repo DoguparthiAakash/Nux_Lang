@@ -1,0 +1,105 @@
+# ai/optim — gradient descent optimizers (SGD, SGD+momentum, Adam)
+# All update rules are float-free in their ORDERING paths and use the
+# canonical formulations, so they can be contract-verified (ensures
+# clauses on step()) against specs/optim.spnx later.
+
+import "ai/tensor";
+
+class Sgd {
+    var lr: f32;
+    var momentum: f32;
+    var velocity: Vec[Vec[f32]];   # per-parameter slot
+
+    func new(lr: f32) -> @own Sgd {
+        var s = Sgd { };
+        s.lr = lr;
+        s.momentum = 0.0;
+        s.velocity = Vec.new();
+        return s;
+    }
+
+    func with_momentum(lr: f32, momentum: f32) -> @own Sgd {
+        var s = Sgd.new(lr);
+        s.momentum = momentum;
+        return s;
+    }
+
+    # params: every trainable tensor of the model, in a stable order.
+    func step(&mut self, params: Vec[&mut Tensor]) {
+        while (self.velocity.len < params.len) {
+            self.velocity.push(Vec.new());   # lazily sized to each param
+        }
+        var i: usize = 0;
+        while (i < params.len) {
+            var p = &mut params[i];
+            if (self.velocity[i].len != p.numel()) {
+                var j: usize = 0;
+                while (j < p.numel()) { self.velocity[i].push(0.0); j += 1; }
+            }
+            var j: usize = 0;
+            while (j < p.numel()) {
+                var v = self.momentum * self.velocity[i][j] - self.lr * p.grad[j];
+                self.velocity[i][j] = v;
+                p.data[j] += v;
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    func zero_vel(&mut self) {
+        self.velocity = Vec.new();
+    }
+}
+
+class Adam {
+    var lr: f32;
+    var beta1: f32;
+    var beta2: f32;
+    var eps: f32;
+    var m: Vec[Vec[f32]];    # 1st moment
+    var v: Vec[Vec[f32]];    # 2nd moment
+    var t: u64;              # step counter
+
+    func new(lr: f32) -> @own Adam {
+        var a = Adam { };
+        a.lr = lr;
+        a.beta1 = 0.9;
+        a.beta2 = 0.999;
+        a.eps = 1e-8;
+        a.m = Vec.new();
+        a.v = Vec.new();
+        a.t = 0;
+        return a;
+    }
+
+    func step(&mut self, params: Vec[&mut Tensor]) {
+        self.t += 1;
+        while (self.m.len < params.len) {
+            self.m.push(Vec.new());
+            self.v.push(Vec.new());
+        }
+        var b1t = 1.0 - pow_f32(self.beta1, self.t as f32);   # bias correction
+        var b2t = 1.0 - pow_f32(self.beta2, self.t as f32);
+
+        var i: usize = 0;
+        while (i < params.len) {
+            var p = &mut params[i];
+            if (self.m[i].len != p.numel()) {
+                var j: usize = 0;
+                while (j < p.numel()) { self.m[i].push(0.0); self.v[i].push(0.0); j += 1; }
+            }
+            var j: usize = 0;
+            while (j < p.numel()) {
+                var g = p.grad[j];
+                self.m[i][j] = self.beta1 * self.m[i][j] + (1.0 - self.beta1) * g;
+                self.v[i][j] = self.beta2 * self.v[i][j] + (1.0 - self.beta2) * g * g;
+                var mhat = self.m[i][j] / b1t;
+                var vhat = self.v[i][j] / b2t;
+                p.data[j] -= self.lr * mhat / (sqrt_f32(vhat) + self.eps);
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+}
