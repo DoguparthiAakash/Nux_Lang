@@ -1,0 +1,350 @@
+# image_test.nux — writer and reader must agree
+#
+# The image writer and the image loader are two halves of one format. A test that only
+# checked "the writer produced bytes" would pass on a writer whose layout the loader cannot
+# read, and the failure would appear as an unloadable binary on a board.
+#
+# So this test writes an image, loads it back with the real loader, and asserts that every
+# field survived. That round trip is the whole contract of the format.
+#
+#   nux run nux/compiler/tests/image_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_codegen/image";
+import "nux_backend/symbols";
+import "nux_backend/baremetal";
+import "nux_compat/abi";
+import "nux_compat/loader";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+# ─── Fixtures ──────────────────────────────────────────────────────────────
+
+/// A small but complete image: 16 bytes of code, 4 of rodata, 8 of data, 32 of bss, two
+/// symbols. Small enough to reason about, structured enough to catch a layout mistake.
+func sample_image() {
+    var text = Vec[u8].new();
+    var i: usize = 0;
+    while (i < 16) {
+        var ignored = text.push((0x90 + i) as u8);   # distinguishable bytes
+        i = i + 1;
+    }
+
+    var rodata = Vec[u8].new();
+    var r: usize = 0;
+    while (r < 4) {
+        var ignored_rodata = rodata.push((0xA0 + r) as u8);
+        r = r + 1;
+    }
+
+    var data = Vec[u8].new();
+    var d: usize = 0;
+    while (d < 8) {
+        var ignored_data = data.push((0xB0 + d) as u8);
+        d = d + 1;
+    }
+
+    var table = SymbolTable.new();
+
+    var start = table.declare("_start", SYMK_FUNC, "core/main");
+    var defined = start.define(1, 0x80000000, 8);
+
+    var helper = table.declare("helper", SYMK_FUNC, "core/main");
+    var defined_helper = helper.define(1, 0x80000008, 8);
+
+    return build(text, rodata, data, 32, table, 0x80000000, 1, 2026);
+}
+
+# ─── Tests ─────────────────────────────────────────────────────────────────
+
+func main() -> i32 {
+    print("image suite\n");
+
+    test_elf_roundtrip();
+    test_binary_is_flat();
+    test_hex_records();
+    test_validate_catches_overflow();
+    test_validate_catches_engine();
+    test_stripped_image();
+    test_determinism();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. write, load, compare every field ───────────────────────────────────
+func test_elf_roundtrip() {
+    var image = sample_image();
+    var encoded = to_elf(image);
+
+    check(encoded.is_ok() == true, "the image encodes");
+    if (encoded.is_err()) { return; }
+
+    var bytes = encoded.unwrap();
+    var buffer: [u8; 4096];
+    if (bytes.length() > 4096) {
+        check(false, "the sample image fits the test buffer");
+        return;
+    }
+
+    var i: usize = 0;
+    while (i < bytes.length()) {
+        buffer[i] = bytes.get(i);
+        i = i + 1;
+    }
+
+    var loaded = load(&buffer, bytes.length());
+    check(loaded.is_ok() == true, "the image loads back");
+    if (loaded.is_err()) { return; }
+
+    var result = loaded.unwrap();
+
+    check_int(result.text_size as i64, 16, "text size survives the round trip");
+    check_int(result.rodata_size as i64, 4, "rodata size survives");
+    check_int(result.data_size as i64, 8, "data size survives");
+    check_int(result.bss_size as i64, 32, "bss size survives");
+    check_int(result.header.entry_address as i64, 0x80000000, "entry address survives");
+    check_int(result.header.edition as i64, 2026, "edition survives");
+    check(result.upgraded_from == 0, "a current-format image needs no upgrade");
+
+    # The bytes themselves, not just their sizes: a writer that emitted the right length of
+    # zeros would pass a size check and fail on hardware.
+    check(*(result.text) == 0x90, "the first code byte survives");
+    check(*(result.text + 15) == (0x90 + 15) as u8, "the last code byte survives");
+    check(*(result.data) == 0xB0, "the first data byte survives");
+
+    # The symbol table, which is the part most likely to be misaligned.
+    check_int(result.symbol_count() as i64, 2, "both symbols survive");
+    var start = result.find("_start");
+    check(start != 0, "the entry symbol is findable by its mangled name");
+    if (start != 0) {
+        check_int(start.value as i64, 0x80000000, "the symbol's address survives");
+    }
+}
+
+# ── 2. the flat binary is exactly the loadable bytes ──────────────────────
+func test_binary_is_flat() {
+    var image = sample_image();
+    var flat = to_binary(image);
+
+    # text + rodata + data, no header, no symbol table.
+    check_int(flat.length() as i64, 28, "the flat binary is text+rodata+data");
+    check(flat.get(0) == 0x90, "it starts with the first code byte");
+    check(flat.get(16) == 0xA0, "rodata follows text directly");
+    check(flat.get(20) == 0xB0, "data follows rodata directly");
+}
+
+# ── 3. Intel HEX is well formed ───────────────────────────────────────────
+func test_hex_records() {
+    var image = sample_image();
+    var hex = to_hex(image);
+
+    check(hex.length() > 0, "the HEX output is not empty");
+    check(hex.get(0) == 58, "the first record starts with ':'");
+
+    # Two records for 28 bytes (16 + 12), plus the EOF record.
+    var text = hex_to_text(hex);
+    check(contains(text, ":00000001FF") == true, "the file ends with the EOF record");
+}
+
+# ── 4. an image that does not fit its target is rejected ──────────────────
+func test_validate_catches_overflow() {
+    var image = sample_image();
+
+    # A target with 16 bytes of flash cannot hold 28 bytes of image.
+    var tiny = target_from_descriptor("tiny", "riscv32", 0x80000000, 0x80000000, 16, 0x20000000, 1024);
+    var problems = validate(image, tiny);
+
+    check(problems.length() > 0, "an oversized image is rejected");
+
+    # And a target that fits accepts it.
+    var roomy = target_from_descriptor("roomy", "riscv32", 0x80000000, 0x80000000, 65536, 0x20000000, 65536);
+    var fine = validate(image, roomy);
+    check_int(fine.length() as i64, 0, "an image that fits passes validation");
+}
+
+# ── 5. a runtime engine symbol in the image is a build failure ────────────
+func test_validate_catches_engine() {
+    var text = Vec[u8].new();
+    var ignored = text.push(0x90);
+
+    var table = SymbolTable.new();
+    var engine = table.declare("ovm_interpret", SYMK_FUNC, "runtime");
+    var defined = engine.define(1, 0x80000000, 4);
+
+    var image = build(text, Vec[u8].new(), Vec[u8].new(), 0, table, 0x80000000, 1, 2026);
+    var target = target_from_descriptor("roomy", "riscv32", 0x80000000, 0x80000000, 65536, 0x20000000, 65536);
+
+    var problems = validate(image, target);
+    check(problems.length() > 0, "an image linking an engine symbol is rejected");
+}
+
+# ── 6. an image with no symbols is still a valid image ───────────────────
+func test_stripped_image() {
+    var text = Vec[u8].new();
+    var i: usize = 0;
+    while (i < 8) {
+        var ignored = text.push(0x90);
+        i = i + 1;
+    }
+
+    var image = build(text, Vec[u8].new(), Vec[u8].new(), 0, 0, 0x80000000, 1, 2026);
+    var encoded = to_elf(image);
+    check(encoded.is_ok() == true, "a stripped image encodes");
+
+    if (encoded.is_ok() == true) {
+        var bytes = encoded.unwrap();
+        var buffer: [u8; 1024];
+        var k: usize = 0;
+        while (k < bytes.length() && k < 1024) {
+            buffer[k] = bytes.get(k);
+            k = k + 1;
+        }
+
+        var loaded = load(&buffer, bytes.length());
+        check(loaded.is_ok() == true, "a stripped image loads");
+        if (loaded.is_ok() == true) {
+            check_int(loaded.unwrap().symbol_count() as i64, 0, "it reports no symbols");
+        }
+    }
+}
+
+# ── 7. the same image encodes to the same bytes ──────────────────────────
+func test_determinism() {
+    var first = to_elf(sample_image());
+    var second = to_elf(sample_image());
+
+    check(first.is_ok() == true && second.is_ok() == true, "both encodings succeed");
+    if (first.is_err() || second.is_err()) { return; }
+
+    var a = first.unwrap();
+    var b = second.unwrap();
+
+    check_int(a.length() as i64, b.length() as i64, "both encodings are the same length");
+
+    var identical = true;
+    var i: usize = 0;
+    while (i < a.length() && i < b.length()) {
+        if (a.get(i) != b.get(i)) { identical = false; }
+        i = i + 1;
+    }
+    check(identical == true, "the same image encodes to identical bytes");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func hex_to_text(bytes) -> &str {
+    var buffer: [u8; 4096];
+    var count = bytes.length();
+    if (count > 4096) { count = 4096; }
+
+    var i: usize = 0;
+    while (i < count) {
+        buffer[i] = bytes.get(i);
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, count);
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+    if (needle.len == 0) { return true; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

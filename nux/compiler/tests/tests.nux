@@ -1,0 +1,268 @@
+# tests.nux — the suite manifest, checked
+#
+# Every other test file tests the compiler. This one tests the *test suite*: that every suite
+# still exists, still has an entry point, and still contains assertions. A test file that has
+# been renamed, emptied, or had its `main()` removed is a test that silently stops protecting
+# anything, and nothing else in the project would notice.
+#
+#   nux run nux/compiler/tests/tests.nux
+#
+# It also prints the run plan, so CI and a human see the same list.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/fs";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+# ─── The suite ─────────────────────────────────────────────────────────────
+
+class Suite {
+    var name: &str;
+    var path: &str;
+    var covers: &str;
+
+    func init(n: &str, p: &str, c: &str) {
+        return Suite { name: n, path: p, covers: c };
+    }
+}
+
+/// The list. Adding a test file means adding a line here, and that is deliberate: a suite
+/// that runs because it was discovered is a suite whose absence nobody notices.
+func suites() {
+    var list = Vec[Suite].new();
+
+    var ignored = list.push(Suite.init("front-end", "nux/compiler/tests/front_end_test.nux",
+        "lexer, parser, AST shapes, contracts, precedence, lowering"));
+
+    ignored = list.push(Suite.init("checker", "nux/compiler/tests/check_test.nux",
+        "each safety rule fires on source that should trigger it, and not on the near-miss"));
+
+    ignored = list.push(Suite.init("verifier", "nux/compiler/tests/verify_test.nux",
+        "obligations are generated, discharged, and never claimed when unproved"));
+
+    ignored = list.push(Suite.init("codegen", "nux/compiler/tests/codegen_test.nux",
+        "checked arithmetic, casts, indexing, frames, and determinism of the output"));
+
+    ignored = list.push(Suite.init("interpreter", "nux/compiler/tests/interp_test.nux",
+        "programs produce the right answers, and runaway ones are bounded"));
+
+    ignored = list.push(Suite.init("stdlib", "nux/compiler/tests/nuxstd_test.nux",
+        "SHA-256 known answers, integer maths properties, sort stability, arena, fixed point"));
+
+    ignored = list.push(Suite.init("compat", "nux/compiler/tests/compat_test.nux",
+        "editions, image format versions, upgrade defaults, deprecation resolution"));
+
+    ignored = list.push(Suite.init("pipeline", "nux/compiler/tests/pipeline_test.nux",
+        "the whole compiler over the whole standard library"));
+
+    ignored = list.push(Suite.init("fault-injection", "nux/compiler/tests/fault_injection_test.nux",
+        "each injected hardware fault reaches a defined state"));
+
+    return list;
+}
+
+# ─── Checks ────────────────────────────────────────────────────────────────
+
+var SOURCE: [u8; 1048576];
+
+func read_text(path: &str) -> &str {
+    var read = fs.read_whole(path, &SOURCE, 1048576);
+    if (read.is_err()) { return ""; }
+    return str_from_raw(&SOURCE, read.unwrap());
+}
+
+func main() -> i32 {
+    print("test suite manifest\n\n");
+
+    var all = suites();
+    var missing: u32 = 0;
+    var no_main: u32 = 0;
+    var no_assertions: u32 = 0;
+    var no_profile: u32 = 0;
+
+    var i: usize = 0;
+    while (i < all.length()) {
+        var suite = all.get(i);
+
+        if (fs.exists(suite.path) == false) {
+            print("  missing    ");
+            print(suite.path);
+            print("\n");
+            missing = missing + 1;
+            i = i + 1;
+            continue;
+        }
+
+        var text = read_text(suite.path);
+
+        # A test file that cannot be read is as bad as a missing one.
+        if (text.len == 0) {
+            print("  unreadable ");
+            print(suite.path);
+            print("\n");
+            missing = missing + 1;
+            i = i + 1;
+            continue;
+        }
+
+        var has_main = contains(text, "func main()");
+        var has_check = contains(text, "check(");
+        var has_profile = contains(text, "@[profile(");
+
+        print("  ");
+        print(suite.name);
+        print(": ");
+        print(suite.path);
+        print("\n      covers: ");
+        print(suite.covers);
+        print("\n");
+
+        if (has_main == false) {
+            print("      MISSING: func main()\n");
+            no_main = no_main + 1;
+        }
+        if (has_check == false) {
+            print("      MISSING: no assertions (check(...))\n");
+            no_assertions = no_assertions + 1;
+        }
+        if (has_profile == false) {
+            print("      MISSING: no @[profile(...)] declaration\n");
+            no_profile = no_profile + 1;
+        }
+
+        i = i + 1;
+    }
+
+    print("\n");
+
+    check(missing == 0, "every suite file exists and is readable");
+    check(no_main == 0, "every suite has an entry point");
+    check(no_assertions == 0, "every suite contains assertions");
+    check(no_profile == 0, "every suite declares a safety profile");
+
+    # The suite list itself must not be empty: a runner with no suites passes vacuously,
+    # which is the failure mode this whole file exists to prevent.
+    check(all.length() >= 8, "the manifest lists at least eight suites");
+
+    # A suite whose name appears twice would run twice and be counted twice.
+    var duplicates: u32 = 0;
+    i = 0;
+    while (i < all.length()) {
+        var j = i + 1;
+        while (j < all.length()) {
+            if (equals(all.get(i).name, all.get(j).name) == true) { duplicates = duplicates + 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    check(duplicates == 0, "no suite is listed twice");
+
+    print("\n");
+    print("to run them all:\n");
+    i = 0;
+    while (i < all.length()) {
+        print("  nux run ");
+        print(all.get(i).path);
+        print("\n");
+        i = i + 1;
+    }
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+    if (needle.len == 0) { return true; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
