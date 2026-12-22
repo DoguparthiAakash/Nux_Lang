@@ -317,6 +317,23 @@ Honest status. Nothing below is claimed to be more than it is.
 The gap between §19 of the spec and this table is the real roadmap. Everything claimed as
 implemented here is either in this repository's source or clearly marked as a front end.
 
+### Addendum: the pure-Nux standard library and the bootstrap
+
+A second gap sat underneath the first: eleven modules in `lib/std` called builtins
+implemented by the Rust and C parts of the tree, so the toolchain could not be rebuilt
+from its own source. That is addressed by:
+
+| Item | State |
+|---|---|
+| `lib/nuxstd` — Option, Result, syscalls, allocator, formatting, strings, `Vec`, buffered I/O, panic path, test harness, SHA-256 | **implemented in pure Nux**; only `core/sys` touches the machine (four hooks) |
+| `nux self verify / build / test / hash / diff` — seed pinning, stage1, stage2, fixed-point comparison | **implemented** |
+| stage1 compiler pipeline in Nux (`nux_self/compiler.nux`) wiring every pass | **implemented** |
+| seed binary pinned by hash in `bootstrap/stage0.lock` | **not yet** — recorded as `PENDING`, and `nux self verify` fails loudly until it is real |
+| fixed point demonstrated end to end on hardware | **not yet** — needs the pinned seed and a complete front end |
+
+`lib/std` stays for compatibility; new code uses `nuxstd`. See `bootstrap/README.md` for
+the chain, the trust argument around the seed, and what is honestly missing.
+
 ---
 
 ## 10. Roadmap

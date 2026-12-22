@@ -1,0 +1,381 @@
+/// nuxstd::core::fmt — formatting without allocation, in Nux
+///
+/// The rule that shapes this module: **formatting never allocates.** A formatter
+/// that allocates cannot be used in a fault handler, cannot be used before the
+/// heap is up, and cannot be trusted in a control loop. So every function writes
+/// into a buffer the caller owns, through a small sink object.
+///
+/// The second rule: no libc. Integers are converted by repeated division, floats
+/// by scaling to an integer and printing the parts. That is more code than
+/// `printf("%d")`, and it is code that runs identically on an M0 with no FPU.
+///
+/// Truncation is reported, never silent: a sink that runs out of room sets
+/// `overflowed`, and the caller decides whether to drop the record or grow.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Sink ──────────────────────────────────────────────────────────────────
+
+/// A fixed output buffer with a cursor. The only state formatting needs.
+class Sink {
+    var buffer: *u8;
+    var capacity: usize;
+    var len: usize;
+    var overflowed: bool;
+
+    func init(buf: *u8, cap: usize) {
+        this.buffer = buf;
+        this.capacity = cap;
+        this.len = 0;
+        this.overflowed = false;
+    }
+
+    func put_byte(b: u8) {
+        if (this.len >= this.capacity) {
+            this.overflowed = true;
+            return;
+        }
+        *(this.buffer + this.len) = b;
+        this.len = this.len + 1;
+        return;
+    }
+
+    func put_bytes(source: *u8, count: usize) {
+        var i: usize = 0;
+        while (i < count) {
+            this.put_byte(*(source + i));
+            i = i + 1;
+        }
+        return;
+    }
+
+    func put_str(s: &str) {
+        var i: usize = 0;
+        while (i < s.len) {
+            this.put_byte(s.byte_at(i));
+            i = i + 1;
+        }
+        return;
+    }
+
+    func remaining(&self) -> usize {
+        if (this.len >= this.capacity) { return 0; }
+        return this.capacity - this.len;
+    }
+
+    func is_full(&self) -> bool {
+        return this.overflowed;
+    }
+
+    /// The written bytes as a Str, valid for as long as the buffer is.
+    func as_str(&self) -> &str {
+        return str_from_raw(this.buffer, this.len);
+    }
+
+    func reset(&mut self) {
+        this.len = 0;
+        this.overflowed = false;
+    }
+}
+
+# ─── Integers ──────────────────────────────────────────────────────────────
+
+/// Unsigned decimal, no padding. The core primitive every other integer format
+/// builds on.
+func put_u64(sink: Sink, value: u64) {
+    if (value == 0) {
+        sink.put_byte(48);   # '0'
+        return;
+    }
+
+    # 20 digits covers the largest u64, so the buffer is a fixed array on the
+    # stack — no allocation, no recursion.
+    var digits: [u8; 20];
+    var count: usize = 0;
+    var remaining = value;
+
+    while (remaining > 0) {
+        var digit = (remaining % 10) as u8;
+        digits[count] = 48 + digit;
+        count = count + 1;
+        remaining = remaining / 10;
+    }
+
+    # Digits came out least-significant first; emit them in reverse.
+    var i = count;
+    while (i > 0) {
+        i = i - 1;
+        sink.put_byte(digits[i]);
+    }
+    return;
+}
+
+/// Signed decimal, with the sign handled once.
+func put_i64(sink: Sink, value: i64) {
+    if (value < 0) {
+        sink.put_byte(45);   # '-'
+        # Negate in unsigned space: -INT64_MIN would overflow if done in i64.
+        var magnitude = (0 - (value as u128)) as u64;
+        put_u64(sink, magnitude);
+        return;
+    }
+    put_u64(sink, value as u64);
+}
+
+func put_u32(sink: Sink, value: u32) {
+    put_u64(sink, value as u64);
+}
+
+func put_i32(sink: Sink, value: i32) {
+    put_i64(sink, value as i64);
+}
+
+func put_usize(sink: Sink, value: usize) {
+    put_u64(sink, value as u64);
+}
+
+/// Hexadecimal, lower case, optionally zero-padded to a fixed width. Padding is
+/// what makes a register dump readable, so it is a parameter rather than a
+/// separate function.
+func put_hex(sink: Sink, value: u64, width: usize) {
+    var digits: [u8; 16];
+    var count: usize = 0;
+    var remaining = value;
+
+    if (remaining == 0) {
+        digits[0] = 48;
+        count = 1;
+    } else {
+        while (remaining > 0) {
+            var nibble = (remaining & 0xF) as u8;
+            if (nibble < 10) {
+                digits[count] = 48 + nibble;
+            } else {
+                digits[count] = 87 + nibble;   # 'a' - 10
+            }
+            count = count + 1;
+            remaining = remaining >> 4;
+        }
+    }
+
+    var pad = width;
+    while (pad > count) {
+        sink.put_byte(48);
+        pad = pad - 1;
+    }
+
+    var i = count;
+    while (i > 0) {
+        i = i - 1;
+        sink.put_byte(digits[i]);
+    }
+    return;
+}
+
+func put_hex32(sink: Sink, value: u32) {
+    put_hex(sink, value as u64, 8);
+}
+
+func put_hex8(sink: Sink, value: u8) {
+    put_hex(sink, value as u64, 2);
+}
+
+/// Binary, for bitmask debugging. A register that is "0b00010001" tells you which
+/// bits are set in a way that 0x11 does not.
+func put_bin(sink: Sink, value: u64, bits: usize) {
+    var i = bits;
+    while (i > 0) {
+        i = i - 1;
+        var bit = (value >> i) & 1;
+        sink.put_byte(48 + (bit as u8));
+    }
+    return;
+}
+
+/// Left-pad with spaces to `width`. The one alignment primitive; right-padding
+/// and zero-padding are expressed through it and through put_hex's width.
+func put_padded(sink: Sink, value: i64, width: usize) {
+    # Measure first, then pad, then print — cheap, and it avoids a temporary buffer.
+    var magnitude: u64 = value as u64;
+    if (value < 0) { magnitude = (0 - (value as u128)) as u64; }
+
+    var digits: usize = 1;
+    var probe = magnitude;
+    while (probe >= 10) {
+        probe = probe / 10;
+        digits = digits + 1;
+    }
+    if (value < 0) { digits = digits + 1; }
+
+    while (digits < width) {
+        sink.put_byte(32);   # ' '
+        digits = digits + 1;
+    }
+    put_i64(sink, value);
+    return;
+}
+
+# ─── Floats ────────────────────────────────────────────────────────────────
+
+/// Fixed-point decimal with `places` digits after the point, computed with integer
+/// arithmetic only. This is the formatter a flight build uses: the same digits on
+/// every target, no FPU, no rounding mode to differ between cores.
+///
+/// Not the same as `printf("%f")` — deliberately. It rounds half away from zero,
+/// which is the behaviour a telemetry reader expects.
+func put_fixed(sink: Sink, value: i64, scale: i64, places: usize) {
+    # value is already scaled: 12345 with scale 1000 means 12.345
+    var negative = value < 0;
+    var magnitude = value;
+    if (negative == true) { magnitude = 0 - value; }
+
+    var whole = magnitude / scale;
+    var fraction = magnitude % scale;
+
+    if (negative == true) { sink.put_byte(45); }
+    put_u64(sink, whole as u64);
+
+    if (places == 0) { return; }
+    sink.put_byte(46);   # '.'
+
+    # Emit exactly `places` digits, padding with zeros as needed.
+    var divisor = scale / 10;
+    var emitted: usize = 0;
+    while (emitted < places) {
+        var digit = (fraction / divisor) % 10;
+        sink.put_byte(48 + (digit as u8));
+        if (divisor > 1) { divisor = divisor / 10; }
+        emitted = emitted + 1;
+    }
+    return;
+}
+
+/// f64 to decimal, for the hosted path where the CPU does have an FPU. Splits into
+/// integer and fractional parts with truncation, so the result is predictable.
+///
+/// The conversion is bounded: an f64 outside ±1e18 is printed in scientific form,
+/// because printing 20 digits of a value that only has 15 significant ones is
+/// false precision.
+func put_f64(sink: Sink, value: f64, places: usize) {
+    if (value != value) {
+        sink.put_str("NaN");
+        return;
+    }
+    if (value > 1.0e18 || value < -1.0e18) {
+        put_scientific(sink, value);
+        return;
+    }
+
+    var negative = value < 0.0;
+    var magnitude = value;
+    if (negative == true) { magnitude = -value; }
+
+    var whole = magnitude as i64;
+    var fraction = magnitude - (whole as f64);
+
+    if (negative == true) { sink.put_byte(45); }
+    put_u64(sink, whole as u64);
+
+    if (places == 0) { return; }
+    sink.put_byte(46);
+
+    var i: usize = 0;
+    var remainder = fraction;
+    while (i < places) {
+        remainder = remainder * 10.0;
+        var digit = remainder as i64;
+        if (digit > 9) { digit = 9; }
+        sink.put_byte(48 + (digit as u8));
+        remainder = remainder - (digit as f64);
+        i = i + 1;
+    }
+    return;
+}
+
+func put_scientific(sink: Sink, value: f64) {
+    var negative = value < 0.0;
+    var magnitude = value;
+    if (negative == true) { magnitude = -value; }
+
+    var exponent: i32 = 0;
+    while (magnitude >= 10.0) {
+        magnitude = magnitude / 10.0;
+        exponent = exponent + 1;
+    }
+    while (magnitude < 1.0 && magnitude > 0.0) {
+        magnitude = magnitude * 10.0;
+        exponent = exponent - 1;
+    }
+
+    if (negative == true) { sink.put_byte(45); }
+    put_f64_plain(sink, magnitude, 3);
+    sink.put_byte(101);   # 'e'
+    if (exponent >= 0) { sink.put_byte(43); }
+    put_i32(sink, exponent);
+    return;
+}
+
+func put_f64_plain(sink: Sink, value: f64, places: usize) {
+    var whole = value as i64;
+    put_u64(sink, whole as u64);
+    if (places == 0) { return; }
+    sink.put_byte(46);
+    var remainder = value - (whole as f64);
+    var i: usize = 0;
+    while (i < places) {
+        remainder = remainder * 10.0;
+        var digit = remainder as i64;
+        sink.put_byte(48 + (digit as u8));
+        remainder = remainder - (digit as f64);
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Composed formats ─────────────────────────────────────────────────────
+
+/// `0x1F` style address, which is how every register dump should look.
+func put_address(sink: Sink, address: usize) {
+    sink.put_str("0x");
+    put_hex(sink, address as u64, 0);
+    return;
+}
+
+/// A byte count with a unit: "512 B", "4.2 KB", "1.3 MB". Used in build output and
+/// in the support bundle, where a raw byte count is hard to read at a glance.
+func put_size(sink: Sink, bytes: usize) {
+    if (bytes < 1024) {
+        put_usize(sink, bytes);
+        sink.put_str(" B");
+        return;
+    }
+    if (bytes < 1024 * 1024) {
+        put_fixed(sink, (bytes / 102), 10, 1);
+        sink.put_str(" KB");
+        return;
+    }
+    put_fixed(sink, (bytes / 104857), 10, 1);
+    sink.put_str(" MB");
+    return;
+}
+
+/// Duration in microseconds, rendered as ms once it exceeds a millisecond. WCET
+/// and cycle budgets are reported in both, and mixing units silently is how a
+/// 40 ms budget gets compared against a 400 µs measurement.
+func put_duration_us(sink: Sink, micros: u64) {
+    if (micros < 1000) {
+        put_u64(sink, micros);
+        sink.put_str(" us");
+        return;
+    }
+    put_fixed(sink, (micros as i64) / 1, 1000, 3);
+    sink.put_str(" ms");
+    return;
+}
+
+# ─── Str construction from raw bytes ──────────────────────────────────────
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

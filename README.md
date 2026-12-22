@@ -162,6 +162,27 @@ Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fau
 - [Safety case template](docs/SAFETY_CASE_TEMPLATE.md) — the argument and the
   evidence, section by section.
 
+## Self-hosting
+
+The toolchain is meant to build itself, in one language. Two pieces make that
+concrete:
+
+- **`lib/nuxstd`** — the standard library written in Nux: `Option`, `Result`, the
+  syscall layer, a first-fit allocator, allocation-free formatting, UTF-8 strings,
+  `Vec`, buffered I/O, the fault path, the test harness and SHA-256. Only
+  `core/sys` touches the machine, through four hooks.
+- **`bootstrap/`** — the chain: a pinned stage0 seed builds the Nux compiler
+  (stage1), stage1 builds it again (stage2), and the two must be byte-identical.
+
+```bash
+nux self verify    # check the pinned seed hash
+nux self build     # stage0 -> stage1 -> stage2, then compare
+nux self test      # run the suite with the compiler that will ship
+```
+
+See [bootstrap/README.md](bootstrap/README.md) for the rules, the trust argument
+around the seed, and the honest status of what is not done yet.
+
 ## License
 
 MIT License

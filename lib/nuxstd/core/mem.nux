@@ -1,0 +1,472 @@
+/// nuxstd::core::mem — a heap written in Nux, for programs that need one
+///
+/// Profiles P1 and above forbid the heap entirely; those programs use the static
+/// containers in `std/bounded` and never reach this file. This exists for the
+/// hosted path — the compiler itself, the test harness, the tooling — which does
+/// need to allocate, and which must therefore allocate through code that is
+/// auditable in the same language as everything else.
+///
+/// Design, and why each choice:
+///   * **first fit over a free list.** Predictable, simple, no size-class tables
+///     to get wrong. Fragmentation is worse than a good allocator; correctness is
+///     easier to argue, which matters more here.
+///   * **explicit block headers.** 16 bytes per block on a 64-bit target. Wasteful
+///     for tiny allocations, honest about its cost.
+///   * **coalescing on free.** Without it, a compiler that allocates and frees
+///     strings fragments itself to death within a build.
+///   * **poisoning on free (debug only).** A use-after-free reads 0xDE, which is
+///     recognisable in a dump, instead of plausible-looking garbage.
+///   * **accounting always on.** Bytes in use and the peak are reported in the
+///     support bundle; a build that quietly grows 4 KB per file is visible.
+
+@[no_std]
+
+import "core/result";
+import "core/sys";
+
+# ─── Block header ──────────────────────────────────────────────────────────
+
+const BLOCK_MAGIC: u32 = 0x4E555842;   # "NUXB"
+const BLOCK_FREE: u8    = 1;
+const BLOCK_USED: u8    = 2;
+const POISON: u8        = 0xDE;
+const HEADER_BYTES: usize = 32;
+
+/// One allocation block. `size` is the payload size, excluding the header, so a
+/// caller's request is directly comparable to it.
+class Block {
+    var magic: u32;
+    var size: usize;
+    var state: u8;
+    var next: *Block;
+    var prev: *Block;
+    var owner_tag: u16;      # subsystem id, for leak attribution
+
+    func payload(&self) -> *u8 {
+        return (this as *u8) + HEADER_BYTES;
+    }
+}
+
+# ─── Heap ──────────────────────────────────────────────────────────────────
+
+/// The allocator. One global instance, because a program with two heaps has two
+/// fragmentations and twice the accounting to get wrong.
+class Heap {
+    var head: *Block;        # first block in address order
+    var tail: *Block;
+    var start: *u8;
+    var end: *u8;
+    var bytes_in_use: usize;
+    var bytes_mapped: usize;
+    var peak_in_use: usize;
+    var allocations: u64;
+    var frees: u64;
+    var failures: u64;
+    var grow_chunk: usize;   # bytes requested from the OS when out of room
+    var can_grow: bool;      # false for a fixed region (bare metal, static pool)
+
+    func init() {
+        this.head = 0;
+        this.tail = 0;
+        this.start = 0;
+        this.end = 0;
+        this.bytes_in_use = 0;
+        this.bytes_mapped = 0;
+        this.peak_in_use = 0;
+        this.allocations = 0;
+        this.frees = 0;
+        this.failures = 0;
+        this.grow_chunk = 65536;
+        this.can_grow = true;
+    }
+
+    /// Initialise over a fixed region. Used on bare metal and by the compiler's
+    /// `@[static_pool]` arenas: no syscalls, no growth, a hard ceiling.
+    func init_region(region_start: *u8, region_bytes: usize) {
+        this.start = region_start;
+        this.end = region_start + region_bytes;
+        this.can_grow = false;
+
+        var first = region_start as *Block;
+        first.magic = BLOCK_MAGIC;
+        first.size = region_bytes - HEADER_BYTES;
+        first.state = BLOCK_FREE;
+        first.next = 0;
+        first.prev = 0;
+        first.owner_tag = 0;
+
+        this.head = first;
+        this.tail = first;
+        this.bytes_mapped = region_bytes;
+    }
+
+    /// Initialise by asking the OS for the first chunk.
+    func init_hosted(initial_bytes: usize) -> Result[void, SysError] {
+        var region = sys.brk(initial_bytes);
+        if (region.is_err()) {
+            return Result[void, SysError].err_val(region.unwrap_err());
+        }
+        this.init_region(region.unwrap(), initial_bytes);
+        this.can_grow = true;
+        return Result[void, SysError].ok_val(void);
+    }
+
+    # ── allocation ─────────────────────────────────────────────────────────
+
+    /// Allocate `size` bytes aligned to `align` (a power of two). Returns None
+    /// when the heap is full: there is no overcommit, and no abort.
+    func alloc(&mut self, size: usize, align: usize) -> Option[*u8] {
+        if (size == 0) { return Option[*u8].none_val(); }
+
+        var block = this.find_fit(size, align);
+        if (block == 0) {
+            if (this.can_grow == true) {
+                var need = this.round_up(size + HEADER_BYTES, this.grow_chunk);
+                var grown = this.grow(need);
+                if (grown == false) {
+                    this.failures = this.failures + 1;
+                    return Option[*u8].none_val();
+                }
+                block = this.find_fit(size, align);
+            }
+            if (block == 0) {
+                this.failures = this.failures + 1;
+                return Option[*u8].none_val();
+            }
+        }
+
+        this.split_for_alignment(block, size, align);
+        block.state = BLOCK_USED;
+        this.bytes_in_use = this.bytes_in_use + block.size;
+        if (this.bytes_in_use > this.peak_in_use) { this.peak_in_use = this.bytes_in_use; }
+        this.allocations = this.allocations + 1;
+
+        return Option[*u8].some_val(block.payload());
+    }
+
+    /// Allocate and zero. The zeroing is a loop, not a memset builtin: this file
+    /// is pure Nux, and a byte loop compiles to the same store the builtin would.
+    func alloc_zeroed(&mut self, size: usize, align: usize) -> Option[*u8] {
+        var memory = this.alloc(size, align);
+        if (memory.is_none()) { return memory; }
+        var pointer = memory.unwrap();
+        var i: usize = 0;
+        while (i < size) {
+            *(pointer + i) = 0;
+            i = i + 1;
+        }
+        return memory;
+    }
+
+    # ── free ───────────────────────────────────────────────────────────────
+
+    func free(&mut self, pointer: *u8) -> Result[void, u16] {
+        if (pointer == 0) { return Result[void, u16].ok_val(void); }
+
+        var block = (pointer - HEADER_BYTES) as *Block;
+
+        # A wrong pointer is caught here rather than corrupting the heap. This is
+        # the check that turns a double free into a diagnostic.
+        if (block.magic != BLOCK_MAGIC) {
+            return Result[void, u16].err_val(0x0001);   # bad header
+        }
+        if (block.state != BLOCK_USED) {
+            return Result[void, u16].err_val(0x0002);   # double free
+        }
+
+        if (POISON != 0) {
+            var i: usize = 0;
+            var payload = pointer;
+            while (i < block.size) {
+                *(payload + i) = POISON;
+                i = i + 1;
+            }
+        }
+
+        this.bytes_in_use = this.bytes_in_use - block.size;
+        block.state = BLOCK_FREE;
+        this.frees = this.frees + 1;
+
+        this.coalesce(block);
+        return Result[void, u16].ok_val(void);
+    }
+
+    /// Resize in place when possible, otherwise copy. Returns None on failure and
+    /// leaves the original allocation untouched — a realloc that loses your data
+    /// on failure is worse than one that returns null.
+    func realloc(&mut self, pointer: *u8, old_size: usize, new_size: usize, align: usize) -> Option[*u8] {
+        if (pointer == 0) { return this.alloc(new_size, align); }
+        if (new_size == 0) {
+            var ignored = this.free(pointer);
+            return Option[*u8].none_val();
+        }
+
+        var block = (pointer - HEADER_BYTES) as *Block;
+        if (block.magic != BLOCK_MAGIC) { return Option[*u8].none_val(); }
+
+        if (new_size <= block.size) {
+            # Shrinking in place: give the tail back to the free list so a long
+            # build does not accumulate slack.
+            if (block.size - new_size > HEADER_BYTES + 16) {
+                this.shrink_block(block, new_size);
+            }
+            return Option[*u8].some_val(pointer);
+        }
+
+        # Growing: try the block after this one first, so a growing buffer stays
+        # put instead of being copied on every append.
+        if (this.extend_into_next(block, new_size) == true) {
+            return Option[*u8].some_val(pointer);
+        }
+
+        var fresh = this.alloc(new_size, align);
+        if (fresh.is_none()) { return fresh; }
+
+        var destination = fresh.unwrap();
+        var copy_len = old_size;
+        if (copy_len > block.size) { copy_len = block.size; }
+        var i: usize = 0;
+        while (i < copy_len) {
+            *(destination + i) = *(pointer + i);
+            i = i + 1;
+        }
+
+        var ignored = this.free(pointer);
+        return fresh;
+    }
+
+    # ── internals ──────────────────────────────────────────────────────────
+
+    func find_fit(size: usize, align: usize) -> *Block {
+        var block = this.head;
+        while (block != 0) {
+            if (block.state == BLOCK_FREE) {
+                # The payload must be able to satisfy the alignment after the
+                # header, so the requirement is alignment minus the header skew.
+                var payload = block.payload();
+                var padding = align_padding(payload, align);
+                if (block.size >= size + padding) {
+                    return block;
+                }
+            }
+            block = block.next;
+        }
+        return 0;
+    }
+
+    /// Ensure the payload is aligned, by splitting off a small prefix block when
+    /// it is not. This keeps every block header where it is, so the free list
+    /// stays in address order and coalescing stays correct.
+    func split_for_alignment(block: *Block, size: usize, align: usize) {
+        var padding = align_padding(block.payload(), align);
+        if (padding > 0) {
+            var prefix = block;
+            var usable = padding + size;
+            this.carve(prefix, usable);
+        }
+        # After alignment, split off any tail larger than a useful block.
+        var remainder = block.size - size;
+        if (remainder > HEADER_BYTES + 16) {
+            this.split_tail(block, size);
+        }
+        return;
+    }
+
+    /// Turn `block` into one of exactly `wanted` bytes, returning the rest to the
+    /// free list. Used by alignment splitting.
+    func carve(block: *Block, wanted: usize) {
+        var extra = block.size - wanted;
+        if (extra <= HEADER_BYTES) { return; }
+        this.split_tail(block, wanted);
+        return;
+    }
+
+    func split_tail(block: *Block, keep: usize) {
+        var tail = (block.payload() + keep) as *Block;
+        tail.magic = BLOCK_MAGIC;
+        tail.size = block.size - keep - HEADER_BYTES;
+        tail.state = BLOCK_FREE;
+        tail.owner_tag = 0;
+        tail.prev = block;
+        tail.next = block.next;
+
+        if (block.next != 0) { block.next.prev = tail; } else { this.tail = tail; }
+        block.next = tail;
+        block.size = keep;
+        return;
+    }
+
+    func shrink_block(block: *Block, new_size: usize) {
+        var tail = (block.payload() + new_size) as *Block;
+        tail.magic = BLOCK_MAGIC;
+        tail.size = block.size - new_size - HEADER_BYTES;
+        tail.state = BLOCK_FREE;
+        tail.owner_tag = 0;
+        tail.prev = block;
+        tail.next = block.next;
+        if (block.next != 0) { block.next.prev = tail; } else { this.tail = tail; }
+        block.next = tail;
+        block.size = new_size;
+        this.bytes_in_use = this.bytes_in_use - (tail.size + HEADER_BYTES);
+        this.coalesce(tail);
+        return;
+    }
+
+    func extend_into_next(block: *Block, wanted: usize) -> bool {
+        var next = block.next;
+        if (next == 0) { return false; }
+        if (next.state != BLOCK_FREE) { return false; }
+        if (block.size + HEADER_BYTES + next.size < wanted) { return false; }
+
+        var combined = block.size + HEADER_BYTES + next.size;
+        block.next = next.next;
+        if (next.next != 0) { next.next.prev = block; } else { this.tail = block; }
+        block.size = combined;
+
+        var remainder = block.size - wanted;
+        if (remainder > HEADER_BYTES + 16) {
+            this.split_tail(block, wanted);
+        }
+        this.bytes_in_use = this.bytes_in_use + (block.size - wanted);
+        return true;
+    }
+
+    /// Merge a freed block with its free neighbours. Without this, a compiler that
+    /// allocates and frees one string per token exhausts memory on a large file.
+    func coalesce(block: *Block) {
+        var current = block;
+
+        var next = current.next;
+        if (next != 0 && next.state == BLOCK_FREE) {
+            current.size = current.size + HEADER_BYTES + next.size;
+            current.next = next.next;
+            if (next.next != 0) { next.next.prev = current; } else { this.tail = current; }
+        }
+
+        var previous = current.prev;
+        if (previous != 0 && previous.state == BLOCK_FREE) {
+            previous.size = previous.size + HEADER_BYTES + current.size;
+            previous.next = current.next;
+            if (current.next != 0) { current.next.prev = previous; } else { this.tail = previous; }
+            current = previous;
+        }
+        return;
+    }
+
+    func grow(minimum: usize) -> bool {
+        if (this.can_grow == false) { return false; }
+
+        var chunk = this.grow_chunk;
+        while (chunk < minimum + HEADER_BYTES) { chunk = chunk * 2; }
+
+        var region = sys.brk(chunk);
+        if (region.is_err()) { return false; }
+
+        var block = region.unwrap() as *Block;
+        block.magic = BLOCK_MAGIC;
+        block.size = chunk - HEADER_BYTES;
+        block.state = BLOCK_FREE;
+        block.next = 0;
+        block.prev = this.tail;
+        block.owner_tag = 0;
+
+        if (this.tail != 0) { this.tail.next = block; } else { this.head = block; }
+        this.tail = block;
+        this.bytes_mapped = this.bytes_mapped + chunk;
+        this.end = region.unwrap() + chunk;
+
+        # A fresh chunk is usually adjacent to the previous one; merging them keeps
+        # the free list from growing one block per 64 KB.
+        this.coalesce(block);
+        return true;
+    }
+
+    func round_up(value: usize, to: usize) -> usize {
+        var remainder = value % to;
+        if (remainder == 0) { return value; }
+        return value + (to - remainder);
+    }
+
+    # ── reporting ──────────────────────────────────────────────────────────
+
+    /// Walk the heap and check every header. Returns the first bad address, or 0.
+    /// Run at exit by the test harness: a corrupted heap should be a test failure,
+    /// not a mystery crash in an unrelated module three seconds later.
+    func validate(&self) -> *u8 {
+        var block = this.head;
+        var previous = 0;
+
+        while (block != 0) {
+            if (block.magic != BLOCK_MAGIC) { return block as *u8; }
+            if (block.prev != previous) { return block as *u8; }
+            if (block.size == 0) { return block as *u8; }
+            previous = block;
+            block = block.next;
+        }
+        if (this.tail != previous) { return this.tail as *u8; }
+        return 0;
+    }
+
+    func used_bytes(&self) -> usize {
+        return this.bytes_in_use;
+    }
+
+    func peak_bytes(&self) -> usize {
+        return this.peak_in_use;
+    }
+
+    /// Leak count: allocations minus frees. Non-zero at exit in a compiler means a
+    /// per-file leak, which is worth knowing before it becomes an OOM in CI.
+    func live_allocations(&self) -> u64 {
+        return this.allocations - this.frees;
+    }
+
+    func summary(&self) -> (usize, usize, u64, u64) {
+        return (this.bytes_in_use, this.peak_in_use, this.allocations, this.failures);
+    }
+}
+
+# ─── Alignment helper ──────────────────────────────────────────────────────
+
+/// Bytes to skip so that `pointer` is aligned to `align`.
+func align_padding(pointer: *u8, align: usize) -> usize {
+    if (align <= 1) { return 0; }
+    var address = pointer as usize;
+    var remainder = address % align;
+    if (remainder == 0) { return 0; }
+    return align - remainder;
+}
+
+# ─── Global heap ───────────────────────────────────────────────────────────
+
+/// The program's heap. Zero-initialised, so it is valid before `main` runs and a
+/// module that allocates during initialisation does not need a special case.
+var HEAP: Heap = Heap.init();
+
+/// Bring the heap up. Called once from the program entry point; calling it twice
+/// is a no-op rather than a second heap.
+func heap_init(initial_bytes: usize) -> Result[void, SysError] {
+    if (HEAP.head != 0) { return Result[void, SysError].ok_val(void); }
+    return HEAP.init_hosted(initial_bytes);
+}
+
+/// Allocate from the global heap.
+func alloc(size: usize) -> Option[*u8] {
+    return HEAP.alloc(size, 8);
+}
+
+func alloc_aligned(size: usize, align: usize) -> Option[*u8] {
+    return HEAP.alloc(size, align);
+}
+
+func alloc_zeroed(size: usize) -> Option[*u8] {
+    return HEAP.alloc_zeroed(size, 8);
+}
+
+func dealloc(pointer: *u8) -> Result[void, u16] {
+    return HEAP.free(pointer);
+}
+
+func realloc(pointer: *u8, old_size: usize, new_size: usize) -> Option[*u8] {
+    return HEAP.realloc(pointer, old_size, new_size, 8);
+}

@@ -1,0 +1,265 @@
+/// nuxstd::core::test — the test harness, written in Nux
+///
+/// A language whose tests need another language's test runner is not
+/// self-sustaining: you cannot test the compiler without a toolchain you are not
+/// claiming to have. So the harness is here, in Nux, and it runs on the hosted
+/// target and on bare metal (where results go out the console instead of an exit
+/// code).
+///
+/// What it gives you, deliberately kept small:
+///   * a static registry — no allocation, no discovery, tests are registered at
+///     startup from a table the compiler can also read;
+///   * `expect` / `expect_eq` with the actual and expected values printed;
+///   * a summary, and an exit code that CI can use;
+///   * heap validation at the end, so a leak fails the run instead of being found
+///     a month later.
+
+@[no_std]
+
+import "core/sys";
+import "core/fmt";
+import "core/io";
+import "core/mem";
+import "core/panic";
+
+# ─── Registry ──────────────────────────────────────────────────────────────
+
+const MAX_TESTS: usize = 256;
+const MAX_FAILURES: usize = 64;
+
+/// One registered test. `run` returns true for pass.
+class TestCase {
+    var name: &str;
+    var run: func() -> bool;
+    var is_enabled: bool;
+
+    func init(n: &str, f: func() -> bool) {
+        this.name = n;
+        this.run = f;
+        this.is_enabled = true;
+    }
+}
+
+/// The registry itself. Static, fixed capacity, zero-initialised — so a test file
+/// can register cases before `main` runs and nothing allocates to do it.
+var TESTS: [TestCase; 256];
+var TEST_COUNT: usize = 0;
+var TESTS_PASSED: u32 = 0;
+var TESTS_FAILED: u32 = 0;
+var TESTS_SKIPPED: u32 = 0;
+var CURRENT_TEST: &str = "";
+
+/// Register a test. Called from a generated registration function, or by hand in a
+/// small suite.
+func register(name: &str, body: func() -> bool) {
+    if (TEST_COUNT >= MAX_TESTS) {
+        # A full registry is a build problem, not a runtime one: say so loudly
+        # rather than silently dropping tests.
+        eprintln("test: registry full, increase MAX_TESTS");
+        return;
+    }
+    TESTS[TEST_COUNT] = TestCase.init(name, body);
+    TEST_COUNT = TEST_COUNT + 1;
+    return;
+}
+
+# ─── Assertions ────────────────────────────────────────────────────────────
+
+/// The basic expectation. On failure it prints the expression text and the test
+/// name — the two things you need to find the line without a debugger.
+func expect(condition: bool, what: &str) -> bool {
+    if (condition == true) { return true; }
+
+    var scratch: [u8; 512];
+    var sink = Sink.init(&scratch, 512);
+    sink.put_str("  FAIL ");
+    sink.put_str(CURRENT_TEST);
+    sink.put_str(": ");
+    sink.put_str(what);
+    sink.put_byte(10);
+
+    var ignored = sys.write_all(sys.FD_STDERR, &scratch, sink.len);
+    return false;
+}
+
+/// Equality with both values printed. Integer-only: comparing floats in a test
+/// needs an epsilon, and offering `expect_eq` for floats invites `==` on f64,
+/// which is the bug this project spends a whole rule (NX0303) forbidding.
+func expect_eq(actual: i64, expected: i64, what: &str) -> bool {
+    if (actual == expected) { return true; }
+
+    var scratch: [u8; 512];
+    var sink = Sink.init(&scratch, 512);
+    sink.put_str("  FAIL ");
+    sink.put_str(CURRENT_TEST);
+    sink.put_str(": ");
+    sink.put_str(what);
+    sink.put_str(" — expected ");
+    sink.put_i64(sink, expected);
+    sink.put_str(", got ");
+    sink.put_i64(sink, actual);
+    sink.put_byte(10);
+
+    var ignored = sys.write_all(sys.FD_STDERR, &scratch, sink.len);
+    return false;
+}
+
+func expect_str_eq(actual: &str, expected: &str, what: &str) -> bool {
+    var a = actual;
+    var b = expected;
+    if (a.len == b.len) {
+        var i: usize = 0;
+        var same = true;
+        while (i < a.len) {
+            if (a.byte_at(i) != b.byte_at(i)) { same = false; break; }
+            i = i + 1;
+        }
+        if (same == true) { return true; }
+    }
+
+    var scratch: [u8; 512];
+    var sink = Sink.init(&scratch, 512);
+    sink.put_str("  FAIL ");
+    sink.put_str(CURRENT_TEST);
+    sink.put_str(": ");
+    sink.put_str(what);
+    sink.put_str(" — expected \"");
+    sink.put_str(expected);
+    sink.put_str("\", got \"");
+    sink.put_str(actual);
+    sink.put_str("\"");
+    sink.put_byte(10);
+
+    var ignored = sys.write_all(sys.FD_STDERR, &scratch, sink.len);
+    return false;
+}
+
+/// Fail unconditionally, with a message. For the branch that should be impossible.
+func fail(what: &str) -> bool {
+    return expect(false, what);
+}
+
+# ─── Runner ────────────────────────────────────────────────────────────────
+
+/// Run every registered test. Returns the process exit code: 0 if all passed.
+///
+/// Ordering is registration order, which is source order — so a failure list reads
+/// top to bottom like the file does.
+func run_all() -> i32 {
+    print("running ");
+    print_u64(TEST_COUNT);
+    print(" tests\n");
+
+    var i: usize = 0;
+    while (i < TEST_COUNT) {
+        var test = TESTS[i];
+        if (test.is_enabled == false) {
+            TESTS_SKIPPED = TESTS_SKIPPED + 1;
+            i = i + 1;
+            continue;
+        }
+
+        CURRENT_TEST = test.name;
+        var passed = test.run();
+
+        if (passed == true) {
+            TESTS_PASSED = TESTS_PASSED + 1;
+            print("  ok    ");
+            print(test.name);
+            print("\n");
+        } else {
+            TESTS_FAILED = TESTS_FAILED + 1;
+        }
+        i = i + 1;
+    }
+
+    print_summary();
+    check_heap();
+
+    if (TESTS_FAILED > 0) { return 1; }
+    return 0;
+}
+
+/// Run one test by name — for the `--filter` case, which is what you use while
+/// fixing a single failure.
+func run_one(name: &str) -> i32 {
+    var i: usize = 0;
+    while (i < TEST_COUNT) {
+        var test = TESTS[i];
+        if (str_eq(test.name, name) == true) {
+            CURRENT_TEST = test.name;
+            var passed = test.run();
+            if (passed == true) { return 0; }
+            return 1;
+        }
+        i = i + 1;
+    }
+    eprintln("test: no such test");
+    return 1;
+}
+
+func print_summary() {
+    print("\n");
+    print_u64(TESTS_PASSED);
+    print(" passed, ");
+    print_u64(TESTS_FAILED);
+    print(" failed");
+    if (TESTS_SKIPPED > 0) {
+        print(", ");
+        print_u64(TESTS_SKIPPED);
+        print(" skipped");
+    }
+    print("\n");
+    return;
+}
+
+/// A test run that leaks is a failing test run. The compiler leaks per file, and
+/// per-file leaks are invisible until CI runs out of memory, so the harness makes
+/// the count visible on every run.
+func check_heap() {
+    var live = mem.HEAP.live_allocations();
+    if (live > 0) {
+        print("heap: ");
+        print_u64(live);
+        print(" allocations not freed\n");
+        TESTS_FAILED = TESTS_FAILED + 1;
+    }
+
+    var corrupt = mem.HEAP.validate();
+    if (corrupt != 0) {
+        print("heap: corrupted at ");
+        print_hex(corrupt as usize);
+        print("\n");
+        TESTS_FAILED = TESTS_FAILED + 1;
+    }
+    return;
+}
+
+# ─── Small printing helpers ───────────────────────────────────────────────
+
+func print_u64(value: u64) {
+    var scratch: [u8; 32];
+    var sink = Sink.init(&scratch, 32);
+    sink.put_u64(sink, value);
+    print(sink.as_str());
+    return;
+}
+
+func print_hex(value: usize) {
+    var scratch: [u8; 32];
+    var sink = Sink.init(&scratch, 32);
+    sink.put_str("0x");
+    sink.put_hex(sink, value as u64, 0);
+    print(sink.as_str());
+    return;
+}
+
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}

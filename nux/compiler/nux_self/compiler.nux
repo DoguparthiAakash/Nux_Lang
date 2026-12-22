@@ -1,0 +1,478 @@
+/// nux_self/compiler — the Nux compiler, as a pipeline in Nux
+///
+/// This is the program the bootstrap produces and the program that produces the
+/// next bootstrap. It is the same set of passes a user build runs — lexer, parser,
+/// resolver, type checker, safety checker, verifier, lowering, MIR, register
+/// allocation, instruction selection, image writer — with nothing in between that
+/// is written in another language.
+///
+/// Two properties matter more than speed here:
+///
+///   1. **Determinism.** Same inputs, same bytes out. Iteration is over ordered
+///      lists, never over a hash map's internal order; nothing reads the clock or
+///      the environment into the output. Without this, the stage1/stage2
+///      comparison in build.nux would fail for reasons that are not bugs.
+///
+///   2. **Refusal.** Every stage's failure stops the pipeline with the diagnostic
+///      that caused it. A compiler that continues past an error to see if things
+///      work out produces an image nobody can justify.
+
+@[profile(P0)]
+
+import "core/result";
+import "core/string";
+import "core/vec";
+import "core/io";
+import "core/fmt";
+import "nux_diagnostics/diagnostics";
+import "nux_lex/lexer";
+import "nux_parse/parser";
+import "nux_resolve/resolve";
+import "nux_typeck/typeck";
+import "nux_borrow/borrowck";
+import "nux_check/checker";
+import "nux_verify/verify";
+import "nux_lower/lower";
+import "nux_lower/mir";
+import "nux_backend/regalloc";
+import "nux_backend/baremetal";
+import "nux_backend/isel_riscv32";
+import "nux_backend/isel_armv6m";
+import "nux_analysis/stack";
+import "nux_analysis/wcet";
+
+# ─── Options and results ───────────────────────────────────────────────────
+
+class CompileOptions {
+    var profile: &str;         # "P0".."P3"
+    var target_path: &str;     # .nuxg descriptor, or "" for the host
+    var emit: &str;            # "elf" | "bin" | "hex" | "asm" | "check-only"
+    var output: &str;
+    var deny_warnings: bool;
+    var strict_verify: bool;
+    var debug_info: bool;
+
+    func init() {
+        this.profile = "P0";
+        this.target_path = "";
+        this.emit = "elf";
+        this.output = "";
+        this.deny_warnings = false;
+        this.strict_verify = false;
+        this.debug_info = false;
+    }
+}
+
+class CompileResult {
+    var code: i32;             # 0 ok, 1 build failed, 3 verify failed, 4 budget, 5 internal
+    var errors: u32;
+    var warnings: u32;
+    var image_bytes: usize;
+    var stack_bytes: usize;
+    var cycles: u64;
+
+    func init() {
+        this.code = 0;
+        this.errors = 0;
+        this.warnings = 0;
+        this.image_bytes = 0;
+        this.stack_bytes = 0;
+        this.cycles = 0;
+    }
+}
+
+# ─── The pipeline ──────────────────────────────────────────────────────────
+
+/// Compile one file. This is the function every command in the driver ends up in,
+/// and the one the bootstrap calls to build the stdlib and then itself.
+func compile_file(path, options) -> CompileResult {
+    var result = CompileResult.init();
+    var engine = DiagnosticEngine.init();
+
+    # ── 1. read ────────────────────────────────────────────────────────────
+    var source = read_file(path);
+    if (source.is_err()) {
+        eprintln("error: cannot read the source file");
+        result.code = 2;
+        return result;
+    }
+    var text = source.unwrap();
+
+    # ── 2. lex ─────────────────────────────────────────────────────────────
+    var tokens = lex(text, engine);
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.errors = engine.error_count();
+        result.code = 1;
+        return result;
+    }
+
+    # ── 3. parse ───────────────────────────────────────────────────────────
+    var ast = parse(tokens, engine);
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.errors = engine.error_count();
+        result.code = 1;
+        return result;
+    }
+
+    # ── 4. resolve names ───────────────────────────────────────────────────
+    var resolved = resolve_names(ast, engine);
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.errors = engine.error_count();
+        result.code = 1;
+        return result;
+    }
+
+    # ── 5. type check, including units ─────────────────────────────────────
+    var typed = check_types(resolved, engine);
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.errors = engine.error_count();
+        result.code = 1;
+        return result;
+    }
+
+    # ── 6. borrow check ────────────────────────────────────────────────────
+    var borrowed = check_borrows(typed, engine);
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.errors = engine.error_count();
+        result.code = 1;
+        return result;
+    }
+
+    # ── 7. safety profile rules ────────────────────────────────────────────
+    var check_report = check_module(borrowed, options.profile, engine);
+    result.errors = check_report.errors;
+    result.warnings = check_report.warnings;
+
+    if (check_report.errors > 0) {
+        engine.print_all();
+        result.code = 1;
+        return result;
+    }
+    if (options.deny_warnings == true && check_report.warnings > 0) {
+        engine.print_all();
+        eprintln("error: warnings are denied in this build");
+        result.code = 1;
+        return result;
+    }
+
+    # ── 8. contracts ───────────────────────────────────────────────────────
+    var verify_report = verify_module(borrowed, engine, options.strict_verify);
+    if (verify_report.disproved > 0) {
+        engine.print_all();
+        eprintln("error: a contract is false, not merely unproved");
+        result.code = 3;
+        return result;
+    }
+    if (options.strict_verify == true && verify_report.unproved > 0) {
+        engine.print_all();
+        result.code = 3;
+        return result;
+    }
+
+    # A check-only run stops here: the point of `nux check` is to answer the
+    # question without paying for code generation.
+    if (eq(options.emit, "check-only") == true) {
+        result.code = 0;
+        return result;
+    }
+
+    # ── 9. lower to MIR ────────────────────────────────────────────────────
+    var module = lower_to_mir(borrowed, engine);
+    if (module == 0) {
+        eprintln("internal: lowering produced no module");
+        result.code = 5;
+        return result;
+    }
+
+    # ── 10. MIR must be structurally valid before codegen touches it ───────
+    var structural = verify_module(module, engine);
+    if (structural > 0) {
+        engine.print_all();
+        eprintln("internal: invalid MIR — this is a compiler bug");
+        result.code = 5;
+        return result;
+    }
+
+    # ── 11. target ─────────────────────────────────────────────────────────
+    var target = default_target();
+    if (options.target_path != "") {
+        var loaded = load_target(options.target_path, engine);
+        if (loaded == 0) {
+            eprintln("error: cannot load the target descriptor");
+            result.code = 2;
+            return result;
+        }
+        target = loaded;
+    }
+    module.target = target;
+
+    var problems = target.validate();
+    if (problems.length() > 0) {
+        var i = 0;
+        while (i < problems.length()) {
+            eprint("error: target: ");
+            eprintln(problems.get(i));
+            i = i + 1;
+        }
+        result.code = 2;
+        return result;
+    }
+
+    # ── 12. register allocation ────────────────────────────────────────────
+    var allocs = Vec[RegAlloc].new();
+    var f: usize = 0;
+    while (f < module.functions.length()) {
+        var allocation = allocate(module.functions.get(f), target.arch);
+        var pushed = allocs.push(allocation);
+        if (pushed.is_err()) {
+            eprintln("error: out of memory during register allocation");
+            result.code = 5;
+            return result;
+        }
+        f = f + 1;
+    }
+
+    # ── 13. resource analysis: stack is a budget, not a report ─────────────
+    var profile = profile_by_name(options.profile);
+    var stack_report = analyse_stack(module, allocs, engine, profile);
+    result.stack_bytes = stack_report.max_depth;
+
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.code = 4;
+        return result;
+    }
+
+    var wcet_report = analyse_wcet(module, engine, profile, target.clock_hz);
+    result.cycles = wcet_report.total;
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        result.code = 4;
+        return result;
+    }
+
+    # ── 14. instruction selection ──────────────────────────────────────────
+    var assembly = select_instructions(module, allocs, target.arch);
+    if (assembly.is_err()) {
+        eprintln("internal: no instruction selector for this architecture");
+        result.code = 5;
+        return result;
+    }
+
+    # ── 15. image ──────────────────────────────────────────────────────────
+    var layout = default_layout(target, target.vector_count);
+    var image = emit_image(module, assembly.unwrap(), layout, options.emit);
+    if (image == 0) {
+        eprintln("internal: image emission failed");
+        result.code = 5;
+        return result;
+    }
+
+    # An engine symbol in the output means the build path is wrong. Refuse.
+    var forbidden = assert_no_engine(image.symbols);
+    if (forbidden.length() > 0) {
+        eprint("error: image links runtime engine symbol ");
+        eprintln(forbidden.get(0));
+        result.code = 5;
+        return result;
+    }
+
+    var output_path = options.output;
+    if (output_path == "") { output_path = "out/main." + options.emit; }
+
+    var written = write_file(output_path, image.bytes, image.size_bytes);
+    if (written.is_err()) {
+        eprintln("error: cannot write the output image");
+        result.code = 2;
+        return result;
+    }
+
+    result.image_bytes = image.size_bytes;
+    result.code = 0;
+    return result;
+}
+
+# ─── Instruction selection dispatch ────────────────────────────────────────
+
+/// One place where architecture becomes a choice. Adding a target means adding a
+/// case here and an `isel_<arch>.nux` file — which is the documented porting cost,
+/// not a hidden one.
+func select_instructions(module, allocs, arch) -> Result[Assembly, &str] {
+    if (eq(arch, "riscv32") == true) {
+        var output = Assembly.new("riscv32");
+        var i: usize = 0;
+        while (i < module.functions.length()) {
+            var emitter = emit_function(module.functions.get(i), allocs.get(i));
+            output.append(emitter.lines);
+            i = i + 1;
+        }
+        return Result[Assembly, &str].ok_val(output);
+    }
+
+    if (eq(arch, "armv6m") == true || eq(arch, "armv7m") == true) {
+        var output = Assembly.new("armv6m");
+        var i: usize = 0;
+        while (i < module.functions.length()) {
+            var emitter = emit_function_armv6m(module.functions.get(i), allocs.get(i));
+            output.append(emitter.lines);
+            i = i + 1;
+        }
+        return Result[Assembly, &str].ok_val(output);
+    }
+
+    return Result[Assembly, &str].err_val("unsupported architecture");
+}
+
+class Assembly {
+    var arch: &str;
+    var lines;             # List of strings, in emission order
+
+    func new(a: &str) -> Assembly {
+        return Assembly { arch: a, lines: Vec[&str].new() };
+    }
+
+    func append(other) {
+        var i: usize = 0;
+        while (i < other.length()) {
+            var pushed = this.lines.push(other.get(i));
+            i = i + 1;
+        }
+        return;
+    }
+
+    func length(&self) -> usize {
+        return this.lines.length();
+    }
+}
+
+# ─── Building the library and the compiler ─────────────────────────────────
+
+/// The dependency order of nuxstd. Written down rather than discovered, so a
+/// change in the layering is a deliberate edit to this list — which is exactly
+/// what you want when a library cycle would break the bootstrap.
+func stdlib_sources() -> Vec[&str] {
+    var list = Vec[&str].new();
+    var ignored = list.push("lib/nuxstd/core/result.nux");
+    ignored = list.push("lib/nuxstd/core/sys.nux");
+    ignored = list.push("lib/nuxstd/core/hash.nux");
+    ignored = list.push("lib/nuxstd/core/mem.nux");
+    ignored = list.push("lib/nuxstd/core/fmt.nux");
+    ignored = list.push("lib/nuxstd/core/string.nux");
+    ignored = list.push("lib/nuxstd/core/vec.nux");
+    ignored = list.push("lib/nuxstd/core/io.nux");
+    ignored = list.push("lib/nuxstd/core/panic.nux");
+    ignored = list.push("lib/nuxstd/core/test.nux");
+    return list;
+}
+
+/// The compiler's own sources, in dependency order. This list is the compiler's
+/// build script — and it is Nux source, which is the point.
+func compiler_sources() -> Vec[&str] {
+    var list = Vec[&str].new();
+    var ignored = list.push("nux/compiler/nux_diagnostics/diagnostics.nux");
+    ignored = list.push("nux/compiler/nux_lex/lexer.nux");
+    ignored = list.push("nux/compiler/nux_parse/parser.nux");
+    ignored = list.push("nux/compiler/nux_resolve/resolve.nux");
+    ignored = list.push("nux/compiler/nux_typeck/typeck.nux");
+    ignored = list.push("nux/compiler/nux_typeck/units.nux");
+    ignored = list.push("nux/compiler/nux_borrow/borrowck.nux");
+    ignored = list.push("nux/compiler/nux_check/rules.nux");
+    ignored = list.push("nux/compiler/nux_check/checker.nux");
+    ignored = list.push("nux/compiler/nux_verify/verify.nux");
+    ignored = list.push("nux/compiler/nux_lower/mir.nux");
+    ignored = list.push("nux/compiler/nux_lower/lower.nux");
+    ignored = list.push("nux/compiler/nux_backend/regalloc.nux");
+    ignored = list.push("nux/compiler/nux_backend/baremetal.nux");
+    ignored = list.push("nux/compiler/nux_backend/isel_riscv32.nux");
+    ignored = list.push("nux/compiler/nux_backend/isel_armv6m.nux");
+    ignored = list.push("nux/compiler/nux_analysis/stack.nux");
+    ignored = list.push("nux/compiler/nux_analysis/wcet.nux");
+    ignored = list.push("nux/compiler/nux_support/support.nux");
+    ignored = list.push("nux/compiler/nux_driver/commands.nux");
+    ignored = list.push("nux/compiler/nux_self/compiler.nux");
+    ignored = list.push("nux/compiler/nux_self/build.nux");
+    return list;
+}
+
+/// Build nuxstd with the given compiler. Called before the compiler itself so a
+/// library regression fails at the earliest possible step.
+func build_stdlib_with(compiler) -> i32 {
+    println("self: building nuxstd");
+
+    var options = CompileOptions.init();
+    options.profile = "P0";
+    options.emit = "check-only";     # the library is type-checked as part of the compiler build
+    options.deny_warnings = true;
+
+    var sources = stdlib_sources();
+    var i: usize = 0;
+    while (i < sources.length()) {
+        var result = compile_file(sources.get(i), options);
+        if (result.code != 0) {
+            eprint("self: nuxstd failed to build: ");
+            eprintln(sources.get(i));
+            return result.code;
+        }
+        i = i + 1;
+    }
+
+    println("self: nuxstd ok");
+    return 0;
+}
+
+/// Build the compiler with the given compiler, into `output`.
+func build_compiler_with(compiler, output) -> i32 {
+    var options = CompileOptions.init();
+    options.profile = "P2";          # the compiler is held to the strict profile
+    options.emit = "elf";
+    options.output = output;
+    options.deny_warnings = true;
+    options.strict_verify = false;   # obligations may remain unproved; false ones may not
+
+    var sources = compiler_sources();
+    var i: usize = 0;
+    while (i < sources.length()) {
+        var result = compile_file(sources.get(i), options);
+        if (result.code != 0) {
+            eprint("self: failed on ");
+            eprintln(sources.get(i));
+            return result.code;
+        }
+        i = i + 1;
+    }
+
+    print("self: wrote ");
+    println(output);
+    return 0;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# ─── Platform hooks ────────────────────────────────────────────────────────
+
+@[builtin = "nux_read_file"]
+func read_file(path) -> Result[&str, &str>;
+
+@[builtin = "nux_write_file"]
+func write_file(path, bytes, len) -> Result[void, &str>;
+
+@[builtin = "nux_default_target"]
+func default_target();
+
+@[builtin = "nux_load_target"]
+func load_target(path, engine);

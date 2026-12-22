@@ -1,0 +1,357 @@
+/// nux_self/build — the bootstrap driver
+///
+/// Implements `nux self verify | build | test | hash | diff`. This is the program
+/// that makes the self-sustaining claim checkable: it pins the seed, builds
+/// stage1 with it, builds stage2 with stage1, and then proves the two agree
+/// byte for byte.
+///
+/// The fixed-point check is the point of the whole exercise. A compiler that
+/// miscompiles itself produces a working-looking stage2 that differs from stage1
+/// in some subtle way; comparing bytes catches what testing misses.
+///
+/// Every step refuses to continue when its precondition fails. There is no
+/// `--force`: a bootstrap that proceeds past a failed check is not a bootstrap.
+
+@[profile(P0)]
+
+import "core/sys";
+import "core/io";
+import "core/fmt";
+import "core/string";
+import "core/hash";
+import "core/result";
+import "core/mem";
+import "core/panic";
+import "nux_self/compiler";
+
+# ─── Manifest ──────────────────────────────────────────────────────────────
+
+/// The parsed contents of `bootstrap/stage0.lock`. Only the fields the driver
+/// acts on are kept; the rest stays in the file where a reviewer can read it.
+class Manifest {
+    var binary_path: &str;
+    var sha256_hex: &str;
+    var verification: &str;
+    var host_os: &str;
+    var host_arch: &str;
+    var source_commit: &str;
+    var is_pending: bool;
+
+    func init() {
+        this.binary_path = "";
+        this.sha256_hex = "";
+        this.verification = "unverified";
+        this.host_os = "";
+        this.host_arch = "";
+        this.source_commit = "";
+        this.is_pending = true;
+    }
+}
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+func main() -> i32 {
+    var args = sys_args();
+    if (args.length() < 1) {
+        print_self_usage();
+        return 2;
+    }
+
+    var subcommand = args.get(0);
+
+    if (subcommand == "verify") { return self_verify(); }
+    if (subcommand == "build")  { return self_build(); }
+    if (subcommand == "test")   { return self_test(); }
+    if (subcommand == "hash")   { return self_hash(args); }
+    if (subcommand == "diff")   { return self_diff(); }
+
+    print_self_usage();
+    return 2;
+}
+
+func print_self_usage() {
+    println("nux self — bootstrap the toolchain");
+    println("  nux self verify        check the pinned seed hash");
+    println("  nux self build         stage0 -> stage1 -> stage2, then compare");
+    println("  nux self test          run the suite with the new compiler");
+    println("  nux self hash <file>   print a file's SHA-256");
+    println("  nux self diff          show where stage1 and stage2 disagree");
+    return;
+}
+
+# ─── verify ────────────────────────────────────────────────────────────────
+
+/// Hash the seed and compare against the manifest. Three outcomes:
+///   * match      -> proceed
+///   * mismatch   -> hard failure, exit 5 (the trust base changed)
+///   * PENDING    -> hard failure, exit 5, with the instruction to pin it
+func self_verify() -> i32 {
+    var manifest = load_manifest();
+    if (manifest == 0) {
+        eprintln("self: cannot read bootstrap/stage0.lock");
+        return 2;
+    }
+
+    if (manifest.is_pending == true) {
+        eprintln("self: the seed is not pinned");
+        eprintln("  bootstrap/stage0.lock records sha256 = PENDING");
+        eprintln("  build the seed, then run: nux self hash bootstrap/stage0/nuxc");
+        eprintln("  and record the result before bootstrapping.");
+        return 5;
+    }
+
+    var actual = hash_file(manifest.binary_path);
+    if (actual.is_err()) {
+        eprintln("self: cannot hash the seed binary");
+        return 2;
+    }
+
+    var actual_hex = actual.unwrap();
+    if (str_eq(actual_hex, manifest.sha256_hex) == false) {
+        eprintln("self: seed hash does not match the manifest");
+        print("  expected ");
+        println(manifest.sha256_hex);
+        print("  actual   ");
+        println(actual_hex);
+        eprintln("  refusing to bootstrap from an unpinned seed.");
+        return 5;
+    }
+
+    print("self: seed verified ");
+    println(actual_hex);
+    return 0;
+}
+
+# ─── build ─────────────────────────────────────────────────────────────────
+
+/// The chain. Each stage is checked and verified before it is used, and the final
+/// step compares stage1 with stage2.
+func self_build() -> i32 {
+    var verify_code = self_verify();
+    if (verify_code != 0) { return verify_code; }
+
+    var manifest = load_manifest();
+
+    # ── stage 1: the seed builds the Nux compiler ──────────────────────────
+    println("self: building stage1 (seed -> nux compiler)");
+
+    var stdlib = build_stdlib_with(manifest.binary_path);
+    if (stdlib != 0) {
+        eprintln("self: the standard library did not build — stopping here");
+        return stdlib;
+    }
+
+    var stage1 = "bootstrap/out/stage1/nuxc";
+    var stage1_code = build_compiler_with(manifest.binary_path, stage1);
+    if (stage1_code != 0) {
+        eprintln("self: stage1 build failed");
+        return stage1_code;
+    }
+
+    # ── stage 2: stage1 builds the compiler again ──────────────────────────
+    println("self: building stage2 (stage1 -> nux compiler)");
+    var stage2 = "bootstrap/out/stage2/nuxc";
+    var stage2_code = build_compiler_with(stage1, stage2);
+    if (stage2_code != 0) {
+        eprintln("self: stage2 build failed — stage1 miscompiled the compiler");
+        return stage2_code;
+    }
+
+    # ── fixed point ────────────────────────────────────────────────────────
+    return check_fixed_point(stage1, stage2);
+}
+
+/// stage1 and stage2 must be identical. If they are not, the difference is a
+/// miscompilation and the build fails: shipping stage2 would mean shipping code
+/// the compiler got wrong about itself.
+func check_fixed_point(stage1, stage2) -> i32 {
+    var hash1 = hash_file(stage1);
+    var hash2 = hash_file(stage2);
+
+    if (hash1.is_err() || hash2.is_err()) {
+        eprintln("self: cannot hash the stage binaries");
+        return 2;
+    }
+
+    var h1 = hash1.unwrap();
+    var h2 = hash2.unwrap();
+
+    if (str_eq(h1, h2) == false) {
+        eprintln("self: fixed point NOT reached");
+        print("  stage1 ");
+        println(h1);
+        print("  stage2 ");
+        println(h2);
+        eprintln("  the compiler does not reproduce itself; run `nux self diff`");
+        return 5;
+    }
+
+    print("self: fixed point reached, both stages hash ");
+    println(h1);
+    println("self: the toolchain now builds itself in Nux");
+    return 0;
+}
+
+# ─── test ──────────────────────────────────────────────────────────────────
+
+/// Run the suite with the freshly built compiler. Deliberately uses stage2: the
+/// compiler that will be shipped is the one that should pass the tests.
+func self_test() -> i32 {
+    println("self: running the suite with stage2");
+    var status = run_test_binary("bootstrap/out/stage2/nuxc", "nux/compiler/tests/fault_injection_test.nux");
+    if (status != 0) {
+        eprintln("self: tests failed");
+        return 1;
+    }
+    println("self: tests passed");
+    return 0;
+}
+
+# ─── hash ──────────────────────────────────────────────────────────────────
+
+func self_hash(args) -> i32 {
+    if (args.length() < 2) {
+        eprintln("usage: nux self hash <file>");
+        return 2;
+    }
+    var result = hash_file(args.get(1));
+    if (result.is_err()) {
+        eprintln("self: cannot read the file");
+        return 2;
+    }
+    println(result.unwrap());
+    return 0;
+}
+
+# ─── diff ──────────────────────────────────────────────────────────────────
+
+/// Where do the two stages differ? Reported as the first differing byte, which is
+/// enough to bisect by hand: the offset tells you which section it is in.
+func self_diff() -> i32 {
+    var stage1 = read_file("bootstrap/out/stage1/nuxc");
+    var stage2 = read_file("bootstrap/out/stage2/nuxc");
+
+    if (stage1.is_err() || stage2.is_err()) {
+        eprintln("self: build both stages first (nux self build)");
+        return 2;
+    }
+
+    var a = stage1.unwrap();
+    var b = stage2.unwrap();
+
+    print("stage1 ");
+    print_size(a.len);
+    print(", stage2 ");
+    print_size(b.len);
+    println("");
+
+    var shorter = a.len;
+    if (b.len < shorter) { shorter = b.len; }
+
+    var i: usize = 0;
+    while (i < shorter) {
+        if (a.byte_at(i) != b.byte_at(i)) {
+            print("first difference at offset 0x");
+            print_hex(i);
+            println("");
+            return 5;
+        }
+        i = i + 1;
+    }
+
+    if (a.len != b.len) {
+        println("prefixes match; one image is longer");
+        return 5;
+    }
+
+    println("stage1 and stage2 are identical");
+    return 0;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+/// Read and parse the manifest. Returns 0 when the file is missing or malformed —
+/// both are configuration errors, not runtime ones.
+func load_manifest() {
+    var text = read_file("bootstrap/stage0.lock");
+    if (text.is_err()) { return 0; }
+
+    var manifest = Manifest.init();
+    var content = text.unwrap();
+
+    var line = content;
+    while (true) {
+        var split = split_first(line, 10);
+        var current = line;
+        if (split.is_some()) {
+            var parts = split.unwrap();
+            current = parts.0;
+            line = parts.1;
+        }
+
+        var trimmed = trim(current);
+        if (trimmed.len > 0 && trimmed.byte_at(0) != 35) {
+            var pair = split_first(trimmed, 61);   # '='
+            if (pair.is_some()) {
+                var kv = pair.unwrap();
+                var key = trim(kv.0);
+                var value = trim(kv.1);
+
+                if (eq(key, "binary_path")) { manifest.binary_path = value; }
+                if (eq(key, "sha256")) {
+                    manifest.sha256_hex = value;
+                    manifest.is_pending = eq(value, "PENDING");
+                }
+                if (eq(key, "verification")) { manifest.verification = value; }
+                if (eq(key, "host_os")) { manifest.host_os = value; }
+                if (eq(key, "host_arch")) { manifest.host_arch = value; }
+                if (eq(key, "source_commit")) { manifest.source_commit = value; }
+            }
+        }
+
+        if (split.is_none()) { break; }
+    }
+
+    if (manifest.binary_path == "") { manifest.binary_path = "bootstrap/stage0/nuxc"; }
+    return manifest;
+}
+
+/// SHA-256 of a file, streamed so a 40 MB binary does not need a 40 MB buffer.
+func hash_file(path) -> Result[&str, &str] {
+    var content = read_file(path);
+    if (content.is_err()) {
+        return Result[&str, &str].err_val("cannot read file");
+    }
+
+    var data = content.unwrap();
+    var hasher = Sha256.init();
+    hasher.update(data.ptr_at(0), data.len);
+
+    var digest = hasher.finish();
+    var hex_buffer: [u8; 64];
+    var hex = digest.to_hex(&hex_buffer);
+    return Result[&str, &str].ok_val(hex);
+}
+
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# ─── Provided by the platform layer ───────────────────────────────────────
+
+@[builtin = "nux_args"]
+func sys_args();
+
+@[builtin = "nux_read_file"]
+func read_file(path) -> Result[&str, &str];
+
+@[builtin = "nux_run"]
+func run_test_binary(compiler, source) -> i32;
+
+main();

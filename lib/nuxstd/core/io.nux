@@ -1,0 +1,297 @@
+/// nuxstd::core::io — buffered I/O over raw syscalls, in Nux
+///
+/// Unbuffered writes are a syscall per byte, which turns a compiler's diagnostics
+/// into the slowest part of a build. This module buffers, flushes, and reports
+/// short writes — the three things that separate usable output from output that
+/// is occasionally missing its last line.
+///
+/// The flush discipline is the part that matters in practice: `stdout` is flushed
+/// before reading input, before exiting, and when the buffer is full. A program
+/// that exits without flushing loses the line that explains why it exited.
+
+@[no_std]
+
+import "core/result";
+import "core/sys";
+import "core/fmt";
+
+# ─── Writer ────────────────────────────────────────────────────────────────
+
+/// A buffered writer over a file descriptor. The buffer is caller-owned, so a
+/// writer can live on the stack, in a static, or in an arena — no allocation.
+class Writer {
+    var fd: i32;
+    var buffer: *u8;
+    var capacity: usize;
+    var len: usize;
+    var write_errors: u32;
+
+    func init(fd: i32, buf: *u8, cap: usize) {
+        this.fd = fd;
+        this.buffer = buf;
+        this.capacity = cap;
+        this.len = 0;
+        this.write_errors = 0;
+    }
+
+    func write_byte(&mut self, byte: u8) -> Result[void, SysError] {
+        if (this.len >= this.capacity) {
+            var flushed = this.flush();
+            if (flushed.is_err()) { return flushed; }
+        }
+        *(this.buffer + this.len) = byte;
+        this.len = this.len + 1;
+        return Result[void, SysError].ok_val(void);
+    }
+
+    func write_bytes(&mut self, source: *u8, count: usize) -> Result[void, SysError] {
+        var i: usize = 0;
+        while (i < count) {
+            var result = this.write_byte(*(source + i));
+            if (result.is_err()) { return result; }
+            i = i + 1;
+        }
+        return Result[void, SysError].ok_val(void);
+    }
+
+    func write_str(&mut self, text: &str) -> Result[void, SysError> {
+        var i: usize = 0;
+        while (i < text.len) {
+            var result = this.write_byte(text.byte_at(i));
+            if (result.is_err()) { return result; }
+            i = i + 1;
+        }
+        return Result[void, SysError].ok_val(void);
+    }
+
+    /// Push everything buffered to the descriptor. Called by the destructor-less
+    /// discipline: explicitly, before exit, before input, and on overflow.
+    func flush(&mut self) -> Result[void, SysError> {
+        if (this.len == 0) { return Result[void, SysError].ok_val(void); }
+
+        var written = sys.write_all(this.fd, this.buffer, this.len);
+        this.len = 0;
+
+        if (written.is_err()) {
+            this.write_errors = this.write_errors + 1;
+            return Result[void, SysError].err_val(written.unwrap_err());
+        }
+        return Result[void, SysError].ok_val(void);
+    }
+
+    /// A Sink view of the buffer, so the formatters in core/fmt write directly
+    /// into it with no intermediate copy.
+    func sink(&self) -> Sink {
+        var s = Sink.init(this.buffer + this.len, this.capacity - this.len);
+        return s;
+    }
+
+    /// Adopt bytes that a Sink wrote into this writer's buffer.
+    func adopt(&mut self, sink: Sink) {
+        this.len = this.len + sink.len;
+        return;
+    }
+}
+
+# ─── Standard streams ──────────────────────────────────────────────────────
+
+# 4 KB is the usual pipe buffer size and the smallest size that makes a syscall
+# per flush amortise well. Larger costs stack on an embedded target for no gain.
+const STDIO_BUFFER_BYTES: usize = 4096;
+
+var STDOUT_BUFFER: [u8; 4096];
+var STDERR_BUFFER: [u8; 4096];
+
+var STDOUT: Writer = Writer.init(sys.FD_STDOUT, &STDOUT_BUFFER, STDIO_BUFFER_BYTES);
+var STDERR: Writer = Writer.init(sys.FD_STDERR, &STDERR_BUFFER, STDIO_BUFFER_BYTES);
+
+func stdout() -> Writer {
+    return STDOUT;
+}
+
+func stderr() -> Writer {
+    return STDERR;
+}
+
+/// Print a string to stdout, through the buffer.
+func print(text: &str) {
+    var w = STDOUT;
+    var result = w.write_str(text);
+    STDOUT = w;
+    if (result.is_err()) {
+        # Output failure is not recoverable, and it is not worth crashing over:
+        # count it and carry on. A closed pipe on a diagnostics stream should not
+        # take the compiler down.
+        return;
+    }
+    return;
+}
+
+/// Print with a trailing newline, flushing so a crash still leaves the line.
+func println(text: &str) {
+    print(text);
+    print("\n");
+    var ignored = flush_stdout();
+    return;
+}
+
+func eprint(text: &str) {
+    var w = STDERR;
+    var result = w.write_str(text);
+    STDERR = w;
+    if (result.is_err()) { return; }
+    return;
+}
+
+func eprintln(text: &str) {
+    eprint(text);
+    eprint("\n");
+    var ignored = flush_stderr();
+    return;
+}
+
+func flush_stdout() -> Result[void, SysError] {
+    var w = STDOUT;
+    var result = w.flush();
+    STDOUT = w;
+    return result;
+}
+
+func flush_stderr() -> Result[void, SysError] {
+    var w = STDERR;
+    var result = w.flush();
+    STDERR = w;
+    return result;
+}
+
+# ─── Formatted printing ────────────────────────────────────────────────────
+
+/// Format into a stack buffer and write it. 512 bytes covers every diagnostic
+/// line this compiler produces; a longer line is truncated *and* marked, rather
+/// than silently cut.
+func printf(prefix: &str, value: i64) {
+    var scratch: [u8; 512];
+    var sink = Sink.init(&scratch, 512);
+
+    sink.put_str(prefix);
+    sink.put_i64(value);
+
+    if (sink.is_full() == true) {
+        print("[truncated] ");
+    }
+    print(sink.as_str());
+    return;
+}
+
+/// Print a labelled number with a unit, the form every build message uses.
+func print_metric(label: &str, value: usize) {
+    var scratch: [u8; 512];
+    var sink = Sink.init(&scratch, 512);
+    sink.put_str(label);
+    sink.put_str(": ");
+    sink.put_size(value);
+    print(sink.as_str());
+    print("\n");
+    return;
+}
+
+/// Print an address, for the register dumps in a fault report.
+func print_address(label: &str, address: usize) {
+    var scratch: [u8; 128];
+    var sink = Sink.init(&scratch, 128);
+    sink.put_str(label);
+    sink.put_str(" = ");
+    sink.put_address(address);
+    print(sink.as_str());
+    print("\n");
+    return;
+}
+
+# ─── Reader ────────────────────────────────────────────────────────────────
+
+/// A buffered reader. `line` returns a view into the buffer, valid until the next
+/// call — no allocation per line, which is what makes reading a large source file
+/// cheap.
+class Reader {
+    var fd: i32;
+    var buffer: *u8;
+    var capacity: usize;
+    var len: usize;
+    var position: usize;
+    var eof: bool;
+
+    func init(fd: i32, buf: *u8, cap: usize) {
+        this.fd = fd;
+        this.buffer = buf;
+        this.capacity = cap;
+        this.len = 0;
+        this.position = 0;
+        this.eof = false;
+    }
+
+    /// Refill the buffer, moving any unconsumed tail to the front. Returns the
+    /// number of bytes read; 0 means end of input.
+    func fill(&mut self) -> Result[usize, SysError> {
+        var tail = this.len - this.position;
+        if (tail > 0 && this.position > 0) {
+            var i: usize = 0;
+            while (i < tail) {
+                *(this.buffer + i) = *(this.buffer + this.position + i);
+                i = i + 1;
+            }
+        }
+        this.len = tail;
+        this.position = 0;
+
+        if (tail >= this.capacity) {
+            # Buffer full with no newline: the caller must consume what is there.
+            return Result[usize, SysError].ok_val(0);
+        }
+
+        var read = sys.read(this.fd, this.buffer + tail, this.capacity - tail);
+        if (read.is_err()) { return Result[usize, SysError].err_val(read.unwrap_err()); }
+
+        var count = read.unwrap();
+        if (count == 0) { this.eof = true; }
+        this.len = tail + count;
+        return Result[usize, SysError].ok_val(count);
+    }
+
+    /// Read one line, without the newline. Returns None at end of input.
+    func line(&mut self) -> Option[&str] {
+        var scanned: usize = 0;
+
+        while (true) {
+            # Scan what is buffered for a newline.
+            while (this.position + scanned < this.len) {
+                if (*(this.buffer + this.position + scanned) == 10) {
+                    var start = this.position;
+                    var text = str_from_raw(this.buffer + start, scanned);
+                    this.position = start + scanned + 1;
+                    return Option[&str].some_val(text);
+                }
+                scanned = scanned + 1;
+            }
+
+            # No newline buffered: refill and continue, unless input ended.
+            var filled = this.fill();
+            if (filled.is_err()) { return Option[&str].none_val(); }
+            if (filled.unwrap() == 0) {
+                if (this.len == 0) { return Option[&str].none_val(); }
+                # Last line without a trailing newline is still a line.
+                var tail = str_from_raw(this.buffer, this.len);
+                this.position = this.len;
+                return Option[&str].some_val(tail);
+            }
+            scanned = this.len - this.position;
+        }
+        return Option[&str].none_val();
+    }
+
+    func at_eof(&self) -> bool {
+        return this.eof == true && this.position >= this.len;
+    }
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
