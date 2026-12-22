@@ -197,6 +197,8 @@ executes natively — and the compiler derives the rest.
   last step of a build no longer needs an external assembler for the instructions the selector emits
 - `nux_hw/disassemble.nux` — the decoder, which exists mainly so the encoder can be checked: encode, decode,
   compare, and a field in the wrong bits is caught without hardware
+- `nux_hw/sim.nux` — a functional RV32I simulator, so "it compiles" can become "it computes": emitted bytes are
+  loaded and executed, with a step budget and traps rather than hangs
 - `nux_hw/driver_uart.nux` — one UART driver for every described part: it resolves the status and data registers
   by field name from the description, so there is nothing to port
 - `nux_hw/driver_gpio.nux` — the same for pins, including the parts where direction is one bit per pin and the

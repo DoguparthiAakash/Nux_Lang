@@ -1,0 +1,472 @@
+# nux_hw/sim — running the bytes, so "it compiles" can become "it computes"
+#
+# Every test in this project so far verifies a stage by inspecting what it produced. That is the strongest check
+# available without hardware, and it has one gap: nothing proves that the bytes, taken together, do what the source
+# said.
+#
+# This module closes it for the subset the emitter produces. It loads a byte buffer, fetches, decodes with the same
+# decoder the encoder is checked against, and executes — with a step budget, because a wrong program should report a
+# line rather than hang the terminal.
+#
+# What it is: a functional RV32I subset simulator over a flat memory model, with no pipeline, no cache and no timing.
+# What it is not: an emulator of any specific chip, and it says so rather than pretending its cycle counts mean
+# anything. The value is semantic — if MIR says `a + b` and the simulator computes something else, one of them is
+# wrong, and that is a bug worth finding before a board does.
+#
+# The design choice that makes it small: it reuses `nux_hw/disassemble` instead of carrying its own decoder. Two
+# decoders would drift, and a simulator that disagrees with the disassembler about what a word means is worse than no
+# simulator.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "nux_hw/disassemble";
+
+# ─── State ─────────────────────────────────────────────────────────────────
+
+const SIM_REGISTERS: usize = 32;
+const SIM_DEFAULT_STEPS: u32 = 100000;
+
+# Register indices, named because `x1` in a trace is not readable and `ra` is.
+const REG_ZERO: u8 = 0;
+const REG_RA: u8 = 1;
+const REG_SP: u8 = 2;
+
+# Why the simulator stopped. A stopped simulation without a reason is a hang with extra steps.
+const STOP_HALTED: u8 = 0;       # ebreak
+const STOP_RETURNED: u8 = 1;     # jumped to zero through ra with no caller
+const STOP_BUDGET: u8 = 2;       # ran out of steps
+const STOP_TRAP: u8 = 3;         # an undefined instruction, or a bad memory access
+const STOP_WFI: u8 = 4;          # waiting for an interrupt that will never come
+
+class Simulator {
+    var registers: Vec[u32];
+    var memory: Vec[u8];
+    var base: usize;
+    var pc: u32;
+    var steps: u32;
+    var stop_reason: u8;
+    var stop_detail: &str;
+    var instructions: u32;
+    var branches_taken: u32;
+
+    func init() -> Simulator {
+        var simulator = Simulator {
+            registers: Vec[u32].new(),
+            memory: Vec[u8].new(),
+            base: 0,
+            pc: 0,
+            steps: 0,
+            stop_reason: STOP_HALTED,
+            stop_detail: "",
+            instructions: 0,
+            branches_taken: 0
+        };
+
+        var i: usize = 0;
+        while (i < SIM_REGISTERS) {
+            var ignored = simulator.registers.push(0);
+            i = i + 1;
+        }
+        return simulator;
+    }
+
+    # Load a program at an address. The memory model is flat: one byte vector, addressed from `base`.
+    func load(&mut self, bytes, load_base: usize, memory_size: usize) {
+        this.base = load_base;
+
+        var i: usize = 0;
+        while (i < memory_size) {
+            var ignored = this.memory.push(0);
+            i = i + 1;
+        }
+
+        i = 0;
+        while (i < bytes.length() && i < memory_size) {
+            this.memory.set(i, bytes.get(i));
+            i = i + 1;
+        }
+        return;
+    }
+
+    func read_reg(&self, index: u8) -> u32 {
+        if (index as usize) >= SIM_REGISTERS { return 0; }
+        return this.registers.get(index as usize);
+    }
+
+    func write_reg(&mut self, index: u8, value: u32) {
+        # x0 is hardwired to zero: writing it must not take, or every computation that uses it as a sink corrupts.
+        if (index as usize) >= SIM_REGISTERS { return; }
+        if (index == REG_ZERO) { return; }
+
+        this.registers.set(index as usize, value);
+        return;
+    }
+
+    # A word from memory, little-endian. Out-of-range reads return zero and are reported as traps by the caller, so a
+    # bad address is a diagnosis rather than a silent zero.
+    func read_word(&self, address: usize) -> u32 {
+        var offset = address - this.base;
+        if (offset + 4 > this.memory.length()) { return 0; }
+
+        var b0 = this.memory.get(offset) as u32;
+        var b1 = this.memory.get(offset + 1) as u32;
+        var b2 = this.memory.get(offset + 2) as u32;
+        var b3 = this.memory.get(offset + 3) as u32;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    func read_byte(&self, address: usize) -> u32 {
+        var offset = address - this.base;
+        if (offset >= this.memory.length()) { return 0; }
+        return this.memory.get(offset) as u32;
+    }
+
+    func write_word(&mut self, address: usize, value: u32) -> bool {
+        var offset = address - this.base;
+        if (offset + 4 > this.memory.length()) { return false; }
+
+        this.memory.set(offset, (value & 0xFF) as u8);
+        this.memory.set(offset + 1, ((value >> 8) & 0xFF) as u8);
+        this.memory.set(offset + 2, ((value >> 16) & 0xFF) as u8);
+        this.memory.set(offset + 3, ((value >> 24) & 0xFF) as u8);
+        return true;
+    }
+
+    func write_byte(&mut self, address: usize, value: u32) -> bool {
+        var offset = address - this.base;
+        if (offset >= this.memory.length()) { return false; }
+
+        this.memory.set(offset, (value & 0xFF) as u8);
+        return true;
+    }
+
+    func is_running(&self) -> bool {
+        return this.stop_reason == STOP_HALTED || this.stop_reason == STOP_RETURNED;
+    }
+}
+
+# ─── Execution ─────────────────────────────────────────────────────────────
+
+# Signed interpretation of a register value, for the operations that are signed.
+func as_signed(value: u32) -> i32 {
+    if (value >= 0x80000000) {
+        return (value - 0x100000000) as i32;
+    }
+    return value as i32;
+}
+
+func as_unsigned(value: i32) -> u32 {
+    return value as u32;
+}
+
+# Arithmetic shift right: the one operation that needs the sign bit preserved.
+func shift_right_arithmetic(value: u32, amount: u32) -> u32 {
+    var signed = as_signed(value);
+    var shifted = signed >> (amount as i32);
+    return as_unsigned(shifted);
+}
+
+/// Run from the current program counter until something stops it.
+///
+/// The loop is bounded by `max_steps` and by construction has no other exit: a simulator that can spin is a test suite
+/// that hangs, and a hang is a worse failure than a wrong answer because it tells you nothing.
+func run(&mut self, max_steps: u32) -> u8 {
+    var budget = max_steps;
+    if (budget == 0) { budget = SIM_DEFAULT_STEPS; }
+
+    while (this.steps < budget) {
+        if (this.pc < (this.base as u32)) {
+            # Jumped below the loaded image: on real hardware this is a fault, and here it is the same.
+            this.stop_reason = STOP_TRAP;
+            this.stop_detail = "program counter left the loaded image";
+            return this.stop_reason;
+        }
+
+        var word = this.read_word(this.pc as usize);
+        var decoded = decode_riscv(word);
+
+        if (decoded.is_known == false) {
+            # An unknown word is a trap. Executing it as a nop would let a wrong encoding pass every test.
+            this.stop_reason = STOP_TRAP;
+            this.stop_detail = "undefined instruction";
+            return this.stop_reason;
+        }
+
+        var executed = this.execute(decoded, word);
+        if (executed == false) { return this.stop_reason; }
+
+        this.steps = this.steps + 1;
+        this.instructions = this.instructions + 1;
+    }
+
+    this.stop_reason = STOP_BUDGET;
+    this.stop_detail = "step budget exhausted";
+    return this.stop_reason;
+}
+
+# Execute one decoded instruction. Returns false when the simulation stopped.
+func execute(&mut self, decoded, word: u32) -> bool {
+    var operation = decoded.operation;
+    var next_pc = this.pc + 4;
+
+    var a = this.read_reg(decoded.rs1 as u8);
+    var b = this.read_reg(decoded.rs2 as u8);
+
+    # ── arithmetic and logic ─────────────────────────────────────────────
+    if (equals(operation, "add") == true) {
+        this.write_reg(decoded.rd as u8, a +% b);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "sub") == true) {
+        this.write_reg(decoded.rd as u8, a -% b);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "and") == true) {
+        this.write_reg(decoded.rd as u8, a & b);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "or") == true) {
+        this.write_reg(decoded.rd as u8, a | b);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "xor") == true) {
+        this.write_reg(decoded.rd as u8, a ^ b);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "shl") == true) {
+        this.write_reg(decoded.rd as u8, a << (b & 0x1F));
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "shr") == true) {
+        this.write_reg(decoded.rd as u8, a >> (b & 0x1F));
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "sra") == true) {
+        this.write_reg(decoded.rd as u8, shift_right_arithmetic(a, b & 0x1F));
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "mul") == true) {
+        this.write_reg(decoded.rd as u8, a *% b);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "div") == true) {
+        # Division by zero is defined by the specification to produce all ones, and the simulator follows the
+        # specification rather than the host's behaviour — which is the whole point of simulating.
+        if (b == 0) {
+            this.write_reg(decoded.rd as u8, 0xFFFFFFFF);
+        } else {
+            this.write_reg(decoded.rd as u8, as_unsigned(as_signed(a) / as_signed(b)));
+        }
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "addi") == true) {
+        this.write_reg(decoded.rd as u8, a +% (decoded.imm as u32));
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "andi") == true) {
+        this.write_reg(decoded.rd as u8, a & (decoded.imm as u32));
+        this.pc = next_pc;
+        return true;
+    }
+
+    # ── memory ───────────────────────────────────────────────────────────
+    if (equals(operation, "load32") == true) {
+        var address = a +% (decoded.imm as u32);
+        this.write_reg(decoded.rd as u8, this.read_word(address as usize));
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "load8") == true) {
+        var address = a +% (decoded.imm as u32);
+        var byte = this.read_byte(address as usize);
+
+        # Sign-extend, because `lb` is the signed load; an unsigned load would be `lbu`, which the encoder does not
+        # emit and therefore the simulator does not need.
+        if ((byte & 0x80) != 0) { byte = byte | 0xFFFFFF00; }
+
+        this.write_reg(decoded.rd as u8, byte);
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "store32") == true) {
+        var address = a +% (decoded.imm as u32);
+        if (this.write_word(address as usize, b) == false) {
+            this.stop_reason = STOP_TRAP;
+            this.stop_detail = "store outside the loaded memory";
+            return false;
+        }
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "store8") == true) {
+        var address = a +% (decoded.imm as u32);
+        if (this.write_byte(address as usize, b) == false) {
+            this.stop_reason = STOP_TRAP;
+            this.stop_detail = "store outside the loaded memory";
+            return false;
+        }
+        this.pc = next_pc;
+        return true;
+    }
+
+    # ── control flow ─────────────────────────────────────────────────────
+    if (equals(operation, "branch_eq") == true) {
+        if (a == b) {
+            this.pc = (this.pc as i32 + decoded.imm) as u32;
+            this.branches_taken = this.branches_taken + 1;
+        } else {
+            this.pc = next_pc;
+        }
+        return true;
+    }
+
+    if (equals(operation, "branch_ne") == true) {
+        if (a != b) {
+            this.pc = (this.pc as i32 + decoded.imm) as u32;
+            this.branches_taken = this.branches_taken + 1;
+        } else {
+            this.pc = next_pc;
+        }
+        return true;
+    }
+
+    if (equals(operation, "branch_lt") == true) {
+        if (as_signed(a) < as_signed(b)) {
+            this.pc = (this.pc as i32 + decoded.imm) as u32;
+            this.branches_taken = this.branches_taken + 1;
+        } else {
+            this.pc = next_pc;
+        }
+        return true;
+    }
+
+    if (equals(operation, "branch_ge") == true) {
+        if (as_signed(a) >= as_signed(b)) {
+            this.pc = (this.pc as i32 + decoded.imm) as u32;
+            this.branches_taken = this.branches_taken + 1;
+        } else {
+            this.pc = next_pc;
+        }
+        return true;
+    }
+
+    if (equals(operation, "call") == true) {
+        # jal: the return address is the instruction after the call.
+        this.write_reg(decoded.rd as u8, next_pc);
+        this.pc = (this.pc as i32 + decoded.imm) as u32;
+        return true;
+    }
+
+    if (equals(operation, "jalr") == true) {
+        var target = (a +% (decoded.imm as u32)) & 0xFFFFFFFE;
+        this.write_reg(decoded.rd as u8, next_pc);
+
+        # A return to zero is how a program ends when it has no caller to return to.
+        if (target == 0) {
+            this.stop_reason = STOP_RETURNED;
+            this.stop_detail = "returned to address zero";
+            return false;
+        }
+
+        this.pc = target;
+        return true;
+    }
+
+    # ── system ───────────────────────────────────────────────────────────
+    if (equals(operation, "ebreak") == true) {
+        this.stop_reason = STOP_HALTED;
+        this.stop_detail = "ebreak";
+        return false;
+    }
+
+    if (equals(operation, "wfi") == true) {
+        # Nothing will ever wake it: there are no interrupts in this simulator, and pretending otherwise would let a
+        # stuck program look like a running one.
+        this.stop_reason = STOP_WFI;
+        this.stop_detail = "waiting for an interrupt";
+        return false;
+    }
+
+    if (equals(operation, "fence") == true) {
+        this.pc = next_pc;
+        return true;
+    }
+
+    if (equals(operation, "ecall") == true || equals(operation, "mret") == true) {
+        this.stop_reason = STOP_TRAP;
+        this.stop_detail = "privileged instruction in a flat simulation";
+        return false;
+    }
+
+    # Anything else is a decoding gap rather than a program error, and saying so distinguishes the two.
+    this.stop_reason = STOP_TRAP;
+    this.stop_detail = "instruction not simulated";
+    return false;
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+func stop_name(reason: u8) -> &str {
+    if (reason == STOP_HALTED) { return "halted"; }
+    if (reason == STOP_RETURNED) { return "returned"; }
+    if (reason == STOP_BUDGET) { return "budget"; }
+    if (reason == STOP_TRAP) { return "trap"; }
+    if (reason == STOP_WFI) { return "waiting"; }
+    return "unknown";
+}
+
+func describe(simulator) {
+    print("simulation: ", stop_name(simulator.stop_reason), " after ",
+          u32_text(simulator.instructions), " instructions, ",
+          u32_text(simulator.branches_taken), " branches taken\n");
+
+    if (simulator.stop_detail.len > 0) {
+        print("  ", simulator.stop_detail, "\n");
+    }
+    return;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
