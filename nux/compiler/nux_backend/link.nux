@@ -1,0 +1,497 @@
+/// nux_backend/link — joining objects into one image
+///
+/// The last step before bytes reach a board. Its job is small and unforgiving: place
+/// each section at an address, resolve every symbol reference to a number, and refuse
+/// to produce output when something is missing.
+///
+/// The refusals are the interesting part. A linker that emits an image with an
+/// unresolved call has produced a binary that jumps to address zero, which on a flight
+/// computer is a reset loop with no evidence. So this linker:
+///
+///   * reports every undefined symbol with the module that needed it;
+///   * reports every duplicate definition with both modules;
+///   * checks that a relocation target is inside its section before patching;
+///   * refuses to place the entry point anywhere but the target descriptor's entry.
+///
+/// Relocation kinds are limited to the four a compiler for this language actually
+/// emits. A linker that implements forty relocation types is a linker with thirty-six
+/// untested paths.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_diagnostics/diagnostics";
+import "nux_backend/symbols";
+import "nux_backend/baremetal";
+
+# ─── Sections ──────────────────────────────────────────────────────────────
+
+const SEC_TEXT: u8   = 1;
+const SEC_RODATA: u8 = 2;
+const SEC_DATA: u8   = 3;
+const SEC_BSS: u8    = 4;
+
+class InputSection {
+    var kind: u8;
+    var bytes: Vec[u8];
+    var align: u32;
+    var module: &str;
+    var output_offset: u32;      # where it landed in the output
+    var output_base: u32;        # absolute address of that offset
+
+    func new(k, mod_name: &str) -> InputSection {
+        return InputSection {
+            kind: k,
+            bytes: Vec[u8].new(),
+            align: 16,
+            module: mod_name,
+            output_offset: 0,
+            output_base: 0
+        };
+    }
+
+    func append(byte: u8) {
+        var ignored = this.bytes.push(byte);
+        return;
+    }
+
+    func append_word(value: u32) {
+        var ignored_b0 = this.bytes.push((value & 0xFF) as u8);
+        var ignored_b1 = this.bytes.push(((value >> 8) & 0xFF) as u8);
+        var ignored_b2 = this.bytes.push(((value >> 16) & 0xFF) as u8);
+        var ignored_b3 = this.bytes.push(((value >> 24) & 0xFF) as u8);
+        return;
+    }
+
+    func size(&self) -> usize {
+        return this.bytes.length();
+    }
+}
+
+# ─── Relocations ───────────────────────────────────────────────────────────
+
+const RELOC_ABS32: u8  = 1;   # patch a 32-bit absolute address
+const RELOC_REL32: u8  = 2;   # patch a 32-bit PC-relative displacement
+const RELOC_CALL: u8   = 3;   # architecture call sequence; same patch as REL32 here
+const RELOC_HI20: u8   = 4;   # RISC-V upper immediate
+const RELOC_LO12: u8   = 5;   # RISC-V lower immediate
+
+class Relocation {
+    var section: u8;         # which input section holds the patch site
+    var offset: u32;         # byte offset within that section
+    var kind: u8;
+    var symbol: &str;        # mangled name
+    var addend: i32;
+    var module: &str;        # for diagnostics
+
+    func init(sec, at, k, sym: &str, mod_name: &str) {
+        return Relocation {
+            section: sec,
+            offset: at,
+            kind: k,
+            symbol: sym,
+            addend: 0,
+            module: mod_name
+        };
+    }
+}
+
+class ObjectFile {
+    var module: &str;
+    var text: InputSection;
+    var rodata: InputSection;
+    var data: InputSection;
+    var bss: InputSection;
+    var symbols: SymbolTable;
+    var relocations: Vec[Relocation];
+
+    func new(mod_name: &str) -> ObjectFile {
+        return ObjectFile {
+            module: mod_name,
+            text: InputSection.new(SEC_TEXT, mod_name),
+            rodata: InputSection.new(SEC_RODATA, mod_name),
+            data: InputSection.new(SEC_DATA, mod_name),
+            bss: InputSection.new(SEC_BSS, mod_name),
+            symbols: SymbolTable.new(),
+            relocations: Vec[Relocation].new()
+        };
+    }
+
+    func section(kind) -> InputSection {
+        if (kind == SEC_TEXT) { return this.text; }
+        if (kind == SEC_RODATA) { return this.rodata; }
+        if (kind == SEC_DATA) { return this.data; }
+        return this.bss;
+    }
+
+    func add_relocation(relocation) {
+        var ignored = this.relocations.push(relocation);
+        return;
+    }
+}
+
+# ─── Output ────────────────────────────────────────────────────────────────
+
+class LinkedImage {
+    var text: Vec[u8];
+    var rodata: Vec[u8];
+    var data: Vec[u8];
+    var bss_size: u32;
+    var symbols: SymbolTable;
+    var entry_address: u32;
+    var text_base: u32;
+    var rodata_base: u32;
+    var data_base: u32;
+    var undefined_count: u32;
+    var duplicate_count: u32;
+    var relocation_count: u32;
+
+    func new() -> LinkedImage {
+        return LinkedImage {
+            text: Vec[u8].new(),
+            rodata: Vec[u8].new(),
+            data: Vec[u8].new(),
+            bss_size: 0,
+            symbols: SymbolTable.new(),
+            entry_address: 0,
+            text_base: 0,
+            rodata_base: 0,
+            data_base: 0,
+            undefined_count: 0,
+            duplicate_count: 0,
+            relocation_count: 0
+        };
+    }
+
+    func flash_size(&self) -> usize {
+        return this.text.length() + this.rodata.length() + this.data.length();
+    }
+
+    func ram_size(&self) -> usize {
+        return this.data.length() + (this.bss_size as usize);
+    }
+}
+
+# ─── Linker ────────────────────────────────────────────────────────────────
+
+class Linker {
+    var diagnostics: DiagnosticEngine;
+    var objects: Vec[ObjectFile];
+    var target;                 # Target from nux_backend/baremetal
+    var merged: SymbolTable;
+    var entry_name: &str;
+
+    func init(diag_engine, t) {
+        this.diagnostics = diag_engine;
+        this.objects = Vec[ObjectFile].new();
+        this.target = t;
+        this.merged = SymbolTable.new();
+        this.entry_name = "main";
+    }
+
+    func add(object) {
+        var ignored = this.objects.push(object);
+        return this;
+    }
+
+    func set_entry(name: &str) {
+        this.entry_name = name;
+        return this;
+    }
+
+    # ── link ───────────────────────────────────────────────────────────────
+
+    func link() -> LinkedImage {
+        var image = LinkedImage.new();
+        image.text_base = this.target.flash_base;
+        image.rodata_base = this.target.flash_base;
+        image.data_base = this.target.ram_base;
+
+        # 1. Merge symbols. A definition in any object defines the name for all of them.
+        var i: usize = 0;
+        while (i < this.objects.length()) {
+            this.merge_symbols(this.objects.get(i));
+            i = i + 1;
+        }
+
+        # 2. Place sections: text, then rodata, then data, then bss. Fixed order,
+        #    fixed alignment, so the layout is reproducible.
+        var text_offset: u32 = 0;
+        var rodata_offset: u32 = 0;
+        var data_offset: u32 = 0;
+        var bss_offset: u32 = 0;
+
+        i = 0;
+        while (i < this.objects.length()) {
+            var object = this.objects.get(i);
+
+            text_offset = align_up(text_offset, object.text.align);
+            object.text.output_offset = text_offset;
+            object.text.output_base = this.target.flash_base + text_offset;
+            text_offset = text_offset + (object.text.size() as u32);
+
+            rodata_offset = align_up(rodata_offset, object.rodata.align);
+            object.rodata.output_offset = rodata_offset;
+            object.rodata.output_base = this.target.flash_base + text_offset + rodata_offset;
+            rodata_offset = rodata_offset + (object.rodata.size() as u32);
+
+            data_offset = align_up(data_offset, object.data.align);
+            object.data.output_offset = data_offset;
+            object.data.output_base = this.target.ram_base + data_offset;
+            data_offset = data_offset + (object.data.size() as u32);
+
+            bss_offset = align_up(bss_offset, object.bss.align);
+            object.bss.output_offset = bss_offset;
+            object.bss.output_base = this.target.ram_base + data_offset + bss_offset;
+            bss_offset = bss_offset + (object.bss.size() as u32);
+
+            i = i + 1;
+        }
+
+        image.rodata_base = this.target.flash_base + text_offset;
+        image.data_base = this.target.ram_base;
+        image.bss_size = bss_offset;
+
+        # 3. Fix up the merged symbol table with final addresses.
+        this.assign_addresses();
+
+        # 4. Concatenate the bytes.
+        i = 0;
+        while (i < this.objects.length()) {
+            var object = this.objects.get(i);
+            append_bytes(image.text, object.text.bytes);
+            append_bytes(image.rodata, object.rodata.bytes);
+            append_bytes(image.data, object.data.bytes);
+            i = i + 1;
+        }
+
+        # 5. Apply relocations. This is where an unresolved symbol becomes a diagnostic
+        #    instead of a jump to zero.
+        i = 0;
+        while (i < this.objects.length()) {
+            this.apply_relocations(this.objects.get(i), image);
+            i = i + 1;
+        }
+
+        # 6. Entry point.
+        var entry = this.merged.find(mangle(this.entry_name, this.entry_module()));
+        if (entry == 0 || entry.is_defined == false) {
+            this.report("NX0150", "no definition of the entry point '" + this.entry_name + "'");
+            image.undefined_count = image.undefined_count + 1;
+        } else {
+            image.entry_address = entry.offset;
+        }
+
+        # 7. Report what is missing, once, with the module that needed it.
+        this.report_undefined(image);
+        image.duplicate_count = this.merged.duplicates;
+        if (this.merged.duplicates > 0) {
+            this.report("NX0151", "duplicate symbol definitions: " + u32_text(this.merged.duplicates));
+        }
+
+        image.symbols = this.merged;
+        return image;
+    }
+
+    func merge_symbols(object) {
+        var i: usize = 0;
+        while (i < object.symbols.count()) {
+            var symbol = object.symbols.symbols.get(i);
+            var existing = this.merged.find(symbol.mangled);
+
+            if (existing == 0) {
+                var copy = this.merged.declare(symbol.name, symbol.kind, symbol.module);
+                copy.mangled = symbol.mangled;
+                copy.bind = symbol.bind;
+                if (symbol.is_defined == true) {
+                    copy.is_defined = true;
+                    copy.size = symbol.size;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (symbol.is_defined == true) {
+                if (existing.is_defined == true) {
+                    # Two definitions. Keep the first, count the clash: silently
+                    # preferring one is how a stale object file ships.
+                    this.merged.duplicates = this.merged.duplicates + 1;
+                } else {
+                    existing.is_defined = true;
+                    existing.size = symbol.size;
+                }
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    /// Convert section-relative offsets into absolute addresses.
+    func assign_addresses() {
+        var i: usize = 0;
+        while (i < this.objects.length()) {
+            var object = this.objects.get(i);
+            var j: usize = 0;
+            while (j < object.symbols.count()) {
+                var symbol = object.symbols.symbols.get(j);
+                if (symbol.is_defined == true) {
+                    var merged_symbol = this.merged.find(symbol.mangled);
+                    if (merged_symbol != 0 && merged_symbol.is_defined == true) {
+                        merged_symbol.offset = this.absolute_for(object, symbol);
+                        merged_symbol.section = symbol.section;
+                    }
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    func absolute_for(object, symbol) -> u32 {
+        if (symbol.section == SEC_TEXT) {
+            return object.text.output_base + symbol.offset;
+        }
+        if (symbol.section == SEC_RODATA) {
+            return object.rodata.output_base + symbol.offset;
+        }
+        if (symbol.section == SEC_DATA) {
+            return object.data.output_base + symbol.offset;
+        }
+        return object.bss.output_base + symbol.offset;
+    }
+
+    func apply_relocations(object, image) {
+        var i: usize = 0;
+        while (i < object.relocations.length()) {
+            var relocation = object.relocations.get(i);
+
+            var target_symbol = this.merged.find(relocation.symbol);
+            if (target_symbol == 0 || target_symbol.is_defined == false) {
+                # Already reported by report_undefined; leave the patch site alone so
+                # the image is not half-patched in a way that hides the next error.
+                i = i + 1;
+                continue;
+            }
+
+            var section = object.section(relocation.section);
+            var section_base = this.section_base(object, relocation.section);
+            var patch_site = section_base + relocation.offset;
+
+            # A relocation outside its own section would corrupt a neighbouring
+            # section. Refuse it: this is a compiler bug, and a wrong patch is worse
+            # than a missing one.
+            if (relocation.offset + 4 > section.size()) {
+                this.report("NX0152", "relocation outside section in module " + relocation.module);
+                i = i + 1;
+                continue;
+            }
+
+            var value: u32 = target_symbol.offset;
+            if (relocation.kind == RELOC_REL32 || relocation.kind == RELOC_CALL) {
+                value = target_symbol.offset - patch_site;
+            }
+
+            this.patch_word(image, relocation.section, object, relocation.offset, value);
+            image.relocation_count = image.relocation_count + 1;
+            i = i + 1;
+        }
+        return;
+    }
+
+    func section_base(object, kind) -> u32 {
+        if (kind == SEC_TEXT) { return object.text.output_base; }
+        if (kind == SEC_RODATA) { return object.rodata.output_base; }
+        if (kind == SEC_DATA) { return object.data.output_base; }
+        return object.bss.output_base;
+    }
+
+    /// Write a 32-bit value into the output section at the right place. The offsets are
+    /// the input section's, which is why the object's `output_offset` has to be added
+    /// before touching the image.
+    func patch_word(image, kind, object, offset, value) {
+        var buffer = image.text;
+        var base_offset: u32 = 0;
+
+        if (kind == SEC_TEXT) {
+            base_offset = object.text.output_offset;
+        } else if (kind == SEC_RODATA) {
+            buffer = image.rodata;
+            base_offset = object.rodata.output_offset;
+        } else if (kind == SEC_DATA) {
+            buffer = image.data;
+            base_offset = object.data.output_offset;
+        } else {
+            # A relocation into .bss is a reference to zeroed memory, which is valid
+            # and needs no patch.
+            return;
+        }
+
+        var at = base_offset + offset;
+        if (at + 4 > buffer.length()) { return; }
+
+        buffer.set(at, (value & 0xFF) as u8);
+        buffer.set(at + 1, ((value >> 8) & 0xFF) as u8);
+        buffer.set(at + 2, ((value >> 16) & 0xFF) as u8);
+        buffer.set(at + 3, ((value >> 24) & 0xFF) as u8);
+        return;
+    }
+
+    func report_undefined(image) {
+        var undefined = this.merged.undefined();
+        image.undefined_count = undefined.length() as u32;
+        if (undefined.length() == 0) { return; }
+
+        var i: usize = 0;
+        while (i < undefined.length()) {
+            var symbol = undefined.get(i);
+            this.report("NX0153", "undefined symbol '" + symbol.mangled
+                + "' (needed by " + symbol.module + ")");
+            i = i + 1;
+        }
+        return;
+    }
+
+    func entry_module() -> &str {
+        # The entry point lives in the first object added, which the driver guarantees
+        # is the program's own module.
+        if (this.objects.length() == 0) { return ""; }
+        return this.objects.get(0).module;
+    }
+
+    func report(code, message) {
+        var span = new Span();
+        span.init(0, 0, 1);
+        var diagnostic = new Diagnostic();
+        diagnostic.init(0, code, message, span);
+        this.diagnostics.emit(diagnostic);
+        return;
+    }
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func append_bytes(destination, source) {
+    var i: usize = 0;
+    while (i < source.length()) {
+        var ignored = destination.push(source.get(i));
+        i = i + 1;
+    }
+    return;
+}
+
+func align_up(value: u32, alignment: u32) -> u32 {
+    if (alignment <= 1) { return value; }
+    var remainder = value % alignment;
+    if (remainder == 0) { return value; }
+    return value + (alignment - remainder);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

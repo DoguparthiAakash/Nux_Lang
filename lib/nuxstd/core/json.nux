@@ -1,0 +1,722 @@
+/// nuxstd::core::json — a JSON parser with a fixed budget
+///
+/// The target descriptor format and the support bundle both want JSON, and both run in
+/// places where a parser that allocates is a parser that cannot be called. So this one
+/// is given a node array by the caller and fills it; when the array is full it reports
+/// the overflow instead of growing.
+///
+/// Three rules that make it safe on untrusted input:
+///
+///   * **depth-limited.** A `[[[[[…]]]]]` bomb hits the depth limit and returns an
+///     error, rather than recursing until the stack dies.
+///   * **no allocation, no copies.** Strings are views into the source buffer.
+///   * **no implicit numbers.** A number keeps its integer value and a flag saying
+///     whether it had a fraction; the caller decides what to do about the fraction,
+///     because silently truncating a coordinate is how a mission ends up in the wrong
+///     place.
+///
+/// The writer is here too, because a format you can only read is half a format.
+
+@[no_std]
+
+import "core/result";
+import "core/fmt";
+
+# ─── Node kinds ────────────────────────────────────────────────────────────
+
+const JNULL: u8  = 0;
+const JBOOL: u8  = 1;
+const JNUM: u8   = 2;
+const JSTR: u8   = 3;
+const JARR: u8   = 4;
+const JOBJ: u8   = 5;
+
+/// One node. Flat, index-linked, no pointers: `first_child` and `next_sibling` make the
+/// tree walkable and make the whole structure trivially copyable and serialisable.
+class Node {
+    var kind: u8;
+    var bool_value: bool;
+    var int_value: i64;
+    var has_fraction: bool;
+    var text: &str;          # string contents, or the key when this is a member
+    var first_child: i32;    # index into the node array, -1 for none
+    var next_sibling: i32;
+
+    func init(k) {
+        return Node {
+            kind: k,
+            bool_value: false,
+            int_value: 0,
+            has_fraction: false,
+            text: "",
+            first_child: -1,
+            next_sibling: -1
+        };
+    }
+}
+
+# ─── Document ──────────────────────────────────────────────────────────────
+
+/// A parsed document: the node array plus the root index. The caller owns the array,
+/// so the document's lifetime is the caller's to decide — no hidden allocation, no
+/// destructor to forget.
+class Document {
+    var nodes: *Node;
+    var capacity: usize;
+    var count: usize;
+    var root: i32;
+    var error_offset: usize;
+    var error_message: &str;
+    var is_valid: bool;
+
+    func init(array: *Node, slots: usize) -> Document {
+        return Document {
+            nodes: array,
+            capacity: slots,
+            count: 0,
+            root: -1,
+            error_offset: 0,
+            error_message: "",
+            is_valid: false
+        };
+    }
+
+    func node(index) -> Node {
+        if (index < 0 || index >= (this.count as i32)) { return 0; }
+        return (this.nodes + (index as usize));
+    }
+
+    func add(node) -> i32 {
+        if (this.count >= this.capacity) { return -1; }
+        var slot = this.nodes + this.count;
+        *slot = node;
+        var index = this.count as i32;
+        this.count = this.count + 1;
+        return index;
+    }
+}
+
+# ─── Parser ────────────────────────────────────────────────────────────────
+
+const MAX_DEPTH: u32 = 32;
+
+class Parser {
+    var source: &str;
+    var position: usize;
+    var document: Document;
+    var depth: u32;
+
+    func init(text: &str, doc) {
+        return Parser { source: text, position: 0, document: doc, depth: 0 };
+    }
+
+    func parse() -> Document {
+        skip_whitespace();
+        var root = parse_value();
+
+        if (root < 0) {
+            this.document.is_valid = false;
+            if (this.document.error_message.len == 0) {
+                this.document.error_message = "invalid JSON";
+                this.document.error_offset = this.position;
+            }
+            return this.document;
+        }
+
+        skip_whitespace();
+        if (this.position < this.source.len) {
+            # Trailing garbage after a complete value is an error, not something to
+            # ignore: it usually means two documents were concatenated.
+            this.fail("unexpected trailing data", this.position);
+            return this.document;
+        }
+
+        this.document.root = root;
+        this.document.is_valid = true;
+        return this.document;
+    }
+
+    func parse_value() -> i32 {
+        if (this.depth > MAX_DEPTH) {
+            this.fail("nesting too deep", this.position);
+            return -1;
+        }
+        if (this.position >= this.source.len) {
+            this.fail("unexpected end of input", this.position);
+            return -1;
+        }
+
+        var byte = this.source.byte_at(this.position);
+
+        if (byte == 123) { return this.parse_object(); }     # '{'
+        if (byte == 91) { return this.parse_array(); }       # '['
+        if (byte == 34) { return this.parse_string_node(); } # '"'
+        if (byte == 116) { return this.parse_keyword("true", JBOOL, true); }
+        if (byte == 102) { return this.parse_keyword("false", JBOOL, false); }
+        if (byte == 110) { return this.parse_keyword("null", JNULL, false); }
+        if (byte == 45 || (byte >= 48 && byte <= 57)) { return this.parse_number(); }
+
+        this.fail("unexpected character", this.position);
+        return -1;
+    }
+
+    func parse_object() -> i32 {
+        var object = Node.init(JOBJ);
+        var index = this.document.add(object);
+        if (index < 0) {
+            this.fail("document too large for the node array", this.position);
+            return -1;
+        }
+
+        this.position = this.position + 1;   # '{'
+        this.depth = this.depth + 1;
+        skip_whitespace();
+
+        if (this.position < this.source.len && this.source.byte_at(this.position) == 125) {
+            this.position = this.position + 1;
+            this.depth = this.depth - 1;
+            return index;
+        }
+
+        var previous: i32 = -1;
+
+        while (true) {
+            skip_whitespace();
+            if (this.position >= this.source.len || this.source.byte_at(this.position) != 34) {
+                this.fail("expected a key string", this.position);
+                return -1;
+            }
+
+            var key = this.read_string();
+            if (key.len == 0 && this.document.error_message.len > 0) { return -1; }
+
+            skip_whitespace();
+            if (this.position >= this.source.len || this.source.byte_at(this.position) != 58) {
+                this.fail("expected ':' after key", this.position);
+                return -1;
+            }
+            this.position = this.position + 1;
+
+            skip_whitespace();
+            var value = this.parse_value();
+            if (value < 0) { return -1; }
+
+            # The member's key is stored on the value node itself, which keeps the tree
+            # one array instead of two.
+            var member = this.document.node(value);
+            member.text = key;
+
+            if (previous < 0) {
+                var owner = this.document.node(index);
+                owner.first_child = value;
+            } else {
+                var sibling = this.document.node(previous);
+                sibling.next_sibling = value;
+            }
+            previous = value;
+
+            skip_whitespace();
+            if (this.position >= this.source.len) {
+                this.fail("unterminated object", this.position);
+                return -1;
+            }
+
+            var next = this.source.byte_at(this.position);
+            if (next == 125) {
+                this.position = this.position + 1;
+                this.depth = this.depth - 1;
+                return index;
+            }
+            if (next != 44) {
+                this.fail("expected ',' or '}' in object", this.position);
+                return -1;
+            }
+            this.position = this.position + 1;
+        }
+        return -1;
+    }
+
+    func parse_array() -> i32 {
+        var array = Node.init(JARR);
+        var index = this.document.add(array);
+        if (index < 0) {
+            this.fail("document too large for the node array", this.position);
+            return -1;
+        }
+
+        this.position = this.position + 1;   # '['
+        this.depth = this.depth + 1;
+        skip_whitespace();
+
+        if (this.position < this.source.len && this.source.byte_at(this.position) == 93) {
+            this.position = this.position + 1;
+            this.depth = this.depth - 1;
+            return index;
+        }
+
+        var previous: i32 = -1;
+
+        while (true) {
+            skip_whitespace();
+            var value = this.parse_value();
+            if (value < 0) { return -1; }
+
+            if (previous < 0) {
+                var owner = this.document.node(index);
+                owner.first_child = value;
+            } else {
+                var sibling = this.document.node(previous);
+                sibling.next_sibling = value;
+            }
+            previous = value;
+
+            skip_whitespace();
+            if (this.position >= this.source.len) {
+                this.fail("unterminated array", this.position);
+                return -1;
+            }
+
+            var next = this.source.byte_at(this.position);
+            if (next == 93) {
+                this.position = this.position + 1;
+                this.depth = this.depth - 1;
+                return index;
+            }
+            if (next != 44) {
+                this.fail("expected ',' or ']' in array", this.position);
+                return -1;
+            }
+            this.position = this.position + 1;
+        }
+        return -1;
+    }
+
+    func parse_string_node() -> i32 {
+        var text = this.read_string();
+        if (text.len == 0 && this.document.error_message.len > 0) { return -1; }
+
+        var node = Node.init(JSTR);
+        node.text = text;
+        return this.document.add(node);
+    }
+
+    /// Read a string, handling the escapes JSON requires. A `\u` escape is decoded to
+    /// its UTF-8 bytes only when it is in the basic plane; a surrogate pair is rejected
+    /// rather than mangled, because a half-decoded pair is worse than an error.
+    func read_string() -> &str {
+        this.position = this.position + 1;   # opening quote
+        var start = this.position;
+        var escaped = false;
+
+        while (this.position < this.source.len) {
+            var byte = this.source.byte_at(this.position);
+            if (byte == 92) {
+                escaped = true;
+                this.position = this.position + 2;
+                continue;
+            }
+            if (byte == 34) {
+                var end = this.position;
+                this.position = this.position + 1;
+                if (escaped == true) {
+                    return this.unescape(start, end);
+                }
+                return this.slice(start, end);
+            }
+            this.position = this.position + 1;
+        }
+
+        this.fail("unterminated string", start);
+        return "";
+    }
+
+    /// Decode escapes into a static buffer. Bounded: a string longer than the buffer is
+    /// reported, not truncated.
+    func unescape(start, end) -> &str {
+        var buffer: [u8; 512];
+        var out: usize = 0;
+        var i = start;
+
+        while (i < end) {
+            if (out >= 510) {
+                this.fail("string too long to decode", i);
+                return "";
+            }
+
+            var byte = this.source.byte_at(i);
+            if (byte != 92) {
+                buffer[out] = byte;
+                out = out + 1;
+                i = i + 1;
+                continue;
+            }
+
+            i = i + 1;
+            if (i >= end) {
+                this.fail("trailing backslash in string", i);
+                return "";
+            }
+
+            var escape = this.source.byte_at(i);
+            if (escape == 110) { buffer[out] = 10; }        # \n
+            else if (escape == 116) { buffer[out] = 9; }    # \t
+            else if (escape == 114) { buffer[out] = 13; }   # \r
+            else if (escape == 34) { buffer[out] = 34; }
+            else if (escape == 92) { buffer[out] = 92; }
+            else if (escape == 47) { buffer[out] = 47; }
+            else if (escape == 98) { buffer[out] = 8; }     # \b
+            else if (escape == 102) { buffer[out] = 12; }   # \f
+            else if (escape == 117) {                       # \uXXXX
+                var code = this.hex4(i + 1);
+                if (code < 0) {
+                    this.fail("invalid \\u escape", i);
+                    return "";
+                }
+                if (code >= 0xD800 && code <= 0xDFFF) {
+                    this.fail("surrogate pairs are not supported", i);
+                    return "";
+                }
+                out = encode_utf8(&buffer, out, code as u32);
+                i = i + 4;
+            } else {
+                this.fail("unknown escape", i);
+                return "";
+            }
+            out = out + 1;
+            i = i + 1;
+        }
+
+        return this.slice_of(&buffer, out);
+    }
+
+    func hex4(start) -> i32 {
+        if (start + 4 > this.source.len) { return -1; }
+        var value: i32 = 0;
+        var i: usize = 0;
+        while (i < 4) {
+            var byte = this.source.byte_at(start + i);
+            var digit: i32 = -1;
+            if (byte >= 48 && byte <= 57) { digit = (byte - 48) as i32; }
+            else if (byte >= 97 && byte <= 102) { digit = ((byte - 97) + 10) as i32; }
+            else if (byte >= 65 && byte <= 70) { digit = ((byte - 65) + 10) as i32; }
+            if (digit < 0) { return -1; }
+            value = (value * 16) + digit;
+            i = i + 1;
+        }
+        return value;
+    }
+
+    func parse_number() -> i32 {
+        var start = this.position;
+        var negative = false;
+
+        if (this.source.byte_at(this.position) == 45) {
+            negative = true;
+            this.position = this.position + 1;
+        }
+
+        var value: i64 = 0;
+        var digits: u32 = 0;
+        while (this.position < this.source.len) {
+            var byte = this.source.byte_at(this.position);
+            if (byte < 48 || byte > 57) { break; }
+            if (value > 922337203685477580) {
+                this.fail("number too large", this.position);
+                return -1;
+            }
+            value = (value * 10) + ((byte - 48) as i64);
+            digits = digits + 1;
+            this.position = this.position + 1;
+        }
+
+        if (digits == 0) {
+            this.fail("expected a digit", this.position);
+            return -1;
+        }
+
+        var has_fraction = false;
+        if (this.position < this.source.len && this.source.byte_at(this.position) == 46) {
+            has_fraction = true;
+            this.position = this.position + 1;
+            while (this.position < this.source.len) {
+                var byte = this.source.byte_at(this.position);
+                if (byte < 48 || byte > 57) { break; }
+                this.position = this.position + 1;
+            }
+        }
+
+        # Exponent: accepted and recorded as a fraction, because the integer value alone
+        # would be wrong by orders of magnitude and silently so.
+        if (this.position < this.source.len) {
+            var byte = this.source.byte_at(this.position);
+            if (byte == 101 || byte == 69) {
+                has_fraction = true;
+                this.position = this.position + 1;
+                if (this.position < this.source.len) {
+                    var sign = this.source.byte_at(this.position);
+                    if (sign == 43 || sign == 45) { this.position = this.position + 1; }
+                }
+                while (this.position < this.source.len) {
+                    var digit = this.source.byte_at(this.position);
+                    if (digit < 48 || digit > 57) { break; }
+                    this.position = this.position + 1;
+                }
+            }
+        }
+
+        var node = Node.init(JNUM);
+        if (negative == true) { node.int_value = 0 - value; } else { node.int_value = value; }
+        node.has_fraction = has_fraction;
+        node.text = this.slice(start, this.position);
+        return this.document.add(node);
+    }
+
+    func parse_keyword(word: &str, kind: u8, bool_value: bool) -> i32 {
+        if (this.position + word.len > this.source.len) {
+            this.fail("truncated keyword", this.position);
+            return -1;
+        }
+
+        var i: usize = 0;
+        while (i < word.len) {
+            if (this.source.byte_at(this.position + i) != word.byte_at(i)) {
+                this.fail("invalid keyword", this.position);
+                return -1;
+            }
+            i = i + 1;
+        }
+        this.position = this.position + word.len;
+
+        var node = Node.init(kind);
+        node.bool_value = bool_value;
+        return this.document.add(node);
+    }
+
+    # ── helpers ────────────────────────────────────────────────────────────
+
+    func skip_whitespace() {
+        while (this.position < this.source.len) {
+            var byte = this.source.byte_at(this.position);
+            if (byte != 32 && byte != 9 && byte != 10 && byte != 13) { return; }
+            this.position = this.position + 1;
+        }
+        return;
+    }
+
+    func fail(message: &str, offset) {
+        if (this.document.error_message.len == 0) {
+            this.document.error_message = message;
+            this.document.error_offset = offset;
+        }
+        return;
+    }
+
+    func slice(start, end) -> &str {
+        if (start >= this.source.len) { return ""; }
+        var stop = end;
+        if (stop > this.source.len) { stop = this.source.len; }
+        if (stop <= start) { return ""; }
+        return str_from_raw(this.source.ptr_at(start), stop - start);
+    }
+
+    func slice_of(buffer, length) -> &str {
+        return str_from_raw(buffer, length);
+    }
+}
+
+# ─── Access ────────────────────────────────────────────────────────────────
+
+/// Look up a member by key. Linear over the sibling chain: a JSON document this project
+/// produces has tens of members, and a hash map would be a larger dependency than the
+/// parser it serves.
+func get(document, object_index, key: &str) -> i32 {
+    var object = document.node(object_index);
+    if (object == 0 || object.kind != JOBJ) { return -1; }
+
+    var child = object.first_child;
+    while (child >= 0) {
+        var member = document.node(child);
+        if (member == 0) { return -1; }
+        if (equals(member.text, key) == true) { return child; }
+        child = member.next_sibling;
+    }
+    return -1;
+}
+
+func at(document, array_index, position: usize) -> i32 {
+    var array = document.node(array_index);
+    if (array == 0 || array.kind != JARR) { return -1; }
+
+    var child = array.first_child;
+    var index: usize = 0;
+    while (child >= 0) {
+        if (index == position) { return child; }
+        var member = document.node(child);
+        if (member == 0) { return -1; }
+        child = member.next_sibling;
+        index = index + 1;
+    }
+    return -1;
+}
+
+func length_of(document, array_index) -> usize {
+    var array = document.node(array_index);
+    if (array == 0 || array.kind != JARR) { return 0; }
+
+    var count: usize = 0;
+    var child = array.first_child;
+    while (child >= 0) {
+        count = count + 1;
+        var member = document.node(child);
+        if (member == 0) { break; }
+        child = member.next_sibling;
+    }
+    return count;
+}
+
+/// Read an integer member, with a default. The default is what makes a configuration
+/// file usable: a missing key is not an error, it is a default.
+func get_int(document, object_index, key: &str, fallback: i64) -> i64 {
+    var found = get(document, object_index, key);
+    if (found < 0) { return fallback; }
+    var node = document.node(found);
+    if (node == 0 || node.kind != JNUM) { return fallback; }
+    return node.int_value;
+}
+
+func get_string(document, object_index, key: &str, fallback: &str) -> &str {
+    var found = get(document, object_index, key);
+    if (found < 0) { return fallback; }
+    var node = document.node(found);
+    if (node == 0 || node.kind != JSTR) { return fallback; }
+    return node.text;
+}
+
+func get_bool(document, object_index, key: &str, fallback: bool) -> bool {
+    var found = get(document, object_index, key);
+    if (found < 0) { return fallback; }
+    var node = document.node(found);
+    if (node == 0 || node.kind != JBOOL) { return fallback; }
+    return node.bool_value;
+}
+
+# ─── Writer ────────────────────────────────────────────────────────────────
+
+/// Serialise a value into a sink. Compact output: this is for machine consumption, and
+/// a pretty printer is a separate, larger thing than a writer.
+func write_value(document, index, sink) {
+    var node = document.node(index);
+    if (node == 0) {
+        sink.put_str("null");
+        return;
+    }
+
+    if (node.kind == JNULL) {
+        sink.put_str("null");
+        return;
+    }
+    if (node.kind == JBOOL) {
+        if (node.bool_value == true) { sink.put_str("true"); } else { sink.put_str("false"); }
+        return;
+    }
+    if (node.kind == JNUM) {
+        sink.put_i64(sink, node.int_value);
+        return;
+    }
+    if (node.kind == JSTR) {
+        write_string(node.text, sink);
+        return;
+    }
+    if (node.kind == JARR) {
+        sink.put_byte(91);
+        var child = node.first_child;
+        var first = true;
+        while (child >= 0) {
+            if (first == false) { sink.put_byte(44); }
+            write_value(document, child, sink);
+            first = false;
+            var member = document.node(child);
+            if (member == 0) { break; }
+            child = member.next_sibling;
+        }
+        sink.put_byte(93);
+        return;
+    }
+    if (node.kind == JOBJ) {
+        sink.put_byte(123);
+        var member_index = node.first_child;
+        var first_member = true;
+        while (member_index >= 0) {
+            if (first_member == false) { sink.put_byte(44); }
+            var member = document.node(member_index);
+            if (member == 0) { break; }
+            write_string(member.text, sink);
+            sink.put_byte(58);
+            write_value(document, member_index, sink);
+            first_member = false;
+            member_index = member.next_sibling;
+        }
+        sink.put_byte(125);
+        return;
+    }
+    return;
+}
+
+/// A string with the escapes JSON requires. Everything outside printable ASCII is
+/// passed through as-is: the source is UTF-8, and the output is UTF-8, so re-encoding
+/// it as `\u` sequences would only make it longer.
+func write_string(text: &str, sink) {
+    sink.put_byte(34);
+    var i: usize = 0;
+    while (i < text.len) {
+        var byte = text.byte_at(i);
+        if (byte == 34) { sink.put_str("\\\""); }
+        else if (byte == 92) { sink.put_str("\\\\"); }
+        else if (byte == 10) { sink.put_str("\\n"); }
+        else if (byte == 9) { sink.put_str("\\t"); }
+        else if (byte == 13) { sink.put_str("\\r"); }
+        else if (byte < 32) {
+            sink.put_str("\\u00");
+            sink.put_hex(sink, (byte >> 4) as u64, 1);
+            sink.put_hex(sink, (byte & 0xF) as u64, 1);
+        } else {
+            sink.put_byte(byte);
+        }
+        i = i + 1;
+    }
+    sink.put_byte(34);
+    return;
+}
+
+# ─── UTF-8 ─────────────────────────────────────────────────────────────────
+
+func encode_utf8(buffer, position, code: u32) -> usize {
+    if (code < 0x80) {
+        buffer[position] = code as u8;
+        return position + 1;
+    }
+    if (code < 0x800) {
+        buffer[position] = (0xC0 | (code >> 6)) as u8;
+        buffer[position + 1] = (0x80 | (code & 0x3F)) as u8;
+        return position + 2;
+    }
+    buffer[position] = (0xE0 | (code >> 12)) as u8;
+    buffer[position + 1] = (0x80 | ((code >> 6) & 0x3F)) as u8;
+    buffer[position + 2] = (0x80 | (code & 0x3F)) as u8;
+    return position + 3;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

@@ -56,6 +56,8 @@ core/math.nux      integer maths, wide multiply-divide, Q16.16 trig
 core/time.nux      monotonic instants, deadlines, rate limits, civil dates
 core/fs.nux        files and paths, hosted only; fails cleanly on bare metal
 core/log.nux       structured logging with a post-mortem ring, no allocation
+core/bytes.nux     endian-exact reads and writes, bounds-checked cursors, varints
+core/json.nux      JSON parser with a caller-supplied node array, and a writer
 ```
 
 ## Dependency order
@@ -66,8 +68,8 @@ result ──┬─> sys ──> mem ──> vec
          ├─> fmt ─────┴─> string ──> io ──> test
          └─> panic
 
-hash, arena, bitmap, sort, math, time, fs, log: leaf modules, they depend only on
-result (and fs/time/log on sys, log on fmt and io)
+hash, arena, bitmap, sort, math, time, fs, log, bytes, json: leaf modules; they depend
+only on result, except fs/time/log on sys and log on fmt and io
 ```
 
 Nothing imports upwards. `core/sys` imports only `core/result`; `core/fmt` imports
