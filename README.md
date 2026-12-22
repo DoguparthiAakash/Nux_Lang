@@ -199,6 +199,8 @@ The low-level layer is written in Nux, including the parts that are traditionall
 | watchdog refreshed from a timer ISR | `bare/watchdog.nux` — window watchdog, early and late both counted, reset cause decoded |
 | power-on self test bolted on later | `bare/selftest.nux` — RAM march, flash CRC, clock plausibility, and a verdict the caller cannot reinterpret |
 | config in a single flash page | `bare/nvm.nux` — two pages, CRC and sequence, survives a brownout mid-write |
+| an RTOS for a control loop | `bare/sched.nux` — cyclic executive: fixed periods, per-task deadlines, missed periods counted |
+| flash driver that writes and hopes | `bare/flash.nux` — refuses a write that would need an erase, verifies every operation |
 | LDREX/STREX or `__atomic_*` | `AtomicU32` with `has_compare_exchange()` telling you the truth per core |
 
 Only three things remain as intrinsics: the stack pointer initialisation the backend emits before `_start`,

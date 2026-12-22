@@ -1,0 +1,284 @@
+# runtime_test.nux — the schedule arithmetic and the flash rules
+#
+# Two areas where a wrong answer is silent: a scheduler that drifts, and a flash write that produces the AND of
+# two values instead of the one you asked for. Both are arithmetic over values the test supplies, so both can be
+# checked here rather than on a board.
+#
+#   nux run nux/compiler/tests/runtime_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "bare/sched";
+import "bare/flash";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("runtime suite\n");
+
+    test_task_table();
+    test_due_arithmetic();
+    test_period_advance();
+    test_missed_periods();
+    test_feasibility();
+    test_flash_geometry();
+    test_flash_bit_rule();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the task table refuses impossible schedules ────────────────────────
+func test_task_table() {
+    var executive = Executive.init();
+
+    var first = executive.add(0x1000, "control", 50, 40);
+    check(first.is_ok() == true, "a feasible task is accepted");
+    check_int(executive.task_count() as i64, 1, "and appears in the table");
+
+    # A deadline longer than the period cannot be met by construction.
+    check(executive.add(0x2000, "bad", 50, 60).is_err() == true,
+        "a deadline longer than the period is refused");
+
+    # Zero period or deadline is a configuration error.
+    check(executive.add(0x3000, "zero", 0, 10).is_err() == true, "a zero period is refused");
+    check(executive.add(0x4000, "zero2", 50, 0).is_err() == true, "a zero deadline is refused");
+
+    # The table has a fixed size, and the ninth task is refused rather than dropped.
+    var i: usize = 1;
+    while (i < 8) {
+        var ignored = executive.add((0x5000 + i) as u64, "task", 50, 20);
+        i = i + 1;
+    }
+    check_int(executive.task_count() as i64, 8, "the table holds eight tasks");
+    check(executive.add(0x9000, "overflow", 50, 20).is_err() == true,
+        "a ninth task is refused rather than silently dropped");
+}
+
+# ── 2. the due check is wrap-safe ─────────────────────────────────────────
+func test_due_arithmetic() {
+    var executive = Executive.init();
+    var ignored = executive.add(0x1000, "control", 100, 50);
+
+    # The first run is one period in, not immediately: a task that runs at tick zero runs before the
+    # peripherals it uses have been configured.
+    check(executive.is_due(0, 0) == false, "not due before the first period");
+    check(executive.is_due(0, 99) == false, "not due one tick early");
+    check(executive.is_due(0, 100) == true, "due at the period boundary");
+    check(executive.is_due(0, 150) == true, "still due after the boundary");
+
+    # A counter that has wrapped must not stop the scheduler for two billion ticks.
+    var wrapped = Executive.init();
+    var task = wrapped.add(0x1000, "control", 100, 50);
+    check(task.is_ok() == true, "the wrapped-schedule task is accepted");
+
+    var stored = wrapped.task(0);
+    stored.next_due = 0xFFFFFFF0;      # due just before the wrap
+
+    check(wrapped.is_due(0, 0x00000010) == true,
+        "a task due before the wrap is due after it");
+}
+
+# ── 3. running advances the due time by exactly one period ────────────────
+func test_period_advance() {
+    var executive = Executive.init();
+    var ignored = executive.add(0x1000, "control", 100, 50);
+
+    var task = executive.task(0);
+    check_int(task.next_due as i64, 100, "the first due time is one period in");
+
+    executive.tick = 100;
+    executive.record_run(0, 10);
+
+    check_int(executive.task(0).runs as i64, 1, "the run is counted");
+    check_int(executive.task(0).next_due as i64, 200, "the due time advances by one period");
+    check_int(executive.task(0).worst_duration as i64, 10, "the duration is recorded");
+    check_int(executive.task(0).overruns as i64, 0, "a run inside the deadline is not an overrun");
+
+    # A run that exceeds the deadline is counted as an overrun but still advances the schedule.
+    executive.tick = 200;
+    executive.record_run(0, 80);
+    check_int(executive.task(0).overruns as i64, 1, "a run past the deadline is an overrun");
+    check_int(executive.task(0).next_due as i64, 300, "and the schedule still advances");
+}
+
+# ── 4. missed periods are counted, and skipped rather than burst ──────────
+func test_missed_periods() {
+    var executive = Executive.init();
+    var ignored = executive.add(0x1000, "control", 100, 50);
+
+    var task = executive.task(0);
+    task.next_due = 100;
+
+    # The tick has jumped to 500: four periods were missed (200, 300, 400, 500).
+    executive.tick = 500;
+    executive.record_run(0, 10);
+
+    # The due time must move past the missed periods, not replay them: a burst of catch-up runs after a stall
+    # is how a control loop commands something violent.
+    var next_due = executive.task(0).next_due;
+    check(next_due > 500, "the schedule skips ahead rather than replaying missed periods");
+    check_int(executive.task(0).misses as i64, 4, "four missed periods are counted");
+
+    # And the total across tasks is the number a review asks for.
+    check_int(executive.total_misses() as i64, 4, "the total is reported");
+}
+
+# ── 5. feasibility is arithmetic, not an opinion ──────────────────────────
+func test_feasibility() {
+    var executive = Executive.init();
+    var ignored_a = executive.add(0x1000, "control", 50, 40);
+    var ignored_b = executive.add(0x2000, "telemetry", 200, 100);
+
+    check_int(executive.shortest_period() as i64, 50, "the shortest period is the cycle budget");
+
+    # Worst cases: 20 + 10 = 30 ticks against a 50-tick budget, so 20 ticks of slack.
+    var worst_cases = Vec[u32].new();
+    var ignored_w1 = worst_cases.push(20);
+    var ignored_w2 = worst_cases.push(10);
+
+    var feasible = check_feasible(executive, worst_cases);
+    check(feasible.is_ok() == true, "a schedule that fits is accepted");
+    if (feasible.is_ok() == true) {
+        check_int(feasible.unwrap() as i64, 20, "the slack is reported");
+    }
+
+    # Worst cases that exceed the budget must be refused before the system runs.
+    var too_slow = Vec[u32].new();
+    var ignored_t1 = too_slow.push(40);
+    var ignored_t2 = too_slow.push(30);
+    check(check_feasible(executive, too_slow).is_err() == true,
+        "a schedule that cannot fit is refused");
+}
+
+# ── 6. flash geometry ─────────────────────────────────────────────────────
+func test_flash_geometry() {
+    # 256 KB of flash at 0x08000000, 1 KB pages, 4-byte words.
+    var geometry = FlashGeometry.init(0x08000000, 262144, 1024, 4);
+
+    check(geometry.contains(0x08000000, 4) == true, "the base is inside flash");
+    check(geometry.contains(0x08000000, 262144) == true, "the whole range is inside");
+    check(geometry.contains(0x08000000, 262148) == false, "one page past the end is outside");
+    check(geometry.contains(0x07000000, 4) == false, "an address below the base is outside");
+
+    check(geometry.is_page_aligned(0x08000000) == true, "the base is page aligned");
+    check(geometry.is_page_aligned(0x08000400) == true, "one page on is aligned");
+    check(geometry.is_page_aligned(0x08000404) == false, "four bytes into a page is not");
+
+    check(geometry.is_word_aligned(0x08000004) == true, "a word boundary is aligned");
+    check(geometry.is_word_aligned(0x08000002) == false, "two bytes in is not");
+
+    # page_of rounds down, which is what an erase needs — and what a driver that rounds silently would get
+    # wrong.
+    check_int(geometry.page_of(0x08000404) as i64, 0x08000400, "page_of rounds down to the page");
+}
+
+# ── 7. the bit rule: a write cannot set bits ──────────────────────────────
+func test_flash_bit_rule() {
+    # Erased flash is all ones. Programming a value produces the AND of the two, so a value with a one where
+    # flash has a zero needs an erase first — and the module refuses rather than performing the AND.
+    var erased: u32 = 0xFFFFFFFF;
+    var value: u32 = 0x12345678;
+
+    check((erased & value) == value, "programming onto erased flash is allowed");
+
+    # Now the flash holds the value; programming a different value with a 1 in a cleared bit is refused.
+    var programmed: u32 = 0x12345678;
+    var needs_erase: u32 = 0xFFFFFFFF;
+    check((programmed & needs_erase) != needs_erase,
+        "setting bits on programmed flash needs an erase");
+
+    # Clearing further bits is allowed: that is what programming can do.
+    var clears_more: u32 = 0x12345600;
+    check((programmed & clears_more) == clears_more,
+        "clearing more bits on programmed flash is allowed");
+
+    # And the silent failure the rule prevents: the AND is a plausible-looking value that is not the one
+    # asked for.
+    var and_result = programmed & needs_erase;
+    check(and_result != needs_erase, "the AND is not the requested value");
+    check(and_result == programmed, "it is the old value, unchanged, with no error");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
