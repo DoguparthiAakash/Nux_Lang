@@ -1,0 +1,187 @@
+# db/kv — embedded deterministic key-value store, pure Nux
+# Write-ahead-logged, CRC-checked records; crash-safe replay; snapshot
+# compaction. The store is fully deterministic: replaying the same WAL
+# yields the same state on any platform.
+
+import "std/hash";
+import "std/collections";
+import "std/string";
+import "std/path";
+
+# Record framing on disk:
+#   [u8 op][u32 klen][u32 vlen][key bytes][value bytes][u32 crc32]
+# op: 0 = put, 1 = delete, 2 = snapshot marker
+
+const OpPut: u8 = 0;
+const OpDel: u8 = 1;
+
+class WalRecord {
+    var op: u8;
+    var key: @own String;
+    var value: Vec;
+
+    func crc(&self) -> u32 {
+        var buf = Vec.new();
+        buf.push_u8(self.op);
+        push_u32(&mut buf, self.key.len() as u32);
+        push_u32(&mut buf, self.value.len as u32);
+        var i: usize = 0;
+        var kb = self.key.as_bytes();
+        while (i < kb.len) { buf.push_u8(kb[i]); i += 1; }
+        i = 0;
+        while (i < self.value.len) { buf.push_u8(self.value.get_u8(i)); i += 1; }
+        return crc32(buf.as_u8());
+    }
+}
+
+class KvStore {
+    var map: HashMap;          # String -> Vec of bytes
+    var wal_path: @own String;
+    var wal_size: u64;
+    var dirty_entries: u32;    # puts since last compaction
+
+    func open(wal_path: &str) -> Result[@own KvStore, String] {
+        var s = KvStore { };
+        s.map = HashMap.new();
+        s.wal_path = String.from(wal_path);
+        s.wal_size = 0;
+        s.dirty_entries = 0;
+        # Replay any existing WAL; missing file is a fresh store.
+        var read = Fs.read_file(wal_path);
+        if (read.is_ok()) {
+            var replay = s.replay(read.ok_val());
+            if (replay.is_err()) { return replay.cast_err(); }
+        }
+        return Result.ok_val(s);
+    }
+
+    # Deterministic replay: apply records in file order.
+    func replay(&mut self, data: &[u8]) -> Result[usize, String] {
+        var off: usize = 0;
+        var count: usize = 0;
+        while (off + 13 <= data.len) {
+            var op = data[off];
+            var klen = read_u32(data, off + 1) as usize;
+            var vlen = read_u32(data, off + 5) as usize;
+            var body_end = off + 9 + klen + vlen;
+            if (body_end + 4 > data.len) {
+                # Truncated tail: crash mid-write. Stop and keep prior state.
+                break;
+            }
+            var stored_crc = read_u32(data, body_end);
+            var computed = crc32(data.slice(off, body_end));
+            if (stored_crc != computed) {
+                return Result.err_val(String.from("kv: WAL checksum mismatch at offset ")
+                    + str_from_int(off as i32));
+            }
+            var key = String.from_bytes(data.slice(off + 9, off + 9 + klen));
+            if (op == OpPut) {
+                self.map.insert_bytes(key, data.slice(off + 9 + klen, body_end));
+            } else if (op == OpDel) {
+                self.map.remove(key);
+            }
+            off = body_end + 4;
+            count += 1;
+        }
+        self.wal_size = data.len as u64;
+        return Result.ok_val(count);
+    }
+
+    func get(&self, key: &str) -> Option[Vec] {
+        return self.map.get_bytes(String.from(key));
+    }
+
+    func contains(&self, key: &str) -> bool {
+        return self.map.contains_key(String.from(key));
+    }
+
+    func put(&mut self, key: &str, value: &[u8]) -> Result[usize, String] {
+        var rec = WalRecord { };
+        rec.op = OpPut;
+        rec.key = String.from(key);
+        rec.value = Vec.new();
+        var i: usize = 0;
+        while (i < value.len) { rec.value.push_u8(value[i]); i += 1; }
+        var frame = encode_record(&rec);
+        var app = Fs.append_file(self.wal_path.as_str(), frame.as_u8());
+        if (app.is_err()) { return app.cast_err(); }
+        self.map.insert_bytes(rec.key, value);
+        self.wal_size += frame.len as u64;
+        self.dirty_entries += 1;
+        return Result.ok_val(frame.len);
+    }
+
+    func delete(&mut self, key: &str) -> Result[usize, String] {
+        var rec = WalRecord { };
+        rec.op = OpDel;
+        rec.key = String.from(key);
+        rec.value = Vec.new();
+        var frame = encode_record(&rec);
+        var app = Fs.append_file(self.wal_path.as_str(), frame.as_u8());
+        if (app.is_err()) { return app.cast_err(); }
+        self.map.remove(String.from(key));
+        self.wal_size += frame.len as u64;
+        return Result.ok_val(frame.len);
+    }
+
+    # Compact: rewrite the WAL as one snapshot of live entries, sorted by key
+    # so the output is byte-identical for identical logical state.
+    func compact(&mut self) -> Result[usize, String] {
+        var snap = Vec.new();
+        var keys = self.map.keys_sorted();
+        var i: usize = 0;
+        while (i < keys.len) {
+            var rec = WalRecord { };
+            rec.op = OpPut;
+            rec.key = keys.get_string(i);
+            var v = self.map.get_bytes(rec.key).unwrap_or_empty();
+            rec.value = Vec.new();
+            var j: usize = 0;
+            while (j < v.len) { rec.value.push_u8(v[j]); j += 1; }
+            var frame = encode_record(&rec);
+            var k: usize = 0;
+            while (k < frame.len) { snap.push_u8(frame.get_u8(k)); k += 1; }
+            i += 1;
+        }
+        var w = Fs.write_file(self.wal_path.as_str(), snap.as_u8());
+        if (w.is_err()) { return w.cast_err(); }
+        self.wal_size = snap.len as u64;
+        var applied = self.dirty_entries;
+        self.dirty_entries = 0;
+        return Result.ok_val(applied as usize);
+    }
+
+    func len(&self) -> usize { return self.map.len(); }
+
+    func should_compact(&self, max_dirty: u32) -> bool {
+        return self.dirty_entries >= max_dirty;
+    }
+}
+
+# ---------- framing helpers ----------
+
+func encode_record(rec: &WalRecord) -> Vec {
+    var buf = Vec.new();
+    buf.push_u8(rec.op);
+    push_u32(&mut buf, rec.key.len() as u32);
+    push_u32(&mut buf, rec.value.len as u32);
+    var kb = rec.key.as_bytes();
+    var i: usize = 0;
+    while (i < kb.len) { buf.push_u8(kb[i]); i += 1; }
+    i = 0;
+    while (i < rec.value.len) { buf.push_u8(rec.value.get_u8(i)); i += 1; }
+    push_u32(&mut buf, rec.crc());
+    return buf;
+}
+
+func push_u32(buf: &mut Vec, v: u32) {
+    buf.push_u8(v as u8);
+    buf.push_u8((v >> 8) as u8);
+    buf.push_u8((v >> 16) as u8);
+    buf.push_u8((v >> 24) as u8);
+}
+
+func read_u32(data: &[u8], off: usize) -> u32 {
+    return (data[off] as u32) | ((data[off+1] as u32) << 8)
+         | ((data[off+2] as u32) << 16) | ((data[off+3] as u32) << 24);
+}

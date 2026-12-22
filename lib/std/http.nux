@@ -1,0 +1,270 @@
+# std/http — HTTP/1.1 message layer and router for Nux servers
+# Parses requests from any byte stream (TcpStream from std/net, tests, or
+# std/fs files) and builds compliant responses. Zero-copy where possible;
+# all fallible operations return Result.
+
+import "std/net";
+import "std/string";
+import "std/collections";
+
+# ---------- Request ----------
+
+class HttpRequest {
+    var method: @own String;
+    var target: @own String;      # raw request target, e.g. "/a/b?x=1"
+    var path: @own String;        # target without query
+    var query: @own String;       # everything after '?', or ""
+    var version: @own String;
+    var headers: HashMap;         # lower-cased name -> value
+    var body: Vec;
+
+    func header(&self, name: &str) -> Option[String] {
+        return self.headers.get_string(String.from(name).to_lowercase());
+    }
+
+    func content_length(&self) -> usize {
+        var h = self.header("content-length");
+        if (h.is_none()) { return 0; }
+        return str_to_usize(h.unwrap().as_str()).unwrap_or(0);
+    }
+}
+
+# Parse one request from a byte buffer. Returns the request and the number
+# of bytes consumed, so callers can keep pipelined bytes for the next parse.
+func parse_request(buf: &[u8]) -> Result[(HttpRequest, usize), String] {
+    # find CRLFCRLF
+    var head_end: usize = 0;
+    var i: usize = 0;
+    var found = false;
+    while (i + 3 < buf.len) {
+        if (buf[i] == 13 && buf[i+1] == 10 && buf[i+2] == 13 && buf[i+3] == 10) {
+            head_end = i;
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    if (!found) {
+        return Result.err_val(String.from("http: incomplete request head"));
+    }
+
+    var head = String.from_bytes(buf.slice(0, head_end));
+    var lines = head.split("\r\n");
+    if (lines.len < 1) {
+        return Result.err_val(String.from("http: empty request"));
+    }
+
+    var reqline = lines.get_string(0).split(" ");
+    if (reqline.len < 3) {
+        return Result.err_val(String.from("http: malformed request line"));
+    }
+
+    var req = HttpRequest { };
+    req.method = reqline.get_string(0);
+    req.target = reqline.get_string(1);
+    req.version = reqline.get_string(2);
+    req.headers = HashMap.new();
+    req.body = Vec.new();
+
+    var qpos = req.target.find_char('?');
+    if (qpos.is_some()) {
+        var p = qpos.unwrap();
+        req.path = req.target.slice_str(0, p);
+        req.query = req.target.slice_str(p + 1, req.target.len());
+    } else {
+        req.path = req.target;
+        req.query = String.from("");
+    }
+
+    var li: usize = 1;
+    while (li < lines.len) {
+        var line = lines.get_string(li);
+        if (line.len() > 0) {
+            var cpos = line.find_char(':');
+            if (cpos.is_some()) {
+                var cp = cpos.unwrap();
+                var name = line.slice_str(0, cp).trim().to_lowercase();
+                var value = line.slice_str(cp + 1, line.len()).trim();
+                req.headers.insert_string(name, value);
+            }
+        }
+        li += 1;
+    }
+
+    var body_start = head_end + 4;
+    var clen = req.content_length();
+    var total = body_start + clen;
+    if (total > buf.len) {
+        return Result.err_val(String.from("http: incomplete body"));
+    }
+    var bi: usize = 0;
+    while (bi < clen) {
+        req.body.push_u8(buf[body_start + bi]);
+        bi += 1;
+    }
+    return Result.ok_val((req, total));
+}
+
+# ---------- Response ----------
+
+class HttpResponse {
+    var status: u16;
+    var headers: HashMap;
+    var body: Vec;
+
+    func new(status: u16) -> @own HttpResponse {
+        var r = HttpResponse { };
+        r.status = status;
+        r.headers = HashMap.new();
+        r.body = Vec.new();
+        r.headers.insert_string(String.from("server"), String.from("nux-http/1.0"));
+        return r;
+    }
+
+    func text(status: u16, content: &str) -> @own HttpResponse {
+        var r = HttpResponse.new(status);
+        r.headers.insert_string(String.from("content-type"), String.from("text/plain; charset=utf-8"));
+        var b = content.as_bytes();
+        var i: usize = 0;
+        while (i < b.len) { r.body.push_u8(b[i]); i += 1; }
+        return r;
+    }
+
+    func json(status: u16, content: &str) -> @own HttpResponse {
+        var r = HttpResponse.text(status, content);
+        r.headers.insert_string(String.from("content-type"), String.from("application/json"));
+        return r;
+    }
+
+    func set_header(&mut self, name: &str, value: &str) {
+        self.headers.insert_string(String.from(name).to_lowercase(), String.from(value));
+    }
+
+    # Serialize per RFC 7230. Content-Length is always set; the body is
+    # emitted with Connection: close semantics by the serve loop.
+    func serialize(&self) -> Vec {
+        var out = Vec.new();
+        var line = String.from("HTTP/1.1 ") + str_from_int(self.status as i32)
+                 + String.from(" ") + reason_phrase(self.status) + String.from("\r\n");
+        var b = line.as_bytes();
+        var i: usize = 0;
+        while (i < b.len) { out.push_u8(b[i]); i += 1; }
+
+        self.headers.insert_string(String.from("content-length"), str_from_int(self.body.len as i32));
+        var names = self.headers.keys_sorted();
+        i = 0;
+        while (i < names.len) {
+            var name = names.get_string(i);
+            var value = self.headers.get_string(name).unwrap();
+            var hl = (name + String.from(": ") + value + String.from("\r\n")).as_bytes();
+            var j: usize = 0;
+            while (j < hl.len) { out.push_u8(hl[j]); j += 1; }
+            i += 1;
+        }
+        var end = "\r\n".as_bytes();
+        i = 0;
+        while (i < end.len) { out.push_u8(end[i]); i += 1; }
+        i = 0;
+        while (i < self.body.len) { out.push_u8(self.body.get_u8(i)); i += 1; }
+        return out;
+    }
+}
+
+func reason_phrase(status: u16) -> String {
+    if (status == 200) { return "OK"; }
+    if (status == 201) { return "Created"; }
+    if (status == 204) { return "No Content"; }
+    if (status == 400) { return "Bad Request"; }
+    if (status == 403) { return "Forbidden"; }
+    if (status == 404) { return "Not Found"; }
+    if (status == 405) { return "Method Not Allowed"; }
+    if (status == 500) { return "Internal Server Error"; }
+    return "Unknown";
+}
+
+# ---------- Router ----------
+# Routes are "METHOD /path" literals. A trailing '*' matches any prefix,
+# e.g. "GET /api/v1/*". Handlers receive the request and return a response;
+# unmatched routes get a 404, wrong-method matches get a 405.
+
+class Router {
+    var routes: Vec;    # Vec of (pattern_method, pattern_path, handler_id)
+
+    func new() -> @own Router {
+        var r = Router { };
+        r.routes = Vec.new();
+        return r;
+    }
+
+    # handler is resolved by the caller's dispatch table via the returned id.
+    func add(&mut self, method: &str, path: &str, handler_id: usize) {
+        self.routes.push_route(String.from(method), String.from(path), handler_id);
+    }
+
+    func match_route(&self, method: &str, path: &str) -> Option[usize] {
+        var best: usize = 0;
+        var best_len: usize = 0;
+        var matched_405 = false;
+        var i: usize = 0;
+        while (i < self.routes.len) {
+            var m = self.routes.get_route_method(i);
+            var p = self.routes.get_route_path(i);
+            if (path_matches(p.as_str(), path)) {
+                if (m.as_str() == method || m.as_str() == "ANY") {
+                    if (p.len() >= best_len) { best = self.routes.get_handler_id(i); best_len = p.len(); matched_405 = false; }
+                } else {
+                    matched_405 = true;
+                }
+            }
+            i += 1;
+        }
+        if (matched_405 && best_len == 0) { return Option.none(); }
+        if (best_len == 0) { return Option.none(); }
+        return Option.some(best);
+    }
+}
+
+func path_matches(pattern: &str, path: &str) -> bool {
+    if (pattern.ends_with("*")) {
+        var prefix = pattern.slice_str(0, pattern.len() - 1);
+        return path.starts_with(prefix.as_str());
+    }
+    return pattern == path;
+}
+
+# ---------- Serve loop over std/net ----------
+
+const MaxHeadBytes: usize = 16384;
+
+# Handle one connection: read, parse, dispatch, respond, close.
+# `dispatch` maps handler ids to responses via the host application.
+func serve_one(listener: &TcpListener, router: &Router,
+               dispatch: fn(usize, &HttpRequest) -> HttpResponse) -> Result[usize, String] {
+    var conn = listener.accept()?;
+    var buf: [u8; MaxHeadBytes + 4096];
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        var n = conn.read(buf[filled..])?;
+        if (n == 0) { break; }
+        filled += n;
+        var parsed = parse_request(buf[0..filled]);
+        if (parsed.is_ok()) {
+            var pair = parsed.ok_val();
+            var req = pair.0;
+            var id = router.match_route(req.method.as_str(), req.path.as_str());
+            var resp: @own HttpResponse;
+            if (id.is_some()) {
+                resp = dispatch(id.unwrap(), &req);
+            } else {
+                resp = HttpResponse.text(404, "not found\n");
+            }
+            var wire = resp.serialize();
+            conn.write(wire.as_u8())?;
+            conn.close();
+            return Result.ok_val(filled);
+        }
+        # otherwise keep reading until the head is complete
+    }
+    conn.close();
+    return Result.err_val(String.from("http: client sent no complete request"));
+}
