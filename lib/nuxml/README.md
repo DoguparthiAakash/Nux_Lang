@@ -36,6 +36,11 @@ that changes behaviour depending on the target.
 | `torch.autograd` | `nuxml/autograd.nux` — reverse-mode over an explicit tape |
 | `torch.nn.Linear/ReLU/MSELoss` | `nuxml/autograd.nux` — layers over the same tape |
 | `torch.optim.SGD/Adam` | `nuxml/autograd.nux` — `sgd_step`, `adam_step` |
+| `sklearn.preprocessing` | `nuxml/features.nux` — min-max, z-score, imputation, one-hot, splits |
+| `sklearn.tree` | `nuxml/tree.nux` — gini decision tree with printable rules |
+| `sklearn.cluster.KMeans` | `nuxml/cluster.nux` — deterministic seeding, explicit iteration limit |
+| `sklearn.metrics` | `nuxml/evaluate.nux` — confusion matrix, precision/recall/F1, MAE/RMSE/R² |
+| `joblib` / `torch.save` | `nuxml/model.nux` — versioned, CRC-checked model files |
 
 ## Example
 

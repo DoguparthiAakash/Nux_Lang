@@ -1,0 +1,331 @@
+/// nuxml::cluster — k-means, with every decision made explicit
+///
+/// Clustering is the part of data mining that is easiest to do and hardest to trust. k-means will
+/// always return k clusters, even when there is nothing there, and which clusters it finds depends on
+/// where it started. This implementation is written to make both of those visible rather than to hide
+/// them:
+///
+///   * **Initialisation is deterministic.** Centroids are seeded from evenly spaced rows, not from a
+///     random sample, so the same data gives the same answer twice — which is the only way a result
+///     can be reviewed.
+///   * **The iteration count is a parameter.** k-means converges or it does not; here it always stops
+///     after a known number of passes, and `converged` says whether it had stopped moving before that.
+///   * **Inertia is reported.** The sum of squared distances is the number that says whether k was
+///     too small, and it is returned with every fit.
+///
+/// Distances are squared Euclidean in fixed point, kept squared throughout — a square root per point
+/// per iteration is the one place where fixed point would lose precision for no benefit.
+
+@[no_std]
+
+import "core/result";
+import "nuxml/tensor";
+import "nuxml/stats";
+
+const MAX_CLUSTERS: usize = 8;
+const MAX_FEATURES: usize = 8;
+
+class KMeans {
+    var k: usize;
+    var features: usize;
+    var centroids: *i64;         # k * features values, Q16.16
+    var assignments: *i64;       # one cluster id per row
+    var cluster_sizes: *i64;     # one count per cluster
+    var inertia: i64;            # sum of squared distances to the assigned centroid
+    var iterations: usize;
+    var converged: bool;
+    var is_fitted: bool;
+
+    func init(cluster_count: usize, feature_count: usize, centroid_storage: *i64,
+              assignment_storage: *i64, size_storage: *i64) -> KMeans {
+        return KMeans {
+            k: cluster_count,
+            features: feature_count,
+            centroids: centroid_storage,
+            assignments: assignment_storage,
+            cluster_sizes: size_storage,
+            inertia: 0,
+            iterations: 0,
+            converged: false,
+            is_fitted: false
+        };
+    }
+
+    func centroid_at(&self, cluster: usize, feature: usize) -> i64 {
+        if (cluster >= this.k || feature >= this.features) { return 0; }
+        return *(this.centroids + (cluster * this.features) + feature);
+    }
+
+    func assignment_of(&self, row: usize) -> i64 {
+        return *(this.assignments + row);
+    }
+
+    func size_of(&self, cluster: usize) -> i64 {
+        if (cluster >= this.k) { return 0; }
+        return *(this.cluster_sizes + cluster);
+    }
+}
+
+# ─── Distance ──────────────────────────────────────────────────────────────
+
+/// Squared Euclidean distance between row `row` of the table and centroid `cluster`, over the given
+/// feature columns. Squared, because the comparison of distances does not need the root, and the root
+/// is where fixed point loses precision.
+func squared_distance(table, row: usize, model, cluster: usize, feature_columns, feature_count: usize) -> i64 {
+    var total: i64 = 0;
+
+    var f: usize = 0;
+    while (f < feature_count) {
+        var column = feature_columns[f] as usize;
+        var difference = table.at(row, column) - model.centroid_at(cluster, f);
+        total = fix_clamp(total + fix_mul(difference, difference));
+        f = f + 1;
+    }
+    return total;
+}
+
+# ─── Fitting ───────────────────────────────────────────────────────────────
+
+/// Fit k-means.
+///
+/// `feature_columns` lists which table columns are the features; `rows` lists which rows take part,
+/// so a train/test split works without copying. The maximum number of passes is a parameter because
+/// convergence is not guaranteed and a loop that waits for it is a loop with no WCET.
+func fit(table, rows, row_count: usize, feature_columns, feature_count: usize,
+         model, max_iterations: usize) -> Result[void, &str> {
+    if (row_count == 0) { return Result[void, &str].err_val("no rows"); }
+    if (model.k == 0 || model.k > MAX_CLUSTERS) {
+        return Result[void, &str].err_val("cluster count must be between 1 and 8");
+    }
+    if (feature_count == 0 || feature_count > MAX_FEATURES) {
+        return Result[void, &str].err_val("feature count must be between 1 and 8");
+    }
+    if (model.k > row_count) {
+        return Result[void, &str].err_val("more clusters than rows");
+    }
+
+    seed_centroids(table, rows, row_count, feature_columns, feature_count, model);
+
+    var pass: usize = 0;
+    var changed = true;
+    var inertia: i64 = 0;
+
+    while (pass < max_iterations && changed == true) {
+        changed = false;
+
+        # Assign.
+        var i: usize = 0;
+        while (i < row_count) {
+            var row = *(rows + i) as usize;
+
+            var best_cluster: usize = 0;
+            var best_distance = squared_distance(table, row, model, 0, feature_columns, feature_count);
+
+            var cluster: usize = 1;
+            while (cluster < model.k) {
+                var distance = squared_distance(table, row, model, cluster, feature_columns, feature_count);
+                if (distance < best_distance) {
+                    best_distance = distance;
+                    best_cluster = cluster;
+                }
+                cluster = cluster + 1;
+            }
+
+            var previous = *(model.assignments + row);
+            if (previous != (best_cluster as i64)) { changed = true; }
+            *(model.assignments + row) = (best_cluster as i64);
+
+            inertia = fix_clamp(inertia + best_distance);
+            i = i + 1;
+        }
+
+        # Update: each centroid becomes the mean of its members.
+        var cluster_index: usize = 0;
+        while (cluster_index < model.k) {
+            *(model.cluster_sizes + cluster_index) = 0;
+            cluster_index = cluster_index + 1;
+        }
+
+        # Accumulate sums per centroid, in the same buffer as the centroids, then divide.
+        var f: usize = 0;
+        while (f < feature_count) {
+            cluster_index = 0;
+            while (cluster_index < model.k) {
+                *(model.centroids + (cluster_index * feature_count) + f) = 0;
+                cluster_index = cluster_index + 1;
+            }
+            f = f + 1;
+        }
+
+        i = 0;
+        while (i < row_count) {
+            var row = *(rows + i) as usize;
+            var cluster_of_row = *(model.assignments + row) as usize;
+            if (cluster_of_row < model.k) {
+                *(model.cluster_sizes + cluster_of_row) = *(model.cluster_sizes + cluster_of_row) + 1;
+
+                var g: usize = 0;
+                while (g < feature_count) {
+                    var column = feature_columns[g] as usize;
+                    var slot = (cluster_of_row * feature_count) + g;
+                    *(model.centroids + slot) = fix_clamp(*(model.centroids + slot) + table.at(row, column));
+                    g = g + 1;
+                }
+            }
+            i = i + 1;
+        }
+
+        cluster_index = 0;
+        while (cluster_index < model.k) {
+            var size = *(model.cluster_sizes + cluster_index);
+            if (size > 0) {
+                var g2: usize = 0;
+                while (g2 < feature_count) {
+                    var slot2 = (cluster_index * feature_count) + g2;
+                    *(model.centroids + slot2) = *(model.centroids + slot2) / size;
+                    g2 = g2 + 1;
+                }
+            }
+            # An empty cluster keeps its previous centroid rather than jumping to the origin, which
+            # would drag it into the middle of the data and hollow out a real cluster next pass.
+            cluster_index = cluster_index + 1;
+        }
+
+        pass = pass + 1;
+    }
+
+    model.iterations = pass;
+    model.converged = changed == false;
+    model.inertia = inertia;
+    model.is_fitted = true;
+
+    return Result[void, &str].ok_val(void);
+}
+
+/// Seed centroids from evenly spaced rows: the first row, then every `row_count / k`-th. Deterministic
+/// by construction, and spread across the data rather than clustered at the start, which is the
+/// failure of "take the first k rows".
+func seed_centroids(table, rows, row_count: usize, feature_columns, feature_count: usize, model) {
+    var step = row_count / model.k;
+    if (step == 0) { step = 1; }
+
+    var cluster: usize = 0;
+    while (cluster < model.k) {
+        var offset = cluster * step;
+        if (offset >= row_count) { offset = row_count - 1; }
+        var row = *(rows + offset) as usize;
+
+        var f: usize = 0;
+        while (f < feature_count) {
+            var column = feature_columns[f] as usize;
+            *(model.centroids + (cluster * feature_count) + f) = table.at(row, column);
+            f = f + 1;
+        }
+        cluster = cluster + 1;
+    }
+
+    # Clear assignments so the first pass sees everything as changed.
+    var i: usize = 0;
+    while (i < row_count) {
+        *(model.assignments + (*(rows + i) as usize)) = -1;
+        i = i + 1;
+    }
+    return;
+}
+
+/// Assign new data using a fitted model, without moving the centroids. This is the function that makes
+/// a fitted clustering usable: training happens once, and live rows are labelled with it.
+func assign_only(table, rows, row_count: usize, feature_columns, feature_count: usize, model) -> Result<void, &str> {
+    if (model.is_fitted == false) {
+        return Result[void, &str].err_val("model has not been fitted");
+    }
+
+    var i: usize = 0;
+    while (i < row_count) {
+        var row = *(rows + i) as usize;
+
+        var best_cluster: usize = 0;
+        var best_distance = squared_distance(table, row, model, 0, feature_columns, feature_count);
+
+        var cluster: usize = 1;
+        while (cluster < model.k) {
+            var distance = squared_distance(table, row, model, cluster, feature_columns, feature_count);
+            if (distance < best_distance) {
+                best_distance = distance;
+                best_cluster = cluster;
+            }
+            cluster = cluster + 1;
+        }
+
+        *(model.assignments + row) = (best_cluster as i64);
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+# ─── Choosing k ────────────────────────────────────────────────────────────
+
+/// Fit k = 1..max_k and report the inertia of each, so the elbow is a number rather than an opinion.
+/// The caller supplies the scratch model and the output array; nothing is allocated.
+func inertia_curve(table, rows, row_count: usize, feature_columns, feature_count: usize,
+                   max_k: usize, model, centroid_storage, assignment_storage, size_storage,
+                   out_inertia) -> Result[usize, &str> {
+    if (max_k == 0 || max_k > MAX_CLUSTERS) {
+        return Result[usize, &str].err_val("max_k must be between 1 and 8");
+    }
+
+    var k: usize = 1;
+    while (k <= max_k) {
+        var candidate = KMeans.init(k, feature_count, centroid_storage, assignment_storage, size_storage);
+        var fitted = fit(table, rows, row_count, feature_columns, feature_count, candidate, 20);
+        if (fitted.is_err()) {
+            return Result[usize, &str].err_val(fitted.unwrap_err());
+        }
+
+        *(out_inertia + (k - 1)) = candidate.inertia;
+        k = k + 1;
+    }
+    return Result[usize, &str].ok_val(max_k);
+}
+
+/// Print the fitted clusters: size, centroid, and the inertia. One screen, which is enough to tell
+/// whether the result means anything.
+func print_summary(model, feature_names) {
+    print("k-means: k = ", u32_text(model.k as u32),
+          ", inertia = ", i64_text(fix_to_int(model.inertia)),
+          ", iterations = ", u32_text(model.iterations as u32),
+          ", converged = ");
+
+    if (model.converged == true) { print("yes\n"); } else { print("no (iteration limit)\n"); }
+
+    var cluster: usize = 0;
+    while (cluster < model.k) {
+        print("  cluster ", u32_text(cluster as u32), ": ", i64_text(model.size_of(cluster)), " rows, centroid [");
+
+        var f: usize = 0;
+        while (f < model.features) {
+            if (f > 0) { print(", "); }
+            print(i64_text(fix_to_int(model.centroid_at(cluster, f))));
+            f = f + 1;
+        }
+        print("]\n");
+        cluster = cluster + 1;
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func i64_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
