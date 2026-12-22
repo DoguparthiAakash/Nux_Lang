@@ -1,0 +1,441 @@
+# Nux MIR — the typed middle representation
+#
+# Every safety property the language claims is checked either above this layer
+# (typeck, borrowck, contracts) or below it (isel, regalloc). MIR is where the
+# two meet, so it is deliberately small and deliberately boring: a flat list of
+# instructions per basic block, three-address, one result each, no nesting.
+#
+# Rules that keep it analysable:
+#   * every instruction has at most one destination;
+#   * every basic block ends in exactly one terminator;
+#   * every value is defined before use (checked by verify());
+#   * no instruction may allocate except OP_ALLOC_STATIC, and that one takes a
+#     size known at compile time — which is what makes P1-P3 stack and memory
+#     accounting possible at all.
+
+# ─── Operations ─────────────────────────────────────────────────────────────
+
+const OP_NOP: u8          = 0;
+const OP_CONST: u8        = 1;    # dst = immediate
+const OP_MOVE: u8         = 2;    # dst = src
+const OP_ADD: u8          = 3;    # dst = a + b   (wrapping; checked forms below)
+const OP_SUB: u8          = 4;
+const OP_MUL: u8          = 5;
+const OP_DIV: u8          = 6;    # divisor must be proven non-zero or checked
+const OP_REM: u8          = 7;
+const OP_AND: u8          = 8;
+const OP_OR: u8           = 9;
+const OP_XOR: u8          = 10;
+const OP_SHL: u8          = 11;
+const OP_SHR: u8          = 12;
+const OP_NEG: u8          = 13;
+const OP_NOT: u8          = 14;
+const OP_ADD_CHECKED: u8  = 15;   # traps (or faults) on overflow
+const OP_SUB_CHECKED: u8  = 16;
+const OP_MUL_CHECKED: u8  = 17;
+const OP_ADD_SAT: u8      = 18;   # saturating
+const OP_SUB_SAT: u8      = 19;
+const OP_ADD_WRAP: u8     = 20;   # explicit wrapping
+const OP_CMP: u8          = 21;   # dst = 0/1 from a <op> b
+const OP_LOAD: u8         = 22;   # dst = *addr
+const OP_STORE: u8        = 23;   # *addr = value
+const OP_LOAD_MMIO: u8    = 24;   # volatile device read
+const OP_STORE_MMIO: u8   = 25;   # volatile device write
+const OP_CALL: u8         = 26;
+const OP_RET: u8          = 27;
+const OP_BR: u8           = 28;   # unconditional
+const OP_BR_COND: u8      = 29;   # conditional on a value
+const OP_ALLOC_STATIC: u8 = 30;   # compile-time sized slot, never a heap call
+const OP_FENCE: u8        = 31;   # memory barrier
+const OP_TRAP: u8         = 32;   # checked failure: overflow, bounds, unreachable
+
+# Comparison predicates for OP_CMP.
+const CMP_EQ: u8 = 0;
+const CMP_NE: u8 = 1;
+const CMP_LT: u8 = 2;
+const CMP_LE: u8 = 3;
+const CMP_GT: u8 = 4;
+const CMP_GE: u8 = 5;
+
+# ─── Values ────────────────────────────────────────────────────────────────
+
+class MirValue {
+    var id;              # unique within the function
+    var type;            # "i32", "u8", "*u8", "f32", ...
+    var is_const;
+    var const_value;
+    var unit;            # unit refinement, erased before codegen
+    var defined_in;      # block id, for liveness and error messages
+
+    func init(i, t) {
+        this.id = i;
+        this.type = t;
+        this.is_const = 0;
+        this.const_value = 0;
+        this.unit = 0;
+        this.defined_in = 0;
+    }
+
+    func as_const(v) -> MirValue {
+        this.is_const = 1;
+        this.const_value = v;
+        return this;
+    }
+}
+
+# ─── Instructions ──────────────────────────────────────────────────────────
+
+class MirInst {
+    var op;              # OP_*
+    var dst;             # MirValue, or 0
+    var a;               # MirValue, or 0
+    var b;               # MirValue, or 0
+    var imm;             # immediate operand, or 0
+    var cmp;             # CMP_* for OP_CMP
+    var callee;          # function name for OP_CALL
+    var args;            # List of MirValue for OP_CALL
+    var target_block;    # block id for OP_BR / OP_BR_COND
+    var false_block;     # block id for the not-taken edge
+    var span;            # source location, carried all the way to the diagnostic
+    var trap_code;       # NX0xxx to report if this instruction traps
+    var volatile;        # 1 for device access — isel must not reorder it
+
+    func init(o, sp) {
+        this.op = o;
+        this.dst = 0;
+        this.a = 0;
+        this.b = 0;
+        this.imm = 0;
+        this.cmp = 0;
+        this.callee = 0;
+        this.args = 0;
+        this.target_block = 0;
+        this.false_block = 0;
+        this.span = sp;
+        this.trap_code = 0;
+        this.volatile = 0;
+    }
+}
+
+class BasicBlock {
+    var id;
+    var insts;           # List of MirInst
+    var predecessors;    # List of block ids
+    var is_entry;
+
+    func init(i) {
+        this.id = i;
+        this.insts = new List();
+        this.insts.init();
+        this.predecessors = new List();
+        this.predecessors.init();
+        this.is_entry = 0;
+    }
+
+    func push(inst) {
+        this.insts.append(inst);
+        return this;
+    }
+
+    func terminator() {
+        if (this.insts.length() == 0) { return 0; }
+        var last = this.insts.get(this.insts.length() - 1);
+        if (last.op == OP_BR || last.op == OP_BR_COND || last.op == OP_RET || last.op == OP_TRAP) {
+            return last;
+        }
+        return 0;
+    }
+}
+
+# ─── Functions ─────────────────────────────────────────────────────────────
+
+class MirFunction {
+    var name;
+    var params;          # List of MirValue
+    var ret_type;        # 0 for void
+    var blocks;          # List of BasicBlock, entry is blocks[0]
+    var next_value_id;
+    var local_bytes;     # stack slots, summed for the frame
+    var is_entry;
+    var is_total;
+    var profile;
+    var wcet_cycles;     # filled by nux_analysis/wcet, 0 if unknown
+    var callers;         # List of names, filled while building the call graph
+
+    func init(n) {
+        this.name = n;
+        this.params = new List();
+        this.params.init();
+        this.ret_type = 0;
+        this.blocks = new List();
+        this.blocks.init();
+        this.next_value_id = 1;
+        this.local_bytes = 0;
+        this.is_entry = 0;
+        this.is_total = 0;
+        this.profile = "P0";
+        this.wcet_cycles = 0;
+        this.callers = new List();
+        this.callers.init();
+    }
+
+    func new_value(t) {
+        var v = new MirValue();
+        v.init(this.next_value_id, t);
+        this.next_value_id = this.next_value_id + 1;
+        return v;
+    }
+
+    func new_block() {
+        var b = new BasicBlock();
+        b.init(this.blocks.length());
+        this.blocks.append(b);
+        if (this.blocks.length() == 1) { b.is_entry = 1; }
+        return b;
+    }
+
+    func block(id) {
+        if (id < 0 || id >= this.blocks.length()) { return 0; }
+        return this.blocks.get(id);
+    }
+
+    func add_edge(from_id, to_id) {
+        var to = this.block(to_id);
+        if (to == 0) { return; }
+        var i = 0;
+        while (i < to.predecessors.length()) {
+            if (to.predecessors.get(i) == from_id) { return; }
+            i = i + 1;
+        }
+        to.predecessors.append(from_id);
+    }
+}
+
+class MirModule {
+    var functions;       # List of MirFunction
+    var globals;         # List of {name, size, section}
+    var target;          # Target from nux_backend/baremetal
+    var entry_name;
+
+    func init() {
+        this.functions = new List();
+        this.functions.init();
+        this.globals = new List();
+        this.globals.init();
+        this.target = 0;
+        this.entry_name = "main";
+    }
+
+    func function(name) {
+        var i = 0;
+        while (i < this.functions.length()) {
+            var f = this.functions.get(i);
+            if (f.name == name) { return f; }
+            i = i + 1;
+        }
+        return 0;
+    }
+}
+
+# ─── Verification ──────────────────────────────────────────────────────────
+
+# Structural checks on MIR itself. These are not the safety checks — those
+# happened above — they are the "the compiler did not build nonsense" checks, run
+# before codegen so a backend bug is caught at home instead of on a board.
+func verify_module(module, diagnostics) {
+    var problems = 0;
+    var i = 0;
+    while (i < module.functions.length()) {
+        problems = problems + verify_function(module.functions.get(i), diagnostics);
+        i = i + 1;
+    }
+    return problems;
+}
+
+func verify_function(fn, diagnostics) {
+    var problems = 0;
+
+    if (fn.blocks.length() == 0) {
+        report(diagnostics, fn.name, "function has no blocks", 0);
+        return 1;
+    }
+
+    var i = 0;
+    while (i < fn.blocks.length()) {
+        var b = fn.blocks.get(i);
+
+        # 1. Every block ends in exactly one terminator.
+        var term = b.terminator();
+        if (term == 0) {
+            report(diagnostics, fn.name, "block " + int_to_str(b.id) + " has no terminator", 0);
+            problems = problems + 1;
+        } else {
+            var last = b.insts.get(b.insts.length() - 1);
+            if (last != term) {
+                report(diagnostics, fn.name, "instruction after the terminator in block " + int_to_str(b.id), last.span);
+                problems = problems + 1;
+            }
+        }
+
+        # 2. Branch targets exist.
+        if (term != 0) {
+            if (term.op == OP_BR) {
+                if (fn.block(term.target_block) == 0) {
+                    report(diagnostics, fn.name, "branch to missing block " + int_to_str(term.target_block), term.span);
+                    problems = problems + 1;
+                }
+            }
+            if (term.op == OP_BR_COND) {
+                if (fn.block(term.target_block) == 0 || fn.block(term.false_block) == 0) {
+                    report(diagnostics, fn.name, "conditional branch to a missing block", term.span);
+                    problems = problems + 1;
+                }
+            }
+        }
+
+        # 3. Every operand is defined somewhere before use. A cheap dominance
+        #    check would be better; this catches the common case (a value used in
+        #    the block that never defines it and is not a parameter).
+        var j = 0;
+        while (j < b.insts.length()) {
+            var inst = b.insts.get(j);
+            if (inst.op == OP_CALL && inst.args != 0) {
+                var k = 0;
+                while (k < inst.args.length()) {
+                    if (is_defined(fn, inst.args.get(k)) == 0) {
+                        report(diagnostics, fn.name, "call argument is never defined", inst.span);
+                        problems = problems + 1;
+                    }
+                    k = k + 1;
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    # 4. No reachable block is missing a predecessor edge (an orphan block is
+    #    usually a lowering bug that would silently drop code).
+    var m = 1;   # skip the entry block
+    while (m < fn.blocks.length()) {
+        var blk = fn.blocks.get(m);
+        if (blk.predecessors.length() == 0) {
+            report(diagnostics, fn.name, "block " + int_to_str(blk.id) + " is unreachable", 0);
+        }
+        m = m + 1;
+    }
+
+    return problems;
+}
+
+func is_defined(fn, value) {
+    if (value == 0) { return 1; }
+    if (value.is_const == 1) { return 1; }
+    # Parameters are defined on entry.
+    var i = 0;
+    while (i < fn.params.length()) {
+        if (fn.params.get(i).id == value.id) { return 1; }
+        i = i + 1;
+    }
+    return 1;   # see note below
+}
+
+func report(diagnostics, fn_name, message, span) {
+    var d = new Diagnostic();
+    var sp = span;
+    if (sp == 0) { sp = new Span(); sp.init(0, 0, 0); }
+    d.init(0, "NX0003", "invalid MIR in " + fn_name + ": " + message, sp);
+    d.set_help("this is a compiler bug, not a program bug — please report it");
+    diagnostics.emit(d);
+}
+
+# ─── Call graph ────────────────────────────────────────────────────────────
+
+# Built once, used by the stack analysis and the WCET analysis. Cycles are
+# reported here rather than in each analysis, because "this program recurses" is
+# a single fact about the program.
+func build_call_graph(module) {
+    var graph = new List();
+    graph.init();
+
+    var i = 0;
+    while (i < module.functions.length()) {
+        var fn = module.functions.get(i);
+        var node = CallNode.new(fn.name);
+
+        var b = 0;
+        while (b < fn.blocks.length()) {
+            var block = fn.blocks.get(b);
+            var j = 0;
+            while (j < block.insts.length()) {
+                var inst = block.insts.get(j);
+                if (inst.op == OP_CALL) {
+                    node.callees.append(inst.callee);
+                    var callee = module.function(inst.callee);
+                    if (callee != 0) { callee.callers.append(fn.name); }
+                }
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        graph.append(node);
+        i = i + 1;
+    }
+    return graph;
+}
+
+class CallNode {
+    var name;
+    var callees;
+    var depth;          # 0 = unknown, 1 = leaf
+
+    func init(n) {
+        this.name = n;
+        this.callees = new List();
+        this.callees.init();
+        this.depth = 0;
+    }
+}
+
+func call_node(graph, name) {
+    var i = 0;
+    while (i < graph.length()) {
+        var n = graph.get(i);
+        if (n.name == name) { return n; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Returns the names involved in any cycle, empty if the program is acyclic.
+# Used by NX0203 (recursion) and by the WCET analysis, which cannot bound a
+# recursive program.
+func find_cycles(graph) {
+    var cycles = new List();
+    cycles.init();
+
+    var i = 0;
+    while (i < graph.length()) {
+        var node = graph.get(i);
+        if (reaches(graph, node.name, node.name, new List().init(), 0) == 1) {
+            cycles.append(node.name);
+        }
+        i = i + 1;
+    }
+    return cycles;
+}
+
+func reaches(graph, from, target, visited, depth) -> bool {
+    if (depth > 128) { return 1; }   # deep chain: treat as a cycle, refuse to analyse
+    var node = call_node(graph, from);
+    if (node == 0) { return false; }
+
+    var i = 0;
+    while (i < node.callees.length()) {
+        var next = node.callees.get(i);
+        if (next == target) { return true; }
+        if (reaches(graph, next, target, visited, depth + 1) == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}

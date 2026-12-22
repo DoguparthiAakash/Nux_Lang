@@ -1,0 +1,361 @@
+# Nux Register Allocator — linear scan over MIR
+#
+# Linear scan, not graph colouring, for one reason: it has a bound. A flight
+# build needs a register allocator whose worst case is known, and linear scan is
+# O(n log n) with a small constant, whereas graph colouring is iterative and its
+# iteration count depends on the graph. The cost is a few more spills on
+# pathological code, which is a fine trade for a compiler that must terminate in
+# predictable time.
+#
+# The allocator is target-parametric: it takes the register classes from the
+# target, so adding a chip does not mean touching this file.
+
+# ─── Results ───────────────────────────────────────────────────────────────
+
+class RegAlloc {
+    var assignment;      # value id -> register name (String) or 0 when spilled
+    var spill_slots;     # value id -> slot index
+    var registers_used;
+    var spill_count;
+    var frame_bytes;     # spill area + alignment
+
+    func init() {
+        this.assignment = new List();
+        this.assignment.init();
+        this.spill_slots = new List();
+        this.spill_slots.init();
+        this.registers_used = 0;
+        this.spill_count = 0;
+        this.frame_bytes = 0;
+    }
+
+    func register_for(value_id) {
+        if (value_id < 0 || value_id >= this.assignment.length()) { return 0; }
+        return this.assignment.get(value_id);
+    }
+
+    func slot_for(value_id) {
+        if (value_id < 0 || value_id >= this.spill_slots.length()) { return 0; }
+        return this.spill_slots.get(value_id);
+    }
+
+    func is_spilled(value_id) {
+        if (this.register_for(value_id) == 0) { return 1; }
+        return 0;
+    }
+}
+
+# ─── Register classes per architecture ─────────────────────────────────────
+
+# Only the caller-saved registers a leaf function may use without saving are
+# listed as allocatable; the rest are reserved for the ABI, the stack pointer and
+# the assembler's scratch needs. Being conservative here is what keeps a
+# hand-written prologue correct.
+class RegClass {
+    var name;
+    var allocatable;     # List of register names, in allocation order
+    var scratch;         # reserved scratch registers
+    var stack_pointer;
+    var frame_pointer;
+    var word_bytes;
+
+    func init(n) {
+        this.name = n;
+        this.allocatable = new List();
+        this.allocatable.init();
+        this.scratch = new List();
+        this.scratch.init();
+        this.stack_pointer = 0;
+        this.frame_pointer = 0;
+        this.word_bytes = 4;
+    }
+}
+
+func reg_class_for(arch) {
+    var rc = new RegClass();
+    rc.init(arch);
+
+    if (arch == "riscv32") {
+        # x10-x17 (a0-a7) caller-saved, x5-x7 and x28-x31 (t0-t6) temporaries.
+        # x0 is zero, x1 ra, x2 sp, x8 fp are never allocated.
+        rc.allocatable.append("a0");
+        rc.allocatable.append("a1");
+        rc.allocatable.append("a2");
+        rc.allocatable.append("a3");
+        rc.allocatable.append("a4");
+        rc.allocatable.append("a5");
+        rc.allocatable.append("a6");
+        rc.allocatable.append("a7");
+        rc.allocatable.append("t0");
+        rc.allocatable.append("t1");
+        rc.allocatable.append("t2");
+        rc.scratch.append("t3");
+        rc.scratch.append("t4");
+        rc.stack_pointer = "sp";
+        rc.frame_pointer = "s0";
+        rc.word_bytes = 4;
+        return rc;
+    }
+
+    if (arch == "riscv64") {
+        rc.allocatable.append("a0");
+        rc.allocatable.append("a1");
+        rc.allocatable.append("a2");
+        rc.allocatable.append("a3");
+        rc.allocatable.append("a4");
+        rc.allocatable.append("a5");
+        rc.allocatable.append("a6");
+        rc.allocatable.append("a7");
+        rc.scratch.append("t0");
+        rc.scratch.append("t1");
+        rc.stack_pointer = "sp";
+        rc.frame_pointer = "s0";
+        rc.word_bytes = 8;
+        return rc;
+    }
+
+    if (arch == "armv6m" || arch == "armv7m") {
+        # r0-r3 are the argument and return registers; r4-r7 are callee-saved and
+        # therefore only used after the prologue has pushed them.
+        rc.allocatable.append("r0");
+        rc.allocatable.append("r1");
+        rc.allocatable.append("r2");
+        rc.allocatable.append("r3");
+        rc.allocatable.append("r4");
+        rc.allocatable.append("r5");
+        rc.scratch.append("r6");
+        rc.scratch.append("r7");
+        rc.stack_pointer = "sp";
+        rc.frame_pointer = "r7";
+        rc.word_bytes = 4;
+        return rc;
+    }
+
+    # Unknown target: allocate nothing, spill everything. Correct, slow, and
+    # obviously so — better than guessing a register map for a chip we have not
+    # described.
+    rc.stack_pointer = "sp";
+    return rc;
+}
+
+# ─── Live intervals ────────────────────────────────────────────────────────
+
+class Interval {
+    var value_id;
+    var start;          # instruction index
+    var end;            # instruction index, inclusive
+    var register;       # assigned name, or 0
+    var spill_slot;     # assigned slot, or 0
+    var needs_fp;       # float value: different class, cannot share a GPR
+
+    func init(v, s) {
+        this.value_id = v;
+        this.start = s;
+        this.end = s;
+        this.register = 0;
+        this.spill_slot = 0;
+        this.needs_fp = 0;
+    }
+
+    func overlaps(other) {
+        if (this.end < other.start) { return 0; }
+        if (other.end < this.start) { return 0; }
+        return 1;
+    }
+}
+
+# Builds intervals from a function's blocks in layout order. This is a linear
+# approximation of liveness: it is conservative (a value looks live longer than
+# it is), which can only cause extra spills, never a wrong value in a register.
+func build_intervals(fn) {
+    var intervals = new List();
+    intervals.init();
+    var index = 0;
+
+    var b = 0;
+    while (b < fn.blocks.length()) {
+        var block = fn.blocks.get(b);
+        var i = 0;
+        while (i < block.insts.length()) {
+            var inst = block.insts.get(i);
+
+            if (inst.dst != 0 && inst.dst.is_const == 0) {
+                var iv = find_or_create(intervals, inst.dst.id, index);
+                iv.end = index;
+            }
+            if (inst.a != 0 && inst.a.is_const == 0) {
+                var iva = find_or_create(intervals, inst.a.id, index);
+                iva.end = index;
+            }
+            if (inst.b != 0 && inst.b.is_const == 0) {
+                var ivb = find_or_create(intervals, inst.b.id, index);
+                ivb.end = index;
+            }
+            if (inst.args != 0) {
+                var k = 0;
+                while (k < inst.args.length()) {
+                    var arg = inst.args.get(k);
+                    if (arg != 0 && arg.is_const == 0) {
+                        var ivc = find_or_create(intervals, arg.id, index);
+                        ivc.end = index;
+                    }
+                    k = k + 1;
+                }
+            }
+            index = index + 1;
+            i = i + 1;
+        }
+        index = index + 1;   # block boundary costs one slot, so cross-block values overlap
+        b = b + 1;
+    }
+    return intervals;
+}
+
+func find_or_create(intervals, value_id, index) {
+    var i = 0;
+    while (i < intervals.length()) {
+        var iv = intervals.get(i);
+        if (iv.value_id == value_id) { return iv; }
+        i = i + 1;
+    }
+    var fresh = new Interval();
+    fresh.init(value_id, index);
+    intervals.append(fresh);
+    return fresh;
+}
+
+# ─── Allocation ────────────────────────────────────────────────────────────
+
+func allocate(fn, arch) -> RegAlloc {
+    var rc = reg_class_for(arch);
+    var result = new RegAlloc();
+    result.init();
+
+    var intervals = build_intervals(fn);
+    sort_by_start(intervals);
+
+    var active = new List();
+    active.init();
+    var free_registers = new List();
+    free_registers.init();
+
+    var r = 0;
+    while (r < rc.allocatable.length()) {
+        free_registers.append(rc.allocatable.get(r));
+        r = r + 1;
+    }
+
+    var i = 0;
+    while (i < intervals.length()) {
+        var iv = intervals.get(i);
+
+        # Expire intervals that ended before this one starts: their registers go
+        # back to the pool in the order they were taken, which keeps allocation
+        # deterministic for the same input.
+        var a = 0;
+        while (a < active.length()) {
+            var other = active.get(a);
+            if (other.end < iv.start) {
+                if (other.register != 0) { free_registers.append(other.register); }
+                active.remove(a);
+                a = 0;   # list shifted, restart the scan
+            } else {
+                a = a + 1;
+            }
+        }
+
+        if (free_registers.length() > 0) {
+            var reg = free_registers.get(0);
+            free_registers.remove(0);
+            iv.register = reg;
+            active.append(iv);
+        } else {
+            # No register free: spill the interval that ends last. Spilling the
+            # current interval instead would make a hot loop spill on every
+            # iteration, which is the classic linear-scan mistake.
+            var victim = longest_lived(active, iv);
+            if (victim == iv) {
+                iv.spill_slot = result.spill_count + 1;
+                result.spill_count = result.spill_count + 1;
+            } else {
+                victim.register = 0;
+                victim.spill_slot = result.spill_count + 1;
+                result.spill_count = result.spill_count + 1;
+                var freed = victim.register;
+                iv.register = freed;
+                remove_interval(active, victim);
+                active.append(iv);
+            }
+        }
+        i = i + 1;
+    }
+
+    # Flatten into the lookup the code generator wants.
+    var v = 0;
+    while (v < fn.next_value_id + 1) {
+        result.assignment.append(0);
+        result.spill_slots.append(0);
+        v = v + 1;
+    }
+    var j = 0;
+    while (j < intervals.length()) {
+        var itv = intervals.get(j);
+        result.assignment.set(itv.value_id, itv.register);
+        result.spill_slots.set(itv.value_id, itv.spill_slot);
+        j = j + 1;
+    }
+
+    result.registers_used = rc.allocatable.length() - free_registers.length();
+    result.frame_bytes = align_up(result.spill_count * rc.word_bytes, 16);
+    return result;
+}
+
+# The interval in `active` (or the candidate) with the latest end point.
+func longest_lived(active, candidate) {
+    var worst = candidate;
+    var i = 0;
+    while (i < active.length()) {
+        var other = active.get(i);
+        if (other.end > worst.end) { worst = other; }
+        i = i + 1;
+    }
+    return worst;
+}
+
+func sort_by_start(intervals) {
+    # Insertion sort: interval counts per function are small, and a stable sort
+    # keeps allocation identical between builds.
+    var i = 1;
+    while (i < intervals.length()) {
+        var key = intervals.get(i);
+        var j = i - 1;
+        while (j >= 0 && intervals.get(j).start > key.start) {
+            intervals.set(j + 1, intervals.get(j));
+            j = j - 1;
+        }
+        intervals.set(j + 1, key);
+        i = i + 1;
+    }
+    return intervals;
+}
+
+func align_up(value, alignment) {
+    var remainder = value % alignment;
+    if (remainder == 0) { return value; }
+    return value + (alignment - remainder);
+}
+
+# Removes one specific interval from the active list. Written out rather than
+# relying on a container method, because the identity check (same object, not
+# same value id) is the part that matters here.
+func remove_interval(list, item) {
+    var i = 0;
+    while (i < list.length()) {
+        if (list.get(i) == item) {
+            list.remove(i);
+            return list;
+        }
+        i = i + 1;
+    }
+    return list;
+}

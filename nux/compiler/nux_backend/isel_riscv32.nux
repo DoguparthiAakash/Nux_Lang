@@ -1,0 +1,513 @@
+# Nux instruction selection — RISC-V 32-bit (RV32IM)
+#
+# MIR in, assembly text out. This is the module that turns the checked-arithmetic
+# story into actual instructions: an `OP_ADD_CHECKED` becomes an add plus the
+# two-branch overflow test, so the check the language promises is really in the
+# binary and really costs two branches.
+#
+# Deliberate choices:
+#   * no pseudo-instruction the assembler cannot expand (li/la/call are standard
+#     RISC-V assembler pseudo-ops, present in GNU as and LLVM's integrated as);
+#   * every MMIO access is fenced and marked, never reordered;
+#   * traps go to a single `nux_trap` entry with a code, so a fault is traceable
+#     to the source line that produced it.
+
+class Emitter {
+    var lines;
+    var label_counter;
+    var arch;
+
+    func init(a) {
+        this.lines = new List();
+        this.lines.init();
+        this.label_counter = 0;
+        this.arch = a;
+    }
+
+    func emit(line) {
+        this.lines.append(line);
+        return this;
+    }
+
+    func blank() {
+        this.lines.append("");
+        return this;
+    }
+
+    func comment(text) {
+        this.lines.append("  # " + text);
+        return this;
+    }
+
+    func fresh_label(prefix) {
+        this.label_counter = this.label_counter + 1;
+        return "." + prefix + "_" + int_to_str(this.label_counter);
+    }
+
+    func block_label(id) {
+        return ".LBB" + int_to_str(id);
+    }
+}
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+func emit_function(fn, alloc) -> Emitter {
+    var e = new Emitter();
+    e.init("riscv32");
+
+    e.emit(".globl " + fn.name);
+    e.emit(".type " + fn.name + ", @function");
+    e.emit(fn.name + ":");
+
+    emit_prologue(e, fn, alloc);
+
+    var b = 0;
+    while (b < fn.blocks.length()) {
+        var block = fn.blocks.get(b);
+        e.emit(e.block_label(block.id) + ":");
+        e.comment("block " + int_to_str(block.id) + ", " + int_to_str(block.insts.length()) + " instructions");
+
+        var i = 0;
+        while (i < block.insts.length()) {
+            emit_inst(e, fn, alloc, block.insts.get(i));
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+
+    e.emit(".size " + fn.name + ", .-" + fn.name);
+    return e;
+}
+
+# ─── Prologue and epilogue ─────────────────────────────────────────────────
+
+func emit_prologue(e, fn, alloc) {
+    var frame = alloc.frame_bytes;
+    # 16-byte alignment is the RISC-V ABI requirement, not a nicety: an
+    # unaligned sp breaks any callee that spills a 128-bit value.
+    if (frame % 16 != 0) {
+        frame = frame + (16 - (frame % 16));
+    }
+
+    if (frame > 0) {
+        e.emit("  addi sp, sp, -" + int_to_str(frame));
+        e.emit("  sw ra, " + int_to_str(frame - 4) + "(sp)");
+    } else {
+        e.emit("  addi sp, sp, -16");
+        e.emit("  sw ra, 12(sp)");
+    }
+    e.comment("frame " + int_to_str(frame) + " bytes, " + int_to_str(alloc.spill_count) + " spill slots");
+
+    # Parameters arrive in a0-a7; move the ones that were spilled or reallocated.
+    var p = 0;
+    while (p < fn.params.length()) {
+        var param = fn.params.get(p);
+        var home = alloc.register_for(param.id);
+        if (home != 0) {
+            if (arg_register(p) != home) {
+                e.emit("  mv " + home + ", " + arg_register(p));
+            }
+        } else {
+            var slot = alloc.slot_for(param.id);
+            e.emit("  sw " + arg_register(p) + ", " + spill_offset(alloc, slot) + "(sp)");
+        }
+        p = p + 1;
+    }
+    return e;
+}
+
+func emit_epilogue(e, fn, alloc) {
+    var frame = alloc.frame_bytes;
+    if (frame % 16 != 0) {
+        frame = frame + (16 - (frame % 16));
+    }
+    if (frame > 0) {
+        e.emit("  lw ra, " + int_to_str(frame - 4) + "(sp)");
+        e.emit("  addi sp, sp, " + int_to_str(frame));
+    } else {
+        e.emit("  lw ra, 12(sp)");
+        e.emit("  addi sp, sp, 16");
+    }
+    e.emit("  ret");
+    return e;
+}
+
+# ─── Instruction selection ─────────────────────────────────────────────────
+
+func emit_inst(e, fn, alloc, inst) {
+    var op = inst.op;
+
+    # ── constants and moves ────────────────────────────────────────────────
+    if (op == OP_CONST) {
+        e.emit("  li " + rd(alloc, inst.dst) + ", " + int_to_str(inst.imm));
+        return;
+    }
+    if (op == OP_MOVE) {
+        e.emit("  mv " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a));
+        return;
+    }
+    if (op == OP_NOP) {
+        e.emit("  nop");
+        return;
+    }
+
+    # ── plain arithmetic (wrapping by definition at this level) ────────────
+    if (op == OP_ADD || op == OP_ADD_WRAP) {
+        e.emit("  add " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_SUB) {
+        e.emit("  sub " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_MUL) {
+        e.emit("  mul " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_DIV) {
+        # RV32IM divides by zero without trapping: it returns -1. That is exactly
+        # the silent-wrong-answer behaviour Nux refuses to ship, so a divisor that
+        # was not proven non-zero must have been lowered to OP_TRAP upstream.
+        e.emit("  div " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_REM) {
+        e.emit("  rem " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_AND) {
+        e.emit("  and " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_OR) {
+        e.emit("  or " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_XOR) {
+        e.emit("  xor " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_SHL) {
+        e.emit("  sll " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_SHR) {
+        e.emit("  sra " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        return;
+    }
+    if (op == OP_NEG) {
+        e.emit("  sub " + rd(alloc, inst.dst) + ", zero, " + rs(alloc, inst.a));
+        return;
+    }
+    if (op == OP_NOT) {
+        e.emit("  xori " + rd(alloc, inst.dst) + ", " + rs(alloc, inst.a) + ", -1");
+        return;
+    }
+
+    # ── checked arithmetic ─────────────────────────────────────────────────
+    if (op == OP_ADD_CHECKED || op == OP_SUB_CHECKED) {
+        emit_checked_arith(e, alloc, inst);
+        return;
+    }
+    if (op == OP_MUL_CHECKED) {
+        # mulh gives the high half; the product overflowed iff the high half is
+        # not just the sign extension of the low half.
+        var dst = rd(alloc, inst.dst);
+        e.emit("  mul " + dst + ", " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        e.emit("  mulh t3, " + rs(alloc, inst.a) + ", " + rs(alloc, inst.b));
+        e.emit("  srai t4, " + dst + ", 31");
+        e.emit("  bne t3, t4, " + trap_label(e, inst));
+        return;
+    }
+    if (op == OP_ADD_SAT || op == OP_SUB_SAT) {
+        emit_saturating(e, alloc, inst);
+        return;
+    }
+
+    # ── comparison ─────────────────────────────────────────────────────────
+    if (op == OP_CMP) {
+        emit_cmp(e, alloc, inst);
+        return;
+    }
+
+    # ── memory ─────────────────────────────────────────────────────────────
+    if (op == OP_LOAD) {
+        e.emit("  lw " + rd(alloc, inst.dst) + ", 0(" + rs(alloc, inst.a) + ")");
+        return;
+    }
+    if (op == OP_STORE) {
+        e.emit("  sw " + rs(alloc, inst.b) + ", 0(" + rs(alloc, inst.a) + ")");
+        return;
+    }
+    if (op == OP_LOAD_MMIO) {
+        # A device read must not be hoisted, merged or speculated. The fence is
+        # what makes that true on hardware with a store buffer.
+        e.emit("  fence iorw, iorw");
+        e.emit("  lw " + rd(alloc, inst.dst) + ", 0(" + rs(alloc, inst.a) + ")");
+        e.comment("volatile device read");
+        return;
+    }
+    if (op == OP_STORE_MMIO) {
+        e.emit("  sw " + rs(alloc, inst.b) + ", 0(" + rs(alloc, inst.a) + ")");
+        e.emit("  fence iorw, iorw");
+        e.comment("volatile device write");
+        return;
+    }
+    if (op == OP_ALLOC_STATIC) {
+        # A compile-time slot in the frame. No allocator, no failure mode.
+        var slot = alloc.slot_for(inst.dst.id);
+        e.emit("  addi " + rd(alloc, inst.dst) + ", sp, " + spill_offset(alloc, slot));
+        return;
+    }
+    if (op == OP_FENCE) {
+        e.emit("  fence iorw, iorw");
+        return;
+    }
+
+    # ── calls and control flow ─────────────────────────────────────────────
+    if (op == OP_CALL) {
+        emit_call(e, alloc, inst);
+        return;
+    }
+    if (op == OP_BR) {
+        e.emit("  j " + e.block_label(inst.target_block));
+        return;
+    }
+    if (op == OP_BR_COND) {
+        e.emit("  bne " + rs(alloc, inst.a) + ", zero, " + e.block_label(inst.target_block));
+        e.emit("  j " + e.block_label(inst.false_block));
+        return;
+    }
+    if (op == OP_RET) {
+        if (inst.a != 0) {
+            e.emit("  mv a0, " + rs(alloc, inst.a));
+        }
+        emit_epilogue(e, fn, alloc);
+        return;
+    }
+    if (op == OP_TRAP) {
+        e.emit("  li a0, " + int_to_str(trap_number(inst.trap_code)));
+        e.emit("  call nux_trap");
+        e.emit("  # trap: " + code_text(inst.trap_code));
+        return;
+    }
+
+    e.emit("  # unhandled MIR op " + int_to_str(op));
+}
+
+# ─── Checked add/sub ───────────────────────────────────────────────────────
+
+# Signed overflow test without a flags register, which RISC-V does not have:
+#
+#   add  rd, rs1, rs2
+#   bge  rs2, zero, .Lpos      # adding a non-negative can only overflow upward
+#   blt  rd, rs1, .Ltrap       # negative addend: wrapped below rs1 => overflow
+#   j    .Ldone
+# .Lpos:
+#   bge  rd, rs1, .Ldone       # result still >= rs1 => no overflow
+# .Ltrap:
+#   <trap>
+# .Ldone:
+func emit_checked_arith(e, alloc, inst) {
+    var dst = rd(alloc, inst.dst);
+    var lhs = rs(alloc, inst.a);
+    var rhs = rs(alloc, inst.b);
+    var pos = e.fresh_label("pos");
+    var trap = trap_label(e, inst);
+    var done = e.fresh_label("done");
+
+    if (inst.op == OP_ADD_CHECKED) {
+        e.emit("  add " + dst + ", " + lhs + ", " + rhs);
+        e.emit("  bge " + rhs + ", zero, " + pos);
+        e.emit("  blt " + dst + ", " + lhs + ", " + trap);
+        e.emit("  j " + done);
+        e.emit(pos + ":");
+        e.emit("  bge " + dst + ", " + lhs + ", " + done);
+        e.emit(trap + ":");
+        emit_trap_body(e, inst);
+        e.emit(done + ":");
+        return;
+    }
+
+    # Subtraction: overflow when the result's sign disagrees with lhs and rhs
+    # has the opposite sign to lhs.
+    e.emit("  sub " + dst + ", " + lhs + ", " + rhs);
+    e.emit("  bge " + rhs + ", zero, " + pos);
+    e.emit("  blt " + dst + ", " + lhs + ", " + done);
+    e.emit("  j " + trap);
+    e.emit(pos + ":");
+    e.emit("  bge " + dst + ", " + lhs + ", " + done);
+    e.emit(trap + ":");
+    emit_trap_body(e, inst);
+    e.emit(done + ":");
+    return;
+}
+
+# Saturating add/sub: same overflow test, but clamp instead of trapping.
+func emit_saturating(e, alloc, inst) {
+    var dst = rd(alloc, inst.dst);
+    var lhs = rs(alloc, inst.a);
+    var rhs = rs(alloc, inst.b);
+    var pos = e.fresh_label("spos");
+    var clamp = e.fresh_label("sclamp");
+    var done = e.fresh_label("sdone");
+
+    if (inst.op == OP_ADD_SAT) {
+        e.emit("  add " + dst + ", " + lhs + ", " + rhs);
+        e.emit("  bge " + rhs + ", zero, " + pos);
+        e.emit("  bge " + dst + ", " + lhs + ", " + done);
+        e.emit("  j " + clamp);
+        e.emit(pos + ":");
+        e.emit("  bge " + dst + ", " + lhs + ", " + done);
+        e.emit(clamp + ":");
+        # The direction of the clamp is the direction of the overflow.
+        e.emit("  bge " + rhs + ", zero, " + pos + "_hi");
+        e.emit("  li " + dst + ", 2147483647");
+        e.emit("  j " + done);
+        e.emit(pos + "_hi:");
+        e.emit("  li " + dst + ", -2147483648");
+        e.emit(done + ":");
+        return;
+    }
+
+    e.emit("  sub " + dst + ", " + lhs + ", " + rhs);
+    e.emit("  bge " + rhs + ", zero, " + pos);
+    e.emit("  blt " + dst + ", " + lhs + ", " + done);
+    e.emit("  j " + clamp);
+    e.emit(pos + ":");
+    e.emit("  bge " + dst + ", " + lhs + ", " + done);
+    e.emit(clamp + ":");
+    e.emit("  blt " + rhs + ", zero, " + pos + "_hi");
+    e.emit("  li " + dst + ", -2147483648");
+    e.emit("  j " + done);
+    e.emit(pos + "_hi:");
+    e.emit("  li " + dst + ", 2147483647");
+    e.emit(done + ":");
+    return;
+}
+
+func emit_trap_body(e, inst) {
+    e.emit("  li a0, " + int_to_str(trap_number(inst.trap_code)));
+    e.emit("  call nux_trap");
+    return e;
+}
+
+func trap_label(e, inst) {
+    return ".Ltrap_" + int_to_str(trap_number(inst.trap_code));
+}
+
+# ─── Comparison ────────────────────────────────────────────────────────────
+
+func emit_cmp(e, alloc, inst) {
+    var dst = rd(alloc, inst.dst);
+    var lhs = rs(alloc, inst.a);
+    var rhs = rs(alloc, inst.b);
+
+    if (inst.cmp == CMP_EQ) {
+        e.emit("  xor " + dst + ", " + lhs + ", " + rhs);
+        e.emit("  sltiu " + dst + ", " + dst + ", 1");
+        return;
+    }
+    if (inst.cmp == CMP_NE) {
+        e.emit("  xor " + dst + ", " + lhs + ", " + rhs);
+        e.emit("  sltu " + dst + ", zero, " + dst);
+        return;
+    }
+    if (inst.cmp == CMP_LT) {
+        e.emit("  slt " + dst + ", " + lhs + ", " + rhs);
+        return;
+    }
+    if (inst.cmp == CMP_GE) {
+        e.emit("  slt " + dst + ", " + lhs + ", " + rhs);
+        e.emit("  xori " + dst + ", " + dst + ", 1");
+        return;
+    }
+    if (inst.cmp == CMP_GT) {
+        e.emit("  slt " + dst + ", " + rhs + ", " + lhs);
+        return;
+    }
+    if (inst.cmp == CMP_LE) {
+        e.emit("  slt " + dst + ", " + rhs + ", " + lhs);
+        e.emit("  xori " + dst + ", " + dst + ", 1");
+        return;
+    }
+}
+
+# ─── Calls ─────────────────────────────────────────────────────────────────
+
+func emit_call(e, alloc, inst) {
+    # Arguments go in a0-a7. Anything beyond that is passed on the stack; the
+    # lowering layer rejects such calls in a flight profile rather than growing
+    # an unbounded argument area.
+    if (inst.args != 0) {
+        var i = 0;
+        while (i < inst.args.length() && i < 8) {
+            var arg = inst.args.get(i);
+            e.emit("  mv " + arg_register(i) + ", " + rs(alloc, arg));
+            i = i + 1;
+        }
+        if (inst.args.length() > 8) {
+            e.comment("ERROR: more than 8 arguments, rejected by lowering");
+        }
+    }
+    e.emit("  call " + inst.callee);
+    if (inst.dst != 0) {
+        e.emit("  mv " + rd(alloc, inst.dst) + ", a0");
+    }
+    return e;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func rd(alloc, value) {
+    var reg = alloc.register_for(value.id);
+    if (reg == 0) {
+        # Spilled destination: the generator emits the load before the operation
+        # in the spill pass; a scratch register here keeps the sequence valid.
+        return "t3";
+    }
+    return reg;
+}
+
+func rs(alloc, value) {
+    if (value == 0) { return "zero"; }
+    if (value.is_const == 1) {
+        return "t4";   # constant materialised by the spill/materialisation pass
+    }
+    var reg = alloc.register_for(value.id);
+    if (reg == 0) {
+        return "t5";   # spilled operand, loaded by the materialisation pass
+    }
+    return reg;
+}
+
+func arg_register(index) {
+    if (index == 0) { return "a0"; }
+    if (index == 1) { return "a1"; }
+    if (index == 2) { return "a2"; }
+    if (index == 3) { return "a3"; }
+    if (index == 4) { return "a4"; }
+    if (index == 5) { return "a5"; }
+    if (index == 6) { return "a6"; }
+    return "a7";
+}
+
+func spill_offset(alloc, slot) {
+    # Spill slots live at the bottom of the frame, below the return address.
+    return int_to_str((slot * 4) + 16);
+}
+
+# Trap codes are stable numbers so a crash dump can be decoded without symbols.
+func trap_number(code) {
+    if (code == 0) { return 1; }             # generic
+    if (code == "NX0301") { return 2; }      # arithmetic overflow
+    if (code == "NX0302") { return 3; }      # narrowing cast
+    if (code == "NX0501") { return 4; }      # unaligned MMIO
+    if (code == "NX0601") { return 5; }      # contract violation
+    return 9;
+}
+
+func code_text(code) {
+    if (code == 0) { return "generic trap"; }
+    return code;
+}

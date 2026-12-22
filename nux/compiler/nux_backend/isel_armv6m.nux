@@ -1,0 +1,405 @@
+# Nux instruction selection — ARMv6-M (Cortex-M0)
+#
+# The M0 is the chip this whole design is really aimed at: 32-bit, no MMU, no
+# FPU, no hardware divide, and it flies. Two consequences shape this file:
+#
+#   1. Thumb-1 has no conditional execution without IT blocks (M0 lacks them),
+#      so every conditional becomes a branch. More instructions, but every one
+#      is a known cost, which is what a WCET analysis needs.
+#   2. There is no divide instruction. Division lowers to a call to a Nux-written
+#      software divide (lib/std/softmath.nux), so a flight build has no hidden
+#      dependency on a C library's __aeabi_idiv.
+#
+# Overflow checking is cheaper here than on RISC-V: `adds` sets the V flag, so a
+# checked add is `adds` + `bvs` — two instructions, no sign gymnastics.
+
+class ArmEmitter {
+    var lines;
+    var label_counter;
+
+    func init() {
+        this.lines = new List();
+        this.lines.init();
+        this.label_counter = 0;
+    }
+
+    func emit(line) {
+        this.lines.append(line);
+        return this;
+    }
+
+    func comment(text) {
+        this.lines.append("  @ " + text);
+        return this;
+    }
+
+    func fresh_label(prefix) {
+        this.label_counter = this.label_counter + 1;
+        return "." + prefix + "_" + int_to_str(this.label_counter);
+    }
+
+    func block_label(id) {
+        return ".LBB" + int_to_str(id);
+    }
+}
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+func emit_function_armv6m(fn, alloc) -> ArmEmitter {
+    var e = new ArmEmitter();
+    e.init();
+
+    e.emit(".syntax unified");
+    e.emit(".thumb");
+    e.emit(".globl " + fn.name);
+    e.emit(".type " + fn.name + ", %function");
+    e.emit(".thumb_func");
+    e.emit(fn.name + ":");
+
+    emit_prologue_arm(e, fn, alloc);
+
+    var b = 0;
+    while (b < fn.blocks.length()) {
+        var block = fn.blocks.get(b);
+        e.emit(e.block_label(block.id) + ":");
+
+        var i = 0;
+        while (i < block.insts.length()) {
+            emit_inst_arm(e, fn, alloc, block.insts.get(i));
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+
+    e.emit(".size " + fn.name + ", .-" + fn.name);
+    e.emit(".ltorg");
+    return e;
+}
+
+# ─── Prologue / epilogue ───────────────────────────────────────────────────
+
+func emit_prologue_arm(e, fn, alloc) {
+    var frame = alloc.frame_bytes;
+    if (frame % 8 != 0) {
+        frame = frame + (8 - (frame % 8));
+    }
+
+    # r4-r7 are callee-saved; push them together with lr in one instruction so
+    # the stack is 8-byte aligned in a single step.
+    e.emit("  push {r4, r5, r6, r7, lr}");
+    if (frame > 0) {
+        e.emit("  sub sp, sp, #" + int_to_str(frame));
+    }
+    e.comment("frame " + int_to_str(frame) + " bytes, " + int_to_str(alloc.spill_count) + " spills");
+
+    # Parameters arrive in r0-r3; land them where the allocator wants them.
+    var p = 0;
+    while (p < fn.params.length() && p < 4) {
+        var param = fn.params.get(p);
+        var home = alloc.register_for(param.id);
+        if (home != 0) {
+            e.emit("  mov " + home + ", " + arm_arg_register(p));
+        } else {
+            e.emit("  str " + arm_arg_register(p) + ", [sp, #" + int_to_str(spill_offset_arm(alloc, alloc.slot_for(param.id))) + "]");
+        }
+        p = p + 1;
+    }
+    return e;
+}
+
+func emit_epilogue_arm(e, fn, alloc) {
+    var frame = alloc.frame_bytes;
+    if (frame % 8 != 0) {
+        frame = frame + (8 - (frame % 8));
+    }
+    if (frame > 0) {
+        e.emit("  add sp, sp, #" + int_to_str(frame));
+    }
+    # Popping into pc is the return: one instruction, no separate bx lr.
+    e.emit("  pop {r4, r5, r6, r7, pc}");
+    return e;
+}
+
+# ─── Instruction selection ─────────────────────────────────────────────────
+
+func emit_inst_arm(e, fn, alloc, inst) {
+    var op = inst.op;
+
+    if (op == OP_CONST) {
+        var value = inst.imm;
+        if (value >= 0 && value <= 255) {
+            e.emit("  movs " + ard(alloc, inst.dst) + ", #" + int_to_str(value));
+        } else {
+            # Literal pool: correct for any 32-bit constant without eating a
+            # register pair the allocator thinks is free.
+            e.emit("  ldr " + ard(alloc, inst.dst) + ", =0x" + int_to_hex(value));
+        }
+        return;
+    }
+    if (op == OP_MOVE) {
+        e.emit("  mov " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a));
+        return;
+    }
+    if (op == OP_NOP) {
+        e.emit("  nop");
+        return;
+    }
+
+    if (op == OP_ADD || op == OP_ADD_WRAP) {
+        e.emit("  adds " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_SUB) {
+        e.emit("  subs " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_MUL) {
+        # M0 has a 32x32->32 multiply in one instruction, so this is cheap.
+        e.emit("  muls " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.b) + ", " + ard(alloc, inst.dst));
+        e.comment("note: muls is 32x32->32; 64-bit products need softmath");
+        return;
+    }
+    if (op == OP_DIV || op == OP_REM) {
+        e.emit("  mov r0, " + ars(alloc, inst.a));
+        e.emit("  mov r1, " + ars(alloc, inst.b));
+        if (op == OP_DIV) {
+            e.emit("  bl nux_sdiv");
+        } else {
+            e.emit("  bl nux_smod");
+        }
+        e.emit("  mov " + ard(alloc, inst.dst) + ", r0");
+        e.comment("software divide: no hardware divider on ARMv6-M");
+        return;
+    }
+    if (op == OP_AND) {
+        e.emit("  ands " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_OR) {
+        e.emit("  orrs " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_XOR) {
+        e.emit("  eors " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_SHL) {
+        e.emit("  lsls " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_SHR) {
+        e.emit("  asrs " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        return;
+    }
+    if (op == OP_NEG) {
+        e.emit("  rsbs " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", #0");
+        return;
+    }
+    if (op == OP_NOT) {
+        e.emit("  mvns " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a));
+        return;
+    }
+
+    # ── checked arithmetic: adds/subs set V, bvs catches it ────────────────
+    if (op == OP_ADD_CHECKED) {
+        e.emit("  adds " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        e.emit("  bvs " + arm_trap_label(e, inst));
+        return;
+    }
+    if (op == OP_SUB_CHECKED) {
+        e.emit("  subs " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        e.emit("  bvs " + arm_trap_label(e, inst));
+        return;
+    }
+    if (op == OP_MUL_CHECKED) {
+        # 32-bit muls truncates silently; a checked multiply needs the 64-bit
+        # product, so it goes through softmath rather than pretending the flags
+        # tell us anything.
+        e.emit("  mov r0, " + ars(alloc, inst.a));
+        e.emit("  mov r1, " + ars(alloc, inst.b));
+        e.emit("  bl nux_smul_checked");
+        e.emit("  mov " + ard(alloc, inst.dst) + ", r0");
+        e.emit("  cmp r1, #0");
+        e.emit("  bne " + arm_trap_label(e, inst));
+        return;
+    }
+    if (op == OP_ADD_SAT) {
+        e.emit("  adds " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        var done = e.fresh_label("sat_done");
+        e.emit("  bvc " + done);
+        # V set: clamp in the direction of the addend's sign.
+        e.emit("  cmp " + ars(alloc, inst.b) + ", #0");
+        e.emit("  blt " + e.fresh_label("sat_lo"));
+        e.emit("  ldr " + ard(alloc, inst.dst) + ", =0x7FFFFFFF");
+        e.emit("  b " + done);
+        e.emit("  .Lsat_lo:");
+        e.emit("  ldr " + ard(alloc, inst.dst) + ", =0x80000000");
+        e.emit(done + ":");
+        return;
+    }
+    if (op == OP_SUB_SAT) {
+        e.emit("  subs " + ard(alloc, inst.dst) + ", " + ars(alloc, inst.a) + ", " + ars(alloc, inst.b));
+        var done2 = e.fresh_label("ssat_done");
+        e.emit("  bvc " + done2);
+        e.emit("  cmp " + ars(alloc, inst.b) + ", #0");
+        e.emit("  blt " + e.fresh_label("ssat_hi"));
+        e.emit("  ldr " + ard(alloc, inst.dst) + ", =0x80000000");
+        e.emit("  b " + done2);
+        e.emit("  .Lssat_hi:");
+        e.emit("  ldr " + ard(alloc, inst.dst) + ", =0x7FFFFFFF");
+        e.emit(done2 + ":");
+        return;
+    }
+
+    # ── comparison: flags then a branch, because M0 has no conditional moves ─
+    if (op == OP_CMP) {
+        emit_cmp_arm(e, alloc, inst);
+        return;
+    }
+
+    # ── memory ─────────────────────────────────────────────────────────────
+    if (op == OP_LOAD) {
+        e.emit("  ldr " + ard(alloc, inst.dst) + ", [" + ars(alloc, inst.a) + "]");
+        return;
+    }
+    if (op == OP_STORE) {
+        e.emit("  str " + ars(alloc, inst.b) + ", [" + ars(alloc, inst.a) + "]");
+        return;
+    }
+    if (op == OP_LOAD_MMIO) {
+        # dmb before and after: a device read must not be merged with the one
+        # before it, which is exactly what a strided FIFO read would otherwise do.
+        e.emit("  dmb");
+        e.emit("  ldr " + ard(alloc, inst.dst) + ", [" + ars(alloc, inst.a) + "]");
+        e.comment("volatile device read");
+        return;
+    }
+    if (op == OP_STORE_MMIO) {
+        e.emit("  str " + ars(alloc, inst.b) + ", [" + ars(alloc, inst.a) + "]");
+        e.emit("  dmb");
+        e.comment("volatile device write");
+        return;
+    }
+    if (op == OP_ALLOC_STATIC) {
+        var slot = alloc.slot_for(inst.dst.id);
+        e.emit("  add " + ard(alloc, inst.dst) + ", sp, #" + int_to_str(spill_offset_arm(alloc, slot)));
+        return;
+    }
+    if (op == OP_FENCE) {
+        e.emit("  dmb");
+        return;
+    }
+
+    # ── calls and control flow ─────────────────────────────────────────────
+    if (op == OP_CALL) {
+        if (inst.args != 0) {
+            var i = 0;
+            while (i < inst.args.length() && i < 4) {
+                e.emit("  mov " + arm_arg_register(i) + ", " + ars(alloc, inst.args.get(i)));
+                i = i + 1;
+            }
+            if (inst.args.length() > 4) {
+                e.comment("ERROR: more than 4 arguments, rejected by lowering");
+            }
+        }
+        e.emit("  bl " + inst.callee);
+        if (inst.dst != 0) {
+            e.emit("  mov " + ard(alloc, inst.dst) + ", r0");
+        }
+        return;
+    }
+    if (op == OP_BR) {
+        e.emit("  b " + e.block_label(inst.target_block));
+        return;
+    }
+    if (op == OP_BR_COND) {
+        e.emit("  cmp " + ars(alloc, inst.a) + ", #0");
+        e.emit("  bne " + e.block_label(inst.target_block));
+        e.emit("  b " + e.block_label(inst.false_block));
+        return;
+    }
+    if (op == OP_RET) {
+        if (inst.a != 0) {
+            e.emit("  mov r0, " + ars(alloc, inst.a));
+        }
+        emit_epilogue_arm(e, fn, alloc);
+        return;
+    }
+    if (op == OP_TRAP) {
+        e.emit("  movs r0, #" + int_to_str(arm_trap_number(inst.trap_code)));
+        e.emit("  bl nux_trap");
+        e.comment("trap: " + arm_code_text(inst.trap_code));
+        return;
+    }
+
+    e.emit("  @ unhandled MIR op " + int_to_str(op));
+}
+
+func emit_cmp_arm(e, alloc, inst) {
+    var dst = ard(alloc, inst.dst);
+    var lhs = ars(alloc, inst.a);
+    var rhs = ars(alloc, inst.b);
+
+    e.emit("  cmp " + lhs + ", " + rhs);
+    var set = e.fresh_label("cmp_set");
+    var done = e.fresh_label("cmp_done");
+
+    if (inst.cmp == CMP_EQ) { e.emit("  beq " + set); }
+    if (inst.cmp == CMP_NE) { e.emit("  bne " + set); }
+    if (inst.cmp == CMP_LT) { e.emit("  blt " + set); }
+    if (inst.cmp == CMP_LE) { e.emit("  ble " + set); }
+    if (inst.cmp == CMP_GT) { e.emit("  bgt " + set); }
+    if (inst.cmp == CMP_GE) { e.emit("  bge " + set); }
+
+    e.emit("  movs " + dst + ", #0");
+    e.emit("  b " + done);
+    e.emit(set + ":");
+    e.emit("  movs " + dst + ", #1");
+    e.emit(done + ":");
+    return e;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func ard(alloc, value) {
+    var reg = alloc.register_for(value.id);
+    if (reg == 0) { return "r6"; }
+    return reg;
+}
+
+func ars(alloc, value) {
+    if (value == 0) { return "r7"; }
+    if (value.is_const == 1) { return "r7"; }
+    var reg = alloc.register_for(value.id);
+    if (reg == 0) { return "r7"; }
+    return reg;
+}
+
+func arm_arg_register(index) {
+    if (index == 0) { return "r0"; }
+    if (index == 1) { return "r1"; }
+    if (index == 2) { return "r2"; }
+    return "r3";
+}
+
+func spill_offset_arm(alloc, slot) {
+    return (slot * 4) + 8;
+}
+
+func arm_trap_label(e, inst) {
+    return ".Ltrap_" + int_to_str(arm_trap_number(inst.trap_code));
+}
+
+func arm_trap_number(code) {
+    if (code == 0) { return 1; }
+    if (code == "NX0301") { return 2; }
+    if (code == "NX0302") { return 3; }
+    if (code == "NX0501") { return 4; }
+    if (code == "NX0601") { return 5; }
+    return 9;
+}
+
+func arm_code_text(code) {
+    if (code == 0) { return "generic trap"; }
+    return code;
+}

@@ -1,0 +1,335 @@
+# Nux WCET Analysis — nux_analysis
+#
+# Worst-case execution time, computed the honest way: per-instruction costs from
+# the target, loop bounds taken from the source, summed along the call graph.
+# Where a bound is not known, this module says "unknown" and the build fails in a
+# profile that requires a bound. It never guesses a loop trip count.
+#
+# What this is not: a cache-aware, pipeline-aware WCET tool. Those need a model of
+# the specific core, and a wrong WCET is worse than none because it gets believed.
+# So the numbers here are the *static instruction count* bound — sound on a core
+# with caches disabled and no branch prediction, which is exactly how a Cortex-M0
+# flight build is configured.
+
+# ─── Cost model ────────────────────────────────────────────────────────────
+
+# Cycles per operation class, per architecture. Conservative by construction:
+# where an instruction's timing varies (loads, multiplies), the maximum is used.
+class CostModel {
+    var arch;
+    var alu;             # add, sub, and, or, xor, shift, cmp
+    var mul;
+    var div;             # software divide is expensive and variable
+    var load;
+    var store;
+    var mmio;            # device access: worst case includes bus stall
+    var branch;
+    var call;            # call overhead, excluding the callee body
+    var trap;
+
+    func init(a) {
+        this.arch = a;
+        this.alu = 1;
+        this.mul = 1;
+        this.div = 20;
+        this.load = 2;
+        this.store = 2;
+        this.mmio = 32;
+        this.branch = 2;
+        this.call = 6;
+        this.trap = 8;
+
+        if (a == "armv6m") {
+            # No hardware divide: a software divide is a loop, and its worst case
+            # is the full 32 iterations plus call overhead.
+            this.div = 140;
+            this.mul = 1;
+            this.mmio = 40;     # slow peripheral bus on the parts this targets
+        }
+        if (a == "riscv32") {
+            this.div = 24;
+            this.mul = 4;       # multi-cycle multiplier on small RV32 cores
+            this.mmio = 32;
+        }
+        if (a == "avr") {
+            # 8-bit core: every 32-bit operation is a sequence.
+            this.alu = 4;
+            this.mul = 24;
+            this.div = 300;
+            this.load = 2;
+            this.store = 2;
+        }
+    }
+
+    func cost_of(op) {
+        if (op == OP_ADD || op == OP_SUB || op == OP_AND || op == OP_OR
+            || op == OP_XOR || op == OP_SHL || op == OP_SHR || op == OP_NEG
+            || op == OP_NOT || op == OP_CMP || op == OP_MOVE || op == OP_CONST) {
+            return this.alu;
+        }
+        if (op == OP_MUL) { return this.mul; }
+        if (op == OP_DIV || op == OP_REM) { return this.div; }
+        if (op == OP_LOAD || op == OP_LOAD_MMIO) {
+            if (op == OP_LOAD_MMIO) { return this.mmio; }
+            return this.load;
+        }
+        if (op == OP_STORE || op == OP_STORE_MMIO) {
+            if (op == OP_STORE_MMIO) { return this.mmio; }
+            return this.store;
+        }
+        if (op == OP_ADD_CHECKED || op == OP_SUB_CHECKED) {
+            # The check itself is two branches on both targets.
+            return this.alu + (this.branch * 2);
+        }
+        if (op == OP_MUL_CHECKED || op == OP_ADD_SAT || op == OP_SUB_SAT) {
+            return this.mul + (this.branch * 3);
+        }
+        if (op == OP_BR || op == OP_BR_COND) { return this.branch; }
+        if (op == OP_CALL) { return this.call; }
+        if (op == OP_TRAP) { return this.trap; }
+        if (op == OP_ALLOC_STATIC || op == OP_FENCE || op == OP_NOP) { return 1; }
+        return 1;
+    }
+}
+
+# ─── Result ────────────────────────────────────────────────────────────────
+
+class WcetReport {
+    var costs;           # function name -> cycles
+    var unknown;         # function names whose bound could not be computed
+    var total;           # cycles for the whole entry chain
+    var chain;           # worst chain, for the report
+    var micros;          # total converted at the target clock
+    var clock_hz;
+
+    func init(clock) {
+        this.costs = new List();
+        this.costs.init();
+        this.unknown = new List();
+        this.unknown.init();
+        this.total = 0;
+        this.chain = new List();
+        this.chain.init();
+        this.micros = 0;
+        this.clock_hz = clock;
+    }
+
+    func add(name, cycles) {
+        var entry = new List();
+        entry.init();
+        entry.append(name);
+        entry.append(cycles);
+        this.costs.append(entry);
+        return this;
+    }
+
+    func cost_of(name) {
+        var i = 0;
+        while (i < this.costs.length()) {
+            var e = this.costs.get(i);
+            if (e.get(0) == name) { return e.get(1); }
+            i = i + 1;
+        }
+        return 0;
+    }
+}
+
+# ─── Analysis ──────────────────────────────────────────────────────────────
+
+func analyse_wcet(module, diagnostics, profile, clock_hz) -> WcetReport {
+    var model = new CostModel();
+    model.init(module.target.arch);
+
+    var report = new WcetReport();
+    report.init(clock_hz);
+
+    var graph = build_call_graph(module);
+
+    # Recursion makes the cost unbounded. Say so once, then stop: a number
+    # derived from a cyclic graph would be a lie with decimal places.
+    var cycles = find_cycles(graph);
+    if (cycles.length() > 0) {
+        report.unknown.append(cycles.get(0));
+        emit(diagnostics, "NX0203", 0,
+            "WCET is unbounded: recursive call cycle through " + cycles.get(0),
+            "rewrite iteratively; a bounded loop is what makes the timing provable");
+        return report;
+    }
+
+    # 1. Cost per function, as a sum over its blocks, with loop multipliers.
+    var i = 0;
+    while (i < module.functions.length()) {
+        var fn = module.functions.get(i);
+        var cycles_for_fn = function_cost(fn, model, report, diagnostics);
+        report.add(fn.name, cycles_for_fn);
+        i = i + 1;
+    }
+
+    # 2. Sum along the worst path from the entry point. With an acyclic graph this
+    #    is a longest-path problem over the call tree, not over control flow: the
+    #    per-function cost already includes its own worst-case block path.
+    var entry = module.function(module.entry_name);
+    if (entry == 0) {
+        report.unknown.append(module.entry_name);
+        return report;
+    }
+    report.total = chain_cost(module, graph, report, entry.name, new List().init(), 0);
+    report.chain = worst_chain(module, graph, report, entry.name, new List().init(), 0).get(1);
+    report.micros = cycles_to_micros(report.total, clock_hz);
+
+    check_budget(module, report, diagnostics, profile);
+    return report;
+}
+
+# Cycles for one function: the worst-case block path, times loop multipliers.
+func function_cost(fn, model, report, diagnostics) {
+    var total = 0;
+
+    var b = 0;
+    while (b < fn.blocks.length()) {
+        var block = fn.blocks.get(b);
+        var block_cost = 0;
+
+        var i = 0;
+        while (i < block.insts.length()) {
+            var inst = block.insts.get(i);
+            block_cost = block_cost + model.cost_of(inst.op);
+            i = i + 1;
+        }
+
+        # A back edge (a block whose successor is itself or earlier in layout) is
+        # a loop. Its trip count must come from an annotation; without one the
+        # cost is unknown and the function is reported as such.
+        if (has_back_edge(fn, block.id)) {
+            var bound = loop_bound(fn, block.id);
+            if (bound == 0) {
+                report.unknown.append(fn.name);
+                emit(diagnostics, "NX0703", 0,
+                    "loop in " + fn.name + " has no declared bound",
+                    "add @[loop_bound(n)] to the loop, or iterate a std/bounded container");
+                return 0;
+            }
+            block_cost = block_cost * bound;
+        }
+
+        total = total + block_cost;
+        b = b + 1;
+    }
+    return total;
+}
+
+func has_back_edge(fn, block_id) {
+    var block = fn.block(block_id);
+    if (block == 0) { return 0; }
+    var term = block.terminator();
+    if (term == 0) { return 0; }
+    if (term.op == OP_BR && term.target_block <= block_id) { return 1; }
+    if (term.op == OP_BR_COND) {
+        if (term.target_block <= block_id || term.false_block <= block_id) { return 1; }
+    }
+    return 0;
+}
+
+# Trip count from @[loop_bound(n)], recorded on the block by the lowering pass.
+func loop_bound(fn, block_id) {
+    var block = fn.block(block_id);
+    if (block == 0) { return 0; }
+    return block.loop_bound;
+}
+
+# Cost of the entry chain: this function plus the most expensive callee chain.
+func chain_cost(module, graph, report, name, chain, guard) {
+    if (guard > 256) { return 0; }
+    var node = call_node(graph, name);
+    var self = report.cost_of(name);
+
+    var worst = 0;
+    if (node != 0) {
+        var i = 0;
+        while (i < node.callees.length()) {
+            var sub = chain_cost(module, graph, report, node.callees.get(i), chain, guard + 1);
+            if (sub > worst) { worst = sub; }
+            i = i + 1;
+        }
+    }
+    return self + worst;
+}
+
+# The same walk, but returning the chain that produced the maximum, so the report
+# can name the function that is eating the budget.
+func worst_chain(module, graph, report, name, chain, guard) {
+    chain.append(name);
+    var node = call_node(graph, name);
+    var self = report.cost_of(name);
+
+    var best_sub = 0;
+    var best_chain = copy_chain(chain);
+
+    if (node != 0) {
+        var i = 0;
+        while (i < node.callees.length()) {
+            var sub = worst_chain(module, graph, report, node.callees.get(i), copy_chain(chain), guard + 1);
+            if (sub.get(0) > best_sub) {
+                best_sub = sub.get(0);
+                best_chain = sub.get(1);
+            }
+            i = i + 1;
+        }
+    }
+
+    var result = new List();
+    result.init();
+    result.append(self + best_sub);
+    result.append(best_chain);
+    return result;
+}
+
+func copy_chain(chain) {
+    var out = new List();
+    out.init();
+    var i = 0;
+    while (i < chain.length()) {
+        out.append(chain.get(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+# ─── Budgets ───────────────────────────────────────────────────────────────
+
+func check_budget(module, report, diagnostics, profile) {
+    var i = 0;
+    while (i < module.functions.length()) {
+        var fn = module.functions.get(i);
+        var declared = fn.wcet_us;          # from @[wcet(max_us = ...)]
+        if (declared > 0) {
+            var actual = cycles_to_micros(report.cost_of(fn.name), report.clock_hz);
+            if (actual > declared) {
+                emit(diagnostics, "NX0703", 0,
+                    fn.name + " needs " + int_to_str(actual) + " us but declares "
+                    + int_to_str(declared) + " us",
+                    "shorten the loop, or raise the budget with a timing justification");
+            }
+        }
+        i = i + 1;
+    }
+    return report;
+}
+
+func cycles_to_micros(cycles, clock_hz) {
+    if (clock_hz == 0) { return 0; }
+    return (cycles * 1000000) / clock_hz;
+}
+
+func emit(diagnostics, code, span, message, help) {
+    var d = new Diagnostic();
+    var sp = span;
+    if (sp == 0) {
+        sp = new Span();
+        sp.init(0, 0, 0);
+    }
+    d.init(0, code, message, sp);
+    d.set_help(help);
+    diagnostics.emit(d);
+    return d;
+}
