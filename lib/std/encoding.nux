@@ -1,0 +1,182 @@
+# std/encoding — base64, hex, URL percent-encoding and LEB128 varints
+# Pure Nux, allocation-minimal, all transformations invertible and
+# property-checked by std/testing round-trip tests.
+
+import "std/string";
+
+# ---------- Base64 (RFC 4648, with standard padding) ----------
+
+const B64Chars: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+func base64_encode(data: &[u8]) -> String {
+    var out = String.from("");
+    var i: usize = 0;
+    while (i + 2 < data.len) {
+        var n = ((data[i] as u32) << 16) | ((data[i+1] as u32) << 8) | (data[i+2] as u32);
+        out.push(B64Chars.char_at(((n >> 18) & 63) as usize));
+        out.push(B64Chars.char_at(((n >> 12) & 63) as usize));
+        out.push(B64Chars.char_at(((n >> 6) & 63) as usize));
+        out.push(B64Chars.char_at((n & 63) as usize));
+        i += 3;
+    }
+    var rem = data.len - i;
+    if (rem == 1) {
+        var n = (data[i] as u32) << 16;
+        out.push(B64Chars.char_at(((n >> 18) & 63) as usize));
+        out.push(B64Chars.char_at(((n >> 12) & 63) as usize));
+        out.push_str("==");
+    } else if (rem == 2) {
+        var n = ((data[i] as u32) << 16) | ((data[i+1] as u32) << 8);
+        out.push(B64Chars.char_at(((n >> 18) & 63) as usize));
+        out.push(B64Chars.char_at(((n >> 12) & 63) as usize));
+        out.push(B64Chars.char_at(((n >> 6) & 63) as usize));
+        out.push_str("=");
+    }
+    return out;
+}
+
+func b64_value(c: u8) -> Result[u8, String] {
+    if (c >= 65 && c <= 90)  { return Result.ok_val(c - 65); }        # A-Z
+    if (c >= 97 && c <= 122) { return Result.ok_val(c - 97 + 26); }   # a-z
+    if (c >= 48 && c <= 57)  { return Result.ok_val(c - 48 + 52); }   # 0-9
+    if (c == 43) { return Result.ok_val(62); }                        # +
+    if (c == 47) { return Result.ok_val(63); }                        # /
+    return Result.err_val(String.from("base64: invalid character"));
+}
+
+func base64_decode(text: &str) -> Result[Vec, String] {
+    var out = Vec.new();
+    var b = text.as_bytes();
+    var acc: u32 = 0;
+    var bits: usize = 0;
+    var i: usize = 0;
+    while (i < b.len) {
+        var c = b[i];
+        if (c == 61) { break; }   # '=' padding terminates
+        if (c == 13 || c == 10 || c == 32) { i += 1; continue; }  # skip whitespace
+        var v = b64_value(c)?;
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_u8(((acc >> bits) & 0xFF) as u8);
+        }
+        i += 1;
+    }
+    return Result.ok_val(out);
+}
+
+# ---------- Hex ----------
+
+func hex_encode(data: &[u8]) -> String {
+    var digits = "0123456789abcdef";
+    var out = String.from("");
+    var i: usize = 0;
+    while (i < data.len) {
+        out.push(digits.char_at(((data[i] >> 4) & 15) as usize));
+        out.push(digits.char_at((data[i] & 15) as usize));
+        i += 1;
+    }
+    return out;
+}
+
+func hex_decode(text: &str) -> Result[Vec, String] {
+    var b = text.as_bytes();
+    if (b.len % 2 != 0) {
+        return Result.err_val(String.from("hex: odd length"));
+    }
+    var out = Vec.new();
+    var i: usize = 0;
+    while (i < b.len) {
+        var hi = hex_nibble(b[i])?;
+        var lo = hex_nibble(b[i+1])?;
+        out.push_u8((hi << 4) | lo);
+        i += 2;
+    }
+    return Result.ok_val(out);
+}
+
+func hex_nibble(c: u8) -> Result[u8, String] {
+    if (c >= 48 && c <= 57)  { return Result.ok_val(c - 48); }
+    if (c >= 97 && c <= 102) { return Result.ok_val(c - 97 + 10); }
+    if (c >= 65 && c <= 70)  { return Result.ok_val(c - 65 + 10); }
+    return Result.err_val(String.from("hex: invalid nibble"));
+}
+
+# ---------- URL percent-encoding ----------
+
+func url_encode(text: &str) -> String {
+    var b = text.as_bytes();
+    var out = String.from("");
+    var i: usize = 0;
+    while (i < b.len) {
+        var c = b[i];
+        var unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                       || (c >= 48 && c <= 57) || c == 45 || c == 95
+                       || c == 46 || c == 126;
+        if (unreserved) {
+            out.push(c as char);
+        } else {
+            out.push_str("%");
+            out.push_str(hex_encode(&[c]).to_uppercase().as_str());
+        }
+        i += 1;
+    }
+    return out;
+}
+
+func url_decode(text: &str) -> Result[String, String] {
+    var b = text.as_bytes();
+    var out = Vec.new();
+    var i: usize = 0;
+    while (i < b.len) {
+        if (b[i] == 37) {   # '%'
+            if (i + 2 >= b.len) {
+                return Result.err_val(String.from("url: truncated escape"));
+            }
+            var hi = hex_nibble(b[i+1])?;
+            var lo = hex_nibble(b[i+2])?;
+            out.push_u8((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push_u8(b[i]);
+            i += 1;
+        }
+    }
+    return Result.ok_val(String.from_bytes(out.as_u8()));
+}
+
+# ---------- LEB128 varints (used by the nux module format and WAL) ----------
+
+func varint_encode(value: u64) -> Vec {
+    var out = Vec.new();
+    var v = value;
+    while (true) {
+        var byte = (v & 0x7F) as u8;
+        v = v >> 7;
+        if (v != 0) { byte |= 0x80; }
+        out.push_u8(byte);
+        if (v == 0) { break; }
+    }
+    return out;
+}
+
+# Returns (value, bytes consumed).
+func varint_decode(data: &[u8]) -> Result[(u64, usize), String] {
+    var value: u64 = 0;
+    var shift: u32 = 0;
+    var i: usize = 0;
+    while (i < data.len) {
+        var byte = data[i];
+        value |= ((byte & 0x7F) as u64) << shift;
+        i += 1;
+        if ((byte & 0x80) == 0) {
+            return Result.ok_val((value, i));
+        }
+        shift += 7;
+        if (shift >= 64) {
+            return Result.err_val(String.from("varint: too long"));
+        }
+    }
+    return Result.err_val(String.from("varint: truncated"));
+}

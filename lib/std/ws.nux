@@ -1,0 +1,199 @@
+# std/ws — WebSocket (RFC 6455) framing over std/net TcpStream
+# Server-side handshake, frame encode/decode with masking, and a
+# message-iteration loop. Text frames carry UTF-8; binary frames carry
+# arbitrary bytes. All protocol errors return Result, never panic.
+
+import "std/net";
+import "std/hash";
+import "std/string";
+import "std/encoding";
+
+const WsGuid: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const FinText: u8 = 0x81;      # FIN + opcode 1 (text)
+const FinBinary: u8 = 0x82;    # FIN + opcode 2 (binary)
+const FinClose: u8 = 0x88;     # FIN + opcode 8 (close)
+const FinPing: u8 = 0x89;
+const FinPong: u8 = 0x8A;
+
+# ---------- Handshake ----------
+
+# Compute the Sec-WebSocket-Accept value: base64(sha1(key + GUID)).
+# Uses the RFC 6455 magic GUID; sha1 is the only place std/hash's SHA-1
+# (kept for exactly this protocol) is required.
+func accept_key(client_key: &str) -> String {
+    var input = (client_key + WsGuid).as_bytes();
+    var digest = sha1(input);
+    return base64_encode(&digest);
+}
+
+# Build the 101 handshake response bytes for a validated upgrade request.
+func handshake_response(client_key: &str) -> Vec {
+    var resp = String.from("HTTP/1.1 101 Switching Protocols\r\n")
+             + String.from("Upgrade: websocket\r\n")
+             + String.from("Connection: Upgrade\r\n")
+             + String.from("Sec-WebSocket-Accept: ")
+             + accept_key(client_key)
+             + String.from("\r\n\r\n");
+    var out = Vec.new();
+    var b = resp.as_bytes();
+    var i: usize = 0;
+    while (i < b.len) { out.push_u8(b[i]); i += 1; }
+    return out;
+}
+
+# ---------- Frame encoding ----------
+
+# Server frames are never masked (RFC 6455 s5.1). Payload <= 125 uses the
+# short form, <= 65535 the 16-bit form, otherwise the 64-bit form.
+func encode_frame(opcode_byte: u8, payload: &[u8]) -> Vec {
+    var out = Vec.new();
+    out.push_u8(opcode_byte);
+    var n = payload.len;
+    if (n <= 125) {
+        out.push_u8(n as u8);
+    } else if (n <= 65535) {
+        out.push_u8(126);
+        out.push_u8((n >> 8) as u8);
+        out.push_u8(n as u8);
+    } else {
+        out.push_u8(127);
+        var shift: usize = 56;
+        while (shift > 0) {
+            out.push_u8(((n as u64) >> shift) as u8);
+            shift -= 8;
+        }
+        out.push_u8(n as u8);
+    }
+    var i: usize = 0;
+    while (i < n) { out.push_u8(payload[i]); i += 1; }
+    return out;
+}
+
+# ---------- Frame decoding ----------
+
+# Decoded message: opcode (1 text, 2 binary, 8 close, 9 ping, 10 pong)
+# plus unmasked payload. Consumed = bytes eaten from buf.
+func decode_frame(buf: &[u8]) -> Result[(u8, Vec, usize), String] {
+    if (buf.len < 2) {
+        return Result.err_val(String.from("ws: incomplete frame header"));
+    }
+    var b0 = buf[0];
+    var b1 = buf[1];
+    if ((b0 & 0x70) != 0) {
+        return Result.err_val(String.from("ws: reserved bits set"));
+    }
+    var opcode = b0 & 0x0F;
+    var masked = (b1 & 0x80) != 0;
+    var len7 = (b1 & 0x7F) as usize;
+
+    var off: usize = 2;
+    var payload_len: usize = 0;
+    if (len7 < 126) {
+        payload_len = len7;
+    } else if (len7 == 126) {
+        if (buf.len < off + 2) { return Result.err_val(String.from("ws: incomplete 16-bit length")); }
+        payload_len = ((buf[off] as usize) << 8) | (buf[off+1] as usize);
+        off += 2;
+    } else {
+        if (buf.len < off + 8) { return Result.err_val(String.from("ws: incomplete 64-bit length")); }
+        payload_len = 0;
+        var i: usize = 0;
+        while (i < 8) {
+            payload_len = (payload_len << 8) | (buf[off + i] as usize);
+            i += 1;
+        }
+        off += 8;
+    }
+
+    var mask_key: [u8; 4];
+    if (masked) {
+        if (buf.len < off + 4) { return Result.err_val(String.from("ws: incomplete mask")); }
+        var i: usize = 0;
+        while (i < 4) { mask_key[i] = buf[off + i]; i += 1; }
+        off += 4;
+    }
+
+    if (buf.len < off + payload_len) {
+        return Result.err_val(String.from("ws: incomplete payload"));
+    }
+
+    var payload = Vec.new();
+    var i: usize = 0;
+    while (i < payload_len) {
+        var byte = buf[off + i];
+        if (masked) {
+            byte ^= mask_key[i % 4];
+        }
+        payload.push_u8(byte);
+        i += 1;
+    }
+    return Result.ok_val((opcode, payload, off + payload_len));
+}
+
+# ---------- Connection helpers ----------
+
+class WsConn {
+    var stream: @own TcpStream;
+
+    func from_stream(s: @own TcpStream) -> @own WsConn {
+        var c = WsConn { };
+        c.stream = s;
+        return c;
+    }
+
+    func send_text(&self, msg: &str) -> Result[usize, String] {
+        var b = msg.as_bytes();
+        var frame = encode_frame(FinText, b);
+        return self.stream.write(frame.as_u8());
+    }
+
+    func send_binary(&self, data: &[u8]) -> Result[usize, String] {
+        var frame = encode_frame(FinBinary, data);
+        return self.stream.write(frame.as_u8());
+    }
+
+    func send_pong(&self, data: &[u8]) -> Result[usize, String] {
+        var frame = encode_frame(FinPong, data);
+        return self.stream.write(frame.as_u8());
+    }
+
+    func send_close(&self) -> Result[usize, String] {
+        var frame = encode_frame(FinClose, &[0u8; 0]);
+        return self.stream.write(frame.as_u8());
+    }
+
+    # Read one full message. Buffers across reads until a complete frame
+    # arrives; replies to pings automatically.
+    func recv(&self) -> Result[(u8, Vec), String] {
+        var buf: [u8; 4096];
+        var filled: usize = 0;
+        var attempt: usize = 0;
+        while (attempt < 64) {
+            var n = self.stream.read(buf[filled..])?;
+            if (n == 0) {
+                return Result.err_val(String.from("ws: peer closed"));
+            }
+            filled += n;
+            var decoded = decode_frame(buf[0..filled]);
+            if (decoded.is_ok()) {
+                var trip = decoded.ok_val();
+                var opcode = trip.0;
+                var payload = trip.1;
+                if (opcode == 9) {
+                    # ping -> pong, keep reading for the real message
+                    self.send_pong(payload.as_u8())?;
+                    attempt += 1;
+                    continue;
+                }
+                return Result.ok_val((opcode, payload));
+            }
+            attempt += 1;
+        }
+        return Result.err_val(String.from("ws: message did not complete in buffer window"));
+    }
+
+    func close(&self) {
+        self.send_close();
+        self.stream.close();
+    }
+}

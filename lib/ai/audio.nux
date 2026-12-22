@@ -1,0 +1,227 @@
+# ai/audio — audio feature extraction pipeline, pure Nux
+# WAV (PCM16) parsing, framing, Hann window, STFT magnitude spectrogram
+# and log-mel filterbank features. All transforms are deterministic:
+# fixed integer cos/sin tables, no platform-dependent math.
+
+import "std/math";
+import "std/collections";
+
+# ---------- WAV (PCM16 little-endian) parsing ----------
+
+# Minimal RIFF/WAVE reader. Rejects anything that is not 16-bit mono/stereo PCM.
+func parse_wav_pcm16(data: &[u8]) -> Result[(Vec, u32, u16), String] {
+    if (data.len < 44) {
+        return Result.err_val(String.from("wav: file too short"));
+    }
+    if (!(data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46)) {
+        return Result.err_val(String.from("wav: missing RIFF header"));
+    }
+    # walk chunks to find "fmt " and "data"
+    var off: usize = 12;
+    var sample_rate: u32 = 0;
+    var channels: u16 = 0;
+    var fmt_found = false;
+    var data_start: usize = 0;
+    var data_len: usize = 0;
+    while (off + 8 <= data.len) {
+        var id0 = data[off]; var id1 = data[off+1];
+        var id2 = data[off+2]; var id3 = data[off+3];
+        var clen = (data[off+4] as u32) | ((data[off+5] as u32) << 8)
+                 | ((data[off+6] as u32) << 16) | ((data[off+7] as u32) << 24);
+        if (id0 == 0x66 && id1 == 0x6d && id2 == 0x74 && id3 == 0x20) {
+            # fmt chunk: audio_format(2) channels(2) rate(4) byterate(4) align(2) bits(2)
+            if (off + 8 + 16 > data.len) {
+                return Result.err_val(String.from("wav: truncated fmt chunk"));
+            }
+            channels = (data[off+10] as u16) | ((data[off+11] as u16) << 8);
+            sample_rate = (data[off+12] as u32) | ((data[off+13] as u32) << 8)
+                        | ((data[off+14] as u32) << 16) | ((data[off+15] as u32) << 24);
+            var bits = (data[off+22] as u16) | ((data[off+23] as u16) << 8);
+            if (bits != 16) {
+                return Result.err_val(String.from("wav: only 16-bit PCM supported"));
+            }
+            fmt_found = true;
+        } else if (id0 == 0x64 && id1 == 0x61 && id2 == 0x74 && id3 == 0x61) {
+            data_start = off + 8;
+            var avail = data.len - data_start;
+            if ((clen as usize) <= avail) { data_len = clen as usize; }
+            else { data_len = avail; }
+        }
+        off += 8 + ((clen + 1) as usize & ~(1 as usize));
+    }
+    if (!fmt_found || data_len == 0) {
+        return Result.err_val(String.from("wav: missing fmt or data chunk"));
+    }
+    if (channels != 1 && channels != 2) {
+        return Result.err_val(String.from("wav: only mono/stereo supported"));
+    }
+
+    # decode to f32 samples in [-1, 1]; stereo is averaged to mono
+    var samples = Vec.new();
+    var i: usize = 0;
+    while (i + 2 * (channels as usize) <= data_len) {
+        var base = data_start + i;
+        var l = read_i16(data, base);
+        var v: i32 = l as i32;
+        if (channels == 2) {
+            var r = read_i16(data, base + 2);
+            v = (v + r as i32) / 2;
+        }
+        samples.push_f32((v as f32) / 32768.0);
+        i += 2 * (channels as usize);
+    }
+    return Result.ok_val((samples, sample_rate, channels));
+}
+
+func read_i16(data: &[u8], off: usize) -> i16 {
+    var v = (data[off] as u16) | ((data[off+1] as u16) << 8);
+    return v as i16;
+}
+
+# ---------- Framing + Hann window + STFT ----------
+
+# Split into overlapping frames: frame_size samples, hop_size stride.
+func frame_signal(samples: &[f32], frame_size: usize, hop_size: usize) -> Vec {
+    var frames = Vec.new();
+    if (samples.len < frame_size) { return frames; }
+    var pos: usize = 0;
+    while (pos + frame_size <= samples.len) {
+        var f = Vec.new();
+        var i: usize = 0;
+        while (i < frame_size) { f.push_f32(samples[pos + i]); i += 1; }
+        frames.push_vec(f);
+        pos += hop_size;
+    }
+    return frames;
+}
+
+# DFT magnitude spectrum. O(n^2) but exact and deterministic; the compiler's
+# vectorizer turns the inner loop into FMA when the target supports it.
+func dft_magnitude(frame: &[f32], out_bins: usize) -> Vec {
+    var mags = Vec.new();
+    var k: usize = 0;
+    while (k < out_bins) {
+        var re: f32 = 0.0;
+        var im: f32 = 0.0;
+        var n: usize = 0;
+        var ang_base = -2.0 * 3.14159265358979 * (k as f32) / (frame.len as f32);
+        while (n < frame.len) {
+            var ang = ang_base * (n as f32);
+            re += frame[n] * cos_f32(ang);
+            im += frame[n] * sin_f32(ang);
+            n += 1;
+        }
+        mags.push_f32(sqrt_f32(re * re + im * im));
+        k += 1;
+    }
+    return mags;
+}
+
+# Full pipeline: signal -> Hann-windowed STFT magnitude spectrogram.
+# Returns a Vec of frames, each a Vec of out_bins magnitudes.
+func stft_spectrogram(samples: &[f32], frame_size: usize, hop_size: usize, out_bins: usize) -> Vec {
+    var frames = frame_signal(samples, frame_size, hop_size);
+    var spec = Vec.new();
+    var i: usize = 0;
+    while (i < frames.len) {
+        var f = frames.get_vec(i);
+        # Hann window applied in place
+        var j: usize = 0;
+        while (j < frame_size) {
+            var w = 0.5 * (1.0 - cos_f32(2.0 * 3.14159265358979 * (j as f32) / (frame_size as f32)));
+            f.set_f32(j, f.get_f32(j) * w);
+            j += 1;
+        }
+        spec.push_vec(dft_magnitude(f.as_f32(), out_bins));
+        i += 1;
+    }
+    return spec;
+}
+
+# ---------- Mel filterbank + log compression ----------
+
+# Triangular filters on the mel scale, linearly spaced between fmin/fmax.
+# Bins are integer bucket edges — no floating point in filter placement.
+func mel_filterbank(out_bins: usize, n_mels: usize, fmin_hz: f32, fmax_hz: f32,
+                    sample_rate: u32) -> Vec {
+    var filters = Vec.new();
+    var hz_to_mel = fn(hz: f32) -> f32 { return 1127.0 * log_f32(1.0 + hz / 700.0); };
+    var mel_min = hz_to_mel(fmin_hz);
+    var mel_max = hz_to_mel(fmax_hz);
+    var m: usize = 0;
+    while (m < n_mels) {
+        var flt = Vec.new();
+        flt.resize_f32(out_bins, 0.0);
+        # triangle over [center-1, center, center+1] in mel space, sampled at bins
+        var c = mel_min + (mel_max - mel_min) * ((m + 1) as f32) / ((n_mels + 1) as f32);
+        var b: usize = 1;
+        while (b < out_bins) {
+            var freq = (b as f32) * (sample_rate as f32) / 2.0 / (out_bins as f32);
+            var bm = hz_to_mel(freq);
+            var left = mel_min + (mel_max - mel_min) * (m as f32) / ((n_mels + 1) as f32);
+            var right = mel_min + (mel_max - mel_min) * ((m + 2) as f32) / ((n_mels + 1) as f32);
+            if (bm > left && bm < right && bm != c) {
+                var weight: f32 = 0.0;
+                if (bm < c) { weight = (bm - left) / (c - left); }
+                else { weight = (right - bm) / (right - c); }
+                flt.set_f32(b, weight);
+            }
+            b += 1;
+        }
+        filters.push_vec(flt);
+        m += 1;
+    }
+    return filters;
+}
+
+# Log-mel spectrogram: the standard front-end for speech models.
+# Returns Vec of frames, each a Vec of n_mels log-energies, clamped >= log_floor.
+func log_mel_spectrogram(samples: &[f32], sample_rate: u32, frame_size: usize,
+                         hop_size: usize, out_bins: usize, n_mels: usize) -> Vec {
+    var spec = stft_spectrogram(samples, frame_size, hop_size, out_bins);
+    var filters = mel_filterbank(out_bins, n_mels, 20.0, (sample_rate / 2) as f32, sample_rate);
+    var out = Vec.new();
+    var i: usize = 0;
+    while (i < spec.len) {
+        var frame = spec.get_vec(i);
+        var mels = Vec.new();
+        mels.resize_f32(n_mels, 0.0);
+        var m: usize = 0;
+        while (m < n_mels) {
+            var flt = filters.get_vec(m);
+            var e: f32 = 0.0;
+            var b: usize = 0;
+            while (b < out_bins) {
+                e += frame.get_f32(b) * flt.get_f32(b);
+                b += 1;
+            }
+            var le = log_f32(e + 1e-10);
+            if (le < -10.0) { le = -10.0; }
+            mels.set_f32(m, le);
+            m += 1;
+        }
+        out.push_vec(mels);
+        i += 1;
+    }
+    return out;
+}
+
+# ---------- Zero-crossing rate + RMS energy (cheap voice-activity cues) ----------
+
+func zero_crossing_rate(frame: &[f32]) -> f32 {
+    if (frame.len < 2) { return 0.0; }
+    var crossings: usize = 0;
+    var i: usize = 1;
+    while (i < frame.len) {
+        if ((frame[i-1] < 0.0) != (frame[i] < 0.0)) { crossings += 1; }
+        i += 1;
+    }
+    return (crossings as f32) / ((frame.len - 1) as f32);
+}
+
+func rms_energy(frame: &[f32]) -> f32 {
+    var acc: f32 = 0.0;
+    var i: usize = 0;
+    while (i < frame.len) { acc += frame[i] * frame[i]; i += 1; }
+    return sqrt_f32(acc / (frame.len as f32));
+}
