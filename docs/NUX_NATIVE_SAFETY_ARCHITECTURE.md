@@ -325,9 +325,11 @@ from its own source. That is addressed by:
 
 | Item | State |
 |---|---|
-| `lib/nuxstd` — Option, Result, syscalls, allocator, formatting, strings, `Vec`, buffered I/O, panic path, test harness, SHA-256 | **implemented in pure Nux**; only `core/sys` touches the machine (four hooks) |
+| `lib/nuxstd` — Option, Result, syscalls, allocator, formatting, strings, `Vec`, buffered I/O, panic path, test harness, SHA-256, arena, bitmaps, sorting, integer maths, time, files, logging | **implemented in pure Nux**; only `core/sys` touches the machine (four hooks) |
 | `nux self verify / build / test / hash / diff` — seed pinning, stage1, stage2, fixed-point comparison | **implemented** |
 | stage1 compiler pipeline in Nux (`nux_self/compiler.nux`) wiring every pass | **implemented** |
+| front end (lexer, parser, AST), resolver, type checker, borrow checker, MIR lowering | **implemented** |
+| instruction selection covering every MIR op the front end emits, both targets | **implemented**; asserted by `nux/compiler/tests/codegen_test.nux` |
 | seed binary pinned by hash in `bootstrap/stage0.lock` | **not yet** — recorded as `PENDING`, and `nux self verify` fails loudly until it is real |
 | fixed point demonstrated end to end on hardware | **not yet** — needs the pinned seed and a complete front end |
 

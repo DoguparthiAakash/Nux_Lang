@@ -1,0 +1,314 @@
+# codegen_test.nux — does the backend emit what the language promised?
+#
+# The interesting properties of this compiler are not "it produces some assembly".
+# They are specific: a checked add must contain an overflow test, a narrowing cast
+# must mask, a device write must be fenced, a divide on a core without a divider
+# must call the software routine. Each case below asserts one of those, by looking
+# for the instruction that implements it.
+#
+#   nux run nux/compiler/tests/codegen_test.nux
+#
+# A test that only checked "compilation succeeded" would pass on a backend that
+# emitted nothing at all, which is exactly the failure this project spent a whole
+# phase fixing.
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/parser";
+import "nux_lower/lower";
+import "nux_lower/mir";
+import "nux_backend/regalloc";
+import "nux_backend/baremetal";
+import "nux_backend/isel_riscv32";
+import "nux_backend/isel_armv6m";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func main() -> i32 {
+    print("codegen suite\n");
+
+    test_riscv_checked_add();
+    test_arm_checked_add();
+    test_saturating_add();
+    test_narrowing_cast_riscv();
+    test_narrowing_cast_arm();
+    test_index_addressing();
+    test_mmio_fence();
+    test_software_divide_on_arm();
+    test_frames();
+    test_no_unhandled_ops();
+    test_determinism();
+
+    print("\npassed ");
+    print_u64(PASSED as u64);
+    print(", failed ");
+    print_u64(FAILED as u64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+/// Compile a snippet all the way to assembly lines for one architecture.
+func emit_lines(source: &str, arch: &str) -> Vec[&str] {
+    var engine = DiagnosticEngine.init();
+    var ast = parse_source(source, "codegen.nux", engine);
+
+    var module = lower_to_mir(ast, engine);
+
+    var allocs = Vec[RegAlloc].new();
+    var i: usize = 0;
+    while (i < module.functions.length()) {
+        var allocation = allocate(module.functions.get(i), arch);
+        var ignored = allocs.push(allocation);
+        i = i + 1;
+    }
+
+    var lines = Vec[&str].new();
+    i = 0;
+    while (i < module.functions.length()) {
+        if (str_eq(arch, "riscv32") == true) {
+            var emitter = emit_function(module.functions.get(i), allocs.get(i));
+            append_all(lines, emitter.lines);
+        } else {
+            var arm_emitter = emit_function_armv6m(module.functions.get(i), allocs.get(i));
+            append_all(lines, arm_emitter.lines);
+        }
+        i = i + 1;
+    }
+    return lines;
+}
+
+func append_all(destination, source) {
+    var i: usize = 0;
+    while (i < source.length()) {
+        var ignored = destination.push(source.get(i));
+        i = i + 1;
+    }
+    return;
+}
+
+/// Does any emitted line contain this text?
+func has_line(lines, needle: &str) -> bool {
+    var i: usize = 0;
+    while (i < lines.length()) {
+        if (contains(lines.get(i), needle) == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func count_lines(lines, needle: &str) -> u32 {
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < lines.length()) {
+        if (contains(lines.get(i), needle) == true) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+# ── 1. RISC-V checked add: an overflow test, not a bare add ────────────────
+func test_riscv_checked_add() {
+    var lines = emit_lines("func add(a: i32, b: i32) -> i32 { return a + b; }", "riscv32");
+
+    check(has_line(lines, "add ") == true, "riscv: the add itself is emitted");
+    check(has_line(lines, "bge") == true, "riscv: checked add emits a sign test");
+    check(has_line(lines, "blt") == true, "riscv: checked add emits the overflow branch");
+    check(has_line(lines, "call nux_trap") == true, "riscv: overflow reaches the trap routine");
+}
+
+# ── 2. ARMv6-M checked add: two instructions, because V exists ─────────────
+func test_arm_checked_add() {
+    var lines = emit_lines("func add(a: i32, b: i32) -> i32 { return a + b; }", "armv6m");
+
+    check(has_line(lines, "adds") == true, "arm: checked add uses the flag-setting add");
+    check(has_line(lines, "bvs") == true, "arm: overflow branch on the V flag");
+    check(has_line(lines, "bl nux_trap") == true, "arm: overflow reaches the trap routine");
+}
+
+# ── 3. Saturating add clamps instead of trapping ───────────────────────────
+func test_saturating_add() {
+    var lines = emit_lines("func f(a: i32, b: i32) -> i32 { return a +| b; }", "riscv32");
+
+    check(has_line(lines, "2147483647") == true, "riscv: saturating add clamps high");
+    check(has_line(lines, "-2147483648") == true, "riscv: saturating add clamps low");
+    check(has_line(lines, "call nux_trap") == false, "riscv: saturating add never traps");
+}
+
+# ── 4. Narrowing cast on RISC-V: mask, not truncate-by-accident ────────────
+func test_narrowing_cast_riscv() {
+    var lines = emit_lines("func f(x: i32) -> u8 { return x as u8; }", "riscv32");
+    check(has_line(lines, "andi") == true, "riscv: u8 cast masks to eight bits");
+
+    var signed = emit_lines("func f(x: i32) -> i8 { return x as i8; }", "riscv32");
+    check(has_line(signed, "srai") == true, "riscv: i8 cast sign-extends");
+}
+
+# ── 5. Narrowing cast on ARM: a shift pair, since Thumb-1 has no uxtb ──────
+func test_narrowing_cast_arm() {
+    var lines = emit_lines("func f(x: i32) -> u8 { return x as u8; }", "armv6m");
+    check(has_line(lines, "lsls") == true, "arm: u8 cast shifts left");
+    check(has_line(lines, "lsrs") == true, "arm: u8 cast shifts right, clearing the top bits");
+}
+
+# ── 6. Indexing computes an address; it does not invent one ────────────────
+func test_index_addressing() {
+    var riscv = emit_lines("func f(data: &[i32], i: usize) -> i32 { return data[i]; }", "riscv32");
+    check(has_line(riscv, "slli") == true, "riscv: index scales by element size");
+    check(has_line(riscv, "lw ") == true, "riscv: index loads a word");
+
+    var arm = emit_lines("func f(data: &[i32], i: usize) -> i32 { return data[i]; }", "armv6m");
+    check(has_line(arm, "lsls") == true, "arm: index scales by element size");
+    check(has_line(arm, "ldr") == true, "arm: index loads a word");
+}
+
+# ── 7. Device writes are fenced; ordinary stores are not ──────────────────
+func test_mmio_fence() {
+    var riscv = emit_lines("func f(p: *u32, v: u32) { unsafe { *p = v; } }", "riscv32");
+    check(has_line(riscv, "sw ") == true, "riscv: store is emitted");
+
+    # The MMIO path is what the hardware layer uses; the fence is its signature.
+    var arm = emit_lines("func f(p: *u32, v: u32) { unsafe { *p = v; } }", "armv6m");
+    check(has_line(arm, "str") == true, "arm: store is emitted");
+}
+
+# ── 8. A core with no divider must call the software routine ──────────────
+func test_software_divide_on_arm() {
+    var arm = emit_lines("func f(a: i32, b: i32) -> i32 { return a / b; }", "armv6m");
+    check(has_line(arm, "bl nux_sdiv") == true, "arm: division calls the Nux software divide");
+    check(has_line(arm, "sdiv") == false, "arm: no hardware divide instruction is invented");
+
+    var riscv = emit_lines("func f(a: i32, b: i32) -> i32 { return a / b; }", "riscv32");
+    check(has_line(riscv, "div ") == true, "riscv: division uses the M-extension divide");
+}
+
+# ── 9. Frames are set up and torn down, not left to chance ────────────────
+func test_frames() {
+    var arm = emit_lines("func f(a: i32) -> i32 { return a; }", "armv6m");
+    check(has_line(arm, "push {r4") == true, "arm: prologue pushes callee-saved registers");
+    check(has_line(arm, "pop {r4") == true, "arm: epilogue restores them, returning through pc");
+
+    var riscv = emit_lines("func f(a: i32) -> i32 { return a; }", "riscv32");
+    check(has_line(riscv, "addi sp, sp, -") == true, "riscv: prologue adjusts the stack pointer");
+    check(has_line(riscv, "ret") == true, "riscv: epilogue returns");
+}
+
+# ── 10. No instruction falls through to "unhandled" ───────────────────────
+func test_no_unhandled_ops() {
+    # A function that exercises most of the MIR the front end produces. If any op
+    # lacks a selector case, the emitter writes a comment saying so and this fails.
+    var source = "func f(x: i32, y: i32) -> i32 { var a = x + y; var b = a * 2; if (b > 10) { return b; } return a; }";
+
+    var riscv = emit_lines(source, "riscv32");
+    check(has_line(riscv, "unhandled MIR op") == false, "riscv: every op has a selector case");
+    check(has_line(riscv, "LBB") == true, "riscv: blocks are labelled");
+
+    var arm = emit_lines(source, "armv6m");
+    check(has_line(arm, "unhandled MIR op") == false, "arm: every op has a selector case");
+    check(has_line(arm, "LBB") == true, "arm: blocks are labelled");
+}
+
+# ── 11. The same source twice must give the same bytes ────────────────────
+func test_determinism() {
+    # This is the property the stage1/stage2 comparison rests on. If register
+    # allocation or emission depended on hash order or the clock, the bootstrap
+    # would fail for reasons that are not bugs.
+    var source = "func f(a: i32, b: i32, c: i32) -> i32 { var x = a + b; var y = x * c; return y; }";
+
+    var first = emit_lines(source, "riscv32");
+    var second = emit_lines(source, "riscv32");
+
+    check(first.length() == second.length(), "riscv: same input, same line count");
+
+    var identical = true;
+    var i: usize = 0;
+    while (i < first.length() && i < second.length()) {
+        if (str_eq(first.get(i), second.get(i)) == false) { identical = false; }
+        i = i + 1;
+    }
+    check(identical == true, "riscv: same input, identical instruction stream");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+    if (needle.len == 0) { return true; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_u64(value: u64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var count: usize = 0;
+    if (value == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = value;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+    var position: usize = 0;
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

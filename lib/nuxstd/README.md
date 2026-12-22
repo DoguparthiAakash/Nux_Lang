@@ -53,6 +53,9 @@ core/arena.nux     bump allocator with checkpoint/rollback — per-file lifetime
 core/bitmap.nux    fixed bit sets, popcount, trailing zeros, de Bruijn table
 core/sort.nux      stable insertion and merge sort, binary search, select
 core/math.nux      integer maths, wide multiply-divide, Q16.16 trig
+core/time.nux      monotonic instants, deadlines, rate limits, civil dates
+core/fs.nux        files and paths, hosted only; fails cleanly on bare metal
+core/log.nux       structured logging with a post-mortem ring, no allocation
 ```
 
 ## Dependency order
@@ -63,7 +66,8 @@ result ──┬─> sys ──> mem ──> vec
          ├─> fmt ─────┴─> string ──> io ──> test
          └─> panic
 
-hash, arena, bitmap, sort, math: leaf modules, they depend only on result
+hash, arena, bitmap, sort, math, time, fs, log: leaf modules, they depend only on
+result (and fs/time/log on sys, log on fmt and io)
 ```
 
 Nothing imports upwards. `core/sys` imports only `core/result`; `core/fmt` imports

@@ -1,0 +1,330 @@
+/// nuxstd::core::time — monotonic time, deadlines and calendar dates
+///
+/// Two different clocks live in this file, and confusing them is the bug this module
+/// exists to prevent:
+///
+///   * **monotonic** — never goes backwards, never jumps, good for measuring and for
+///     timeouts. This is what `now_ns` returns.
+///   * **civil** — year/month/day/hour, for a log line a human reads. Derived from
+///     the monotonic value plus a boot epoch, and deliberately not used for anything
+///     that decides behaviour.
+///
+/// A deadline computed from the civil clock can be wrong by an hour when the clock
+/// is corrected. A deadline computed from the monotonic clock cannot. Every timer in
+/// this module uses the monotonic one, and the type names say so.
+
+@[no_std]
+
+import "core/result";
+import "core/sys";
+import "core/string";
+
+# ─── Instants and durations ────────────────────────────────────────────────
+
+/// Nanoseconds since boot. A distinct type rather than a bare u64, so a duration and
+/// an instant cannot be added together by accident — a mistake that is invisible in
+/// code and wrong in every case.
+class Instant {
+    var nanos: u64;
+
+    func now() -> Instant {
+        return Instant { nanos: sys.monotonic_ns() };
+    }
+
+    func from_nanos(value: u64) -> Instant {
+        return Instant { nanos: value };
+    }
+
+    func from_millis(value: u64) -> Instant {
+        return Instant { nanos: value * 1000000 };
+    }
+
+    func from_micros(value: u64) -> Instant {
+        return Instant { nanos: value * 1000 };
+    }
+
+    func from_seconds(value: u64) -> Instant {
+        return Instant { nanos: value * 1000000000 };
+    }
+
+    func millis(&self) -> u64 {
+        return this.nanos / 1000000;
+    }
+
+    func micros(&self) -> u64 {
+        return this.nanos / 1000;
+    }
+
+    func seconds(&self) -> u64 {
+        return this.nanos / 1000000000;
+    }
+
+    /// Nanoseconds since `earlier`. Saturating: a value from the future yields zero
+    /// rather than a huge number, because that is the answer that makes a timeout
+    /// fire instead of never firing.
+    func since(&self, earlier: Instant) -> u64 {
+        if (this.nanos < earlier.nanos) { return 0; }
+        return this.nanos - earlier.nanos;
+    }
+
+    func after(&self, duration_ns: u64) -> Instant {
+        return Instant { nanos: this.nanos + duration_ns };
+    }
+
+    func is_after(&self, other: Instant) -> bool {
+        return this.nanos > other.nanos;
+    }
+}
+
+# ─── Deadlines and timeouts ────────────────────────────────────────────────
+
+/// A point in time by which something must be done. The check is a comparison
+/// against the monotonic clock, which is why this is safe to use in a control loop.
+class Deadline {
+    var expires_at: Instant;
+    var started_at: Instant;
+
+    func after_millis(milliseconds: u64) -> Deadline {
+        var now = Instant.now();
+        return Deadline {
+            expires_at: Instant { nanos: now.nanos + (milliseconds * 1000000) },
+            started_at: now
+        };
+    }
+
+    func after_micros(microseconds: u64) -> Deadline {
+        var now = Instant.now();
+        return Deadline {
+            expires_at: Instant { nanos: now.nanos + (microseconds * 1000) },
+            started_at: now
+        };
+    }
+
+    func expired(&self) -> bool {
+        return Instant.now().nanos >= this.expires_at.nanos;
+    }
+
+    /// Nanoseconds left, or 0 when already expired. Never underflows.
+    func remaining(&self) -> u64 {
+        var now = Instant.now().nanos;
+        if (now >= this.expires_at.nanos) { return 0; }
+        return this.expires_at.nanos - now;
+    }
+
+    /// How far past the deadline we are. The number a WCET report cares about: a task
+    /// that finished 40 µs late is a different problem from one that finished on time.
+    func overrun(&self) -> u64 {
+        var now = Instant.now().nanos;
+        if (now <= this.expires_at.nanos) { return 0; }
+        return now - this.expires_at.nanos;
+    }
+
+    func elapsed(&self) -> u64 {
+        return Instant.now().since(this.started_at);
+    }
+}
+
+/// A stopwatch: start once, read many times. Used by the build driver to report
+/// per-phase timings without threading a start value through every call.
+class Stopwatch {
+    var started: Instant;
+    var stopped: Instant;
+    var is_running: bool;
+
+    func start() -> Stopwatch {
+        return Stopwatch {
+            started: Instant.now(),
+            stopped: Instant.from_nanos(0),
+            is_running: true
+        };
+    }
+
+    func stop(&mut self) -> u64 {
+        if (this.is_running == false) { return this.elapsed_ns(); }
+        this.stopped = Instant.now();
+        this.is_running = false;
+        return this.elapsed_ns();
+    }
+
+    func restart(&mut self) {
+        this.started = Instant.now();
+        this.is_running = true;
+        return;
+    }
+
+    func elapsed_ns(&self) -> u64 {
+        if (this.is_running == true) { return Instant.now().since(this.started); }
+        return this.stopped.since(this.started);
+    }
+
+    func elapsed_us(&self) -> u64 {
+        return this.elapsed_ns() / 1000;
+    }
+
+    func elapsed_ms(&self) -> u64 {
+        return this.elapsed_ns() / 1000000;
+    }
+}
+
+# ─── Rate limiting ─────────────────────────────────────────────────────────
+
+/// "At most once per interval" — the shape of every housekeeping task, log throttle
+/// and sensor poll in a flight system. The check is two comparisons and an
+/// assignment, so it is safe in a fast loop.
+class RateLimit {
+    var interval_ns: u64;
+    var last_at: Instant;
+    var suppressed: u32;
+
+    func every_millis(milliseconds: u64) -> RateLimit {
+        return RateLimit {
+            interval_ns: milliseconds * 1000000,
+            last_at: Instant.from_nanos(0),
+            suppressed: 0
+        };
+    }
+
+    /// True when the interval has elapsed since the last accepted call.
+    func due(&mut self) -> bool {
+        var now = Instant.now();
+        if (now.since(this.last_at) >= this.interval_ns) {
+            this.last_at = now;
+            return true;
+        }
+        this.suppressed = this.suppressed +| 1;
+        return false;
+    }
+
+    /// How many calls were dropped since the last accepted one. Reported in
+    /// telemetry: a throttle that is suppressing thousands of events is telling you
+    /// the interval is wrong or the fault is storming.
+    func dropped(&self) -> u32 {
+        return this.suppressed;
+    }
+}
+
+# ─── Civil time ────────────────────────────────────────────────────────────
+
+/// A calendar timestamp, for log lines only. Behaviour never depends on this.
+class CivilTime {
+    var year: i32;
+    var month: u32;      # 1..12
+    var day: u32;        # 1..31
+    var hour: u32;       # 0..23
+    var minute: u32;
+    var second: u32;
+    var millis: u32;
+
+    /// Convert a Unix-epoch second count to a civil date, by the days-to-civil
+    /// algorithm (Howard Hinnant's version). No leap-second table, no library, and it
+    /// is exact for every date from 1970 to well past the mission.
+    func from_unix_seconds(epoch_seconds: i64) -> CivilTime {
+        var seconds_in_day: i64 = 86400;
+        var days = epoch_seconds / seconds_in_day;
+        var seconds_of_day = epoch_seconds % seconds_in_day;
+        if (seconds_of_day < 0) {
+            seconds_of_day = seconds_of_day + seconds_in_day;
+            days = days - 1;
+        }
+
+        var time = CivilTime {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: (seconds_of_day / 3600) as u32,
+            minute: ((seconds_of_day % 3600) / 60) as u32,
+            second: (seconds_of_day % 60) as u32,
+            millis: 0
+        };
+
+        # Shift the epoch to 0000-03-01 so leap days land at the end of the year,
+        # which removes every special case from the month arithmetic below.
+        var z = days + 719468;
+        var era = z / 146097;
+        if (z < 0) { era = (z - 146096) / 146097; }
+        var day_of_era = z - (era * 146097);
+        var year_of_era = (day_of_era - (day_of_era / 1460) + (day_of_era / 36524)
+            - (day_of_era / 146096)) / 365;
+        var day_of_year = day_of_era - ((365 * year_of_era) + (year_of_era / 4) - (year_of_era / 100));
+
+        var month_index = ((5 * day_of_year) + 2) / 153;
+        time.day = (day_of_year - (((153 * month_index) + 2) / 5) + 1) as u32;
+        time.month = (month_index + 3 - (12 * (month_index / 10))) as u32;
+        time.year = (year_of_era + (era * 400) + (month_index / 10)) as i32;
+
+        return time;
+    }
+
+    /// `2026-12-22 14:05:31.250` — sortable, unambiguous, and the format every log
+    /// analyser already understands.
+    func format(&self) -> Result[String, &str] {
+        var out = String.with_capacity(24);
+        var year = out.push_str(pad_int(self.year as i64, 4));
+        if (year.is_err()) { return Result[String, &str].err_val("out of memory"); }
+
+        var dash = out.push_byte(45);
+        var month = out.push_str(pad_int(self.month as i64, 2));
+        dash = out.push_byte(45);
+        var day = out.push_str(pad_int(self.day as i64, 2));
+        dash = out.push_byte(32);
+        var hour = out.push_str(pad_int(self.hour as i64, 2));
+        dash = out.push_byte(58);
+        var minute = out.push_str(pad_int(self.minute as i64, 2));
+        dash = out.push_byte(58);
+        var second = out.push_str(pad_int(self.second as i64, 2));
+        dash = out.push_byte(46);
+        var millis = out.push_str(pad_int(self.millis as i64, 3));
+
+        return Result[String, &str].ok_val(out);
+    }
+}
+
+# ─── Formatting helpers ────────────────────────────────────────────────────
+
+/// Zero-padded integer as text, for timestamps and hex dumps. The static buffer is
+/// shared, which is safe because the caller copies the bytes immediately — and it is
+/// documented here so nobody stores the result.
+var PAD_BUFFER: [u8; 24];
+
+func pad_int(value: i64, width: u32) -> &str {
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var digits: [u8; 20];
+    var count: u32 = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0 && count < 20) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var total = count;
+    if (negative == true) { total = total + 1; }
+    var padding = width;
+    if (total >= padding) { padding = 0; } else { padding = padding - total; }
+
+    var position: usize = 0;
+    while (position < padding && position < 24) {
+        PAD_BUFFER[position] = 48;
+        position = position + 1;
+    }
+    if (negative == true && position < 24) {
+        PAD_BUFFER[position] = 45;
+        position = position + 1;
+    }
+    while (count > 0 && position < 24) {
+        count = count - 1;
+        PAD_BUFFER[position] = digits[count];
+        position = position + 1;
+    }
+    return str_from_raw(&PAD_BUFFER, position);
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

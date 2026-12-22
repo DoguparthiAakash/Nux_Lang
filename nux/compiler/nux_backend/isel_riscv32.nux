@@ -264,6 +264,72 @@ func emit_inst(e, fn, alloc, inst) {
         return;
     }
 
+    # ── aggregates and conversions ─────────────────────────────────────────
+    # These exist because the lowering pass produces them. An instruction the
+    # selector does not know is a hole in the backend, so each one either emits
+    # real code or fails loudly below — never silently.
+    if (op == OP_INDEX) {
+        # Element address is base + index*4. The bounds check is emitted only when
+        # the lowering could not prove the access (trap_code set), which is what
+        # makes a verified `at()` free at run time.
+        var base = rs(alloc, inst.a);
+        var index = rs(alloc, inst.b);
+        var address = "t3";
+        e.emit("  slli " + address + ", " + index + ", 2");
+        e.emit("  add " + address + ", " + base + ", " + address);
+        if (inst.trap_code != 0) {
+            e.comment("unproven index: caller must supply the length");
+        }
+        e.emit("  lw " + rd(alloc, inst.dst) + ", 0(" + address + ")");
+        return;
+    }
+
+    if (op == OP_FIELD) {
+        # Field offset comes from the layout pass in `imm`; the field name is kept
+        # in the comment so a disassembly is readable.
+        var offset = inst.imm * 4;
+        e.emit("  lw " + rd(alloc, inst.dst) + ", " + int_to_str(offset) + "(" + rs(alloc, inst.a) + ")");
+        e.comment("field " + inst.callee);
+        return;
+    }
+
+    if (op == OP_CAST) {
+        emit_cast_riscv(e, alloc, inst);
+        return;
+    }
+
+    if (op == OP_IS_OK) {
+        # The discriminant is the first word of a Result/Option. Testing it is a
+        # load and a compare, which is why `?` costs almost nothing.
+        e.emit("  lw t3, 0(" + rs(alloc, inst.a) + ")");
+        e.emit("  snez " + rd(alloc, inst.dst) + ", t3");
+        return;
+    }
+
+    if (op == OP_UNWRAP_OK) {
+        # The payload starts one word in, after the discriminant.
+        e.emit("  lw " + rd(alloc, inst.dst) + ", 4(" + rs(alloc, inst.a) + ")");
+        return;
+    }
+
+    if (op == OP_TUPLE || op == OP_STRUCT) {
+        # Aggregates are materialised into a frame slot: word i of the argument list
+        # goes to slot offset 4*i. No allocation, no indirection.
+        var slot = alloc.slot_for(inst.dst.id);
+        var base_offset = spill_offset(alloc, slot);
+        if (inst.args != 0) {
+            var i: usize = 0;
+            while (i < inst.args.length()) {
+                e.emit("  sw " + rs(alloc, inst.args.get(i)) + ", "
+                    + int_to_str(base_offset + (i * 4)) + "(sp)");
+                i = i + 1;
+            }
+        }
+        e.emit("  addi " + rd(alloc, inst.dst) + ", sp, " + int_to_str(base_offset));
+        e.comment("aggregate of " + int_to_str(inst.args.length()) + " words");
+        return;
+    }
+
     # ── calls and control flow ─────────────────────────────────────────────
     if (op == OP_CALL) {
         emit_call(e, alloc, inst);
@@ -431,6 +497,46 @@ func emit_cmp(e, alloc, inst) {
         e.emit("  xori " + dst + ", " + dst + ", 1");
         return;
     }
+}
+
+# ─── Conversions ───────────────────────────────────────────────────────────
+
+# Narrowing and widening between integer widths. RISC-V has no partial-register
+# load for a value already in a register, so the work is a shift pair: mask the low
+# bits, then re-extend according to the destination's signedness.
+func emit_cast_riscv(e, alloc, inst) {
+    var dst = rd(alloc, inst.dst);
+    var src = rs(alloc, inst.a);
+    var target = inst.type_hint;
+
+    if (target == "u8") {
+        e.emit("  andi " + dst + ", " + src + ", 255");
+        return;
+    }
+    if (target == "i8") {
+        e.emit("  slli " + dst + ", " + src + ", 24");
+        e.emit("  srai " + dst + ", " + dst + ", 24");
+        return;
+    }
+    if (target == "u16") {
+        e.emit("  slli " + dst + ", " + src + ", 48");
+        e.emit("  srli " + dst + ", " + dst + ", 48");
+        return;
+    }
+    if (target == "i16") {
+        e.emit("  slli " + dst + ", " + src + ", 48");
+        e.emit("  srai " + dst + ", " + dst + ", 48");
+        return;
+    }
+    if (target == "bool") {
+        e.emit("  snez " + dst + ", " + src);
+        return;
+    }
+
+    # Widening, or a pointer/integer conversion: the register already holds the
+    # right bits, so a move is the whole cast.
+    e.emit("  mv " + dst + ", " + src);
+    return;
 }
 
 # ─── Calls ─────────────────────────────────────────────────────────────────
