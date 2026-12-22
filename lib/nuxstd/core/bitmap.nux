@@ -1,0 +1,346 @@
+/// nuxstd::core::bitmap — fixed bit sets, without allocation
+///
+/// Three jobs in this toolchain need bits more than they need anything else:
+///
+///   * register allocation: which of 32 registers are live at this point;
+///   * liveness: which of N values are live in a block;
+///   * scheduling: which of N tasks have reported this cycle.
+///
+/// All three want a fixed size known at compile time, operations that are a handful
+/// of instructions, and no allocation. That is what this is.
+///
+/// The interface is deliberately small and total: every function works on any word
+/// count including zero, and nothing panics.
+
+@[no_std]
+
+const WORD_BITS: usize = 64;
+
+# ─── Fixed-size set ────────────────────────────────────────────────────────
+
+/// A bit set with its capacity in the type, so the storage is a static array and
+/// the loop bounds are known to the compiler.
+///
+///     var live: Bitmap[4] = Bitmap[4].new();   // 256 bits
+class Bitmap[N] {
+    var words: [u64; N];
+
+    func new() -> Bitmap[N] {
+        var bitmap = Bitmap[N] { };
+        var i: usize = 0;
+        while (i < N) {
+            bitmap.words[i] = 0;
+            i = i + 1;
+        }
+        return bitmap;
+    }
+
+    func capacity(&self) -> usize {
+        return N * WORD_BITS;
+    }
+
+    func set(&mut self, index: usize) {
+        if (index >= N * WORD_BITS) { return; }
+        var word = index / WORD_BITS;
+        var bit = index % WORD_BITS;
+        this.words[word] = this.words[word] | (1 << bit);
+        return;
+    }
+
+    func clear_bit(&mut self, index: usize) {
+        if (index >= N * WORD_BITS) { return; }
+        var word = index / WORD_BITS;
+        var bit = index % WORD_BITS;
+        this.words[word] = this.words[word] & ~(1 << bit);
+        return;
+    }
+
+    func test(&self, index: usize) -> bool {
+        if (index >= N * WORD_BITS) { return false; }
+        var word = index / WORD_BITS;
+        var bit = index % WORD_BITS;
+        return (this.words[word] & (1 << bit)) != 0;
+    }
+
+    func toggle(&mut self, index: usize) {
+        if (index >= N * WORD_BITS) { return; }
+        var word = index / WORD_BITS;
+        var bit = index % WORD_BITS;
+        this.words[word] = this.words[word] ^ (1 << bit);
+        return;
+    }
+
+    func clear(&mut self) {
+        var i: usize = 0;
+        while (i < N) {
+            this.words[i] = 0;
+            i = i + 1;
+        }
+        return;
+    }
+
+    func set_all(&mut self) {
+        var i: usize = 0;
+        while (i < N) {
+            this.words[i] = 0xFFFFFFFFFFFFFFFF;
+            i = i + 1;
+        }
+        return;
+    }
+
+    func is_empty(&self) -> bool {
+        var i: usize = 0;
+        while (i < N) {
+            if (this.words[i] != 0) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    func count(&self) -> usize {
+        var total: usize = 0;
+        var i: usize = 0;
+        while (i < N) {
+            total = total + popcount(this.words[i]);
+            i = i + 1;
+        }
+        return total;
+    }
+
+    /// First set bit, or a value >= capacity when none is set. Returning the
+    /// capacity rather than a sentinel keeps the caller's loop condition obvious.
+    func first_set(&self) -> usize {
+        var i: usize = 0;
+        while (i < N) {
+            var word = this.words[i];
+            if (word != 0) {
+                return (i * WORD_BITS) + trailing_zeros(word);
+            }
+            i = i + 1;
+        }
+        return N * WORD_BITS;
+    }
+
+    func first_clear(&self) -> usize {
+        var i: usize = 0;
+        while (i < N) {
+            var word = this.words[i];
+            if (word != 0xFFFFFFFFFFFFFFFF) {
+                return (i * WORD_BITS) + trailing_zeros(~word);
+            }
+            i = i + 1;
+        }
+        return N * WORD_BITS;
+    }
+
+    # ── set algebra ────────────────────────────────────────────────────────
+
+    func union_with(&mut self, other: &Bitmap[N]) {
+        var i: usize = 0;
+        while (i < N) {
+            this.words[i] = this.words[i] | other.words[i];
+            i = i + 1;
+        }
+        return;
+    }
+
+    func intersect_with(&mut self, other: &Bitmap[N]) {
+        var i: usize = 0;
+        while (i < N) {
+            this.words[i] = this.words[i] & other.words[i];
+            i = i + 1;
+        }
+        return;
+    }
+
+    func subtract(&mut self, other: &Bitmap[N]) {
+        var i: usize = 0;
+        while (i < N) {
+            this.words[i] = this.words[i] & ~other.words[i];
+            i = i + 1;
+        }
+        return;
+    }
+
+    func overlaps(&self, other: &Bitmap[N]) -> bool {
+        var i: usize = 0;
+        while (i < N) {
+            if ((this.words[i] & other.words[i]) != 0) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    func equals(&self, other: &Bitmap[N]) -> bool {
+        var i: usize = 0;
+        while (i < N) {
+            if (this.words[i] != other.words[i]) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    func copy_from(&mut self, other: &Bitmap[N]) {
+        var i: usize = 0;
+        while (i < N) {
+            this.words[i] = other.words[i];
+            i = i + 1;
+        }
+        return;
+    }
+}
+
+# ─── Bits over a caller buffer ─────────────────────────────────────────────
+
+/// A bit set over memory the caller owns, for the cases where the size is only
+/// known at run time (a module with 300 symbols, say). No allocation: the caller
+/// supplies the buffer and its byte length.
+class BitSlice {
+    var bytes: *u8;
+    var byte_count: usize;
+
+    func init(buffer: *u8, count: usize) -> BitSlice {
+        return BitSlice { bytes: buffer, byte_count: count };
+    }
+
+    func bit_capacity(&self) -> usize {
+        return this.byte_count * 8;
+    }
+
+    func set(&mut self, index: usize) {
+        var byte_index = index / 8;
+        if (byte_index >= this.byte_count) { return; }
+        var mask: u8 = 1 << (index % 8);
+        *(this.bytes + byte_index) = *(this.bytes + byte_index) | mask;
+        return;
+    }
+
+    func clear_bit(&mut self, index: usize) {
+        var byte_index = index / 8;
+        if (byte_index >= this.byte_count) { return; }
+        var mask: u8 = 1 << (index % 8);
+        *(this.bytes + byte_index) = *(this.bytes + byte_index) & ~mask;
+        return;
+    }
+
+    func test(&self, index: usize) -> bool {
+        var byte_index = index / 8;
+        if (byte_index >= this.byte_count) { return false; }
+        var mask: u8 = 1 << (index % 8);
+        return (*(this.bytes + byte_index) & mask) != 0;
+    }
+
+    func clear(&mut self) {
+        var i: usize = 0;
+        while (i < this.byte_count) {
+            *(this.bytes + i) = 0;
+            i = i + 1;
+        }
+        return;
+    }
+
+    func count(&self) -> usize {
+        var total: usize = 0;
+        var i: usize = 0;
+        while (i < this.byte_count) {
+            total = total + popcount8(*(this.bytes + i));
+            i = i + 1;
+        }
+        return total;
+    }
+}
+
+# ─── Bit primitives ────────────────────────────────────────────────────────
+
+/// Population count by SWAR: no lookup table, no loop per bit, and identical on
+/// every target. The constants are the standard ones; the sequence is the one from
+/// Hacker's Delight.
+func popcount(word: u64) -> usize {
+    var x = word;
+    x = x - ((x >> 1) & 0x5555555555555555);
+    x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0F;
+    return ((x *% 0x0101010101010101) >> 56) as usize;
+}
+
+func popcount8(byte: u8) -> usize {
+    var x = byte as u64;
+    x = x - ((x >> 1) & 0x55);
+    x = (x & 0x33) + ((x >> 2) & 0x33);
+    return ((x + (x >> 4)) & 0x0F) as usize;
+}
+
+/// Index of the lowest set bit. Requires a non-zero input; callers check.
+func trailing_zeros(word: u64) -> usize {
+    if (word == 0) { return WORD_BITS; }
+
+    # Isolate the lowest bit, then de Bruijn-multiply to a 6-bit index.
+    var isolated = word & (0 -% word);
+    var hash = (isolated *% 0x03F79D71B4CB0A89) >> 58;
+    return DEBRUIJN[hash];
+}
+
+/// Index of the highest set bit.
+func highest_set(word: u64) -> usize {
+    if (word == 0) { return WORD_BITS; }
+
+    var x = word;
+    var position: usize = 0;
+    if ((x & 0xFFFFFFFF00000000) != 0) { x = x >> 32; position = position + 32; }
+    if ((x & 0xFFFF0000) != 0) { x = x >> 16; position = position + 16; }
+    if ((x & 0xFF00) != 0) { x = x >> 8; position = position + 8; }
+    if ((x & 0xF0) != 0) { x = x >> 4; position = position + 4; }
+    if ((x & 0xC) != 0) { x = x >> 2; position = position + 2; }
+    if ((x & 0x2) != 0) { position = position + 1; }
+    return position;
+}
+
+/// log2, rounded down, for sizing tables.
+func log2_floor(word: u64) -> usize {
+    if (word == 0) { return 0; }
+    return highest_set(word);
+}
+
+/// Reverse the low `bits` bits — used by CRC and by some bit-reversal addressing.
+func reverse_bits(word: u64, bits: usize) -> u64 {
+    var result: u64 = 0;
+    var i: usize = 0;
+    while (i < bits) {
+        result = result << 1;
+        result = result | (word & 1);
+        word = word >> 1;
+        i = i + 1;
+    }
+    return result;
+}
+
+/// Next power of two, for rounding an allocation up. Returns the input when it is
+/// already a power of two, and 1 for zero.
+func next_power_of_two(value: usize) -> usize {
+    if (value <= 1) { return 1; }
+    var x = value - 1;
+    x = x | (x >> 1);
+    x = x | (x >> 2);
+    x = x | (x >> 4);
+    x = x | (x >> 8);
+    x = x | (x >> 16);
+    x = x | (x >> 32);
+    return x + 1;
+}
+
+func is_power_of_two(value: usize) -> bool {
+    if (value == 0) { return false; }
+    return (value & (value - 1)) == 0;
+}
+
+# de Bruijn sequence for the 64-bit trailing-zero trick.
+var DEBRUIJN: [u8; 64] = [
+     0,  1, 48,  2, 57, 49, 28,  3,
+    61, 58, 50, 42, 38, 29, 17,  4,
+    62, 55, 59, 36, 53, 51, 43, 22,
+    45, 39, 33, 30, 24, 18, 12,  5,
+    63, 47, 56, 27, 60, 41, 37, 16,
+    54, 35, 52, 21, 44, 32, 23, 11,
+    46, 26, 40, 15, 34, 20, 31, 10,
+    25, 14, 19,  9, 13,  8,  7,  6
+];

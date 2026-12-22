@@ -117,7 +117,10 @@ func compile_file(path, options) -> CompileResult {
     }
 
     # ── 4. resolve names ───────────────────────────────────────────────────
-    var resolved = resolve_names(ast, engine);
+    # The resolver returns the module's symbol table; the type checker and borrow
+    # checker both need it, which is why it is produced once here rather than
+    # rebuilt by each pass.
+    var module_info = resolve_names(ast, engine);
     if (engine.has_errors == 1) {
         engine.print_all();
         result.errors = engine.error_count();
@@ -126,7 +129,7 @@ func compile_file(path, options) -> CompileResult {
     }
 
     # ── 5. type check, including units ─────────────────────────────────────
-    var typed = check_types(resolved, engine);
+    var type_info = check_types(ast, module_info, engine);
     if (engine.has_errors == 1) {
         engine.print_all();
         result.errors = engine.error_count();
@@ -135,8 +138,8 @@ func compile_file(path, options) -> CompileResult {
     }
 
     # ── 6. borrow check ────────────────────────────────────────────────────
-    var borrowed = check_borrows(typed, engine);
-    if (engine.has_errors == 1) {
+    var borrow_errors = check_borrows(ast, module_info, engine);
+    if (borrow_errors > 0 || engine.has_errors == 1) {
         engine.print_all();
         result.errors = engine.error_count();
         result.code = 1;
@@ -144,7 +147,7 @@ func compile_file(path, options) -> CompileResult {
     }
 
     # ── 7. safety profile rules ────────────────────────────────────────────
-    var check_report = check_module(borrowed, options.profile, engine);
+    var check_report = check_module(ast, options.profile, engine);
     result.errors = check_report.errors;
     result.warnings = check_report.warnings;
 
@@ -161,7 +164,7 @@ func compile_file(path, options) -> CompileResult {
     }
 
     # ── 8. contracts ───────────────────────────────────────────────────────
-    var verify_report = verify_module(borrowed, engine, options.strict_verify);
+    var verify_report = verify_module(ast, engine, options.strict_verify);
     if (verify_report.disproved > 0) {
         engine.print_all();
         eprintln("error: a contract is false, not merely unproved");
@@ -182,7 +185,7 @@ func compile_file(path, options) -> CompileResult {
     }
 
     # ── 9. lower to MIR ────────────────────────────────────────────────────
-    var module = lower_to_mir(borrowed, engine);
+    var module = lower_to_mir(ast, engine);
     if (module == 0) {
         eprintln("internal: lowering produced no module");
         result.code = 5;
@@ -367,6 +370,10 @@ func stdlib_sources() -> Vec[&str] {
     ignored = list.push("lib/nuxstd/core/io.nux");
     ignored = list.push("lib/nuxstd/core/panic.nux");
     ignored = list.push("lib/nuxstd/core/test.nux");
+    ignored = list.push("lib/nuxstd/core/arena.nux");
+    ignored = list.push("lib/nuxstd/core/bitmap.nux");
+    ignored = list.push("lib/nuxstd/core/sort.nux");
+    ignored = list.push("lib/nuxstd/core/math.nux");
     return list;
 }
 

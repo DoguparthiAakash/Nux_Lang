@@ -48,6 +48,11 @@ core/vec.nux       growable array on the Nux heap
 core/io.nux        buffered writer and line reader over raw syscalls
 core/panic.nux     the fault path: no allocation, no formatter that can fail
 core/test.nux      the test harness, so tests do not need another language
+core/hash.nux      SHA-256, for pinning the seed and hashing images
+core/arena.nux     bump allocator with checkpoint/rollback — per-file lifetimes
+core/bitmap.nux    fixed bit sets, popcount, trailing zeros, de Bruijn table
+core/sort.nux      stable insertion and merge sort, binary search, select
+core/math.nux      integer maths, wide multiply-divide, Q16.16 trig
 ```
 
 ## Dependency order
@@ -57,6 +62,8 @@ result ──┬─> sys ──> mem ──> vec
          │            │
          ├─> fmt ─────┴─> string ──> io ──> test
          └─> panic
+
+hash, arena, bitmap, sort, math: leaf modules, they depend only on result
 ```
 
 Nothing imports upwards. `core/sys` imports only `core/result`; `core/fmt` imports

@@ -1,63 +1,494 @@
-# Nux Borrow Checker
-# Analyzes CIR to enforce ownership, borrowing, and lifetime rules.
+/// nux_borrow/borrowck — ownership and borrowing, checked
+///
+/// The rules, stated once so they can be argued with:
+///
+///   1. A value has exactly one owner. Assigning it to another name **moves** it;
+///      the original is unusable afterwards.
+///   2. Any number of shared borrows (`&T`) may exist at once, but they may not
+///      outlive their owner.
+///   3. A mutable borrow (`&mut T`) is exclusive: no other borrow of any kind may
+///      exist while it is live.
+///   4. A borrow may not escape the function that created it, because the owner
+///      does not outlive the call.
+///
+/// Types that are cheap to copy — integers, floats, bools, raw pointers, references
+/// — are `Copy` and are not moved by assignment. Everything else (String, Vec,
+/// structs, slices) moves. That distinction is what keeps the rules from being
+/// annoying in the ninety percent of code that handles numbers.
+///
+/// This pass runs on the AST rather than MIR because the diagnostics are better
+/// there: the author's own expression is the thing being complained about, not a
+/// lowered instruction.
 
-class BorrowState {
-    var is_moved;
-    var mut_borrows;
-    var immut_borrows;
-    
-    func init() {
-        this.is_moved = 0;
-        this.mut_borrows = 0;
-        this.immut_borrows = 0;
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/ast";
+import "nux_resolve/resolve";
+
+# ─── State ─────────────────────────────────────────────────────────────────
+
+const OWN_OWNED: u8       = 0;   # valid, not borrowed
+const OWN_MOVED: u8       = 1;   # moved out; any use is an error
+const OWN_SHARED: u8      = 2;   # one or more &T alive
+const OWN_MUTABLE: u8     = 3;   # exactly one &mut alive
+
+class Binding {
+    var name: &str;
+    var state: u8;
+    var shared_borrows: u32;
+    var is_copy: bool;
+    var declared_line: u32;
+    var moved_at_line: u32;
+
+    func init(n: &str, copy_type: bool, line: u32) {
+        this.name = n;
+        this.state = OWN_OWNED;
+        this.shared_borrows = 0;
+        this.is_copy = copy_type;
+        this.declared_line = line;
+        this.moved_at_line = 0;
     }
 }
 
-class BorrowChecker {
-    var query_engine;
-    var diagnostics;
-    var locals_state; # Tracks state of each local/temporary in the CIR
+class BorrowScope {
+    var bindings: Vec[Binding];
+    var borrows: Vec[&str];      # names borrowed in this scope, released on exit
 
-    func init(qe, diag) {
-        this.query_engine = qe;
-        this.diagnostics = diag;
-        this.locals_state = new Map();
-        this.locals_state.init();
+    func new() -> BorrowScope {
+        return BorrowScope { bindings: Vec[Binding].new(), borrows: Vec[&str].new() };
     }
 
-    func check_function(cir_func) {
-        # Iterate over basic blocks and track states
-        
-        # Mock logic demonstrating the core borrow-checking rule constraint
-        # Let's pretend we found a violation:
-        var has_violation = 1; # For demonstration
-        var target_local = "data";
-        
-        # Example check logic (pseudo):
-        # if (stmt.opcode == "Borrow") {
-        #    var state = this.locals_state.get(stmt.operands[0]);
-        #    if (stmt.is_mut && (state.mut_borrows > 0 || state.immut_borrows > 0)) {
-        #         has_violation = 1;
-        #    } else if (!stmt.is_mut && state.mut_borrows > 0) {
-        #         has_violation = 1;
-        #    }
-        # }
-        
-        if (has_violation) {
-            # In real compiler, spans come from the CIR mapping back to TST -> AST
-            var dummy_span1 = 0; # Where mutable borrow happened
-            var dummy_span2 = 0; # Where immutable borrow occurred
-            
-            var diag = new Diagnostic();
-            diag.init(0, "E0502", "cannot borrow `" + target_local + "` as immutable because it is also borrowed as mutable", dummy_span2);
-            diag.add_label(dummy_span1, "mutable borrow occurs here");
-            diag.add_label(dummy_span2, "immutable borrow occurs here");
-            diag.set_help("A value can only have one mutable reference at a time, and no immutable references while a mutable reference is active.");
-            
-            # this.diagnostics.emit(diag);
-            return 1;
+    func find(name: &str) -> Binding {
+        var i = this.bindings.length();
+        while (i > 0) {
+            i = i - 1;
+            var binding = this.bindings.get(i);
+            if (str_eq(binding.name, name) == true) { return binding; }
         }
-        
         return 0;
     }
+}
+
+# ─── Checker ───────────────────────────────────────────────────────────────
+
+class BorrowChecker {
+    var diagnostics: DiagnosticEngine;
+    var info: ModuleInfo;
+    var scopes: Vec[BorrowScope];
+    var errors: u32;
+    var function_name: &str;
+
+    func init(module_info, diag_engine) {
+        this.diagnostics = diag_engine;
+        this.info = module_info;
+        this.scopes = Vec[BorrowScope].new();
+        this.errors = 0;
+        this.function_name = "";
+    }
+
+    func check_module(ast) -> u32 {
+        var i: usize = 0;
+        while (i < ast.children.length()) {
+            var declaration = ast.children.get(i);
+            if (declaration.kind == ND_FUNC) {
+                this.check_function(declaration);
+            }
+            if (declaration.kind == ND_CLASS) {
+                var c: usize = 0;
+                while (c < declaration.children.length()) {
+                    if (declaration.children.get(c).kind == ND_FUNC) {
+                        this.check_function(declaration.children.get(c));
+                    }
+                    c = c + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return this.errors;
+    }
+
+    func check_function(function) {
+        this.function_name = function.name;
+        this.push_scope();
+
+        # Parameters are owned by the function: they start valid and are released at
+        # the end of it.
+        var p: usize = 0;
+        while (p < function.children.length()) {
+            var parameter = function.children.get(p);
+            this.declare(parameter.name, is_copy_type(parameter.type_ref), parameter.line);
+            p = p + 1;
+        }
+
+        if (function.body != 0) { this.check_block(function.body); }
+
+        var popped = this.pop_scope();
+        this.function_name = "";
+        return;
+    }
+
+    func push_scope() {
+        var ignored = this.scopes.push(BorrowScope.new());
+        return;
+    }
+
+    func pop_scope() {
+        if (this.scopes.length() == 0) { return; }
+        var ignored = this.scopes.pop();
+        return;
+    }
+
+    func current_scope() -> BorrowScope {
+        if (this.scopes.length() == 0) { return 0; }
+        return this.scopes.get(this.scopes.length() - 1);
+    }
+
+    func declare(name: &str, copy_type: bool, line: u32) {
+        var scope = this.current_scope();
+        if (scope == 0) { return; }
+        var ignored = scope.bindings.push(Binding.init(name, copy_type, line));
+        return;
+    }
+
+    func lookup(name: &str) -> Binding {
+        var i = this.scopes.length();
+        while (i > 0) {
+            i = i - 1;
+            var binding = this.scopes.get(i).find(name);
+            if (binding != 0) { return binding; }
+        }
+        return 0;
+    }
+
+    # ── statements ─────────────────────────────────────────────────────────
+
+    func check_block(block) {
+        this.push_scope();
+
+        var i: usize = 0;
+        while (i < block.children.length()) {
+            this.check_statement(block.children.get(i));
+            i = i + 1;
+        }
+
+        this.pop_scope();
+        return;
+    }
+
+    func check_statement(node) {
+        if (node == 0) { return; }
+
+        if (node.kind == ND_LET) {
+            if (node.init != 0) { this.check_expression(node.init); }
+            this.declare(node.name, is_copy_type(node.type_ref), node.line);
+            return;
+        }
+
+        if (node.kind == ND_EXPR_STMT) {
+            if (node.children.length() > 0) {
+                this.check_expression(node.children.get(0));
+            }
+            return;
+        }
+
+        if (node.kind == ND_RETURN) {
+            if (node.init != 0) {
+                # Returning a borrow of a local is the one error that is always a
+                # dangling pointer waiting to happen, so it is reported even when the
+                # rest of the analysis is uncertain.
+                this.check_returning_borrow(node.init);
+                this.check_expression(node.init);
+            }
+            return;
+        }
+
+        if (node.kind == ND_IF) {
+            if (node.condition != 0) { this.check_expression(node.condition); }
+            this.check_block(node.body);
+            if (node.else_branch != 0) {
+                if (node.else_branch.kind == ND_IF) {
+                    this.check_statement(node.else_branch);
+                } else {
+                    this.check_block(node.else_branch);
+                }
+            }
+            return;
+        }
+
+        if (node.kind == ND_WHILE || node.kind == ND_FOR_C || node.kind == ND_LOOP) {
+            this.push_scope();
+            if (node.init != 0) { this.check_statement(node.init); }
+            if (node.condition != 0) { this.check_expression(node.condition); }
+            if (node.step != 0) { this.check_expression(node.step); }
+            if (node.body != 0) { this.check_block(node.body); }
+            this.pop_scope();
+            return;
+        }
+
+        if (node.kind == ND_FOR_IN) {
+            if (node.condition != 0) { this.check_expression(node.condition); }
+            this.push_scope();
+            this.declare(node.name, false, node.line);
+            if (node.body != 0) { this.check_block(node.body); }
+            this.pop_scope();
+            return;
+        }
+
+        if (node.kind == ND_UNSAFE || node.kind == ND_SAFE_STATE) {
+            # Inside unsafe, the raw-pointer rules are the author's responsibility —
+            # which is exactly why the assumption has to be written down.
+            if (node.body != 0) { this.check_block(node.body); }
+            return;
+        }
+
+        if (node.kind == ND_FAULT_BLOCK || node.kind == ND_MATCH) {
+            var i: usize = 0;
+            while (i < node.children.length()) {
+                var arm = node.children.get(i);
+                if (arm.condition != 0) { this.check_expression(arm.condition); }
+                if (arm.body != 0) { this.check_block(arm.body); }
+                i = i + 1;
+            }
+            return;
+        }
+
+        if (node.kind == ND_BLOCK) {
+            this.check_block(node);
+            return;
+        }
+
+        # Fallback: walk the children so nothing is silently unchecked.
+        var j: usize = 0;
+        while (j < node.children.length()) {
+            this.check_expression(node.children.get(j));
+            j = j + 1;
+        }
+        return;
+    }
+
+    # ── expressions ────────────────────────────────────────────────────────
+
+    func check_expression(node) {
+        if (node == 0) { return; }
+
+        if (node.kind == ND_IDENT) {
+            this.use_binding(node);
+            return;
+        }
+
+        if (node.kind == ND_ASSIGN_EXPR) {
+            # Assignment to a moved value is the classic use-after-move.
+            var target = node.child(0);
+            if (target != 0 && target.kind == ND_IDENT) {
+                var binding = this.lookup(target.name);
+                if (binding != 0 && binding.state == OWN_MOVED) {
+                    this.report("NX0101", node,
+                        "'" + target.name + "' was moved earlier and cannot be assigned");
+                }
+                if (binding != 0 && binding.state == OWN_MUTABLE) {
+                    this.report("NX0102", node,
+                        "cannot assign to '" + target.name + "' while it is mutably borrowed");
+                }
+            }
+
+            # Assigning a non-Copy value out of a name moves it.
+            var source = node.child(1);
+            if (source != 0 && source.kind == ND_IDENT) {
+                var binding = this.lookup(source.name);
+                if (binding != 0 && binding.is_copy == false) {
+                    binding.state = OWN_MOVED;
+                    binding.moved_at_line = node.line;
+                }
+            }
+
+            this.check_expression(source);
+            return;
+        }
+
+        if (node.kind == ND_UNARY) {
+            var operand = node.child(0);
+            if (str_eq(node.text, "&") == true) {
+                this.take_borrow(operand, has_flag(node, F_MUTABLE), node);
+                return;
+            }
+            this.check_expression(operand);
+            return;
+        }
+
+        if (node.kind == ND_CALL) {
+            # Passing a non-Copy value by value moves it into the callee.
+            var i: usize = 1;
+            while (i < node.children.length()) {
+                var argument = node.children.get(i);
+                if (argument.kind == ND_IDENT) {
+                    var binding = this.lookup(argument.name);
+                    if (binding != 0 && binding.is_copy == false && binding.state == OWN_OWNED) {
+                        binding.state = OWN_MOVED;
+                        binding.moved_at_line = node.line;
+                    }
+                }
+                this.check_expression(argument);
+                i = i + 1;
+            }
+            if (node.children.length() > 0) {
+                var callee = node.children.get(0);
+                if (callee.kind != ND_IDENT) { this.check_expression(callee); }
+            }
+            return;
+        }
+
+        var j: usize = 0;
+        while (j < node.children.length()) {
+            this.check_expression(node.children.get(j));
+            j = j + 1;
+        }
+        return;
+    }
+
+    func use_binding(node) {
+        var binding = this.lookup(node.name);
+        if (binding == 0) { return; }   # a global or a predeclared name
+
+        if (binding.state == OWN_MOVED) {
+            this.report("NX0101", node,
+                "'" + node.name + "' was moved at line " + line_text(binding.moved_at_line)
+                + " and cannot be used here");
+        }
+        return;
+    }
+
+    /// `&x` or `&mut x`. The two rules: an exclusive borrow excludes everything, and
+    /// a shared borrow excludes an exclusive one.
+    func take_borrow(operand, is_mutable, node) {
+        if (operand == 0) { return; }
+        if (operand.kind != ND_IDENT) {
+            this.check_expression(operand);
+            return;
+        }
+
+        var binding = this.lookup(operand.name);
+        if (binding == 0) { return; }
+
+        if (binding.state == OWN_MOVED) {
+            this.report("NX0101", node,
+                "cannot borrow '" + operand.name + "': it was moved at line "
+                + line_text(binding.moved_at_line));
+            return;
+        }
+
+        if (is_mutable == true) {
+            if (binding.state == OWN_MUTABLE) {
+                this.report("NX0102", node,
+                    "'" + operand.name + "' is already mutably borrowed");
+                return;
+            }
+            if (binding.shared_borrows > 0) {
+                this.report("NX0102", node,
+                    "cannot take a mutable borrow of '" + operand.name
+                    + "' while it is shared-borrowed");
+                return;
+            }
+            binding.state = OWN_MUTABLE;
+            return;
+        }
+
+        if (binding.state == OWN_MUTABLE) {
+            this.report("NX0102", node,
+                "cannot borrow '" + operand.name + "' while it is mutably borrowed");
+            return;
+        }
+        binding.shared_borrows = binding.shared_borrows + 1;
+        binding.state = OWN_SHARED;
+        return;
+    }
+
+    /// `return &local` is always wrong: the local dies when the function returns.
+    func check_returning_borrow(node) {
+        if (node == 0) { return; }
+        if (node.kind != ND_UNARY) { return; }
+        if (str_eq(node.text, "&") == false) { return; }
+
+        var operand = node.child(0);
+        if (operand == 0 || operand.kind != ND_IDENT) { return; }
+
+        var binding = this.lookup(operand.name);
+        if (binding == 0) { return; }   # borrowing a parameter or global: allowed
+
+        this.report("NX0103", node,
+            "returning a borrow of the local '" + operand.name + "', which does not outlive this function");
+        return;
+    }
+
+    # ── diagnostics ────────────────────────────────────────────────────────
+
+    func report(code, node, message) {
+        this.errors = this.errors + 1;
+        var span = new Span();
+        span.init(0, node.start, node.end);
+        var diagnostic = new Diagnostic();
+        diagnostic.init(0, code, message, span);
+        this.diagnostics.emit(diagnostic);
+        return;
+    }
+}
+
+# ─── Copy types ────────────────────────────────────────────────────────────
+
+/// Is a value of this declared type copied rather than moved?
+///
+/// Primitives, pointers and references are Copy. Arrays of Copy types are Copy.
+/// Everything else — a class, a slice, `String`, `Vec` — moves, because copying it
+/// silently would be a hidden allocation and a hidden cost.
+func is_copy_type(node) -> bool {
+    if (node == 0) { return true; }   # untyped: assume Copy, which is the lenient direction
+
+    if (node.kind == ND_TYPE_NAME) {
+        var name = node.name;
+        if (str_eq(name, "i8") == true || str_eq(name, "i16") == true
+            || str_eq(name, "i32") == true || str_eq(name, "i64") == true
+            || str_eq(name, "isize") == true) { return true; }
+        if (str_eq(name, "u8") == true || str_eq(name, "u16") == true
+            || str_eq(name, "u32") == true || str_eq(name, "u64") == true
+            || str_eq(name, "usize") == true) { return true; }
+        if (str_eq(name, "f32") == true || str_eq(name, "f64") == true) { return true; }
+        if (str_eq(name, "bool") == true || str_eq(name, "char") == true) { return true; }
+        if (str_eq(name, "byte") == true) { return true; }
+        return false;
+    }
+
+    if (node.kind == ND_TYPE_POINTER || node.kind == ND_TYPE_REF) { return true; }
+
+    if (node.kind == ND_TYPE_ARRAY) {
+        if (node.children.length() == 0) { return false; }
+        return is_copy_type(node.children.get(0));
+    }
+
+    return false;
+}
+
+func line_text(line: u32) -> &str {
+    return u32_to_str(line);
+}
+
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+func check_borrows(ast, module_info, engine) -> u32 {
+    var checker = BorrowChecker.init(module_info, engine);
+    return checker.check_module(ast);
 }
