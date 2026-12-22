@@ -64,6 +64,14 @@ class Parser {
         var token = this.tokens.current();
 
         if (token.kind == TK_IMPORT) { return this.parse_import(attributes); }
+
+        # `from` is not a keyword: it is only special when followed by a module path, so it
+        # stays usable as an ordinary identifier everywhere else.
+        if (token.kind == TK_IDENT && str_eq(token.text, "from") == true) {
+            if (this.tokens.at(1).kind == TK_STRING) {
+                return this.parse_from_import(attributes);
+            }
+        }
         if (token.kind == TK_CONST) { return this.parse_const(attributes); }
         if (token.kind == TK_VAR) { return this.parse_global_var(attributes); }
         if (token.kind == TK_FUNC) { return this.parse_function(attributes, false); }
@@ -135,6 +143,15 @@ class Parser {
 
     # ── declarations ───────────────────────────────────────────────────────
 
+    # Imports come in three forms, and all three produce an ND_IMPORT node:
+    #
+    #   import "core/sys";                        whole module, names used qualified
+    #   import "core/sys" as sys;                 whole module under a namespace
+    #   from "core/sys" import write, read as rd;  selected names, optionally renamed
+    #
+    # Selective imports exist because the alternative is either a namespace prefix on every
+    # call or a flat namespace where two modules can silently disagree about a name. Both are
+    # worse than being able to say which names you meant.
     func parse_import(attributes) -> Node {
         var node = Node.init(ND_IMPORT, this.tokens.current());
         var ignored = this.tokens.advance();   # 'import'
@@ -147,8 +164,57 @@ class Parser {
 
         node.text = this.tokens.current().text;
         var path = this.tokens.advance();
+
+        # Optional namespace: `import "core/sys" as sys;`
+        if (this.tokens.check(TK_AS) == true) {
+            var ignored_as = this.tokens.advance();
+            node.name = this.expect_name("expected a namespace name after 'as'");
+        }
+
         var semi = this.tokens.accept(TK_SEMI);
         if (semi == false) { this.error_here("expected ';' after import"); }
+        return this.apply_attributes(node, attributes);
+    }
+
+    # `from "path" import A, B as C;`
+    #
+    # Each imported name becomes an ND_IMPORT_ITEM child: `name` is the name in the source
+    # module, `text` is the local alias (empty when it is not renamed).
+    func parse_from_import(attributes) -> Node {
+        var node = Node.init(ND_IMPORT, this.tokens.current());
+        var ignored = this.tokens.advance();   # 'from'
+
+        if (this.tokens.check(TK_STRING) == false) {
+            this.error_here("expected a module path string after 'from'");
+            this.synchronize();
+            return this.apply_attributes(node, attributes);
+        }
+
+        node.text = this.tokens.current().text;
+        var path = this.tokens.advance();
+
+        if (this.tokens.check(TK_IMPORT) == false) {
+            this.error_here("expected 'import' after the module path");
+            this.synchronize();
+            return this.apply_attributes(node, attributes);
+        }
+        var ignored_import = this.tokens.advance();
+
+        while (true) {
+            var item = Node.init(ND_IMPORT_ITEM, this.tokens.current());
+            item.name = this.expect_name("expected a name to import");
+
+            if (this.tokens.check(TK_AS) == true) {
+                var ignored_item_as = this.tokens.advance();
+                item.text = this.expect_name("expected a local name after 'as'");
+            }
+
+            node.add_child(item);
+            if (this.tokens.accept(TK_COMMA) == false) { break; }
+        }
+
+        var semi = this.tokens.accept(TK_SEMI);
+        if (semi == false) { this.error_here("expected ';' after the imported names"); }
         return this.apply_attributes(node, attributes);
     }
 

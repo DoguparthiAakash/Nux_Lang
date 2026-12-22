@@ -1,0 +1,363 @@
+/// nuxstd::core::args — command-line parsing with a table instead of a chain of ifs
+///
+/// Every tool in this repository parses flags. Doing that with a hand-written `while` over
+/// `argv` means every tool has its own bug about `--flag=value` versus `--flag value`, its own
+/// behaviour for an unknown flag, and its own help text that drifts from the code.
+///
+/// So the flags are declared once, in a table, and everything else is derived: parsing,
+/// validation, and the `--help` output. A flag that exists in the table appears in the help;
+/// a flag that does not is an error with a suggestion.
+///
+/// No allocation: values are pointers into the argument vector, and the parsed result is a
+/// fixed table of slots.
+
+@[no_std]
+
+import "core/result";
+import "core/string";
+
+# ─── Flag definition ───────────────────────────────────────────────────────
+
+const FLAG_BOOL: u8 = 0;      # --verbose
+const FLAG_VALUE: u8 = 1;     # --output path, or --output=path
+const FLAG_COUNT: u8 = 2;     # -v -v -v counts
+
+class FlagDef {
+    var long_name: &str;      # "output" (without the --)
+    var short_name: u8;       # 'o', or 0 when there is no short form
+    var kind: u8;
+    var help: &str;
+    var default_value: &str;
+
+    func init(long_name: &str, short_name: u8, kind: u8, help: &str, default_value: &str) {
+        return FlagDef {
+            long_name: long_name,
+            short_name: short_name,
+            kind: kind,
+            help: help,
+            default_value: default_value
+        };
+    }
+}
+
+# ─── Parsed result ─────────────────────────────────────────────────────────
+
+class ParsedArgs {
+    var values: Vec[&str];     # parallel to the flag table: the value, or "" when absent
+    var counts: Vec[u32];      # for FLAG_COUNT
+    var positionals: Vec[&str];
+    var error: &str;           # empty when parsing succeeded
+    var help_requested: bool;
+
+    func new(flag_count: usize) -> ParsedArgs {
+        var parsed = ParsedArgs {
+            values: Vec[&str].new(),
+            counts: Vec[u32].new(),
+            positionals: Vec[&str].new(),
+            error: "",
+            help_requested: false
+        };
+
+        var i: usize = 0;
+        while (i < flag_count) {
+            var ignored_value = parsed.values.push("");
+            var ignored_count = parsed.counts.push(0);
+            i = i + 1;
+        }
+        return parsed;
+    }
+
+    func ok(&self) -> bool {
+        return this.error.len == 0;
+    }
+
+    func value_of(index: usize) -> &str {
+        if (index >= this.values.length()) { return ""; }
+        return this.values.get(index);
+    }
+
+    func count_of(index: usize) -> u32 {
+        if (index >= this.counts.length()) { return 0; }
+        return this.counts.get(index);
+    }
+
+    func positional_count(&self) -> usize {
+        return this.positionals.length();
+    }
+
+    func positional(index: usize) -> &str {
+        if (index >= this.positionals.length()) { return ""; }
+        return this.positionals.get(index);
+    }
+}
+
+# ─── Parsing ───────────────────────────────────────────────────────────────
+
+/// Parse `argv` against a flag table.
+///
+/// Accepted forms, all of which real command lines contain:
+///     --output path        --output=path        -o path        -o=path
+///     --verbose            -v                   -vvv (counts)  --
+///
+/// After `--`, everything is positional. A tool that cannot accept a file named `-x` is a tool
+/// that will one day refuse a legitimate path.
+func parse(argv, flags) -> ParsedArgs {
+    var parsed = ParsedArgs.new(flags.length());
+    var only_positional = false;
+
+    var i: usize = 0;
+    while (i < argv.length()) {
+        var argument = argv.get(i);
+
+        if (only_positional == true) {
+            var ignored_pos = parsed.positionals.push(argument);
+            i = i + 1;
+            continue;
+        }
+
+        if (equals(argument, "--") == true) {
+            only_positional = true;
+            i = i + 1;
+            continue;
+        }
+
+        # --help and -h are handled here rather than as a flag, because every tool has them
+        # and a tool that forgets one is a tool whose help text nobody can find.
+        if (equals(argument, "--help") == true || equals(argument, "-h") == true) {
+            parsed.help_requested = true;
+            i = i + 1;
+            continue;
+        }
+
+        if (starts_with_text(argument, "--") == true) {
+            var body = slice(argument, 2, argument.len);
+
+            var equals_at = index_of(body, 61);   # '='
+            var name = body;
+            var inline_value = "";
+
+            if (equals_at >= 0) {
+                name = slice(body, 0, equals_at as usize);
+                inline_value = slice(body, (equals_at as usize) + 1, body.len);
+            }
+
+            var index = find_long(flags, name);
+            if (index < 0) {
+                if (parsed.error.len == 0) {
+                    parsed.error = "unknown flag: --" + name;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            var flag = flags.get(index as usize);
+            if (flag.kind == FLAG_VALUE) {
+                if (inline_value.len > 0) {
+                    parsed.values.set(index as usize, inline_value);
+                    i = i + 1;
+                    continue;
+                }
+                if (i + 1 < argv.length()) {
+                    parsed.values.set(index as usize, argv.get(i + 1));
+                    i = i + 2;
+                    continue;
+                }
+                if (parsed.error.len == 0) {
+                    parsed.error = "flag --" + name + " needs a value";
+                }
+                i = i + 1;
+                continue;
+            }
+
+            parsed.counts.set(index as usize, parsed.counts.get(index as usize) + 1);
+            i = i + 1;
+            continue;
+        }
+
+        if (starts_with_text(argument, "-") == true && argument.len > 1) {
+            # Short flags, possibly bundled: -vv, -o path, -o=path.
+            var position: usize = 1;
+            while (position < argument.len) {
+                var letter = argument.byte_at(position);
+                var index = find_short(flags, letter);
+
+                if (index < 0) {
+                    if (parsed.error.len == 0) {
+                        parsed.error = "unknown flag: -" + char_text(letter);
+                    }
+                    position = position + 1;
+                    continue;
+                }
+
+                var flag = flags.get(index as usize);
+                if (flag.kind == FLAG_VALUE) {
+                    # The rest of this argument is the value, or the next argument is.
+                    if (position + 1 < argument.len) {
+                        var rest = slice(argument, position + 1, argument.len);
+                        if (rest.byte_at(0) == 61) { rest = slice(rest, 1, rest.len); }
+                        parsed.values.set(index as usize, rest);
+                        position = argument.len;
+                        continue;
+                    }
+                    if (i + 1 < argv.length()) {
+                        parsed.values.set(index as usize, argv.get(i + 1));
+                        i = i + 1;
+                    } else if (parsed.error.len == 0) {
+                        parsed.error = "flag -" + char_text(letter) + " needs a value";
+                    }
+                    position = argument.len;
+                    continue;
+                }
+
+                parsed.counts.set(index as usize, parsed.counts.get(index as usize) + 1);
+                position = position + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+
+        var ignored_positional = parsed.positionals.push(argument);
+        i = i + 1;
+    }
+
+    # Fill defaults for anything the user did not set.
+    var d: usize = 0;
+    while (d < flags.length()) {
+        if (parsed.values.get(d).len == 0) {
+            parsed.values.set(d, flags.get(d).default_value);
+        }
+        d = d + 1;
+    }
+
+    return parsed;
+}
+
+# ─── Help ──────────────────────────────────────────────────────────────────
+
+/// Print the flag table as help. Generated from the table, so it cannot drift from the code —
+/// which is the entire reason the table exists.
+func print_help(program: &str, usage: &str, flags, positionals_help: &str) {
+    print(program);
+    print(" — ");
+    print(usage);
+    print("\n\n");
+
+    print("Flags:\n");
+    var i: usize = 0;
+    while (i < flags.length()) {
+        var flag = flags.get(i);
+
+        print("  ");
+        if (flag.short_name != 0) {
+            print("-");
+            print(char_text(flag.short_name));
+            print(", ");
+        } else {
+            print("    ");
+        }
+
+        print("--");
+        print(flag.long_name);
+
+        if (flag.kind == FLAG_VALUE) {
+            print(" <value>");
+        }
+
+        # Align the help text so the column is readable; a ragged help output is one people
+        # stop reading.
+        var width = 26;
+        var used = flag.long_name.len + 8;
+        if (flag.kind == FLAG_VALUE) { used = used + 8; }
+        while (used < width) {
+            print(" ");
+            used = used + 1;
+        }
+
+        print(flag.help);
+        if (flag.default_value.len > 0) {
+            print(" (default: ");
+            print(flag.default_value);
+            print(")");
+        }
+        print("\n");
+        i = i + 1;
+    }
+
+    if (positionals_help.len > 0) {
+        print("\nArguments:\n  ");
+        print(positionals_help);
+        print("\n");
+    }
+    return;
+}
+
+# ─── Lookup ────────────────────────────────────────────────────────────────
+
+func find_long(flags, name: &str) -> i32 {
+    var i: usize = 0;
+    while (i < flags.length()) {
+        if (equals(flags.get(i).long_name, name) == true) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func find_short(flags, letter: u8) -> i32 {
+    var i: usize = 0;
+    while (i < flags.length()) {
+        if (flags.get(i).short_name == letter) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func starts_with_text(text: &str, prefix: &str) -> bool {
+    if (prefix.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < prefix.len) {
+        if (text.byte_at(i) != prefix.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func index_of(text: &str, byte: u8) -> i32 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text.byte_at(i) == byte) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+/// A single character as a string, for messages about short flags. A static buffer is safe
+/// because the caller copies it into a message immediately.
+var CHAR_BUFFER: [u8; 1];
+
+func char_text(byte: u8) -> &str {
+    CHAR_BUFFER[0] = byte;
+    return str_from_raw(&CHAR_BUFFER, 1);
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

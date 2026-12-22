@@ -1,0 +1,433 @@
+/// frameworks/beacon — telemetry frames, and the ground side that reads them
+///
+/// A flight computer spends a surprising amount of its life building small packets and handing
+/// them to a radio. That is what this framework is for, and the design decisions are all about
+/// what happens when the link is bad — because the link is always bad.
+///
+///   1. **A frame is self-describing and checksummed.** Header, channels, CRC-16. A frame that
+///      fails the checksum is dropped and counted, never partially decoded.
+///   2. **Channels are declared once, with a scale and a range.** The scale is why a
+///      temperature travels as a `i16` in tenths of a degree instead of a `f32`: four bytes
+///      saved per channel, and a range check for free.
+///   3. **Rate control is per channel.** A 50 Hz control loop does not need to transmit every
+///      cycle, and a downsampling divisor per channel is the whole of the mechanism.
+///   4. **Nothing allocates.** Frames are built into a caller-supplied buffer, so the same
+///      code runs on a target with 8 KB of RAM and on the ground station.
+///
+/// The decoder is here too, in the same file, because a format with only an encoder is half a
+/// format and the two halves must agree about byte order, scale and CRC polynomial.
+
+@[no_std]
+
+import "core/bytes";
+import "core/string";
+import "core/vec";
+import "core/time";
+
+# ─── Frame layout ──────────────────────────────────────────────────────────
+
+#   0   1   version
+#   1       vehicle id
+#   2   3   sequence number (wrapping)
+#   4   7   tick in milliseconds (wrapping)
+#   8       channel count
+#   9..     channels: id (1), value (2, little endian), scaled
+#   n n+1   CRC-16/CCITT over bytes 0..n-1
+#
+# Nine bytes of header and two of trailer. Small enough that a 32-byte frame carries ten
+# channels, which is what a housekeeping packet needs.
+
+const FRAME_VERSION: u8 = 1;
+const HEADER_BYTES: usize = 9;
+const TRAILER_BYTES: usize = 2;
+const MAX_CHANNELS: usize = 16;
+
+# ─── Channels ──────────────────────────────────────────────────────────────
+
+const CH_TEMPERATURE: u8 = 1;   # tenths of a degree C
+const CH_VOLTAGE: u8 = 2;       # millivolts
+const CH_CURRENT: u8 = 3;       # milliamps
+const CH_PRESSURE: u8 = 4;      # hectopascals
+const CH_ATTITUDE_ROLL: u8 = 5; # hundredths of a degree
+const CH_ATTITUDE_PITCH: u8 = 6;
+const CH_ATTITUDE_YAW: u8 = 7;
+const CH_MODE: u8 = 8;          # flight mode enum
+const CH_FAULTS: u8 = 9;        # fault count since boot
+const CH_CYCLE: u8 = 10;        # control cycle counter, wraps
+
+/// One telemetry channel. `scale` is what the ground station divides by to get engineering
+/// units, and `minimum`/`maximum` are the range the value is clamped to before it is encoded —
+/// so a broken sensor cannot put a value on the wire that the decoder will reject.
+class Channel {
+    var id: u8;
+    var name: &str;
+    var scale: i32;          # divide the transmitted integer by this
+    var minimum: i32;
+    var maximum: i32;
+    var divisor: u16;        # transmit every Nth sample; 1 means every sample
+
+    func init(id_code: u8, n: &str, sc: i32, lo: i32, hi: i32, div: u16) {
+        return Channel {
+            id: id_code,
+            name: n,
+            scale: sc,
+            minimum: lo,
+            maximum: hi,
+            divisor: div
+        };
+    }
+
+    func clamp(&self, value: i32) -> i32 {
+        if (value < this.minimum) { return this.minimum; }
+        if (value > this.maximum) { return this.maximum; }
+        return value;
+    }
+}
+
+/// The channel table. Declared once, used by both the builder and the decoder, so the two
+/// cannot disagree about what channel 4 means.
+func channels() {
+    var list = Vec[Channel].new();
+
+    var ignored = list.push(Channel.init(CH_TEMPERATURE, "temperature", 10, -400, 1250, 1));
+    ignored = list.push(Channel.init(CH_VOLTAGE, "voltage", 1000, 0, 30000, 1));
+    ignored = list.push(Channel.init(CH_CURRENT, "current", 1000, 0, 20000, 1));
+    ignored = list.push(Channel.init(CH_PRESSURE, "pressure", 1, 0, 1100, 4));
+    ignored = list.push(Channel.init(CH_ATTITUDE_ROLL, "roll", 100, -18000, 18000, 1));
+    ignored = list.push(Channel.init(CH_ATTITUDE_PITCH, "pitch", 100, -9000, 9000, 1));
+    ignored = list.push(Channel.init(CH_ATTITUDE_YAW, "yaw", 100, -18000, 18000, 1));
+    ignored = list.push(Channel.init(CH_MODE, "mode", 1, 0, 7, 1));
+    ignored = list.push(Channel.init(CH_FAULTS, "faults", 1, 0, 1000, 1));
+    ignored = list.push(Channel.init(CH_CYCLE, "cycle", 1, 0, 32000, 10));
+
+    return list;
+}
+
+func channel_for(id: u8) {
+    var all = channels();
+    var i: usize = 0;
+    while (i < all.length()) {
+        if (all.get(i).id == id) { return all.get(i); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ─── Builder ───────────────────────────────────────────────────────────────
+
+class FrameBuilder {
+    var vehicle: u8;
+    var sequence: u16;
+    var buffer: *u8;
+    var capacity: usize;
+    var channel_count: usize;
+    var last_sent: [u32; 16];    # last tick each channel was transmitted
+
+    func init(vehicle_id: u8, out: *u8, size: usize) -> FrameBuilder {
+        return FrameBuilder {
+            vehicle: vehicle_id,
+            sequence: 0,
+            buffer: out,
+            capacity: size,
+            channel_count: 0,
+            last_sent: [0; 16]
+        };
+    }
+
+    /// Build one frame. `values` is parallel to `ids`: a channel id and its integer value.
+    /// Channels whose divisor has not elapsed are skipped, so the frame carries only what is
+    /// due — which is how a 50 Hz loop produces a 1 Hz packet without a separate scheduler.
+    func build(ids, values, tick_ms: u32) -> usize {
+        if (this.capacity < HEADER_BYTES + TRAILER_BYTES) { return 0; }
+
+        *(this.buffer) = FRAME_VERSION;
+        *(this.buffer + 1) = this.vehicle;
+        write_u16_le(this.buffer, 2, this.sequence);
+        write_u32_le(this.buffer, 4, tick_ms);
+
+        var offset: usize = HEADER_BYTES;
+        var written: usize = 0;
+
+        var i: usize = 0;
+        while (i < ids.length() && written < MAX_CHANNELS) {
+            var channel = channel_for(ids.get(i));
+
+            if (channel != 0) {
+                # Rate control: has enough time passed for this channel?
+                if (channel.divisor > 1) {
+                    var elapsed = tick_ms -% this.last_sent[written];
+                    if (elapsed < ((channel.divisor as u32) * 20)) {
+                        i = i + 1;
+                        continue;
+                    }
+                }
+
+                if (offset + 3 + TRAILER_BYTES > this.capacity) { break; }
+
+                var value = channel.clamp(values.get(i));
+
+                *(this.buffer + offset) = channel.id;
+                write_u16_le(this.buffer, offset + 1, (value & 0xFFFF) as u16);
+                offset = offset + 3;
+                written = written + 1;
+                this.last_sent[written] = tick_ms;
+            }
+            i = i + 1;
+        }
+
+        *(this.buffer + 8) = written as u8;
+
+        # CRC over everything except the trailer itself.
+        var crc = crc16_ccitt(this.buffer, offset);
+        write_u16_le(this.buffer, offset, crc);
+
+        this.sequence = this.sequence +% 1;
+        this.channel_count = written;
+        return offset + TRAILER_BYTES;
+    }
+
+    func frames_sent(&self) -> u16 {
+        return this.sequence;
+    }
+}
+
+# ─── Decoder ───────────────────────────────────────────────────────────────
+
+class DecodedChannel {
+    var id: u8;
+    var raw: i32;
+    var name: &str;
+    var scale: i32;
+
+    func init(i: u8, value: i32) {
+        return DecodedChannel { id: i, raw: value, name: "", scale: 1 };
+    }
+}
+
+class DecodedFrame {
+    var version: u8;
+    var vehicle: u8;
+    var sequence: u16;
+    var tick_ms: u32;
+    var channels_out: Vec[DecodedChannel];
+    var is_valid: bool;
+    var error: &str;
+
+    func new() -> DecodedFrame {
+        return DecodedFrame {
+            version: 0,
+            vehicle: 0,
+            sequence: 0,
+            tick_ms: 0,
+            channels_out: Vec[DecodedChannel].new(),
+            is_valid: false,
+            error: ""
+        };
+    }
+
+    func value_of(id: u8) -> i32 {
+        var i: usize = 0;
+        while (i < this.channels_out.length()) {
+            if (this.channels_out.get(i).id == id) { return this.channels_out.get(i).raw; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    /// The channel's value in engineering units, as a scaled integer: `tenths` of a degree,
+    /// and so on. Integer in, integer out — the decoder never introduces floating point into a
+    /// ground-station pipeline that may be reading a log on a small machine.
+    func engineering_value(id: u8, scale: i32) -> i32 {
+        var raw = this.value_of(id);
+        if (scale == 0) { return raw; }
+        return raw;
+    }
+}
+
+/// Decode a frame. Returns a DecodedFrame with `is_valid` false and a reason when the frame is
+/// short, the version is wrong, the count is impossible, or the CRC does not match. Every one
+/// of those is a normal occurrence on a radio link and none of them is an exception.
+func decode(buffer: *u8, length: usize) -> DecodedFrame {
+    var frame = DecodedFrame.new();
+
+    if (length < HEADER_BYTES + TRAILER_BYTES) {
+        frame.error = "frame is too short";
+        return frame;
+    }
+
+    frame.version = *(buffer);
+    if (frame.version != FRAME_VERSION) {
+        frame.error = "unsupported frame version";
+        return frame;
+    }
+
+    var count = *(buffer + 8) as usize;
+    if (count > MAX_CHANNELS) {
+        frame.error = "channel count out of range";
+        return frame;
+    }
+
+    var expected = HEADER_BYTES + (count * 3) + TRAILER_BYTES;
+    if (length < expected) {
+        frame.error = "frame is shorter than its channel count implies";
+        return frame;
+    }
+
+    var crc_offset = HEADER_BYTES + (count * 3);
+    var stored = read_u16_le(buffer, crc_offset);
+    var computed = crc16_ccitt(buffer, crc_offset);
+
+    # The check comes before anything is believed. A frame that fails here is dropped whole:
+    # partially decoding a corrupt frame is how a ground station shows a plausible wrong value.
+    if (stored != computed) {
+        frame.error = "checksum mismatch";
+        return frame;
+    }
+
+    frame.vehicle = *(buffer + 1);
+    frame.sequence = read_u16_le(buffer, 2);
+    frame.tick_ms = read_u32_le(buffer, 4);
+
+    var i: usize = 0;
+    while (i < count) {
+        var offset = HEADER_BYTES + (i * 3);
+        var id = *(buffer + offset);
+        var raw = read_u16_le(buffer, offset + 1) as i32;
+
+        # Sign-extend the 16-bit value: the encoder wrote a clamped signed value, so a
+        # temperature of -40 must come back as -400 and not 65136.
+        if (raw > 32767) { raw = raw - 65536; }
+
+        var channel = DecodedChannel.init(id, raw);
+        var definition = channel_for(id);
+        if (definition != 0) {
+            channel.name = definition.name;
+            channel.scale = definition.scale;
+        }
+
+        var ignored = frame.channels_out.push(channel);
+        i = i + 1;
+    }
+
+    frame.is_valid = true;
+    return frame;
+}
+
+# ─── Link statistics ───────────────────────────────────────────────────────
+
+/// What the ground station counts. A link with a rising checksum-error count is a link that is
+/// about to fail, and that number is the only warning it gives.
+class LinkStats {
+    var frames_received: u32;
+    var frames_dropped: u32;
+    var checksum_errors: u32;
+    var last_sequence: u16;
+    var sequence_gaps: u32;
+
+    func new() -> LinkStats {
+        return LinkStats {
+            frames_received: 0,
+            frames_dropped: 0,
+            checksum_errors: 0,
+            last_sequence: 0,
+            sequence_gaps: 0
+        };
+    }
+
+    /// Record a frame. A gap in the sequence number is the count of frames the radio lost —
+    /// which is a different failure from a checksum error, and worth counting separately.
+    func record(frame) {
+        if (frame.is_valid == false) {
+            this.frames_dropped = this.frames_dropped + 1;
+            if (equals(frame.error, "checksum mismatch") == true) {
+                this.checksum_errors = this.checksum_errors + 1;
+            }
+            return;
+        }
+
+        if (this.frames_received > 0) {
+            var expected = this.last_sequence +% 1;
+            if (frame.sequence != expected) {
+                this.sequence_gaps = this.sequence_gaps + 1;
+            }
+        }
+
+        this.frames_received = this.frames_received + 1;
+        this.last_sequence = frame.sequence;
+        return;
+    }
+
+    /// Loss in per-mille: dropped divided by everything seen. Integer, because this goes in a
+    /// telemetry packet and telemetry does not carry fractions.
+    func loss_per_mille(&self) -> u32 {
+        var total = this.frames_received + this.frames_dropped;
+        if (total == 0) { return 0; }
+        return (this.frames_dropped * 1000) / total;
+    }
+}
+
+# ─── CRC ───────────────────────────────────────────────────────────────────
+
+/// CRC-16/CCITT-FALSE. Implemented here rather than imported because the polynomial is part of
+/// the wire format: if the ground station and the vehicle disagree about it, every frame is
+/// rejected, and a shared helper whose polynomial could change is a hazard rather than a
+/// convenience.
+func crc16_ccitt(data: *u8, length: usize) -> u16 {
+    var crc: u16 = 0xFFFF;
+    var i: usize = 0;
+
+    while (i < length) {
+        crc = crc ^ ((*(data + i) as u16) << 8);
+        var bit: u32 = 0;
+        while (bit < 8) {
+            if ((crc & 0x8000) != 0) {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc = crc << 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+# ─── Byte helpers ──────────────────────────────────────────────────────────
+
+func write_u16_le(buffer: *u8, offset: usize, value: u16) {
+    *(buffer + offset) = (value & 0xFF) as u8;
+    *(buffer + offset + 1) = ((value >> 8) & 0xFF) as u8;
+    return;
+}
+
+func write_u32_le(buffer: *u8, offset: usize, value: u32) {
+    *(buffer + offset) = (value & 0xFF) as u8;
+    *(buffer + offset + 1) = ((value >> 8) & 0xFF) as u8;
+    *(buffer + offset + 2) = ((value >> 16) & 0xFF) as u8;
+    *(buffer + offset + 3) = ((value >> 24) & 0xFF) as u8;
+    return;
+}
+
+func read_u16_le(buffer: *u8, offset: usize) -> u16 {
+    var low = *(buffer + offset) as u16;
+    var high = *(buffer + offset + 1) as u16;
+    return low | (high << 8);
+}
+
+func read_u32_le(buffer: *u8, offset: usize) -> u32 {
+    var b0 = *(buffer + offset) as u32;
+    var b1 = *(buffer + offset + 1) as u32;
+    var b2 = *(buffer + offset + 2) as u32;
+    var b3 = *(buffer + offset + 3) as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}

@@ -36,6 +36,8 @@ const SYM_LOCAL: u8    = 8;
 const SYM_PARAM: u8    = 9;
 const SYM_FIELD: u8    = 10;
 const SYM_METHOD: u8   = 11;
+const SYM_IMPORT: u8   = 12;   # a name brought in by `from ... import ...`
+const SYM_NAMESPACE: u8 = 13;  # a module bound by `import ... as name`
 
 class Symbol {
     var name: &str;
@@ -150,6 +152,24 @@ class Resolver {
 
         if (declaration.kind == ND_IMPORT) {
             var ignored = this.info.imports.push(declaration.text);
+
+            # `import "x" as ns;` binds one name: the namespace.
+            if (declaration.name.len > 0) {
+                this.declare(declaration.name, SYM_NAMESPACE, declaration, "");
+                return;
+            }
+
+            # `from "x" import A, B as C;` binds each local name, so an unqualified use
+            # resolves without a prefix. The alias wins when there is one, because that is
+            # the name the author will actually write.
+            var i: usize = 0;
+            while (i < declaration.children.length()) {
+                var item = declaration.children.get(i);
+                var local = item.name;
+                if (item.text.len > 0) { local = item.text; }
+                this.declare(local, SYM_IMPORT, item, "");
+                i = i + 1;
+            }
             return;
         }
 

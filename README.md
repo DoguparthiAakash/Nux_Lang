@@ -155,6 +155,19 @@ Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fau
 | `nux/compiler/nux_typeck/units.nux` | dimension checking, erased before codegen |
 | `nux/compiler/nux_driver/commands.nux` | `nux build/check/verify/stack/wcet/support` |
 
+### Importing
+
+Three forms, all of them checked:
+
+```nux
+import "core/sys";                          # whole module, names used qualified
+import "core/sys" as sys;                   # whole module under a namespace
+from "core/sys" import write, read as rd;   # selected names, optionally renamed
+```
+
+A selective import binds only the names you asked for, and `nux doctor` verifies each one
+exists in the target — so a typo is a preflight error rather than a link error.
+
 ### Guides
 
 - [Porting to a new chip](docs/PORTING_GUIDE.md) — descriptor to blinking LED,

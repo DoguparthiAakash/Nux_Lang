@@ -30,6 +30,7 @@ class Module {
     var name: &str;          # "core/sys" — as written in the import
     var path: &str;          # "lib/nuxstd/core/sys.nux" — where it was found
     var imports: Vec[&str];  # import strings, in source order
+    var items: Vec[&str];    # selectively imported names, "name" or "name as alias"
     var is_library: bool;
     var state: u8;           # 0 unvisited, 1 visiting, 2 done
     var order: u32;          # position in the compile order
@@ -38,6 +39,7 @@ class Module {
         this.name = n;
         this.path = p;
         this.imports = Vec[&str].new();
+        this.items = Vec[&str].new();
         this.is_library = false;
         this.state = 0;
         this.order = 0;
@@ -267,6 +269,26 @@ func collect_imports(text: &str, module) {
             continue;
         }
 
+        # `from "path" import ...` — the path follows `from`, not `import`, so it needs its
+        # own branch. Without it a selective import is invisible to the module loader and the
+        # dependency is silently missing from the graph.
+        if (matches_word(text, i, "from") == true) {
+            var j = i + 4;
+            while (j < text.len && (text.byte_at(j) == 32 || text.byte_at(j) == 9)) { j = j + 1; }
+
+            if (j < text.len && text.byte_at(j) == 34) {
+                j = j + 1;
+                var start = j;
+                while (j < text.len && text.byte_at(j) != 34) { j = j + 1; }
+                if (j > start) {
+                    var name = substring(text, start, j);
+                    var ignored_from = module.imports.push(name);
+                }
+                i = j;
+                continue;
+            }
+        }
+
         if (matches_word(text, i, "import") == true) {
             var j = i + 6;
             while (j < text.len && (text.byte_at(j) == 32 || text.byte_at(j) == 9)) { j = j + 1; }
@@ -282,6 +304,24 @@ func collect_imports(text: &str, module) {
                 i = j;
                 continue;
             }
+
+            # Selective import: `import A, B as C;` — record each name so the loader and the
+            # resolver agree about what was asked for.
+            var k = j;
+            while (k < text.len && text.byte_at(k) != 59) {
+                if (is_word_start(text.byte_at(k)) == true) {
+                    var item_start = k;
+                    while (k < text.len && is_word_byte(text.byte_at(k)) == true) { k = k + 1; }
+                    var item_name = substring(text, item_start, k);
+                    if (equals(item_name, "as") == false) {
+                        var ignored_item = module.items.push(item_name);
+                    }
+                    continue;
+                }
+                k = k + 1;
+            }
+            i = k;
+            continue;
         }
 
         i = i + 1;
@@ -346,6 +386,100 @@ func with_extension(name: &str) -> &str {
 /// The module name for an entry file: `main.nux` -> `main`.
 func derive_name(path: &str) -> &str {
     return fs.stem(path);
+}
+
+# ─── Selective imports ─────────────────────────────────────────────────────
+
+/// Check that every name a module imports selectively is actually declared in the file it
+/// imports from.
+///
+/// This is a text scan rather than a symbol-table lookup because it runs before any module is
+/// parsed — the loader's whole job is to work out what to parse. It is deliberately generous:
+/// a name is accepted if any declaration form mentions it, and the cost of a false negative
+/// (a missing name that is actually there) is one diagnostic, while the cost of no check at
+/// all is a link error much later.
+func verify_selective_imports(graph, diagnostics) -> u32 {
+    var missing: u32 = 0;
+
+    var i: usize = 0;
+    while (i < graph.modules.length()) {
+        var module = graph.modules.get(i);
+
+        if (module.items.length() > 0 && module.imports.length() > 0) {
+            var target_name = module.imports.get(0);
+            var target = graph.find(target_name);
+
+            if (target != 0) {
+                var target_text = read_source(target.path);
+
+                var k: usize = 0;
+                while (k < module.items.length()) {
+                    var item = module.items.get(k);
+                    if (declares_name(target_text, item) == false) {
+                        missing = missing + 1;
+                        var span = new Span();
+                        span.init(0, 0, 1);
+                        var diagnostic = new Diagnostic();
+                        diagnostic.init(0, "NX0143",
+                            "'" + item + "' is imported from '" + target_name
+                            + "' but is not declared there", span);
+                        diagnostic.set_help("check the spelling, or export the name from the module");
+                        diagnostics.emit(diagnostic);
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return missing;
+}
+
+/// Does this source declare a top-level name in any of the forms the language has?
+func declares_name(text: &str, name: &str) -> bool {
+    var keywords: [&str; 7] = ["func ", "class ", "interface ", "const ", "var ", "type ", "extern func "];
+
+    var i: usize = 0;
+    while (i < 7) {
+        var keyword = keywords[i];
+        var needle = keyword + name;
+
+        var position = 0;
+        while (position + needle.len <= text.len) {
+            if (matches_at(text, position, needle) == true) {
+                # The name must end where the declaration's name ends: `write_all` is not
+                # `write`, and a prefix match would accept the wrong import silently.
+                var after = position + needle.len;
+                if (after >= text.len) { return true; }
+                var next = text.byte_at(after);
+                if (is_word_byte(next) == false) { return true; }
+            }
+            position = position + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+func matches_at(text: &str, offset: usize, needle: &str) -> bool {
+    if (offset + needle.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < needle.len) {
+        if (text.byte_at(offset + i) != needle.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func is_word_start(byte: u8) -> bool {
+    if (byte >= 97 && byte <= 122) { return true; }
+    if (byte >= 65 && byte <= 90) { return true; }
+    return byte == 95;
+}
+
+func is_word_byte(byte: u8) -> bool {
+    if (is_word_start(byte) == true) { return true; }
+    return byte >= 48 && byte <= 57;
 }
 
 # ─── Reading ───────────────────────────────────────────────────────────────
