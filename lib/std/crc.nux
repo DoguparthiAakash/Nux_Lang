@@ -1,0 +1,199 @@
+/// std::crc — checksums that catch a corrupt frame, not just a noisy one
+///
+/// A checksum is the difference between "the sensor said 300 °C" and "the sensor
+/// said something, and we do not know what". Every byte that crosses a wire, and
+/// every record that survives a reset, goes through one of these.
+///
+/// Bitwise implementations are used deliberately in the flight path: a 1 KB table
+/// is 1 KB of flash and 1 KB of cache pressure on a part with 8 KB of RAM, and a
+/// bitwise CRC-32 costs about 30 cycles per byte on an M0 — affordable at the
+/// data rates a flight bus actually runs at. Table-driven variants are provided
+/// for the hosted path where the flash is free.
+
+@[no_std]
+@[deterministic]
+
+# ─── CRC-8 (poly 0x07, SMBus) ───────────────────────────────────────────────
+
+/// CRC-8/SMBus. Cheap, catches single-bit and burst errors up to 8 bits. Used
+/// for short register-level exchanges where a 32-bit CRC is overkill.
+func crc8(data: *u8, len: u32) -> u8 {
+    var crc: u8 = 0;
+    var i: u32 = 0;
+    while (i < len) {
+        crc = crc ^ mem_read8(data + i);
+        var bit = 0;
+        while (bit < 8) {
+            if ((crc & 0x80) != 0) {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc = crc << 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+# ─── CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) ──────────────────────────
+
+/// CRC-16/CCITT. The standard for telemetry frames: catches all single and double
+/// bit errors, all odd-length bursts, and any burst up to 16 bits.
+func crc16_ccitt(data: *u8, len: u32) -> u16 {
+    var crc: u16 = 0xFFFF;
+    var i: u32 = 0;
+    while (i < len) {
+        crc = crc ^ ((mem_read8(data + i) as u16) << 8);
+        var bit = 0;
+        while (bit < 8) {
+            if ((crc & 0x8000) != 0) {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc = crc << 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+# ─── CRC-32 (poly 0xEDB88320, reflected) ────────────────────────────────────
+
+/// CRC-32/ISO-HDLC. Used for memory blocks and persistent state, where the data
+/// is large and a missed error is expensive.
+func crc32_bytes(data: *u8, len: u32) -> u32 {
+    var crc: u32 = 0xFFFFFFFF;
+    var i: u32 = 0;
+    while (i < len) {
+        crc = crc ^ mem_read8(data + i);
+        var bit = 0;
+        while (bit < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+# ─── CRC-32 over 32-bit words ──────────────────────────────────────────────
+
+/// Word-at-a-time CRC for a register block or a state struct. Four times fewer
+/// iterations than the byte form, which matters when scrubbing megabytes.
+func crc32_words(data: *u8, len_bytes: u32) -> u32 {
+    var crc: u32 = 0xFFFFFFFF;
+    var offset: u32 = 0;
+
+    while (offset + 4 <= len_bytes) {
+        var word = mem_read32(data + offset);
+        var b = 0;
+        while (b < 4) {
+            crc = crc ^ (word & 0xFF);
+            var bit = 0;
+            while (bit < 8) {
+                if ((crc & 1) != 0) {
+                    crc = (crc >> 1) ^ 0xEDB88320;
+                } else {
+                    crc = crc >> 1;
+                }
+                bit = bit + 1;
+            }
+            word = word >> 8;
+            b = b + 1;
+        }
+        offset = offset + 4;
+    }
+
+    # Tail bytes, when the block is not a multiple of four.
+    while (offset < len_bytes) {
+        crc = crc ^ mem_read8(data + offset);
+        var bit2 = 0;
+        while (bit2 < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            bit2 = bit2 + 1;
+        }
+        offset = offset + 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+# ─── Table-driven CRC-32 (hosted path) ─────────────────────────────────────
+
+/// Table-driven CRC-32 for the hosted build. The table is built once, lazily, into
+/// a static array — no heap, no allocation, and the same result as the bitwise
+/// form (the tests check that equivalence).
+var CRC32_TABLE: [u32; 256];
+var CRC32_TABLE_READY: bool = false;
+
+func crc32_table_init() {
+    if (CRC32_TABLE_READY == true) { return; }
+    var i = 0;
+    while (i < 256) {
+        var crc = i as u32;
+        var bit = 0;
+        while (bit < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        CRC32_TABLE[i] = crc;
+        i = i + 1;
+    }
+    CRC32_TABLE_READY = true;
+}
+
+func crc32_fast(data: *u8, len: u32) -> u32 {
+    crc32_table_init();
+    var crc: u32 = 0xFFFFFFFF;
+    var i: u32 = 0;
+    while (i < len) {
+        var index = (crc ^ (mem_read8(data + i) as u32)) & 0xFF;
+        crc = (crc >> 8) ^ CRC32_TABLE[index];
+        i = i + 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+# ─── Frame helpers ─────────────────────────────────────────────────────────
+
+/// Append a CRC-16 to a frame in place. `buffer` must have room for two more
+/// bytes; the caller owns that check (it knows the buffer size).
+func frame_seal16(buffer: *u8, len: u32) {
+    var crc = crc16_ccitt(buffer, len);
+    mem_write8(buffer + len, (crc >> 8) as u8);
+    mem_write8(buffer + len + 1, (crc & 0xFF) as u8);
+}
+
+/// Verify a sealed frame. Returns false on any mismatch — including a truncated
+/// frame, because a short read changes the CRC as surely as a flipped bit does.
+func frame_verify16(buffer: *u8, len: u32) -> bool {
+    var expected = crc16_ccitt(buffer, len);
+    var high = mem_read8(buffer + len) as u16;
+    var low = mem_read8(buffer + len + 1) as u16;
+    var stored = (high << 8) | low;
+    return stored == expected;
+}
+
+# ─── Memory access intrinsics ──────────────────────────────────────────────
+
+@[builtin = "mem_read8"]
+func mem_read8(addr: *u8) -> u8;
+
+@[builtin = "mem_write8"]
+func mem_write8(addr: *u8, value: u8);
+
+@[builtin = "mem_read32"]
+func mem_read32(addr: *u8) -> u32;

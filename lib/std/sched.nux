@@ -1,0 +1,272 @@
+/// std::sched — a cyclic executive, because that is what flight software is
+///
+/// Not an RTOS. An RTOS gives you priorities, blocking and a scheduler whose
+/// timing you then have to prove. A cyclic executive gives you a fixed sequence
+/// of slots at a fixed rate, and its timing is provable by inspection: every task
+/// runs every cycle, in order, and the cycle takes as long as the sum of its
+/// parts. That is why almost every certified flight system is one.
+///
+/// The scheduler's job here is narrow and total:
+///   * run each task in its slot, in a fixed order;
+///   * measure each task against its budget;
+///   * record an overrun as a fault instead of silently slipping the cycle;
+///   * feed the watchdog only when the whole cycle completed.
+///
+/// No heap, no locks, no dynamic task creation: the table is static and the
+/// number of tasks is known at compile time.
+
+@[no_std]
+@[deterministic]
+
+import "std/fault";
+import "std/blackbox";
+
+# ─── Task description ──────────────────────────────────────────────────────
+
+/// One slot in the cycle. `budget_us` is the WCET the analysis reported for this
+/// task; the scheduler treats exceeding it as an overrun, not a slow cycle.
+class Task {
+    var name: &str;
+    var run: func();
+    var budget_us: u32;
+    var critical: bool;      # a failed critical task ends the cycle early
+    var enabled: bool;
+
+    func init(n: &str, f: func(), budget: u32, is_critical: bool) {
+        this.name = n;
+        this.run = f;
+        this.budget_us = budget;
+        this.critical = is_critical;
+        this.enabled = true;
+    }
+}
+
+/// Measured timing per task, kept across cycles. The maximum is the number that
+/// matters — an average hides the overrun that causes the reset.
+class TaskStats {
+    var last_us: u32;
+    var max_us: u32;
+    var overruns: u32;
+    var runs: u32;
+
+    func new() -> TaskStats {
+        return TaskStats { last_us: 0, max_us: 0, overruns: 0, runs: 0 };
+    }
+
+    func note(us: u32, budget_us: u32) {
+        this.last_us = us;
+        this.runs = this.runs +| 1;
+        if (us > this.max_us) { this.max_us = us; }
+        if (budget_us > 0 && us > budget_us) {
+            this.overruns = this.overruns +| 1;
+        }
+    }
+}
+
+# ─── Cycle result ──────────────────────────────────────────────────────────
+
+const CYCLE_OK: u8          = 0;
+const CYCLE_OVERRUN: u8     = 1;   # a task exceeded its budget
+const CYCLE_MISSED: u8      = 2;   # the cycle itself overran its period
+const CYCLE_FAULT: u8       = 3;   # a task reported a fault
+
+# ─── Scheduler ─────────────────────────────────────────────────────────────
+
+class CyclicExecutive {
+    var tasks;              # List of Task, static after init
+    var stats;              # List of TaskStats, parallel to tasks
+    var period_us: u32;
+    var cycle_count: u32;
+    var late_cycles: u32;
+    var worst_cycle_us: u32;
+    var faults;             # FaultManager, optional (0 allowed)
+    var watchdog;           # Watchdog, optional
+
+    func new(period_us: u32) -> CyclicExecutive {
+        return CyclicExecutive {
+            tasks: new List().init(),
+            stats: new List().init(),
+            period_us: period_us,
+            cycle_count: 0,
+            late_cycles: 0,
+            worst_cycle_us: 0,
+            faults: 0,
+            watchdog: 0
+        };
+    }
+
+    func add(task: Task) {
+        this.tasks.append(task);
+        this.stats.append(TaskStats.new());
+        return this;
+    }
+
+    func attach_faults(manager: FaultManager) {
+        this.faults = manager;
+        return this;
+    }
+
+    func attach_watchdog(wd: Watchdog) {
+        this.watchdog = wd;
+        return this;
+    }
+
+    /// Run one cycle and return what happened. The caller owns the outer loop and
+    /// the sleep until the next period, so the executive itself stays testable.
+    func run_cycle(&mut self) -> u8 {
+        var cycle_start = now_us();
+        this.cycle_count = this.cycle_count +| 1;
+        var result = CYCLE_OK;
+
+        var i = 0;
+        while (i < this.tasks.length()) {
+            var task = this.tasks.get(i);
+            var stat = this.stats.get(i);
+
+            if (task.enabled == true) {
+                var task_start = now_us();
+                task.run();
+                var elapsed = now_us() -% task_start;
+                stat.note(elapsed, task.budget_us);
+
+                if (task.budget_us > 0 && elapsed > task.budget_us) {
+                    result = CYCLE_OVERRUN;
+                    bb_event(now_tick(), EVT_FAULT, 0, FAULT_WATCHDOG, elapsed as u16);
+
+                    if (task.critical == true) {
+                        # A critical task that overran means the cycle's timing
+                        # guarantee is already gone. Stop here rather than run the
+                        # rest on borrowed time.
+                        if (this.faults != 0) {
+                            this.faults.handle(FAULT_WATCHDOG, 1, now_tick());
+                        }
+                        return CYCLE_FAULT;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+
+        # Cycle-level timing: a cycle that overran its period cannot be trusted to
+        # be periodic any more, and the next one starts late.
+        var total = now_us() -% cycle_start;
+        if (total > this.worst_cycle_us) { this.worst_cycle_us = total; }
+        if (total > this.period_us) {
+            this.late_cycles = this.late_cycles +| 1;
+            if (result == CYCLE_OK) { result = CYCLE_MISSED; }
+        }
+
+        # Only now, with every task complete and the cycle inside its period, may
+        # the watchdog be fed.
+        if (this.watchdog != 0 && result == CYCLE_OK) {
+            var wd = this.watchdog.service(now_tick());
+            if (wd != FAULT_NONE) { result = CYCLE_FAULT; }
+        }
+        return result;
+    }
+
+    /// Fraction of cycles that overran, in per-mille. Integer, because this is
+    /// telemetry and telemetry does not need floating point.
+    func lateness_per_mille(&self) -> u32 {
+        if (this.cycle_count == 0) { return 0; }
+        return (this.late_cycles * 1000) / this.cycle_count;
+    }
+
+    /// The task with the worst measured time relative to its budget — the one to
+    /// look at when the cycle starts slipping.
+    func worst_task_index(&self) -> u32 {
+        var worst = 0;
+        var worst_ratio = 0;
+        var i = 0;
+        while (i < this.tasks.length()) {
+            var task = this.tasks.get(i);
+            var stat = this.stats.get(i);
+            if (task.budget_us > 0) {
+                var ratio = (stat.max_us * 100) / task.budget_us;
+                if (ratio > worst_ratio) {
+                    worst_ratio = ratio;
+                    worst = i;
+                }
+            }
+            i = i + 1;
+        }
+        return worst;
+    }
+
+    /// Per-task report for the support bundle: name, worst case, budget, overruns.
+    func report(&self) -> [BoundedStr[80]; 32] {
+        var lines: [BoundedStr[80]; 32];
+        var i = 0;
+        while (i < this.tasks.length() && i < 32) {
+            var task = this.tasks.get(i);
+            var stat = this.stats.get(i);
+            var line = BoundedStr[80].new();
+            line.push_str(task.name);
+            line.push_str(": worst ");
+            line.push_str(u32_to_str(stat.max_us));
+            line.push_str("us / budget ");
+            line.push_str(u32_to_str(task.budget_us));
+            line.push_str("us, overruns ");
+            line.push_str(u32_to_str(stat.overruns));
+            lines[i] = line;
+            i = i + 1;
+        }
+        return lines;
+    }
+}
+
+# ─── Jitter measurement ────────────────────────────────────────────────────
+
+/// Period jitter, the number that actually matters for a control loop. A loop
+/// that is always 20 ms is fine; a loop that averages 20 ms but occasionally takes
+/// 21 ms is a loop whose filter coefficients are wrong once in a while.
+class Jitter {
+    var expected_us: u32;
+    var last_start: u32;
+    var max_early_us: u32;
+    var max_late_us: u32;
+    var samples: u32;
+
+    func init(expected: u32) {
+        this.expected_us = expected;
+        this.last_start = 0;
+        this.max_early_us = 0;
+        this.max_late_us = 0;
+        this.samples = 0;
+    }
+
+    func note_cycle_start(now: u32) {
+        if (this.samples == 0) {
+            this.last_start = now;
+            this.samples = 1;
+            return;
+        }
+
+        var interval = now -% this.last_start;
+        this.last_start = now;
+        this.samples = this.samples +| 1;
+
+        if (interval > this.expected_us) {
+            var late = interval - this.expected_us;
+            if (late > this.max_late_us) { this.max_late_us = late; }
+        } else {
+            var early = this.expected_us - interval;
+            if (early > this.max_early_us) { this.max_early_us = early; }
+        }
+    }
+
+    /// Jitter as a fraction of the period, in per-mille. Above 50 (5%) a control
+    /// loop should be re-tuned or the scheduler fixed.
+    func jitter_per_mille(&self) -> u32 {
+        if (this.expected_us == 0) { return 0; }
+        var worst = this.max_late_us;
+        if (this.max_early_us > worst) { worst = this.max_early_us; }
+        return (worst * 1000) / this.expected_us;
+    }
+}
+
+@[builtin = "now_us"]
+func now_us() -> u32;
+
+@[builtin = "u32_to_str"]
+func u32_to_str(v: u32) -> &str;

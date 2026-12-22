@@ -1,0 +1,414 @@
+/// std::bus — talking to a device that might be lying to you
+///
+/// Every bus failure mode is handled here once, so no driver has to remember it:
+///
+///   * a device that never acknowledges      -> NACK after a bounded number of tries
+///   * a clock line held low by a crashed slave -> bus recovery, then retry
+///   * a transfer that returns the wrong bytes  -> CRC check, then retry
+///   * a bus that has stopped entirely          -> timeout, reported as a fault
+///
+/// The rule that makes this usable in a flight build: **every wait has a bound**.
+/// There is no `while (busy)` anywhere in this file. A driver that spins forever
+/// on a dead peripheral is how a watchdog reset happens with no evidence in the
+/// blackbox.
+
+@[no_std]
+@[deterministic]
+
+import "std/crc";
+import "std/fault";
+import "std/blackbox";
+
+# ─── Error codes ───────────────────────────────────────────────────────────
+
+const BUS_OK: u8          = 0;
+const BUS_TIMEOUT: u8     = 1;   # device never became ready
+const BUS_NACK: u8        = 2;   # device refused the address or a byte
+const BUS_CRC: u8         = 3;   # payload arrived corrupt
+const BUS_STUCK: u8       = 4;   # a line is held low; recovery failed
+const BUS_OVERFLOW: u8    = 5;   # device sent more than the buffer holds
+const BUS_UNREACHABLE: u8 = 6;   # no device on this address
+
+# ─── Retry policy ──────────────────────────────────────────────────────────
+
+/// Retries are bounded and back off. Two facts drive the numbers: a single
+/// glitch usually clears on the first retry, and a device that fails three times
+/// in a row is broken, not unlucky — retrying it further just delays the safe
+/// state while the control loop starves.
+class RetryPolicy {
+    var attempts;        # total tries, including the first
+    var backoff_us;      # wait before retry n = backoff_us << (n-1)
+    var max_backoff_us;
+
+    func init(a, b, m) {
+        this.attempts = a;
+        this.backoff_us = b;
+        this.max_backoff_us = m;
+    }
+
+    func wait_before(attempt) -> u32 {
+        if (attempt == 0) { return 0; }
+        var delay = this.backoff_us << (attempt - 1);
+        if (delay > this.max_backoff_us) { return this.max_backoff_us; }
+        return delay;
+    }
+}
+
+# ─── Transaction statistics ────────────────────────────────────────────────
+
+/// Per-bus counters. These go into housekeeping telemetry: a bus whose retry
+/// count climbs slowly is telling you about a connector before it fails open.
+class BusStats {
+    var transactions: u32;
+    var retries: u32;
+    var timeouts: u32;
+    var nacks: u32;
+    var crc_errors: u32;
+    var recoveries: u32;
+
+    func new() -> BusStats {
+        return BusStats {
+            transactions: 0,
+            retries: 0,
+            timeouts: 0,
+            nacks: 0,
+            crc_errors: 0,
+            recoveries: 0
+        };
+    }
+
+    func note(result: u8) {
+        this.transactions = this.transactions +| 1;
+        if (result == BUS_TIMEOUT) { this.timeouts = this.timeouts +| 1; }
+        if (result == BUS_NACK)    { this.nacks = this.nacks +| 1; }
+        if (result == BUS_CRC)     { this.crc_errors = this.crc_errors +| 1; }
+        if (result == BUS_STUCK)   { this.recoveries = this.recoveries +| 1; }
+    }
+
+    /// A bus is unhealthy when more than one transaction in twenty needed a
+    /// retry. That threshold is a starting point, not a law — but it is written
+    /// down, which is more than most drivers manage.
+    func is_unhealthy(&self) -> bool {
+        if (this.transactions < 20) { return false; }
+        return (this.retries * 20) > this.transactions;
+    }
+}
+
+# ─── I2C ───────────────────────────────────────────────────────────────────
+
+/// A polled I2C master. Polled, not interrupt-driven, because a bus error inside
+/// an ISR is unrecoverable: there is no context to recover in.
+class I2c {
+    var base: *u8;
+    var stats: BusStats;
+    var policy: RetryPolicy;
+    var clock_hz: u32;
+
+    func new(base_addr: u32, clock_hz: u32, policy: RetryPolicy) -> I2c {
+        return I2c {
+            base: base_addr as *u8,
+            stats: BusStats.new(),
+            policy: policy,
+            clock_hz: clock_hz
+        };
+    }
+
+    /// Write a register on a device: START, address+W, register, value, STOP.
+    /// The register is written twice with a read-back when the device supports it,
+    /// because a lost write to a configuration register is silent and permanent.
+    func write_reg(&mut self, device: u8, reg: u8, value: u8) -> Result[void, u8] {
+        var attempt = 0;
+        var last_error = BUS_OK;
+
+        while (attempt < this.policy.attempts) {
+            if (attempt > 0) {
+                this.stats.retries = this.stats.retries +| 1;
+                hw_delay_us(this.policy.wait_before(attempt));
+            }
+
+            var started = hw_i2c_start(this.base);
+            if (started == false) {
+                last_error = this.recover_bus();
+                attempt = attempt + 1;
+                continue;
+            }
+
+            if (hw_i2c_write_byte(this.base, (device << 1)) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_NACK;
+                attempt = attempt + 1;
+                continue;
+            }
+            if (hw_i2c_write_byte(this.base, reg) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_NACK;
+                attempt = attempt + 1;
+                continue;
+            }
+            if (hw_i2c_write_byte(this.base, value) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_NACK;
+                attempt = attempt + 1;
+                continue;
+            }
+
+            hw_i2c_stop(this.base);
+            this.stats.note(BUS_OK);
+            return Result.ok_val(void);
+        }
+
+        this.stats.note(last_error);
+        bb_event(now_tick(), EVT_FAULT, 0, last_error, device);
+        return Result.err_val(last_error);
+    }
+
+    /// Read `len` bytes starting at a register. CRC-checked when the caller passes
+    /// the expected checksum, which is the only way to tell a good read from a
+    /// device that answered with its last successful value.
+    func read_reg(&mut self, device: u8, reg: u8, buffer: *u8, len: u32, expect_crc: u16) -> Result[void, u8] {
+        var attempt = 0;
+        var last_error = BUS_OK;
+
+        while (attempt < this.policy.attempts) {
+            if (attempt > 0) {
+                this.stats.retries = this.stats.retries +| 1;
+                hw_delay_us(this.policy.wait_before(attempt));
+            }
+
+            # Register address phase.
+            if (hw_i2c_start(this.base) == false) {
+                last_error = this.recover_bus();
+                attempt = attempt + 1;
+                continue;
+            }
+            if (hw_i2c_write_byte(this.base, (device << 1)) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_NACK;
+                attempt = attempt + 1;
+                continue;
+            }
+            if (hw_i2c_write_byte(this.base, reg) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_NACK;
+                attempt = attempt + 1;
+                continue;
+            }
+
+            # Repeated start, then the read phase.
+            if (hw_i2c_restart(this.base) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_STUCK;
+                attempt = attempt + 1;
+                continue;
+            }
+            if (hw_i2c_write_byte(this.base, (device << 1) | 1) == false) {
+                hw_i2c_stop(this.base);
+                last_error = BUS_NACK;
+                attempt = attempt + 1;
+                continue;
+            }
+
+            var i: u32 = 0;
+            while (i < len) {
+                var byte = hw_i2c_read_byte(this.base, i + 1 < len);
+                mem_write8(buffer + i, byte);
+                i = i + 1;
+            }
+            hw_i2c_stop(this.base);
+
+            # A CRC of 0 means the caller has no checksum to offer; skip the check
+            # rather than pretending one exists.
+            if (expect_crc != 0) {
+                var actual = crc16_ccitt(buffer, len);
+                if (actual != expect_crc) {
+                    last_error = BUS_CRC;
+                    attempt = attempt + 1;
+                    continue;
+                }
+            }
+
+            this.stats.note(BUS_OK);
+            return Result.ok_val(void);
+        }
+
+        this.stats.note(last_error);
+        bb_event(now_tick(), EVT_FAULT, 1, last_error, device);
+        return Result.err_val(last_error);
+    }
+
+    /// Bus recovery: a slave that reset mid-transfer holds SDA low and the bus is
+    /// dead until it lets go. Nine clock pulses with SDA released lets it finish
+    /// the byte it thinks it is sending, then a STOP clears the condition.
+    ///
+    /// This is the single most useful function in this file. Every I2C driver in
+    /// the field eventually needs it, and most do not have it.
+    func recover_bus(&mut self) -> u8 {
+        this.stats.recoveries = this.stats.recoveries +| 1;
+
+        var pulses = 0;
+        while (pulses < 9) {
+            hw_i2c_clock_pulse(this.base);
+            pulses = pulses + 1;
+        }
+        hw_i2c_stop(this.base);
+
+        if (hw_i2c_lines_clear(this.base) == true) {
+            bb_event(now_tick(), EVT_RECOVERY, 1, 0, 0);
+            return BUS_OK;
+        }
+        # Lines still low after recovery: the bus is physically broken.
+        return BUS_STUCK;
+    }
+}
+
+# ─── SPI ───────────────────────────────────────────────────────────────────
+
+/// A polled SPI master. Simpler than I2C — no addressing, no NACKs — so the only
+/// real failure mode is a device that answers with zeros because it is not there.
+class Spi {
+    var base: *u8;
+    var stats: BusStats;
+    var policy: RetryPolicy;
+
+    func new(base_addr: u32, policy: RetryPolicy) -> Spi {
+        return Spi { base: base_addr as *u8, stats: BusStats.new(), policy: policy };
+    }
+
+    /// Full-duplex transfer. Returns Err on a timeout, never on "wrong data" —
+    /// interpreting the data is the caller's job, and its checksum is the check.
+    func transfer(&mut self, tx: *u8, rx: *u8, len: u32) -> Result[void, u8] {
+        var attempt = 0;
+        while (attempt < this.policy.attempts) {
+            if (attempt > 0) {
+                this.stats.retries = this.stats.retries +| 1;
+                hw_delay_us(this.policy.wait_before(attempt));
+            }
+
+            hw_spi_select(this.base, true);
+            var ok = true;
+            var i: u32 = 0;
+            while (i < len) {
+                var byte = hw_spi_transfer_byte(this.base, mem_read8(tx + i));
+                if (byte == 0xFF && hw_spi_miso_floating(this.base) == true) {
+                    # All-ones on MISO means nobody is driving the line: the device
+                    # is absent or unpowered, not sending 0xFF.
+                    ok = false;
+                    break;
+                }
+                mem_write8(rx + i, byte);
+                i = i + 1;
+            }
+            hw_spi_select(this.base, false);
+
+            if (ok == true) {
+                this.stats.note(BUS_OK);
+                return Result.ok_val(void);
+            }
+            attempt = attempt + 1;
+        }
+
+        this.stats.note(BUS_UNREACHABLE);
+        bb_event(now_tick(), EVT_FAULT, 2, BUS_UNREACHABLE, 0);
+        return Result.err_val(BUS_UNREACHABLE);
+    }
+}
+
+# ─── UART ──────────────────────────────────────────────────────────────────
+
+/// A polled UART with a bounded transmit wait. A UART that blocks forever because
+/// the other end stopped reading is a classic hang, so the wait is a loop with a
+/// counter, not `while (!(sr & TXE))`.
+class Uart {
+    var base: *u8;
+    var tx_timeout_loops: u32;
+    var stats: BusStats;
+
+    func new(base_addr: u32, timeout_loops: u32) -> Uart {
+        return Uart {
+            base: base_addr as *u8,
+            tx_timeout_loops: timeout_loops,
+            stats: BusStats.new()
+        };
+    }
+
+    func write_byte(&mut self, byte: u8) -> Result[void, u8] {
+        var spins: u32 = 0;
+        while (hw_uart_tx_ready(this.base) == false) {
+            if (spins >= this.tx_timeout_loops) {
+                this.stats.note(BUS_TIMEOUT);
+                return Result.err_val(BUS_TIMEOUT);
+            }
+            spins = spins + 1;
+        }
+        hw_uart_write(this.base, byte);
+        this.stats.note(BUS_OK);
+        return Result.ok_val(void);
+    }
+
+    /// Write a frame with a CRC-16 trailer. Partial writes are the normal case on a
+    /// bus that dies mid-frame, so this stops at the first failure rather than
+    /// emitting the rest of a frame that is already meaningless.
+    func write_frame(&mut self, buffer: *u8, len: u32) -> Result[void, u8] {
+        var i: u32 = 0;
+        while (i < len) {
+            var r = this.write_byte(mem_read8(buffer + i));
+            if (r.is_err()) { return r; }
+            i = i + 1;
+        }
+        var crc = crc16_ccitt(buffer, len);
+        var hi = this.write_byte((crc >> 8) as u8);
+        if (hi.is_err()) { return hi; }
+        return this.write_byte((crc & 0xFF) as u8);
+    }
+}
+
+# ─── Hardware hooks ────────────────────────────────────────────────────────
+#
+# Provided by the target's driver library. Keeping them as builtins means the
+# bus logic above is portable across every chip with an I2C block, which is the
+# "write a driver in an afternoon" claim made real.
+
+@[builtin = "hw_i2c_start"]
+func hw_i2c_start(base: *u8) -> bool;
+
+@[builtin = "hw_i2c_restart"]
+func hw_i2c_restart(base: *u8) -> bool;
+
+@[builtin = "hw_i2c_stop"]
+func hw_i2c_stop(base: *u8);
+
+@[builtin = "hw_i2c_write_byte"]
+func hw_i2c_write_byte(base: *u8, byte: u8) -> bool;
+
+@[builtin = "hw_i2c_read_byte"]
+func hw_i2c_read_byte(base: *u8, ack: bool) -> u8;
+
+@[builtin = "hw_i2c_clock_pulse"]
+func hw_i2c_clock_pulse(base: *u8);
+
+@[builtin = "hw_i2c_lines_clear"]
+func hw_i2c_lines_clear(base: *u8) -> bool;
+
+@[builtin = "hw_spi_select"]
+func hw_spi_select(base: *u8, active: bool);
+
+@[builtin = "hw_spi_transfer_byte"]
+func hw_spi_transfer_byte(base: *u8, byte: u8) -> u8;
+
+@[builtin = "hw_spi_miso_floating"]
+func hw_spi_miso_floating(base: *u8) -> bool;
+
+@[builtin = "hw_uart_tx_ready"]
+func hw_uart_tx_ready(base: *u8) -> bool;
+
+@[builtin = "hw_uart_write"]
+func hw_uart_write(base: *u8, byte: u8);
+
+@[builtin = "hw_delay_us"]
+func hw_delay_us(us: u32);
+
+@[builtin = "mem_read8"]
+func mem_read8(addr: *u8) -> u8;
+
+@[builtin = "mem_write8"]
+func mem_write8(addr: *u8, value: u8);

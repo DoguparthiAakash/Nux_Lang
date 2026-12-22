@@ -99,6 +99,79 @@ func mmio_write32(addr: *u32, val: u32);
 @[builtin = "hw_mmio_read32"]
 func mmio_read32(addr: *u32) -> u32;
 
+# ─── Verified MMIO (the form flight code should use) ─────────────────────────
+#
+# A register write that silently did not land is the first symptom of a dying
+# bus, and on a spacecraft it is the difference between a recoverable glitch and
+# a lost mission. These wrappers read the register back and report a failure
+# instead of assuming the write worked.
+#
+# NX0502 requires this form in profile P2 and above.
+
+/// Write a register, read it back, and confirm the value took.
+/// Returns Err when the read-back disagrees — a dead or corrupted bus.
+func write_verify(addr: *u32, val: u32) -> Result[void, &str] {
+    mmio_write32(addr, val);
+    var readback = mmio_read32(addr);
+    if (readback != val) {
+        return Result.err_val("register write did not take");
+    }
+    return Result.ok_val(void);
+}
+
+/// Write a byte register and confirm it.
+func write_verify8(addr: *u8, val: u8) -> Result[void, &str] {
+    mmio_write8(addr, val);
+    var readback = mmio_read8(addr);
+    if (readback != val) {
+        return Result.err_val("register write did not take");
+    }
+    return Result.ok_val(void);
+}
+
+/// Read a register twice and only accept the value if both reads agree.
+/// Catches a bus that returns stale or floating data, which a single read
+/// cannot distinguish from a good value.
+func read_stable(addr: *u32) -> Result[u32, &str] {
+    var first = mmio_read32(addr);
+    var second = mmio_read32(addr);
+    if (first != second) {
+        return Result.err_val("register read unstable");
+    }
+    return Result.ok_val(first);
+}
+
+/// Set the bits in `mask`, preserving the rest, with a read-back check.
+/// Read-modify-write on a shared register is where two drivers quietly fight.
+func set_bits(addr: *u32, mask: u32) -> Result[void, &str] {
+    var current = mmio_read32(addr);
+    return write_verify(addr, current | mask);
+}
+
+/// Clear the bits in `mask`, preserving the rest, with a read-back check.
+func clear_bits(addr: *u32, mask: u32) -> Result[void, &str] {
+    var current = mmio_read32(addr);
+    return write_verify(addr, current & ~mask);
+}
+
+# ─── Time and reset ─────────────────────────────────────────────────────────
+
+/// Block for a number of milliseconds. On bare metal this spins on the cycle
+/// counter; on a hosted target it yields. Either way it is a *delay*, not a
+/// timer: flight code should use the cyclic scheduler in std/sched instead.
+func delay_ms(ms: u32) {
+    var start = rdtsc();
+    while (rdtsc() -% start < ms * 1000) {
+        # spin
+    }
+}
+
+/// Why the CPU reset. 0 = cold boot, non-zero = warm reset (watchdog, fault,
+/// brownout). The value comes from the chip's reset-cause register; on targets
+/// without one the startup stub passes 0.
+@[builtin = "hw_reset_reason"]
+func reset_reason() -> u8;
+
 # ─── CPU Information ──────────────────────────────────────────────────────────
 
 /// Returns the current CPU timestamp counter (rdtsc).
