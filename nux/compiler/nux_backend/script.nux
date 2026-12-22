@@ -1,0 +1,221 @@
+/// nux_backend/script — the linker script, generated from the target descriptor
+///
+/// `nuxstd/bare/start.nux` walks `__bss_start`, `__bss_end`, `__data_load`, `__data_start` and
+/// `__data_end`. Something has to define those, and in a C project that something is a linker script
+/// written by hand, copied between projects, and usually wrong in one of the ways that only shows up on
+/// the second boot.
+///
+/// Here the script is generated from the target descriptor, which means:
+///
+///   * the memory regions come from the same numbers the size check uses, so the script and the build
+///     cannot disagree about how much flash the part has;
+///   * the symbols startup depends on are emitted by construction, not by memory;
+///   * the vector table is placed first, because on every ARM and RISC-V part the hardware reads it from
+///     address zero (or from the vector base) and a table anywhere else is a part that will not boot.
+///
+/// The output is plain GNU ld syntax, so it can be inspected, diffed, and — when a board needs something
+/// unusual — edited by hand and passed with `--script`.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "nux_backend/baremetal";
+
+# ─── Generation ────────────────────────────────────────────────────────────
+
+/// Generate a linker script for a target. Returns the byte count written, or Err when the buffer is too
+/// small — a truncated script is worse than none, because ld will happily produce an image from it.
+func generate_script(target, stack_size: usize, out: *u8, capacity: usize) -> Result[usize, &str> {
+    var position: usize = 0;
+
+    position = line(out, capacity, position, "/* Generated from the target descriptor. Do not edit. */");
+    if (position == 0) { return Result[usize, &str].err_val("buffer too small"); }
+
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "MEMORY");
+    position = line(out, capacity, position, "{");
+
+    # The regions come straight from the descriptor, so the script cannot claim more flash than the part has.
+    var flash_line = "  FLASH (rx)  : ORIGIN = 0x" + hex(target.flash_base)
+        + ", LENGTH = " + dec(target.flash_size);
+    position = line(out, capacity, position, flash_line);
+    if (position == 0) { return Result[usize, &str].err_val("buffer too small"); }
+
+    var ram_line = "  RAM   (rwx) : ORIGIN = 0x" + hex(target.ram_base)
+        + ", LENGTH = " + dec(target.ram_size);
+    position = line(out, capacity, position, ram_line);
+    if (position == 0) { return Result[usize, &str].err_val("buffer too small"); }
+
+    position = line(out, capacity, position, "}");
+
+    # The stack sits at the top of RAM and grows down. Declared here rather than in C so the startup code
+    # and the stack analysis agree about where the limit is.
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "__stack_size = " + dec(stack_size) + ";");
+    position = line(out, capacity, position, "__stack_top = ORIGIN(RAM) + LENGTH(RAM);");
+    position = line(out, capacity, position, "__stack_limit = __stack_top - __stack_size;");
+
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "SECTIONS");
+    position = line(out, capacity, position, "{");
+
+    # The vector table must be first: the hardware reads it from the base of flash.
+    position = line(out, capacity, position, "  .vectors :");
+    position = line(out, capacity, position, "  {");
+    position = line(out, capacity, position, "    KEEP(*(.vectors))");
+    position = line(out, capacity, position, "  } > FLASH");
+    if (position == 0) { return Result[usize, &str].err_val("buffer too small"); }
+
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "  .text :");
+    position = line(out, capacity, position, "  {");
+    position = line(out, capacity, position, "    *(.text*)");
+    position = line(out, capacity, position, "    *(.rodata*)");
+    position = line(out, capacity, position, "  } > FLASH");
+
+    # .data is loaded from flash and runs from RAM; both addresses are named, and the difference between
+    # them is exactly what startup's copy loop uses.
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "  .data :");
+    position = line(out, capacity, position, "  {");
+    position = line(out, capacity, position, "    __data_start = .;");
+    position = line(out, capacity, position, "    *(.data*)");
+    position = line(out, capacity, position, "    __data_end = .;");
+    position = line(out, capacity, position, "  } > RAM AT > FLASH");
+    position = line(out, capacity, position, "  __data_load = LOADADDR(.data);");
+
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "  .bss (NOLOAD) :");
+    position = line(out, capacity, position, "  {");
+    position = line(out, capacity, position, "    __bss_start = .;");
+    position = line(out, capacity, position, "    *(.bss*)");
+    position = line(out, capacity, position, "    *(COMMON)");
+    position = line(out, capacity, position, "    __bss_end = .;");
+    position = line(out, capacity, position, "  } > RAM");
+    if (position == 0) { return Result[usize, &str].err_val("buffer too small"); }
+
+    position = line(out, capacity, position, "");
+    position = line(out, capacity, position, "  .heap (NOLOAD) :");
+    position = line(out, capacity, position, "  {");
+    position = line(out, capacity, position, "    __heap_start = .;");
+    position = line(out, capacity, position, "    . = ORIGIN(RAM) + LENGTH(RAM) - __stack_size;");
+    position = line(out, capacity, position, "    __heap_end = .;");
+    position = line(out, capacity, position, "  } > RAM");
+
+    position = line(out, capacity, position, "}");
+
+    return Result[usize, &str].ok_val(position);
+}
+
+/// The symbols the script defines, in one place. `nux check` can compare a hand-written script against this
+/// list, and the startup module's comments can point at it — which is what keeps the two in step.
+func required_symbols() -> Vec[&str> {
+    var symbols = Vec[&str].new();
+    var ignored = symbols.push("__bss_start");
+    ignored = symbols.push("__bss_end");
+    ignored = symbols.push("__data_start");
+    ignored = symbols.push("__data_end");
+    ignored = symbols.push("__data_load");
+    ignored = symbols.push("__stack_top");
+    ignored = symbols.push("__stack_limit");
+    ignored = symbols.push("__heap_start");
+    ignored = symbols.push("__heap_end");
+    return symbols;
+}
+
+/// Check that a script defines every symbol startup needs.
+///
+/// This is the check that would have caught every "uninitialised global on the second boot" bug: the
+/// startup code silently does nothing when a symbol is missing, because a missing symbol in a generated
+/// script is a zero address rather than a link error.
+func verify_script(script_text: &str) -> Result[usize, &str> {
+    var required = required_symbols();
+    var found: usize = 0;
+
+    var i: usize = 0;
+    while (i < required.length()) {
+        if (contains(script_text, required.get(i)) == true) {
+            found = found + 1;
+        } else {
+            return Result[usize, &str].err_val("linker script does not define " + required.get(i));
+        }
+        i = i + 1;
+    }
+
+    # And the vector table must be placed before any other section, or the part will not boot.
+    var vectors_at = index_of(script_text, ".vectors");
+    var text_at = index_of(script_text, ".text :");
+    if (vectors_at < 0) {
+        return Result[usize, &str].err_val("linker script does not place a .vectors section");
+    }
+    if (text_at >= 0 && vectors_at > text_at) {
+        return Result[usize, &str].err_val("the vector table must be placed before .text");
+    }
+
+    return Result[usize, &str].ok_val(found);
+}
+
+# ─── Emission helpers ──────────────────────────────────────────────────────
+
+func line(out: *u8, capacity: usize, position: usize, text: &str) -> usize {
+    if (position + text.len + 1 > capacity) { return 0; }
+
+    var i: usize = 0;
+    while (i < text.len) {
+        *(out + position + i) = text.byte_at(i);
+        i = i + 1;
+    }
+    *(out + position + text.len) = 10;
+    return position + text.len + 1;
+}
+
+/// Hex, eight digits, lower case, with no `0x` prefix — the caller adds it so a memory address and a size
+/// read differently in the script.
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+/// Decimal, for sizes. A length in hex is a length nobody checks against the datasheet.
+func dec(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    return index_of(haystack, needle) >= 0;
+}
+
+func index_of(haystack: &str, needle: &str) -> i32 {
+    if (needle.len > haystack.len) { return -1; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

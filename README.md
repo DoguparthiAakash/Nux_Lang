@@ -192,6 +192,9 @@ The low-level layer is written in Nux, including the parts that are traditionall
 | `#define` bit arithmetic in a register header | `nuxstd/core/mmio.nux` — `Register`, `Field`, `FieldRef` |
 | `volatile` + hand-written barriers | `core/mmio` writes a barrier before and after every device access |
 | `__disable_irq()` pairs | `core/atomic.nux` — a nesting critical section |
+| linker script written by hand | `nux_backend/script.nux` — generated from the target descriptor, symbols included |
+| ISR prologue/epilogue in asm | `nux_backend/trampoline.nux` — per-architecture, generated |
+| `putchar` over UART, `HAL_GetTick` | `nuxstd/bare/sys_bare.nux` — bounded UART writes, wrap-safe ticks |
 | LDREX/STREX or `__atomic_*` | `AtomicU32` with `has_compare_exchange()` telling you the truth per core |
 
 Only three things remain as intrinsics: the stack pointer initialisation the backend emits before `_start`,

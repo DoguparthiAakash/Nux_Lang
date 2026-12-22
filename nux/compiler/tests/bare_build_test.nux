@@ -1,0 +1,332 @@
+# bare_build_test.nux — the pieces that have to agree for a board to boot
+#
+# A bare-metal build fails in ways that are hard to attribute: a linker script missing one symbol, a vector
+# table placed after the text section, a trampoline that saves the wrong registers. Each of those produces a
+# board that does not start, and none of them produces an error message.
+#
+# This suite checks the agreements between the parts:
+#   * the generated script defines every symbol startup walks;
+#   * the vector table is placed first, because the hardware reads it from the base of flash;
+#   * an unregistered vector points at the default handler, never at zero;
+#   * the trampoline saves what the ABI requires on each architecture.
+#
+#   nux run nux/compiler/tests/bare_build_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_backend/baremetal";
+import "nux_backend/script";
+import "nux_backend/trampoline";
+import "bare/vectors";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("bare build suite\n");
+
+    test_script_symbols();
+    test_script_ordering();
+    test_vector_table();
+    test_prologue();
+    test_epilogue();
+    test_handler_contract();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+var SCRIPT: [u8; 8192];
+var ASM: [u8; 4096];
+
+func buffer_text(buffer: *u8, length: usize) -> &str {
+    var copy: [u8; 8192];
+    var count = length;
+    if (count > 8192) { count = 8192; }
+
+    var i: usize = 0;
+    while (i < count) {
+        copy[i] = *(buffer + i);
+        i = i + 1;
+    }
+    return str_from_raw(&copy, count);
+}
+
+func asm_text(length: usize) -> &str {
+    var copy: [u8; 4096];
+    var count = length;
+    if (count > 4096) { count = 4096; }
+
+    var i: usize = 0;
+    while (i < count) {
+        copy[i] = ASM[i];
+        i = i + 1;
+    }
+    return str_from_raw(&copy, count);
+}
+
+# ── 1. every symbol startup needs is defined ──────────────────────────────
+func test_script_symbols() {
+    var target = target_from_descriptor("test", "armv6m", 0x00000000, 0x00000000, 262144,
+        0x20000000, 32768);
+
+    var generated = generate_script(target, 2048, &SCRIPT, 8192);
+    check(generated.is_ok() == true, "the script generates");
+
+    if (generated.is_ok() == false) { return; }
+
+    var text = buffer_text(&SCRIPT, generated.unwrap());
+
+    # The five symbols startup walks, plus the stack and heap bounds.
+    check(contains(text, "__bss_start") == true, "the script defines __bss_start");
+    check(contains(text, "__bss_end") == true, "the script defines __bss_end");
+    check(contains(text, "__data_load") == true, "the script defines __data_load");
+    check(contains(text, "__data_start") == true, "the script defines __data_start");
+    check(contains(text, "__data_end") == true, "the script defines __data_end");
+    check(contains(text, "__stack_top") == true, "the script defines the stack top");
+    check(contains(text, "__stack_limit") == true, "the script defines the stack limit");
+
+    # The memory regions come from the descriptor, so the script cannot claim more than the part has.
+    check(contains(text, "LENGTH = 262144") == true, "the flash size is the descriptor's");
+    check(contains(text, "0x20000000") == true, "the RAM base is the descriptor's");
+
+    # And the whole thing verifies against the list startup depends on.
+    check(verify_script(text).is_ok() == true, "the generated script verifies");
+    check_int(required_symbols().length() as i64, 9, "nine symbols are required");
+
+    # A script missing one symbol must fail the check rather than pass silently.
+    var broken = "__bss_start = .; __bss_end = .; .vectors : { } .text : { }";
+    check(verify_script(broken).is_err() == true, "a script missing __data_load is rejected");
+}
+
+# ── 2. the vector table is placed first ──────────────────────────────────
+func test_script_ordering() {
+    var target = target_from_descriptor("test", "armv6m", 0x00000000, 0x00000000, 262144,
+        0x20000000, 32768);
+    var generated = generate_script(target, 2048, &SCRIPT, 8192);
+    if (generated.is_ok() == false) {
+        check(false, "the script generates for the ordering test");
+        return;
+    }
+
+    var text = buffer_text(&SCRIPT, generated.unwrap());
+
+    var vectors_at = index_of_text(text, ".vectors");
+    var text_at = index_of_text(text, ".text :");
+
+    check(vectors_at >= 0, "there is a .vectors section");
+    check(text_at >= 0, "there is a .text section");
+    check(vectors_at < text_at, "the vector table comes before the code");
+
+    # The vector table must be kept even with no reference to it, or the linker discards it and the part
+    # does not boot.
+    check(contains(text, "KEEP(*(.vectors))") == true, "the vector table is kept by the linker");
+}
+
+# ── 3. the vector table itself ────────────────────────────────────────────
+func test_vector_table() {
+    var table = VectorTable.init();
+    var ignored = table.register(VEC_SYSTICK, 0x1000);
+
+    var target = target_from_descriptor("test", "armv6m", 0x00000000, 0x00000000, 262144,
+        0x20000000, 32768);
+
+    var expected_words = table.entries.length() + 1;
+    check_int(vector_table_size(table) as i64, (expected_words * 4) as i64,
+        "the table size includes the initial stack pointer");
+
+    var emitted = emit_vector_table(table, target, 0x2000, &ASM, 4096);
+    check(emitted.is_ok() == true, "the table emits");
+
+    if (emitted.is_ok() == false) { return; }
+
+    # Word 0 is the initial stack pointer: RAM base plus RAM size.
+    var stack_pointer = read_word(&ASM, 0);
+    check_int(stack_pointer as i64, 0x20008000, "word 0 is the top of RAM");
+
+    # Word 1 is the reset vector, unregistered here, so it must point at the default handler and not zero.
+    var reset_vector = read_word(&ASM, 4);
+    check_int(reset_vector as i64, 0x2000, "an unregistered vector points at the default handler");
+    check(reset_vector != 0, "no vector entry is zero");
+
+    # The systick vector is at word 16 (index 15 plus the stack pointer word).
+    var systick_vector = read_word(&ASM, (VEC_SYSTICK + 1) * 4);
+    check_int(systick_vector as i64, 0x1000, "a registered vector carries its handler address");
+}
+
+# ── 4. the prologue saves what the ABI requires ───────────────────────────
+func test_prologue() {
+    var arm = emit_prologue("armv6m", &ASM, 4096);
+    check(arm.is_ok() == true, "the ARMv6-M prologue emits");
+
+    if (arm.is_ok() == true) {
+        var text = asm_text(arm.unwrap());
+        # The exception entry saved r0-r3, r12, lr and pc; what remains is r4-r7.
+        check(contains(text, "push {r4-r7, lr}") == true, "r4-r7 and lr are saved");
+        check(contains(text, "nux_isr_enter") == true, "the runtime enter hook is called");
+    }
+
+    var riscv = emit_prologue("riscv32", &ASM, 4096);
+    check(riscv.is_ok() == true, "the RISC-V prologue emits");
+
+    if (riscv.is_ok() == true) {
+        var text = asm_text(riscv.unwrap());
+        # Nothing is stacked by the hardware, so the trampoline saves the lot, 16-byte aligned.
+        check(contains(text, "addi sp, sp, -64") == true, "the stack frame is 64 bytes");
+        check(contains(text, "sw ra, 60(sp)") == true, "the return address is saved");
+        check(contains(text, "sw a0, 44(sp)") == true, "the argument registers are saved");
+    }
+
+    # An architecture with no trampoline must say so rather than emit something plausible.
+    check(emit_prologue("avr8", &ASM, 4096).is_err() == true,
+        "an unsupported architecture is refused");
+}
+
+# ── 5. the epilogue is the inverse ────────────────────────────────────────
+func test_epilogue() {
+    var arm = emit_epilogue("armv6m", &ASM, 4096);
+    check(arm.is_ok() == true, "the ARMv6-M epilogue emits");
+
+    if (arm.is_ok() == true) {
+        var text = asm_text(arm.unwrap());
+        check(contains(text, "pop {r4-r7, pc}") == true, "the saved registers are restored into pc");
+        check(contains(text, "mov lr, r0") == true, "EXC_RETURN comes from the runtime");
+    }
+
+    var riscv = emit_epilogue("riscv32", &ASM, 4096);
+    check(riscv.is_ok() == true, "the RISC-V epilogue emits");
+
+    if (riscv.is_ok() == true) {
+        var text = asm_text(riscv.unwrap());
+        check(contains(text, "addi sp, sp, 64") == true, "the frame is released");
+        check(contains(text, "mret") == true, "control returns with mret");
+    }
+}
+
+# ── 6. the handler contract ───────────────────────────────────────────────
+func test_handler_contract() {
+    check_int(handler_contract().length() as i64, 6, "six rules are stated");
+
+    # The three that are mechanically checkable.
+    check(check_handler("var p = alloc(64);").is_err() == true, "allocation is rejected");
+    check(check_handler("loop { }").is_err() == true, "an unbounded loop is rejected");
+    check(check_handler("wait_for_interrupt();").is_err() == true, "waiting inside a handler is rejected");
+
+    # And a handler that follows the rules passes.
+    var good = "var r = RegisterBlock.init(0x40000000); r.at(0).write_one_to_clear(1); return;";
+    check(check_handler(good).is_ok() == true, "a compliant handler passes");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func read_word(buffer: *u8, offset: usize) -> u32 {
+    var b0 = *(buffer + offset) as u32;
+    var b1 = *(buffer + offset + 1) as u32;
+    var b2 = *(buffer + offset + 2) as u32;
+    var b3 = *(buffer + offset + 3) as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    return index_of_text(haystack, needle) >= 0;
+}
+
+func index_of_text(haystack: &str, needle: &str) -> i64 {
+    if (needle.len > haystack.len) { return -1; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return i as i64; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

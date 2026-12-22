@@ -1,0 +1,273 @@
+/// nux_backend/trampoline — the code around an interrupt handler
+///
+/// `nuxstd/bare/vectors.nux` registers handlers and counts dispatch. This is the part that actually runs
+/// when the hardware vectors: save the caller's registers, tell the dispatcher which interrupt fired, call
+/// the handler, restore, return.
+///
+/// It is generated rather than written in a library because the correct sequence depends on the core:
+///
+///   * **ARMv6-M / ARMv7-M** stack r0-r3, r12, lr and pc on exception entry, so a handler written in a
+///     high-level language must save r4-r7 and the callee-saved registers the compiler will use.
+///   * **RISC-V** stacks nothing, so every register the handler touches must be saved by the trampoline.
+///
+/// Getting this wrong is not a subtle bug: it corrupts the interrupted context and the system fails in a
+/// place unrelated to the interrupt. So the sequence lives in one function per architecture, with the
+/// reasoning next to it, instead of being copied into every driver.
+///
+/// The one rule the handler itself must follow is in the contract this module emits: **acknowledge the
+/// source before returning**, or the interrupt fires again immediately and the system never leaves the
+/// handler. That is the single most common embedded hang, and it is a review item, not something a
+/// trampoline can check at run time.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "nux_backend/baremetal";
+
+# ─── Vector table emission ─────────────────────────────────────────────────
+
+/// Emit the vector table as words: the initial stack pointer, then one address per vector.
+///
+/// An unregistered vector gets the default handler's address rather than zero. A zero entry in a vector
+/// table is a jump to address zero, which on most parts is a hard fault loop with no evidence; a default
+/// handler that names the vector is a crash you can read.
+func emit_vector_table(table, target, default_handler_address: usize, out: *u8, capacity: usize) -> Result[usize, &str> {
+    var words = table.entries.length() + 1;      # +1 for the initial stack pointer
+    if (capacity < words * 4) {
+        return Result[usize, &str].err_val("buffer too small for the vector table");
+    }
+
+    var position: usize = 0;
+
+    # Word 0 is the initial stack pointer, which the hardware loads before the first instruction. It comes
+    # from the linker script's __stack_top, which is why the script and this table must agree.
+    position = put_word(out, position, target.ram_base + target.ram_size);
+
+    var i: usize = 0;
+    while (i < table.entries.length()) {
+        var entry = table.entries.get(i);
+        var address = entry.handler;
+        if (address == 0) { address = default_handler_address as u64; }
+
+        position = put_word(out, position, address as u32);
+        i = i + 1;
+    }
+
+    return Result[usize, &str].ok_val(position);
+}
+
+/// How many bytes a vector table needs. Used to size the section before the layout pass runs.
+func vector_table_size(table) -> usize {
+    return (table.entries.length() + 1) * 4;
+}
+
+# ─── Handler trampolines ───────────────────────────────────────────────────
+
+/// Emit the prologue for an interrupt handler on the given architecture.
+///
+/// The saved set is the callee-saved registers plus the link register, which is exactly what the ABI says a
+/// called function may not clobber. Saving more is wasted cycles in the one place where they cost most;
+/// saving less is corruption that appears somewhere else entirely.
+func emit_prologue(arch: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
+    var position: usize = 0;
+
+    if (equals(arch, "armv6m") == true || equals(arch, "armv7m") == true) {
+        # The core has already stacked r0-r3, r12, lr and pc. What remains is r4-r7, which the compiler
+        # uses and the exception entry did not save.
+        position = line(out, capacity, position, "    push {r4-r7, lr}");
+        position = line(out, capacity, position, "    mov r0, lr");
+        position = line(out, capacity, position, "    bl nux_isr_enter");
+        return Result[usize, &str].ok_val(position);
+    }
+
+    if (equals(arch, "riscv32") == true || equals(arch, "riscv64") == true) {
+        # Nothing is stacked by the hardware, so everything the handler may touch is saved here. 16-byte
+        # alignment is required by the ABI.
+        position = line(out, capacity, position, "    addi sp, sp, -64");
+        position = line(out, capacity, position, "    sw ra, 60(sp)");
+        position = line(out, capacity, position, "    sw t0, 56(sp)");
+        position = line(out, capacity, position, "    sw t1, 52(sp)");
+        position = line(out, capacity, position, "    sw t2, 48(sp)");
+        position = line(out, capacity, position, "    sw a0, 44(sp)");
+        position = line(out, capacity, position, "    sw a1, 40(sp)");
+        position = line(out, capacity, position, "    sw a2, 36(sp)");
+        position = line(out, capacity, position, "    sw a3, 32(sp)");
+        position = line(out, capacity, position, "    sw a4, 28(sp)");
+        position = line(out, capacity, position, "    sw a5, 24(sp)");
+        position = line(out, capacity, position, "    sw t3, 20(sp)");
+        position = line(out, capacity, position, "    sw t4, 16(sp)");
+        position = line(out, capacity, position, "    sw t5, 12(sp)");
+        position = line(out, capacity, position, "    sw t6, 8(sp)");
+        position = line(out, capacity, position, "    bl nux_isr_enter");
+        return Result[usize, &str].ok_val(position);
+    }
+
+    return Result[usize, &str].err_val("no trampoline for this architecture");
+}
+
+/// Emit the epilogue. The inverse of the prologue, in reverse order, ending in the return-from-exception
+/// the core expects.
+func emit_epilogue(arch: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
+    var position: usize = 0;
+
+    if (equals(arch, "armv6m") == true || equals(arch, "armv7m") == true) {
+        # nux_isr_leave returns the value to write back to the link register: EXC_RETURN, which tells the
+        # core whether to return to thread or handler mode. Computing it in the runtime keeps the assembly
+        # free of a magic constant.
+        position = line(out, capacity, position, "    bl nux_isr_leave");
+        position = line(out, capacity, position, "    mov lr, r0");
+        position = line(out, capacity, position, "    pop {r4-r7, pc}");
+        return Result[usize, &str].ok_val(position);
+    }
+
+    if (equals(arch, "riscv32") == true || equals(arch, "riscv64") == true) {
+        position = line(out, capacity, position, "    bl nux_isr_leave");
+        position = line(out, capacity, position, "    lw ra, 60(sp)");
+        position = line(out, capacity, position, "    lw t0, 56(sp)");
+        position = line(out, capacity, position, "    lw t1, 52(sp)");
+        position = line(out, capacity, position, "    lw t2, 48(sp)");
+        position = line(out, capacity, position, "    lw a0, 44(sp)");
+        position = line(out, capacity, position, "    lw a1, 40(sp)");
+        position = line(out, capacity, position, "    lw a2, 36(sp)");
+        position = line(out, capacity, position, "    lw a3, 32(sp)");
+        position = line(out, capacity, position, "    lw a4, 28(sp)");
+        position = line(out, capacity, position, "    lw a5, 24(sp)");
+        position = line(out, capacity, position, "    lw t3, 20(sp)");
+        position = line(out, capacity, position, "    lw t4, 16(sp)");
+        position = line(out, capacity, position, "    lw t5, 12(sp)");
+        position = line(out, capacity, position, "    lw t6, 8(sp)");
+        position = line(out, capacity, position, "    addi sp, sp, 64");
+        position = line(out, capacity, position, "    mret");
+        return Result[usize, &str].ok_val(position);
+    }
+
+    return Result[usize, &str].err_val("no trampoline for this architecture");
+}
+
+/// Emit a complete handler: prologue, call the dispatcher with the interrupt number, call the registered
+/// handler, epilogue.
+///
+/// The two calls are separate on purpose. `nux_isr_enter` does the bookkeeping that must happen even when
+/// the handler is missing (the nesting count, the unhandled tally), and the handler call is what the driver
+/// registered. Collapsing them would put bookkeeping in every driver.
+func emit_handler(arch: &str, irq: usize, handler_symbol: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
+    var position: usize = 0;
+
+    position = line(out, capacity, position, handler_symbol + ":");
+    if (position == 0) { return Result[usize, &str].err_val("buffer too small"); }
+
+    var prologue = emit_prologue(arch, out + position, capacity - position);
+    if (prologue.is_err()) { return Result[usize, &str].err_val(prologue.unwrap_err()); }
+    position = position + prologue.unwrap();
+
+    # The interrupt number is passed so the dispatcher can count and name it.
+    var dispatch_line = "    mov r0, #" + dec(irq as u32);
+    if (equals(arch, "riscv32") == true || equals(arch, "riscv64") == true) {
+        dispatch_line = "    li a0, " + dec(irq as u32);
+    }
+    position = line(out, capacity, position, dispatch_line);
+    position = line(out, capacity, position, "    bl nux_dispatch_irq");
+
+    var epilogue = emit_epilogue(arch, out + position, capacity - position);
+    if (epilogue.is_err()) { return Result[usize, &str].err_val(epilogue.unwrap_err()); }
+    position = position + epilogue.unwrap();
+
+    return Result[usize, &str].ok_val(position);
+}
+
+# ─── Contract ──────────────────────────────────────────────────────────────
+
+/// The rules an interrupt handler must follow. Emitted as a comment into generated assembly and printed by
+/// `nux doc`, because the trampoline can enforce the register discipline but not these.
+func handler_contract() -> Vec[&str> {
+    var rules = Vec[&str].new();
+
+    var ignored = rules.push("acknowledge the source before returning, or the interrupt re-fires immediately");
+    ignored = rules.push("no allocation: a handler may run before the heap is usable");
+    ignored = rules.push("no blocking wait: nothing else runs while you wait");
+    ignored = rules.push("bounded work only: every loop in a handler needs a bound the analysis can see");
+    ignored = rules.push("touch shared state only through core/atomic");
+    ignored = rules.push("return: an interrupt that halts is a watchdog reset with extra steps");
+
+    return rules;
+}
+
+/// Check a handler against the rules that are mechanically checkable: no allocation, no unbounded loop.
+///
+/// The rest are review items. A checker that pretends to verify "acknowledge the source" would be wrong
+/// often enough to be ignored, and a checker people ignore is worse than a checklist people read.
+func check_handler(body_text: &str) -> Result<u32, &str> {
+    var problems: u32 = 0;
+
+    if (contains(body_text, "alloc(") == true) {
+        return Result[u32, &str].err_val("interrupt handler allocates");
+    }
+    if (contains(body_text, "loop {") == true) {
+        return Result[u32, &str].err_val("interrupt handler contains an unbounded loop");
+    }
+    if (contains(body_text, "wait_for_interrupt") == true) {
+        return Result[u32, &str].err_val("interrupt handler waits for an interrupt");
+    }
+
+    return Result[u32, &str].ok_val(problems);
+}
+
+# ─── Emission helpers ──────────────────────────────────────────────────────
+
+func put_word(out: *u8, position: usize, value: u32) -> usize {
+    *(out + position) = (value & 0xFF) as u8;
+    *(out + position + 1) = ((value >> 8) & 0xFF) as u8;
+    *(out + position + 2) = ((value >> 16) & 0xFF) as u8;
+    *(out + position + 3) = ((value >> 24) & 0xFF) as u8;
+    return position + 4;
+}
+
+func line(out: *u8, capacity: usize, position: usize, text: &str) -> usize {
+    if (position + text.len + 1 > capacity) { return 0; }
+
+    var i: usize = 0;
+    while (i < text.len) {
+        *(out + position + i) = text.byte_at(i);
+        i = i + 1;
+    }
+    *(out + position + text.len) = 10;
+    return position + text.len + 1;
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func dec(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
