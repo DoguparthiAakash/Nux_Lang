@@ -190,6 +190,8 @@ for bit on any target:
   version is caught
 - `nux_doc/docgen.nux` — API documentation generated from the source, with undocumented declarations listed
   rather than omitted
+- `nux_fmt/formatter.nux` — indentation and spacing only: it never moves code across lines, so it cannot
+  break a comment or a string, and it is trivially idempotent
 
 ### Guides
 

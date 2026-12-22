@@ -1,0 +1,343 @@
+# fmt_test.nux — a formatter must be boring
+#
+# The properties a formatter must have, in order of importance:
+#
+#   1. **Idempotent.** Formatting twice equals formatting once. Without this, every save produces a diff.
+#   2. **Non-destructive.** Comments stay attached to their code; a `#` inside a string stays a string; a
+#      brace inside a string does not change indentation.
+#   3. **Conservative.** It fixes indentation and spacing, and does not reflow.
+#
+# The tests are written in that order, because a formatter that is not idempotent is not a formatter.
+#
+#   nux run nux/compiler/tests/fmt_test.nux
+
+@[profile(P0)]
+
+import "core/string";
+import "nux_fmt/formatter";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_text(actual: &str, expected: &str, name: &str) {
+    if (equals(actual, expected) == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n    expected: [");
+    print(expected);
+    print("]\n    actual:   [");
+    print(actual);
+    print("]\n");
+    return;
+}
+
+func main() -> i32 {
+    print("formatter suite\n");
+
+    test_idempotence();
+    test_indentation();
+    test_dedent();
+    test_spacing();
+    test_commas();
+    test_comments();
+    test_strings();
+    test_blank_lines();
+    test_changed_flag();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. formatting twice equals formatting once ────────────────────────────
+func test_idempotence() {
+    var source = "func main() -> i32 {\n"
+        + "        var x=1;\n"
+        + "   if (x>0) {\n"
+        + "     print( x );\n"
+        + "   }\n"
+        + "        return 0;\n"
+        + "}\n";
+
+    var once = format_to_string(source);
+    var twice = format_to_string(once.text);
+
+    check_text(twice.text, once.text, "formatting twice equals formatting once");
+    check(twice.changed == false, "the second pass reports no change");
+    check(once.changed == true, "the first pass reports a change");
+}
+
+# ── 2. indentation follows brace depth ────────────────────────────────────
+func test_indentation() {
+    var source = "func f() {\n"
+        + "var a = 1;\n"
+        + "if (a > 0) {\n"
+        + "var b = 2;\n"
+        + "}\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+
+    var expected = "func f() {\n"
+        + "    var a = 1;\n"
+        + "    if (a > 0) {\n"
+        + "        var b = 2;\n"
+        + "    }\n"
+        + "}\n";
+
+    check_text(formatted.text, expected, "each level adds four spaces");
+}
+
+# ── 3. closing braces dedent ──────────────────────────────────────────────
+func test_dedent() {
+    var source = "func f() {\n"
+        + "if (x) {\n"
+        + "y();\n"
+        + "} else {\n"
+        + "z();\n"
+        + "}\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+    var expected = "func f() {\n"
+        + "    if (x) {\n"
+        + "        y();\n"
+        + "    } else {\n"
+        + "        z();\n"
+        + "    }\n"
+        + "}\n";
+
+    check_text(formatted.text, expected, "} and } else dedent to the enclosing level");
+}
+
+# ── 4. spacing inside a line ──────────────────────────────────────────────
+func test_spacing() {
+    var source = "func f() {\n"
+        + "var  x  =  1 +  2;\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+    var expected = "func f() {\n"
+        + "    var x = 1 + 2;\n"
+        + "}\n";
+
+    check_text(formatted.text, expected, "runs of spaces collapse and operators keep one space");
+}
+
+# ── 5. commas ─────────────────────────────────────────────────────────────
+func test_commas() {
+    var source = "func f(a,b) {\n"
+        + "g(a ,b);\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+    var expected = "func f(a, b) {\n"
+        + "    g(a, b);\n"
+        + "}\n";
+
+    check_text(formatted.text, expected, "no space before a comma, one after");
+}
+
+# ── 6. comments survive, in the right place ───────────────────────────────
+func test_comments() {
+    var source = "func f() {\n"
+        + "# a comment of its own\n"
+        + "var x = 1;   # trailing\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+    var expected = "func f() {\n"
+        + "    # a comment of its own\n"
+        + "    var x = 1;  # trailing\n"
+        + "}\n";
+
+    check_text(formatted.text, expected, "comments are indented and kept on their line");
+
+    # A comment line inside a block must not change the brace depth.
+    var with_brace_comment = "func f() {\n"
+        + "# this comment mentions { and } and must not count\n"
+        + "var x = 1;\n"
+        + "}\n";
+
+    var formatted_brace = format_to_string(with_brace_comment);
+    check(contains(formatted_brace.text, "    var x = 1;") == true,
+        "braces inside a comment do not change indentation");
+}
+
+# ── 7. strings are untouched ──────────────────────────────────────────────
+func test_strings() {
+    # A '#' inside a string is not a comment.
+    var source = "func f() {\n"
+        + "print(\"a # b\");\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+    check(contains(formatted.text, "\"a # b\"") == true, "a # inside a string is preserved");
+    check(contains(formatted.text, "# b\")") == false, "it is not treated as a comment");
+
+    # A brace inside a string must not change the depth of what follows.
+    var braces = "func f() {\n"
+        + "print(\"{\");\n"
+        + "var x = 1;\n"
+        + "}\n";
+
+    var formatted_braces = format_to_string(braces);
+    check(contains(formatted_braces.text, "    var x = 1;") == true,
+        "a brace inside a string does not indent the next line");
+
+    # Multiple spaces inside a string are preserved: collapsing them would change the program.
+    var spaces = "func f() {\n"
+        + "print(\"a    b\");\n"
+        + "}\n";
+
+    var formatted_spaces = format_to_string(spaces);
+    check(contains(formatted_spaces.text, "\"a    b\"") == true,
+        "spaces inside a string are not collapsed");
+}
+
+# ── 8. blank lines ────────────────────────────────────────────────────────
+func test_blank_lines() {
+    var source = "func f() {\n"
+        + "var a = 1;\n"
+        + "\n"
+        + "\n"
+        + "\n"
+        + "var b = 2;\n"
+        + "}\n";
+
+    var formatted = format_to_string(source);
+    var expected = "func f() {\n"
+        + "    var a = 1;\n"
+        + "\n"
+        + "    var b = 2;\n"
+        + "}\n";
+
+    check_text(formatted.text, expected, "a run of blank lines becomes exactly one");
+
+    # And no trailing blank line at the end of the file.
+    check(ends_with_newline_only(formatted.text) == true, "the file ends with a single newline");
+}
+
+# ── 9. the changed flag ───────────────────────────────────────────────────
+func test_changed_flag() {
+    var clean = "func f() {\n"
+        + "    var x = 1;\n"
+        + "}\n";
+
+    var unchanged = format_to_string(clean);
+    check(unchanged.changed == false, "already-formatted input reports no change");
+    check_text(unchanged.text, clean, "and is returned unchanged");
+
+    var messy = "func f() {\n"
+        + "var x = 1;\n"
+        + "}\n";
+
+    var changed = format_to_string(messy);
+    check(changed.changed == true, "mis-indented input reports a change");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func ends_with_newline_only(text: &str) -> bool {
+    if (text.len == 0) { return false; }
+    if (text.byte_at(text.len - 1) != 10) { return false; }
+    if (text.len < 2) { return true; }
+    # The character before the final newline must not itself be a newline.
+    return text.byte_at(text.len - 2) != 10;
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

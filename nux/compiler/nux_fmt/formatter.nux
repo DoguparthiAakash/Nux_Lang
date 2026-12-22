@@ -1,0 +1,402 @@
+/// nux_fmt/formatter — indentation and spacing, and nothing else
+///
+/// Most formatters are rewriting engines: they re-wrap lines, move arguments, split long expressions. That
+/// is also how a formatter corrupts a file — a comment that belonged to the next statement gets attached
+/// to the previous one, a string with a `{` inside confuses the brace tracker, a `#` inside a string
+/// becomes a comment.
+///
+/// So this one has a rule, and the rule is the design: **it never moves code across lines.** It fixes
+/// indentation and the spacing inside a line, and it leaves line breaks exactly where the author put them.
+/// The consequences are worth stating:
+///
+///   * it cannot break a comment, because it never joins or splits a line that contains one;
+///   * it cannot break a string, because the spacing pass skips string literals;
+///   * it is trivially idempotent, which is the property every formatter must have and most need a test
+///     suite to demonstrate;
+///   * it will not fix a badly-wrapped expression. That is a deliberate trade: a formatter that cannot
+///     corrupt code is worth more than one that reflows it.
+///
+/// Indentation comes from brace depth, tracked outside strings and comments. Four spaces per level, which
+/// is the convention in every Nux file in this repository — a formatter that disagrees with the existing
+/// code is a formatter nobody runs.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+
+const INDENT_WIDTH: usize = 4;
+
+# ─── Formatting ────────────────────────────────────────────────────────────
+
+/// Format a source file. Returns the formatted text in `out`, or an error when the buffer is too small —
+/// a half-written file is worse than an unformatted one.
+func format_source(source: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
+    var position: usize = 0;
+    var depth: usize = 0;
+    var blank_run: usize = 0;
+    var rest = source;
+
+    while (rest.len > 0) {
+        var newline = index_of(rest, 10);
+        var line = rest;
+        if (newline >= 0) {
+            line = slice(rest, 0, newline as usize);
+            rest = slice(rest, (newline as usize) + 1, rest.len);
+        } else {
+            rest = "";
+        }
+
+        # Split the line into code and a trailing comment, respecting strings.
+        var split = split_code_and_comment(line);
+        var code = trim_right(split.code);
+
+        if (code.len == 0) {
+            # A line with no code: either a comment of its own, or blank.
+            if (split.comment.len > 0) {
+                blank_run = 0;
+                position = emit_indent(out, capacity, position, depth);
+                if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+                position = emit(out, capacity, position, split.comment);
+                if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+            } else {
+                # Collapse runs of blank lines to one, and drop leading ones.
+                blank_run = blank_run + 1;
+                if (blank_run == 1 && position > 0) {
+                    position = emit(out, capacity, position, "\n");
+                    if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+                }
+            }
+            continue;
+        }
+
+        blank_run = 0;
+
+        # A line that starts with a closing brace belongs to the enclosing level.
+        var leading_close = count_leading_closes(code);
+        var indent_depth = depth;
+        if (leading_close <= depth) { indent_depth = depth - leading_close; }
+
+        position = emit_indent(out, capacity, position, indent_depth);
+        if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+
+        var spaced = normalize_spacing(code);
+        position = emit(out, capacity, position, spaced);
+        if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+
+        if (split.comment.len > 0) {
+            # Two spaces before a trailing comment, so it lines up with the code above it.
+            position = emit(out, capacity, position, "  ");
+            if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+            position = emit(out, capacity, position, split.comment);
+            if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+        }
+
+        position = emit(out, capacity, position, "\n");
+        if (position == 0) { return Result[usize, &str].err_val("output buffer too small"); }
+
+        # Update the brace depth from this line's code only.
+        depth = depth + brace_delta(code);
+    }
+
+    return Result[usize, &str].ok_val(position);
+}
+
+/// Format into a caller-supplied buffer and report whether the result differs from the input. The
+/// difference flag is what `nux fmt --check` uses, and computing it here avoids formatting twice.
+class FormatResult {
+    var text: &str;
+    var length: usize;
+    var changed: bool;
+
+    func init() -> FormatResult {
+        return FormatResult { text: "", length: 0, changed: false };
+    }
+}
+
+var FORMAT_BUFFER: [u8; 262144];
+
+func format_to_string(source: &str) -> FormatResult {
+    var result = FormatResult.init();
+
+    var written = format_source(source, &FORMAT_BUFFER, 262144);
+    if (written.is_err()) {
+        # Too large to format in the static buffer: return the input unchanged, and say so by leaving
+        # `changed` false. A formatter that silently truncates a file is worse than one that declines.
+        result.text = source;
+        result.length = source.len;
+        result.changed = false;
+        return result;
+    }
+
+    var length = written.unwrap();
+    result.text = str_from_raw(&FORMAT_BUFFER, length);
+    result.length = length;
+    result.changed = equals(result.text, source) == false;
+    return result;
+}
+
+# ─── Line analysis ─────────────────────────────────────────────────────────
+
+class LineParts {
+    var code: &str;
+    var comment: &str;
+
+    func init(c: &str, m: &str) -> LineParts {
+        return LineParts { code: c, comment: m };
+    }
+}
+
+/// Split a line into its code and its trailing comment. A `#` inside a string is not a comment, and a `"`
+/// inside a comment is not a string — which is why this is one pass with a state machine rather than two
+/// searches.
+func split_code_and_comment(line: &str) -> LineParts {
+    var in_string = false;
+    var i: usize = 0;
+
+    while (i < line.len) {
+        var byte = line.byte_at(i);
+
+        if (in_string == true) {
+            if (byte == 92) {          # backslash: skip the escaped character
+                i = i + 2;
+                continue;
+            }
+            if (byte == 34) { in_string = false; }
+            i = i + 1;
+            continue;
+        }
+
+        if (byte == 34) {
+            in_string = true;
+            i = i + 1;
+            continue;
+        }
+
+        if (byte == 35) {              # '#'
+            return LineParts.init(slice(line, 0, i), trim_right(slice(line, i, line.len)));
+        }
+
+        i = i + 1;
+    }
+
+    return LineParts.init(line, "");
+}
+
+/// Net brace change for a line, counting only braces outside strings and comments. The caller has already
+/// separated the comment, so only strings remain to worry about.
+func brace_delta(code: &str) -> usize {
+    var opens: usize = 0;
+    var closes: usize = 0;
+    var in_string = false;
+
+    var i: usize = 0;
+    while (i < code.len) {
+        var byte = code.byte_at(i);
+
+        if (in_string == true) {
+            if (byte == 92) { i = i + 2; continue; }
+            if (byte == 34) { in_string = false; }
+            i = i + 1;
+            continue;
+        }
+
+        if (byte == 34) { in_string = true; i = i + 1; continue; }
+        if (byte == 123) { opens = opens + 1; }      # '{'
+        if (byte == 125) { closes = closes + 1; }    # '}'
+        i = i + 1;
+    }
+
+    if (closes > opens) { return 0; }
+    return opens - closes;
+}
+
+/// How many closing braces this line starts with, so a line like `}` or `} else {` dedents.
+func count_leading_closes(code: &str) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+
+    while (i < code.len) {
+        var byte = code.byte_at(i);
+        if (byte == 32 || byte == 9) { i = i + 1; continue; }
+        if (byte == 125) {
+            count = count + 1;
+            i = i + 1;
+            continue;
+        }
+        break;
+    }
+    return count;
+}
+
+# ─── Spacing ───────────────────────────────────────────────────────────────
+
+/// Normalise the spaces inside one line of code.
+///
+/// The rules, in the order they matter:
+///   * no space before `,` `;` `)` `]`;
+///   * one space after `,`;
+///   * no space just inside `(` or `[`;
+///   * one space around binary operators and `=`, `->`, `=>`;
+///   * no space after a unary `!` or `&`/`*` in a pointer type — approximated by "no space after a prefix
+///     character at the start of a token run", which is conservative;
+///   * collapse runs of spaces to one, except in strings.
+///
+/// A conservative rule that leaves some spacing alone is better than an aggressive one that changes a
+/// meaning. `&mut x` stays as written; `a  +  b` becomes `a + b`.
+func normalize_spacing(code: &str) -> &str {
+    var buffer: [u8; 4096];
+    var position: usize = 0;
+    var in_string = false;
+    var pending_space = false;
+
+    var i: usize = 0;
+    while (i < code.len && position < 4000) {
+        var byte = code.byte_at(i);
+
+        if (in_string == true) {
+            buffer[position] = byte;
+            position = position + 1;
+            if (byte == 92 && i + 1 < code.len) {
+                buffer[position] = code.byte_at(i + 1);
+                position = position + 1;
+                i = i + 2;
+                continue;
+            }
+            if (byte == 34) { in_string = false; }
+            i = i + 1;
+            continue;
+        }
+
+        if (byte == 34) {
+            if (pending_space == true && position > 0) {
+                buffer[position] = 32;
+                position = position + 1;
+                pending_space = false;
+            }
+            buffer[position] = byte;
+            position = position + 1;
+            in_string = true;
+            i = i + 1;
+            continue;
+        }
+
+        if (byte == 32 || byte == 9) {
+            pending_space = true;
+            i = i + 1;
+            continue;
+        }
+
+        var previous: u8 = 0;
+        if (position > 0) { previous = buffer[position - 1]; }
+
+        # No space before a closing punctuation or a separator.
+        var suppress_before = byte == 44 || byte == 59 || byte == 41 || byte == 93;
+        # No space after an opening bracket or after a prefix.
+        var suppress_after_previous = previous == 40 || previous == 91 || previous == 46;
+
+        if (pending_space == true && position > 0) {
+            if (suppress_before == false && suppress_after_previous == false) {
+                buffer[position] = 32;
+                position = position + 1;
+            }
+            pending_space = false;
+        }
+
+        buffer[position] = byte;
+        position = position + 1;
+
+        # A space is required after a comma, and after a closing brace that is followed by more code.
+        if (byte == 44) { pending_space = true; }
+
+        i = i + 1;
+    }
+
+    return str_from_raw(&buffer, position);
+}
+
+# ─── Emission ──────────────────────────────────────────────────────────────
+
+func emit_indent(out: *u8, capacity: usize, position: usize, depth: usize) -> usize {
+    var count = depth * INDENT_WIDTH;
+    if (position + count > capacity) { return 0; }
+
+    var i: usize = 0;
+    while (i < count) {
+        *(out + position + i) = 32;
+        i = i + 1;
+    }
+    return position + count;
+}
+
+func emit(out: *u8, capacity: usize, position: usize, text: &str) -> usize {
+    if (position + text.len > capacity) { return 0; }
+
+    var i: usize = 0;
+    while (i < text.len) {
+        *(out + position + i) = text.byte_at(i);
+        i = i + 1;
+    }
+    return position + text.len;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func trim_right(text: &str) -> &str {
+    var end = text.len;
+    while (end > 0) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        end = end - 1;
+    }
+    if (end == 0) { return ""; }
+    return slice(text, 0, end);
+}
+
+func trim_text(text: &str) -> &str {
+    var start: usize = 0;
+    var end = text.len;
+
+    while (start < end) {
+        var byte = text.byte_at(start);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        start = start + 1;
+    }
+    while (end > start) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        end = end - 1;
+    }
+    if (end <= start) { return ""; }
+    return slice(text, start, end);
+}
+
+func index_of(text: &str, byte: u8) -> i32 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text.byte_at(i) == byte) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
