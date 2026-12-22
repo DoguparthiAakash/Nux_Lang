@@ -25,6 +25,10 @@ import "nux_backend/link";
 import "nux_resolve/modules";
 import "nux_self/doctor";
 import "nux_vm/interp";
+import "nux_compat/editions";
+import "nux_compat/abi";
+import "nux_compat/loader";
+import "nux_compat/deprecations";
 import "nux_analysis/stack";
 import "nux_analysis/wcet";
 
@@ -78,7 +82,7 @@ func parse_args(argv) -> Options {
 
         if (arg == "build" || arg == "check" || arg == "verify" || arg == "wcet"
             || arg == "stack" || arg == "support" || arg == "help"
-            || arg == "run" || arg == "link" || arg == "doctor") {
+            || arg == "run" || arg == "link" || arg == "doctor" || arg == "compat") {
             options.command = arg;
         } else if (arg == "--profile") {
             i = i + 1;
@@ -192,6 +196,9 @@ func run(argv) -> u32 {
     }
     if (options.command == "run") {
         return run_interp(ast, options, engine);
+    }
+    if (options.command == "compat") {
+        return run_compat(options);
     }
     return EXIT_USAGE;
 }
@@ -385,6 +392,7 @@ func print_usage() {
     print("  nux wcet   <file.nux> [--clock Hz]");
     print("  nux link   <file.nux>            build every import, then link into one image");
     print("  nux doctor                       preflight: build lists, imports, cycles, seed");
+    print("  nux compat <file>                edition, guarantees, and deprecated names in use");
     print("  nux support <code>");
     print("");
     print("  profiles: P0 pragmatic, P1 flight, P2 strict, P3 verifiable");
@@ -512,6 +520,125 @@ func run_interp(ast, options, engine) -> u32 {
     }
     return EXIT_OK;
 }
+
+# ─── compat ────────────────────────────────────────────────────────────────
+
+/// Report what this compiler promises about a file, and what in it is on the way out.
+///
+/// Three questions, one command:
+///   * which edition is this file, and what does that edition guarantee?
+///   * what would change if it moved to the current edition?
+///   * which deprecated names does it use, and what should replace them?
+///
+/// Works on files that do not compile: that is exactly when someone runs it.
+func run_compat(options) -> u32 {
+    if (options.source == 0) {
+        print("usage: nux compat <file.nux>\n");
+        return EXIT_USAGE;
+    }
+
+    var text = read_source_file(options.source);
+    if (text.len == 0) {
+        print("error: cannot read ");
+        print(options.source);
+        print("\n");
+        return EXIT_USAGE;
+    }
+
+    # An explicit --edition overrides what the file declares, which is how you preview a
+    # migration without editing anything.
+    var edition_year = declared_edition(text);
+    if (options.profile != 0) {
+        # `--profile` is reused as `--edition` in this command: one flag, one meaning per
+        # command, and it is the only numeric option either of them takes.
+        var requested = str_to_int(options.profile);
+        if (requested > 0) { edition_year = requested as u32; }
+    }
+
+    print("compat: ");
+    print(options.source);
+    print("\n");
+    print("  edition ");
+    print(edition_name(edition_year));
+    print("\n");
+
+    var promise = guarantee(edition_year);
+    print("  guarantee: ");
+    print(promise.summary);
+    print("\n");
+
+    var effort = migration_effort(edition_year);
+    if (effort == 0) {
+        print("  this file is already on the current edition\n");
+    } else {
+        print("  moving to edition ");
+        print(edition_name(current_edition()));
+        print(" needs ");
+        print(int_to_str(effort as i64));
+        print(" change(s):\n");
+
+        var steps = migrations(edition_year);
+        var i = 0;
+        while (i < steps.length()) {
+            var step = steps.get(i);
+            print("    - ");
+            print(step.change);
+            print("\n      -> ");
+            print(step.action);
+            print("\n");
+            i = i + 1;
+        }
+    }
+
+    print("\n");
+    var usages = scan(text);
+    report(usages, edition_year);
+
+    # A file with deprecated names is not a failure: the names still work. The exit code
+    # says "nothing to do", not "clean", because a CI gate that fails on a warning nobody
+    # can act on today is a gate that gets disabled.
+    return EXIT_OK;
+}
+
+/// Find `@[edition(NNNN)]` in a file, or return the default. Scanned rather than parsed, so
+/// it works on a file the parser would reject.
+func declared_edition(text: &str) -> u32 {
+    var marker = "@[edition(";
+    var i: usize = 0;
+
+    while (i + marker.len < text.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < marker.len) {
+            if (text.byte_at(i + j) != marker.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+
+        if (matched == true) {
+            var start = i + marker.len;
+            var end = start;
+            while (end < text.len && text.byte_at(end) >= 48 && text.byte_at(end) <= 57) {
+                end = end + 1;
+            }
+            if (end > start) {
+                var digits = text.substring(start, end);
+                var year = str_to_int(digits);
+                if (year > 0) { return year as u32; }
+            }
+        }
+        i = i + 1;
+    }
+    return default_edition();
+}
+
+@[builtin = "nux_read_source"]
+func read_source_file(path) -> &str;
+
+@[builtin = "str_to_int"]
+func str_to_int(text: &str) -> i64;
 
 # ─── Helpers the rest of the compiler provides ─────────────────────────────
 

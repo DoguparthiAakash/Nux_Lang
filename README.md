@@ -162,6 +162,24 @@ Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fau
 - [Safety case template](docs/SAFETY_CASE_TEMPLATE.md) — the argument and the
   evidence, section by section.
 
+## Compatibility
+
+Old code keeps working, and that is enforced rather than promised:
+
+- **Editions.** A file marked `@[edition(2024)]` compiles forever with 2024's rules; new
+  rules arrive in new editions. An undeclared file gets the oldest edition, so nothing
+  written before editions existed changes meaning.
+- **Versioned images.** Every image carries a format and ABI version. Older images are
+  upgraded on load; newer ones are refused with a message naming both versions.
+- **Deprecations.** A renamed function keeps working and says what to call instead.
+  Removal only happens at an edition boundary.
+
+```bash
+nux compat src/control.nux     # edition, guarantee, and deprecated names in use
+```
+
+The full policy is in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
 ## Self-hosting
 
 The toolchain is meant to build itself, in one language. Two pieces make that
