@@ -205,6 +205,8 @@ executes natively — and the compiler derives the rest.
   width mismatches, writes to read-only registers, reads of write-only ones
 - `nux_codegen/emit.nux` — MIR to bytes directly: register allocation, block layout, encoding, and the branch fixups
   that need the layout first. No external assembler anywhere in the chain
+- `nux_codegen/build.nux` — the whole path in one function: emit, collect symbols, lay out sections, build the image,
+  checksum it, and validate it against the target's memory before writing anything
 - `boards/msp430g2553/bsp.nux` — a whole board support package: description, validation, POST, drivers resolved by
   role, and a cyclic executive refreshing the watchdog from one place
 - `nux/targets/msp430g2553.nuxh` — a real 512-byte-RAM part described in full, with no assembly anywhere
