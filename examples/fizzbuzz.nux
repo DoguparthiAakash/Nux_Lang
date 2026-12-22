@@ -1,0 +1,36 @@
+# fizzbuzz.nux — control flow, modulo, and output
+#
+# The oldest test in programming, and still a good one: it exercises a loop, two
+# conditions in the right order, integer remainder, and printing more than one thing.
+#
+#     nux run examples/fizzbuzz.nux
+
+func classify(n: i32) -> i32 {
+    # Return a code rather than printing here, so the decision is testable without
+    # capturing output: 3 = fizzbuzz, 1 = fizz, 2 = buzz, 0 = neither.
+    if (n % 15 == 0) { return 3; }
+    if (n % 3 == 0) { return 1; }
+    if (n % 5 == 0) { return 2; }
+    return 0;
+}
+
+func main() -> i32 {
+    var i = 1;
+    while (i <= 15) {
+        var kind = classify(i);
+
+        if (kind == 3) {
+            print("FizzBuzz\n");
+        } else if (kind == 1) {
+            print("Fizz\n");
+        } else if (kind == 2) {
+            print("Buzz\n");
+        } else {
+            print(i);
+            print("\n");
+        }
+
+        i = i + 1;
+    }
+    return 0;
+}

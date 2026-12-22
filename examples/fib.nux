@@ -1,0 +1,50 @@
+# fib.nux — a bounded loop, checked arithmetic, and a contract
+#
+# Three things worth copying from this file:
+#
+#   1. the loop is bounded, so the stack and WCET analyses can say something about it;
+#   2. the arithmetic is checked (`+` traps on overflow) instead of wrapping silently,
+#      which is what `nux check --profile P2` requires;
+#   3. the function carries a contract, so `nux verify` has something to prove.
+#
+#     nux run   examples/fib.nux
+#     nux check examples/fib.nux --profile P2 --deny warnings
+#     nux verify examples/fib.nux
+
+/// The n-th Fibonacci number, iteratively.
+///
+/// Iterative rather than recursive on purpose: recursion makes the stack depth
+/// unbounded, and `NX0203` rejects it in any profile above P1.
+#[total]
+func fib(n: i32) -> i32
+    requires { n >= 0 && n <= 46 }
+    ensures  { result >= 0 }
+{
+    if (n == 0) { return 0; }
+    if (n == 1) { return 1; }
+
+    var previous = 0;
+    var current = 1;
+    var i = 2;
+
+    while (i <= n) {
+        var next = previous + current;   # checked: traps on overflow, never wraps
+        previous = current;
+        current = next;
+        i = i + 1;
+    }
+    return current;
+}
+
+func main() -> i32 {
+    var i = 0;
+    while (i <= 10) {
+        print("fib(");
+        print(i);
+        print(") = ");
+        print(fib(i));
+        print("\n");
+        i = i + 1;
+    }
+    return 0;
+}

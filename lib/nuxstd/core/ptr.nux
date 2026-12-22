@@ -1,0 +1,278 @@
+/// nuxstd::core::ptr — pointers, alignment and overlapping copies, carefully
+///
+/// Every allocator, every serialiser and every buffer in this project does the same four
+/// things: align an address, check whether an address is inside a region, copy bytes that
+/// may overlap, and compare regions. Each of those has a classic bug:
+///
+///   * alignment rounded the wrong way puts the payload one byte into the header;
+///   * a region check that uses `<` where it needs `<=` accepts one-past-the-end;
+///   * a forward copy over overlapping ranges duplicates data instead of moving it;
+///   * a compare that returns early leaks where two secrets diverge.
+///
+/// This module exists so those four decisions are made once, in one file, with the
+/// reasoning written next to them.
+
+@[no_std]
+
+# ─── Alignment ─────────────────────────────────────────────────────────────
+
+/// Round `value` up to the next multiple of `alignment`, which must be a power of two.
+///
+/// The power-of-two requirement is not a limitation, it is the reason this is three
+/// instructions instead of a division: `(value + alignment - 1) & ~(alignment - 1)`.
+/// A non-power-of-two alignment returns the value unchanged rather than computing
+/// something plausible and wrong.
+func align_up(value: usize, alignment: usize) -> usize {
+    if (alignment <= 1) { return value; }
+    if ((alignment & (alignment - 1)) != 0) { return value; }
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+/// Round `value` down to the previous multiple of `alignment`.
+func align_down(value: usize, alignment: usize) -> usize {
+    if (alignment <= 1) { return value; }
+    if ((alignment & (alignment - 1)) != 0) { return value; }
+    return value & ~(alignment - 1);
+}
+
+func is_aligned(value: usize, alignment: usize) -> bool {
+    if (alignment <= 1) { return true; }
+    return (value % alignment) == 0;
+}
+
+func is_aligned_pointer(pointer: *u8, alignment: usize) -> bool {
+    return is_aligned(pointer as usize, alignment);
+}
+
+/// Bytes to skip from `pointer` to reach the next `alignment` boundary. Zero when
+/// already aligned, which is what makes it usable as a padding calculation.
+func padding_for(pointer: *u8, alignment: usize) -> usize {
+    if (alignment <= 1) { return 0; }
+    var address = pointer as usize;
+    var remainder = address % alignment;
+    if (remainder == 0) { return 0; }
+    return alignment - remainder;
+}
+
+# ─── Regions ───────────────────────────────────────────────────────────────
+
+/// A borrowed span of memory with bounds checks. `contains` is half-open: a pointer to
+/// one-past-the-end is *not* inside, which is what stops a loop from writing past the
+/// buffer by exactly one byte.
+class Region {
+    var start: *u8;
+    var length: usize;
+
+    func init(base: *u8, bytes: usize) -> Region {
+        return Region { start: base, length: bytes };
+    }
+
+    func end(&self) -> *u8 {
+        return this.start + this.length;
+    }
+
+    func contains(&self, pointer: *u8) -> bool {
+        var address = pointer as usize;
+        var base = this.start as usize;
+        if (address < base) { return false; }
+        return address < (base + this.length);
+    }
+
+    /// Does this region fully contain a sub-range? The check a copy needs before it
+    /// touches anything.
+    func contains_range(&self, pointer: *u8, bytes: usize) -> bool {
+        var address = pointer as usize;
+        var base = this.start as usize;
+        if (address < base) { return false; }
+        return (address + bytes) <= (base + this.length);
+    }
+
+    func overlaps(&self, other: &Region) -> bool {
+        var this_start = this.start as usize;
+        var this_end = this_start + this.length;
+        var other_start = other.start as usize;
+        var other_end = other_start + other.length;
+
+        if (this_end <= other_start) { return false; }
+        if (other_end <= this_start) { return false; }
+        return true;
+    }
+}
+
+# ─── Copy and fill ─────────────────────────────────────────────────────────
+
+/// Copy that is safe when the ranges overlap, by choosing the direction.
+///
+/// A forward loop over overlapping ranges with `dst > src` overwrites the source before
+/// reading it, which duplicates data — the classic `memcpy`-on-overlap bug. This function
+/// is a `memmove`: it walks backwards when the destination is above the source.
+func copy(destination: *u8, source: *u8, length: usize) {
+    if (length == 0) { return; }
+    if (destination as usize == source as usize) { return; }
+
+    if ((destination as usize) > (source as usize)) {
+        # Backwards: the only direction that is safe when the regions overlap upward.
+        var i = length;
+        while (i > 0) {
+            i = i - 1;
+            *(destination + i) = *(source + i);
+        }
+        return;
+    }
+
+    var forward: usize = 0;
+    while (forward < length) {
+        *(destination + forward) = *(source + forward);
+        forward = forward + 1;
+    }
+    return;
+}
+
+/// Copy a known-non-overlapping range. Faster than `copy` only in that it has one branch
+/// fewer; use it when the caller can prove the ranges are distinct.
+func copy_nonoverlapping(destination: *u8, source: *u8, length: usize) {
+    var i: usize = 0;
+    while (i < length) {
+        *(destination + i) = *(source + i);
+        i = i + 1;
+    }
+    return;
+}
+
+func fill(destination: *u8, value: u8, length: usize) {
+    var i: usize = 0;
+    while (i < length) {
+        *(destination + i) = value;
+        i = i + 1;
+    }
+    return;
+}
+
+func zero(destination: *u8, length: usize) {
+    fill(destination, 0, length);
+    return;
+}
+
+/// Compare two ranges. Returns -1, 0 or 1 like every comparison function in this library.
+func compare(a: *u8, b: *u8, length: usize) -> i32 {
+    var i: usize = 0;
+    while (i < length) {
+        var left = *(a + i);
+        var right = *(b + i);
+        if (left < right) { return -1; }
+        if (left > right) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Compare without returning early. Same answer, constant time — which matters the moment
+/// this is used to check a digest or a key, because an early return leaks the length of
+/// the matching prefix.
+func compare_constant_time(a: *u8, b: *u8, length: usize) -> bool {
+    var difference: u8 = 0;
+    var i: usize = 0;
+    while (i < length) {
+        difference = difference | (*(a + i) ^ *(b + i));
+        i = i + 1;
+    }
+    return difference == 0;
+}
+
+func swap(a: *u8, b: *u8, length: usize) {
+    var i: usize = 0;
+    while (i < length) {
+        var temporary = *(a + i);
+        *(a + i) = *(b + i);
+        *(b + i) = temporary;
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Typed access ──────────────────────────────────────────────────────────
+
+/// Read a word at an offset, bounds-checked against the region. Returns None rather than
+/// reading past the end, because a read of adjacent memory is indistinguishable from a
+/// correct read until it is not.
+func read_u32(region: &Region, offset: usize) -> Option[u32] {
+    if (region.contains_range(region.start + offset, 4) == false) {
+        return Option[u32].none_val();
+    }
+
+    var address = region.start + offset;
+    var b0 = *(address) as u32;
+    var b1 = *(address + 1) as u32;
+    var b2 = *(address + 2) as u32;
+    var b3 = *(address + 3) as u32;
+    return Option[u32].some_val(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+func write_u32(region: &Region, offset: usize, value: u32) -> bool {
+    if (region.contains_range(region.start + offset, 4) == false) { return false; }
+
+    var address = region.start + offset;
+    *(address) = (value & 0xFF) as u8;
+    *(address + 1) = ((value >> 8) & 0xFF) as u8;
+    *(address + 2) = ((value >> 16) & 0xFF) as u8;
+    *(address + 3) = ((value >> 24) & 0xFF) as u8;
+    return true;
+}
+
+func read_u8(region: &Region, offset: usize) -> Option[u8] {
+    if (region.contains(region.start + offset) == false) {
+        return Option[u8].none_val();
+    }
+    return Option[u8].some_val(*(region.start + offset));
+}
+
+func write_u8(region: &Region, offset: usize, value: u8) -> bool {
+    if (region.contains(region.start + offset) == false) { return false; }
+    *(region.start + offset) = value;
+    return true;
+}
+
+# ─── Non-null ──────────────────────────────────────────────────────────────
+
+/// A pointer that is known not to be null. Taking one is a check at the boundary; using
+/// one needs no check at all, which is the same argument as `NonZero[T]` for integers.
+class NonNull {
+    var pointer: *u8;
+
+    /// Returns None for a null pointer, so the check happens exactly once, where the bad
+    /// value enters the program.
+    func new(candidate: *u8) -> Option[NonNull] {
+        if (candidate as usize == 0) {
+            return Option[NonNull].none_val();
+        }
+        return Option[NonNull].some_val(NonNull { pointer: candidate });
+    }
+
+    func get(&self) -> *u8 {
+        return this.pointer;
+    }
+
+    func offset(&self, bytes: usize) -> *u8 {
+        return this.pointer + bytes;
+    }
+}
+
+# ─── Size arithmetic ──────────────────────────────────────────────────────
+
+/// Multiply two sizes, reporting overflow instead of wrapping. Every allocator needs this
+/// and almost none have it: `count * element_size` that overflows allocates a small buffer
+/// for a large request, and the copy that follows writes off the end.
+func checked_mul(a: usize, b: usize) -> Option[usize] {
+    if (a == 0 || b == 0) { return Option[usize].some_val(0); }
+    if (a > 18446744073709551615 / b) {
+        return Option[usize].none_val();
+    }
+    return Option[usize].some_val(a * b);
+}
+
+/// Add two sizes with the same guarantee.
+func checked_add(a: usize, b: usize) -> Option[usize] {
+    var sum = a + b;
+    if (sum < a) { return Option[usize].none_val(); }
+    return Option[usize].some_val(sum);
+}
