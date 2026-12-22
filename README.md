@@ -193,6 +193,8 @@ executes natively — and the compiler derives the rest.
   lowering, a real cost, and a documented emulation where the part lacks it
 - `nux_hw/portability.nux` — answers "will this program run on that part" before a build, with the gaps and the
   caveats named
+- `nux_hw/encode.nux` — machine code, emitted by Nux: RISC-V R/I/S/B/J formats and the Thumb-1 subset, so the
+  last step of a build no longer needs an external assembler for the instructions the selector emits
 - `nux/targets/msp430g2553.nuxh` — a real 512-byte-RAM part described in full, with no assembly anywhere
 
 ### Fitting in kilobytes
