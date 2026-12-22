@@ -1,0 +1,218 @@
+# ai/moe — Mixture-of-Experts routing and LoRA adapters, pure Nux
+# Two techniques that make large models affordable:
+#   1. MoE: a learned gate picks top-k experts per token, so capacity grows
+#      without proportional compute.
+#   2. LoRA: low-rank adapter matrices trained on top of frozen base weights,
+#      a fraction of the parameters, swappable at runtime.
+#
+# Routing is deterministic: gate ties break by lowest expert index.
+
+import "std/collections";
+import "std/math";
+import "ai/llm";     # reuses QMat for expert weights
+
+# ---------- top-k expert routing ----------
+
+# Gate produces one score per expert; we pick the top-k indices with
+# (score desc, index asc) ordering — the same tie-break law as db/vec.
+#[total]
+func route_top_k(gate_scores: &[f32], k: usize) -> Vec
+    requires k > 0 && k <= gate_scores.len
+    ensures  result.len == k
+{
+    var ids = Vec.new();
+    var scores = Vec.new();
+    var i: usize = 0;
+    while (i < gate_scores.len) {
+        var pos: usize = ids.len;
+        while (pos > 0) {
+            var ps = scores.get_f32(pos - 1);
+            if (ps > gate_scores[i]) { break; }
+            if (ps == gate_scores[i] && (pos - 1) < i) { break; }
+            pos -= 1;
+        }
+        if (pos < k) {
+            if (ids.len < k) { ids.push_usize(0); scores.push_f32(0.0); }
+            scores.insert_f32(pos, gate_scores[i]);
+            ids.insert_usize(pos, i);
+            if (ids.len > k) { ids.truncate(k); scores.truncate(k); }
+        }
+        i += 1;
+    }
+    return ids;
+}
+
+# ---------- expert layer ----------
+
+class Expert {
+    var w_up: @own QMat;    # dim -> ff_dim
+    var w_down: @own QMat; # ff_dim -> dim
+
+    # y = gelu(x @ w_up^T) @ w_down^T — same MLP shape as ai/llm layers.
+    func forward(&self, x: &[f32], out: &mut [f32]) {
+        var mid = Vec.new();
+        mid.resize_f32(self.w_up.rows, 0.0);
+        self.w_up.matvec(x, mid.as_f32_mut());
+        var i: usize = 0;
+        while (i < self.w_up.rows) {
+            var g = mid.get_f32(i);
+            mid.set_f32(i, 0.5 * g * (1.0 + tanh_f32(0.7978845608 * (g + 0.044715 * g * g * g))));
+            i += 1;
+        }
+        self.w_down.matvec(mid.as_f32(), out);
+    }
+}
+
+class MoELayer {
+    var experts: Vec;             # Vec of Expert
+    var gate_weights: Vec;        # f32: n_experts * dim
+    var dim: usize;
+    var k_active: usize;
+    var tokens_per_expert: Vec;   # routing telemetry, updated every forward
+
+    func new(dim: usize, n_experts: usize, k_active: usize) -> @own MoELayer
+        requires k_active > 0 && k_active <= n_experts
+    {
+        var m = MoELayer { };
+        m.dim = dim;
+        m.k_active = k_active;
+        m.experts = Vec.new();
+        m.gate_weights = Vec.new();
+        m.gate_weights.resize_f32(n_experts * dim, 0.0);
+        m.tokens_per_expert = Vec.new();
+        m.tokens_per_expert.resize_usize(n_experts, 0);
+        return m;
+    }
+
+    func forward(&mut self, x: &[f32], out: &mut [f32]) {
+        var n_experts = self.experts.len;
+        # gate scores: dot(x, gate_row[e])
+        var scores = Vec.new();
+        scores.resize_f32(n_experts, 0.0);
+        var e: usize = 0;
+        while (e < n_experts) {
+            var acc: f32 = 0.0;
+            var d: usize = 0;
+            while (d < self.dim) {
+                acc += x[d] * self.gate_weights.get_f32(e * self.dim + d);
+                d += 1;
+            }
+            scores.set_f32(e, acc);
+            e += 1;
+        }
+        var picked = route_top_k(scores.as_f32(), self.k_active);
+
+        # weighted combination of active experts (equal weights; a learned
+        # softmax gate can replace this without changing the routing law)
+        var i: usize = 0;
+        while (i < self.dim) { out[i] = 0.0; i += 1; }
+        var p: usize = 0;
+        while (p < picked.len) {
+            var id = picked.get_usize(p);
+            var tmp = Vec.new();
+            tmp.resize_f32(self.dim, 0.0);
+            self.experts.get_expert(id).forward(x, tmp.as_f32_mut());
+            i = 0;
+            while (i < self.dim) {
+                out[i] += tmp.get_f32(i) / (picked.len as f32);
+                i += 1;
+            }
+            self.tokens_per_expert.add_usize(id, 1);
+            p += 1;
+        }
+    }
+
+    # Load balance diagnostic: 1.0 means perfectly uniform routing.
+    func balance_ratio(&self) -> f32 {
+        var total: usize = 0;
+        var i: usize = 0;
+        while (i < self.tokens_per_expert.len) {
+            total += self.tokens_per_expert.get_usize(i);
+            i += 1;
+        }
+        if (total == 0 || self.experts.len == 0) { return 1.0; }
+        var ideal = (total as f32) / (self.experts.len as f32);
+        var worst_dev: f32 = 0.0;
+        i = 0;
+        while (i < self.tokens_per_expert.len) {
+            var dev = abs_f32(self.tokens_per_expert.get_usize(i) as f32 - ideal);
+            if (dev > worst_dev) { worst_dev = dev; }
+            i += 1;
+        }
+        return 1.0 - worst_dev / (total as f32);
+    }
+}
+
+# ---------- LoRA adapters ----------
+
+# Freeze a base weight matrix; train two small factors A (rank x in) and
+# B (out x rank). Effective weight = W0 + (B @ A) * alpha / rank.
+class LoraAdapter {
+    var rank: usize;
+    var alpha: f32;
+    var a: Vec;    # rank * in_dim
+    var b: Vec;    # out_dim * rank
+
+    func new(in_dim: usize, out_dim: usize, rank: usize, alpha: f32) -> @own LoraAdapter
+        requires rank > 0 && rank <= in_dim && rank <= out_dim
+    {
+        var l = LoraAdapter { };
+        l.rank = rank;
+        l.alpha = alpha;
+        l.a = Vec.new();
+        l.a.resize_f32(rank * in_dim, 0.0);
+        l.b = Vec.new();
+        l.b.resize_f32(out_dim * rank, 0.0);
+        return l;
+}
+
+    # y = W0 @ x + (alpha / rank) * B @ (A @ x)
+    # The base projection runs through QMat's integer path; the low-rank
+    # correction runs in f32 — cheap because rank is tiny.
+    func forward(&self, base: &QMat, x: &[f32], out: &mut [f32]) {
+        base.matvec(x, out);
+        var in_dim = self.a.len / self.rank;
+        var out_dim = self.b.len / self.rank;
+
+        var z = Vec.new();
+        z.resize_f32(self.rank, 0.0);
+        var r: usize = 0;
+        while (r < self.rank) {
+            var acc: f32 = 0.0;
+            var d: usize = 0;
+            while (d < in_dim) {
+                acc += x[d] * self.a.get_f32(r * in_dim + d);
+                d += 1;
+            }
+            z.set_f32(r, acc);
+            r += 1;
+        }
+        var scale = self.alpha / (self.rank as f32);
+        var o: usize = 0;
+        while (o < out_dim) {
+            var acc: f32 = 0.0;
+            var r2: usize = 0;
+            while (r2 < self.rank) {
+                acc += z.get_f32(r2) * self.b.get_f32(o * self.rank + r2);
+                r2 += 1;
+            }
+            out[o] += acc * scale;
+            o += 1;
+        }
+    }
+
+    # SGD step on both factors given the outer-product gradient of the
+    # low-rank path: dL/dA[r,d] and dL/dB[o,r] supplied by the trainer.
+    func sgd_step(&mut self, grad_a: &[f32], grad_b: &[f32], lr: f32) {
+        var i: usize = 0;
+        while (i < self.a.len) {
+            self.a.set_f32(i, self.a.get_f32(i) - lr * grad_a[i]);
+            i += 1;
+        }
+        i = 0;
+        while (i < self.b.len) {
+            self.b.set_f32(i, self.b.get_f32(i) - lr * grad_b[i]);
+            i += 1;
+        }
+    }
+}

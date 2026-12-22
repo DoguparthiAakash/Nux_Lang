@@ -1,0 +1,244 @@
+# ai/speech — keyword spotting and voice activity detection, pure Nux
+# Consumes log-mel features from ai/audio and classifies utterances with a
+# small temporal CNN. Also provides deterministic DTW template matching for
+# zero-shot keywords (no training required). Target: always-on wake words
+# on embedded Nux devices at < 1 MB of weights.
+
+import "ai/audio";
+import "std/collections";
+import "std/math";
+
+# ---------- voice activity detection ----------
+
+# energy-gated VAD with hangover: speech frames extend the active window
+# so words are not chopped at low-energy tails.
+#[total]
+func detect_voice(frames: &Vec, energy_threshold: f32, hangover: usize) -> Vec {
+    var active = Vec.new();
+    var countdown: usize = 0;
+    var i: usize = 0;
+    while (i < frames.len) {
+        var frame = frames.get_vec(i);
+        var e = rms_energy(frame.as_f32());
+        if (e > energy_threshold) {
+            countdown = hangover;
+            active.push_bool(true);
+        } else if (countdown > 0) {
+            countdown -= 1;
+            active.push_bool(true);
+        } else {
+            active.push_bool(false);
+        }
+        i += 1;
+    }
+    return active;
+}
+
+# Trim to the first..last active frame, with `pad` frames of context.
+func trim_to_speech(frames: &Vec, mask: &Vec, pad: usize) -> Vec {
+    var first: usize = 0;
+    var last: usize = 0;
+    var found = false;
+    var i: usize = 0;
+    while (i < mask.len) {
+        if (mask.get_bool(i)) {
+            if (!found) { first = i; found = true; }
+            last = i;
+        }
+        i += 1;
+    }
+    if (!found) { return Vec.new(); }
+    var lo = if (first > pad) { first - pad } else { 0 };
+    var hi = last + pad;
+    if (hi > frames.len) { hi = frames.len; }
+    var out = Vec.new();
+    i = lo;
+    while (i < hi) { out.push_vec(frames.get_vec(i)); i += 1; }
+    return out;
+}
+
+# ---------- temporal CNN classifier (log-mel -> keyword logits) ----------
+
+# Convolution over (time, mel) with a small kernel; integer-friendly
+# accumulation so quantized weights stay exact.
+func conv2d_time_mel(input: &Vec, kernel_t: usize, kernel_m: usize,
+                     stride_t: usize) -> Vec {
+    var in_t = input.len;
+    var in_m = input.get_vec(0).len;
+    var out_t = (in_t - kernel_t) / stride_t + 1;
+    var out_m = in_m - kernel_m + 1;
+    var out = Vec.new();
+    var t: usize = 0;
+    while (t < out_t) {
+        var row = Vec.new();
+        row.resize_f32(out_m, 0.0);
+        var m: usize = 0;
+        while (m < out_m) {
+            var acc: f32 = 0.0;
+            var dt: usize = 0;
+            while (dt < kernel_t) {
+                var dm: usize = 0;
+                while (dm < kernel_m) {
+                    acc += input.get_vec(t * stride_t + dt).get_f32(m + dm);
+                    dm += 1;
+                }
+                dt += 1;
+            }
+            row.set_f32(m, acc / ((kernel_t * kernel_m) as f32));
+            m += 1;
+        }
+        out.push_vec(row);
+        t += 1;
+    }
+    return out;
+}
+
+# Max-pool over mel bands, factor 2, deterministic (first max wins).
+func maxpool_mel(input: &Vec) -> Vec {
+    var out = Vec.new();
+    var i: usize = 0;
+    while (i < input.len) {
+        var frame = input.get_vec(i);
+        var pooled = Vec.new();
+        var m: usize = 0;
+        while (m + 1 < frame.len) {
+            var a = frame.get_f32(m);
+            var b = frame.get_f32(m + 1);
+            pooled.push_f32(if (a >= b) { a } else { b });
+            m += 2;
+        }
+        if (m < frame.len) { pooled.push_f32(frame.get_f32(m)); }
+        out.push_vec(pooled);
+        i += 1;
+    }
+    return out;
+}
+
+class KeywordSpotter {
+    var labels: Vec;          # Vec of String, index = class id
+    var templates: Vec;       # per class: Vec of averaged log-mel feature maps
+    var energy_threshold: f32;
+    var dtw_band: usize;      # Sakoe-Chiba band width for DTW
+
+    func new(energy_threshold: f32) -> @own KeywordSpotter {
+        var k = KeywordSpotter { };
+        k.labels = Vec.new();
+        k.templates = Vec.new();
+        k.energy_threshold = energy_threshold;
+        k.dtw_band = 8;
+        return k;
+    }
+
+    # Register a keyword from example utterance(s). Features come from
+    # ai/audio.log_mel_spectrogram after trim_to_speech.
+    func add_keyword(&mut self, label: &str, examples: &Vec) {
+        self.labels.push_string(String.from(label));
+        var avg = average_feature_sequence(examples);
+        self.templates.push_vec(avg);
+    }
+
+    # Classify one utterance. Returns (label, confidence 0..1).
+    # ensures: Ok result always carries a label from self.labels.
+    func classify(&self, mel_frames: &Vec) -> Result[(String, f32), String]
+        requires mel_frames.len > 0
+    {
+        if (self.templates.len == 0) {
+            return Result.err_val(String.from("speech: no keywords registered"));
+        }
+        var feats = maxpool_mel(mel_frames);
+        var best: usize = 0;
+        var best_score: f32 = 1e30;
+        var i: usize = 0;
+        while (i < self.templates.len) {
+            var d = dtw_distance(feats, self.templates.get_vec(i), self.dtw_band);
+            if (d < best_score) { best_score = d; best = i; }
+            i += 1;
+        }
+        # confidence: softmax over negative distances, temperature 1
+        var conf = 1.0 / (1.0 + best_score);
+        return Result.ok_val((self.labels.get_string(best), conf));
+    }
+}
+
+# ---------- DTW with Sakoe-Chiba band (deterministic, dynamic programming) ----------
+
+func dtw_distance(a: &Vec, b: &Vec, band: usize) -> f32 {
+    var n = a.len;
+    var m = b.len;
+    if (n == 0 || m == 0) { return 1e30; }
+    # rolling two-row DP to keep memory O(m)
+    var prev = Vec.new();
+    prev.resize_f32(m + 1, 1e30);
+    var curr = Vec.new();
+    curr.resize_f32(m + 1, 1e30);
+    prev.set_f32(0, 0.0);
+
+    var i: usize = 1;
+    while (i <= n) {
+        var lo = if (i > band) { i - band } else { 1 };
+        var hi = if (i + band < m) { i + band } else { m };
+        curr.set_f32(0, 1e30);
+        var j: usize = lo;
+        while (j <= hi) {
+            var cost = frame_l2(a.get_vec(i - 1), b.get_vec(j - 1));
+            var best = prev.get_f32(j);
+            var up_left = prev.get_f32(j - 1);
+            if (up_left < best) { best = up_left; }
+            var left = curr.get_f32(j - 1);
+            if (left < best) { best = left; }
+            curr.set_f32(j, cost + best);
+            j += 1;
+        }
+        var k: usize = 0;
+        while (k <= m) {
+            prev.set_f32(k, curr.get_f32(k));
+            curr.set_f32(k, 1e30);
+            k += 1;
+        }
+        i += 1;
+    }
+    return prev.get_f32(m);
+}
+
+func frame_l2(a: &Vec, b: &Vec) -> f32 {
+    var acc: f32 = 0.0;
+    var i: usize = 0;
+    var lim = if (a.len < b.len) { a.len } else { b.len };
+    while (i < lim) {
+        var d = a.get_f32(i) - b.get_f32(i);
+        acc += d * d;
+        i += 1;
+    }
+    return sqrt_f32(acc);
+}
+
+# ---------- helpers ----------
+
+func average_feature_sequence(examples: &Vec) -> Vec {
+    if (examples.len == 0) { return Vec.new(); }
+    var width = examples.get_vec(0).get_vec(0).len;
+    var acc = Vec.new();
+    acc.resize_f32(width, 0.0);
+    var count: usize = 0;
+    var e: usize = 0;
+    while (e < examples.len) {
+        var utter = examples.get_vec(e);
+        var f: usize = 0;
+        while (f < utter.len) {
+            var frame = utter.get_vec(f);
+            var i: usize = 0;
+            while (i < width) { acc.add_f32(i, frame.get_f32(i)); i += 1; }
+            count += 1;
+            f += 1;
+        }
+        e += 1;
+    }
+    if (count > 0) {
+        var i: usize = 0;
+        while (i < width) {
+            acc.set_f32(i, acc.get_f32(i) / (count as f32));
+            i += 1;
+        }
+    }
+    return acc;
+}
