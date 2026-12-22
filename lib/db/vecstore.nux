@@ -1,0 +1,148 @@
+# db/vecstore — persistent vector store layered on db/kv
+# Embeddings survive restarts: vectors are CRC-framed records in a KvStore
+# WAL, the in-memory VecIndex is rebuilt deterministically from sorted keys
+# on open. Zero information loss, replayable, byte-stable compaction.
+
+import "db/kv";
+import "db/vec";
+import "std/collections";
+import "std/string";
+import "std/hash";
+import "std/encoding";
+
+# Key layout in the KV store:
+#   "vec/idx/<id zero-padded 20 digits>" -> dim | use_cosine | f32* payload
+#   "vec/meta"                           -> dim (u32) | cosine flag (u32)
+# Zero-padded ids keep lexicographic order equal to numeric order, so replay
+# and compaction are fully deterministic.
+
+const VecKeyPrefix: &str = "vec/idx/";
+const VecMetaKey: &str = "vec/meta";
+
+func id_key(id: u64) -> String {
+    var digits = str_from_u64_padded(id, 20);
+    return String.from(VecKeyPrefix) + digits;
+}
+
+class VecStore {
+    var kv: @own KvStore;
+    var index: @own VecIndex;
+
+    # Open (or create) a persistent vector store.
+    # ensures: the returned store contains exactly the vectors previously
+    #          committed under `wal_path`, in id order.
+    func open(wal_path: &str, dim: usize, use_cosine: bool) -> Result[@own VecStore, String] {
+        var kv = KvStore.open(wal_path)?;
+        var vs = VecStore { };
+        vs.kv = kv;
+        vs.index = VecIndex.new(dim, use_cosine);
+
+        # recover metadata if present
+        var meta = vs.kv.get(VecMetaKey);
+        if (meta.is_some()) {
+            var raw = meta.unwrap();
+            if (raw.len != 8) {
+                return Result.err_val(String.from("vecstore: corrupt meta record"));
+            }
+            var stored_dim = read_u32_be(raw, 0) as usize;
+            var stored_cos = read_u32_be(raw, 4) == 1;
+            if (stored_dim != dim || stored_cos != use_cosine) {
+                return Result.err_val(String.from("vecstore: schema mismatch with existing store"));
+            }
+        }
+
+        # replay every vector record in ascending key order
+        var keys = vs.kv.keys_with_prefix(VecKeyPrefix);
+        var i: usize = 0;
+        while (i < keys.len) {
+            var key = keys.get_string(i);
+            var id = str_to_u64(key.slice_str(VecKeyPrefix.len, key.len()))?;
+            var raw = vs.kv.get(key.as_str()).unwrap();
+            var vec = decode_vector(raw, dim)?;
+            var meta_str = String.from("");
+            vs.index.add(id, vec.as_f32(), meta_str.as_str())?;
+            i += 1;
+        }
+        return Result.ok_val(vs);
+    }
+
+    # Insert (or overwrite) one vector and durably commit it to the WAL.
+    # ensures: after Ok, the vector is present in both the index and the WAL.
+    func upsert(&mut self, id: u64, vec: &[f32]) -> Result[usize, String]
+        requires vec.len == self.index.dim
+        ensures  result.is_ok() ==> self.kv.contains(id_key(id).as_str())
+    {
+        var frame = encode_vector(vec, self.index.use_cosine);
+        var put = self.kv.put(id_key(id).as_str(), frame.as_u8());
+        if (put.is_err()) { return put.cast_err(); }
+        return self.index.add(id, vec, "");
+    }
+
+    func search(&self, query: &[f32], k: usize) -> Vec
+        requires query.len == self.index.dim
+    {
+        return self.index.search(query, k);
+    }
+
+    # Force WAL compaction; byte-stable because keys are zero-padded and
+    # visited in sorted order.
+    func compact(&mut self) -> Result[usize, String] {
+        return self.kv.compact();
+    }
+
+    func len(&self) -> usize { return self.index.len(); }
+    func flush_health(&self) -> bool { return self.kv.should_compact(4096); }
+}
+
+# ---------- binary encoding (dim | flag | payload), CRC'd by the WAL layer ----------
+
+func encode_vector(vec: &[f32], use_cosine: bool) -> Vec {
+    var out = Vec.new();
+    push_u32_be(&mut out, vec.len as u32);
+    push_u32_be(&mut out, if (use_cosine) { 1 } else { 0 });
+    var i: usize = 0;
+    while (i < vec.len) {
+        var bits = f32_to_bits(vec[i]);
+        out.push_u8((bits >> 24) as u8);
+        out.push_u8((bits >> 16) as u8);
+        out.push_u8((bits >> 8) as u8);
+        out.push_u8(bits as u8);
+        i += 1;
+    }
+    return out;
+}
+
+func decode_vector(raw: &[u8], expected_dim: usize) -> Result[Vec, String] {
+    if (raw.len < 8) {
+        return Result.err_val(String.from("vecstore: record too short"));
+    }
+    var dim = read_u32_be(raw, 0) as usize;
+    if (dim != expected_dim) {
+        return Result.err_val(String.from("vecstore: record dimension mismatch"));
+    }
+    if (raw.len != 8 + dim * 4) {
+        return Result.err_val(String.from("vecstore: record length mismatch"));
+    }
+    var out = Vec.new();
+    var i: usize = 0;
+    while (i < dim) {
+        var off = 8 + i * 4;
+        var bits = ((raw[off] as u32) << 24) | ((raw[off+1] as u32) << 16)
+                 | ((raw[off+2] as u32) << 8) | (raw[off+3] as u32);
+        out.push_f32(bits_to_f32(bits));
+        i += 1;
+    }
+    return Result.ok_val(out);
+}
+
+func push_u32_be(buf: &mut Vec, v: u32) {
+    buf.push_u8((v >> 24) as u8);
+    buf.push_u8((v >> 16) as u8);
+    buf.push_u8((v >> 8) as u8);
+    buf.push_u8(v as u8);
+}
+
+func read_u32_be(data: &[u8], off: usize) -> u32 {
+    return ((data[off] as u32) << 24) | ((data[off+1] as u32) << 16)
+         | ((data[off+2] as u32) << 8) | (data[off+3] as u32);
+}
