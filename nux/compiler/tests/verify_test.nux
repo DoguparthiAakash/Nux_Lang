@@ -1,0 +1,282 @@
+# verify_test.nux — does the verifier generate obligations at all?
+#
+# Same reason as check_test.nux: the verifier used to dispatch on node-type strings the
+# parser never produces, so it generated no obligations while the project claimed
+# verification. A test that asserts obligations appear for source that should produce them
+# is the only thing that catches that class of bug.
+#
+# The second thing this test pins down: the verifier must distinguish *false* from
+# *unproved*. A false contract is a bug in the program; an unproved one may be a limitation
+# of the tactic set. Conflating them makes the verifier's output untrustworthy.
+#
+#   nux run nux/compiler/tests/verify_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/parser";
+import "nux_parse/ast";
+import "nux_verify/verify";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: u32, expected: u32, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected as i64);
+    print(", got ");
+    print_int(actual as i64);
+    print(")\n");
+    return;
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+func verify_source(source: &str) {
+    var engine = DiagnosticEngine.init();
+    var ast = parse_source(source, "verify.nux", engine);
+
+    if (engine.has_errors == 1) {
+        print("  (source did not parse)\n");
+        return 0;
+    }
+    return verify_module(ast, engine, false);
+}
+
+/// Obligations of one kind in the report.
+func count_kind(report, kind_code: u8) -> u32 {
+    if (report == 0) { return 0; }
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < report.obligations.length()) {
+        if (report.obligations.get(i).kind == kind_code) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+func count_proved_kind(report, kind_code: u8) -> u32 {
+    if (report == 0) { return 0; }
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < report.obligations.length()) {
+        var obligation = report.obligations.get(i);
+        if (obligation.kind == kind_code && obligation.status == 1) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+func main() -> i32 {
+    print("verifier suite\n");
+
+    test_total_generates_termination();
+    test_recursive_total_is_unproved();
+    test_ensures_generates_postcondition();
+    test_tautological_ensures_is_proved();
+    test_false_ensures_is_not_proved();
+    test_index_generates_bounds();
+    test_division_generates_obligation();
+    test_entry_precondition_is_runtime();
+    test_no_contracts_no_obligations();
+    test_counts_add_up();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. #[total] produces a termination obligation, and a simple body discharges it ────────
+func test_total_generates_termination() {
+    var source = "#[total]\nfunc count(n: i32) -> i32 {\n"
+        + "  var i = 0;\n"
+        + "  var total = 0;\n"
+        + "  while (i < n) { total = total +| 1; i = i + 1; }\n"
+        + "  return total;\n"
+        + "}";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_TERMINATION) == 1, "#[total] generates one termination obligation");
+    check(count_proved_kind(report, OBL_TERMINATION) == 1,
+        "a bounded loop discharges the termination obligation");
+}
+
+# ── 2. a recursive #[total] cannot be discharged ─────────────────────────────────────────
+func test_recursive_total_is_unproved() {
+    var source = "#[total]\nfunc down(n: i32) -> i32 { return down(n - 1); }";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_TERMINATION) == 1, "recursion still generates the obligation");
+    check(count_proved_kind(report, OBL_TERMINATION) == 0,
+        "recursion leaves termination unproved");
+    check(report.unproved >= 1, "the unproved count reflects it");
+}
+
+# ── 3. an ensures clause becomes a postcondition obligation ──────────────────────────────
+func test_ensures_generates_postcondition() {
+    var source = "func f(n: i32) -> i32\n"
+        + "  requires { n >= 0 }\n"
+        + "  ensures  { result >= 0 }\n"
+        + "{ return n; }";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_POSTCONDITION) >= 1,
+        "an ensures clause generates a postcondition obligation");
+    check(report.total() >= 1, "the report is not empty");
+}
+
+# ── 4. an ensures that is one of the preconditions is proved by hypothesis lookup ────────
+func test_tautological_ensures_is_proved() {
+    # `requires { n >= 0 }` and `ensures { n >= 0 }` are the same text, so the goal is a
+    # hypothesis and `auto` closes it. This is the cheapest real proof the verifier does.
+    var source = "func f(n: i32) -> i32\n"
+        + "  requires { n >= 0 }\n"
+        + "  ensures  { n >= 0 }\n"
+        + "{ return n; }";
+
+    var report = verify_source(source);
+    check(count_proved_kind(report, OBL_POSTCONDITION) >= 1,
+        "a postcondition equal to a precondition is proved");
+}
+
+# ── 5. a contract the program does not satisfy is not proved ─────────────────────────────
+func test_false_ensures_is_not_proved() {
+    var source = "func f(n: i32) -> i32\n"
+        + "  ensures { result > 100 }\n"
+        + "{ return n; }";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_POSTCONDITION) >= 1, "the obligation is generated");
+    check(count_proved_kind(report, OBL_POSTCONDITION) == 0,
+        "an unsatisfiable postcondition is not proved");
+    check(report.unproved + report.disproved >= 1,
+        "it is reported as unproved or disproved, never as proved");
+}
+
+# ── 6. indexing generates a bounds obligation ────────────────────────────────────────────
+func test_index_generates_bounds() {
+    var source = "func f(data: &[i32], i: usize) -> i32 { return data[i]; }";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_BOUNDS) >= 1, "indexing generates a bounds obligation");
+
+    # Without type information the length is symbolic, so this stays unproved — which is the
+    # honest answer, not a failure.
+    check(count_proved_kind(report, OBL_BOUNDS) == 0,
+        "a bounds goal with a symbolic length stays unproved");
+}
+
+# ── 7. division generates a non-zero obligation ──────────────────────────────────────────
+func test_division_generates_obligation() {
+    var source = "func f(a: i32, b: i32) -> i32 { return a / b; }";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_DIVISION) >= 1, "division generates a non-zero obligation");
+}
+
+# ── 8. an entry-point precondition becomes a runtime check, not a proof ──────────────────
+func test_entry_precondition_is_runtime() {
+    var source = "@[entry]\nfunc main() -> i32\n"
+        + "  requires { 1 > 0 }\n"
+        + "{ return 0; }";
+
+    var report = verify_source(source);
+    check(count_kind(report, OBL_ASSUMPTION) == 1,
+        "an entry-point precondition generates an assumption obligation");
+    check(count_proved_kind(report, OBL_ASSUMPTION) == 1,
+        "it is discharged as a runtime check rather than left dangling");
+}
+
+# ── 9. a function with nothing to prove generates nothing ────────────────────────────────
+func test_no_contracts_no_obligations() {
+    var source = "func add(a: i32, b: i32) -> i32 { return a +| b; }";
+    var report = verify_source(source);
+
+    check(report.total() == 0, "a function with no contract and no #[total] has no obligations");
+    check_int(report.unproved, 0, "and nothing unproved");
+}
+
+# ── 10. the counters agree with the list ─────────────────────────────────────────────────
+func test_counts_add_up() {
+    var source = "#[total]\nfunc f(n: i32) -> i32\n"
+        + "  requires { n >= 0 }\n"
+        + "  ensures  { n >= 0 }\n"
+        + "{ var i = 0; while (i < n) { i = i +| 1; } return i; }";
+
+    var report = verify_source(source);
+    var counted = report.proved + report.unproved + report.disproved;
+    check_int(counted, report.total() as u32,
+        "proved + unproved + disproved equals the obligation count");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
