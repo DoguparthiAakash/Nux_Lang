@@ -195,6 +195,10 @@ executes natively — and the compiler derives the rest.
   caveats named
 - `nux_hw/encode.nux` — machine code, emitted by Nux: RISC-V R/I/S/B/J formats and the Thumb-1 subset, so the
   last step of a build no longer needs an external assembler for the instructions the selector emits
+- `nux_hw/disassemble.nux` — the decoder, which exists mainly so the encoder can be checked: encode, decode,
+  compare, and a field in the wrong bits is caught without hardware
+- `nux_hw/driver_uart.nux` — one UART driver for every described part: it resolves the status and data registers
+  by field name from the description, so there is nothing to port
 - `nux/targets/msp430g2553.nuxh` — a real 512-byte-RAM part described in full, with no assembly anywhere
 
 ### Fitting in kilobytes
