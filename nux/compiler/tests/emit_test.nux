@@ -1,0 +1,307 @@
+# emit_test.nux — does the emitter produce the bytes the encoder promised
+#
+# The emitter is a translation with two chances to go wrong: the layout pass can compute an offset that does not
+# match what the encode pass writes, and the mapping from MIR operations to encoder operations can name the wrong
+# instruction. Both are checked here against values that can be verified by hand.
+#
+#   nux run nux/compiler/tests/emit_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_lower/mir";
+import "nux_codegen/emit";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("emitter suite\n");
+
+    test_single_instruction();
+    test_layout();
+    test_symbols();
+    test_refusals();
+    test_determinism();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── Building MIR by hand ──────────────────────────────────────────────────
+#
+# The emitter is tested on a hand-built module rather than on lowered source, because a failure here should be a
+# failure of the emitter and not of the front end. The shapes below are the same ones the lowering pass produces.
+
+func make_value(id: i64, type_name: &str) {
+    var value = MirValue.init(id, type_name);
+    return value;
+}
+
+func make_inst(op: u8, dst, a, b, imm) {
+    var span = new Span();
+    span.init(0, 0, 0);
+
+    var inst = MirInst.init(op, span);
+    inst.dst = dst;
+    inst.a = a;
+    inst.b = b;
+    inst.imm = imm;
+    return inst;
+}
+
+func make_function(name: &str) {
+    var function = MirFunction.init(name);
+    return function;
+}
+
+func make_block(id: i64) {
+    var block = BasicBlock.init(id);
+    return block;
+}
+
+# A function that computes `a + b` and returns: two values in, one arithmetic instruction, one return.
+func build_add_function() {
+    var function = make_function("add_two");
+
+    var block = make_block(0);
+
+    var a = make_value(1, "i32");
+    var b = make_value(2, "i32");
+    var sum = make_value(3, "i32");
+
+    var ignored_params = function.params.push(a);
+    ignored_params = function.params.push(b);
+
+    var add = make_inst(OP_ADD, sum, a, b, 0);
+    var ignored_add = block.insts.push(add);
+
+    var ret = make_inst(OP_RET, 0, sum, 0, 0);
+    var ignored_ret = block.insts.push(ret);
+
+    var ignored_block = function.blocks.push(block);
+    return function;
+}
+
+# ── 1. one instruction, encoded correctly ────────────────────────────────
+func test_single_instruction() {
+    var module = MirModule.init();
+    var ignored = module.functions.push(build_add_function());
+
+    var emitted = emit_module(module, "riscv32");
+
+    check(emitted.is_complete() == true, "the module emits with nothing refused");
+    check_int(emitted.functions.length() as i64, 1, "one function is emitted");
+
+    var code = emitted.functions.get(0);
+    check(code.size() > 0, "the function has bytes");
+
+    # Two instructions (add, ret) plus the terminator the emitter appends: three instructions, four bytes each.
+    check_int(code.size() as i64, 12, "three RISC-V instructions are twelve bytes");
+
+    # The return the emitter appends must be the architectural return, not a zero word.
+    var last = code.word_at(8);
+    check_int(last as i64, 0x00008067, "the function ends with the RISC-V return");
+
+    # Every word is a real instruction: none of them is the padding the emitter writes for an unmapped op.
+    var all_nonzero = true;
+    var offset: usize = 0;
+    while (offset < code.size()) {
+        if (code.word_at(offset) == 0) { all_nonzero = false; }
+        offset = offset + 4;
+    }
+    check(all_nonzero == true, "no instruction is a zero word");
+}
+
+# ── 2. the layout and the encoded bytes agree on size ────────────────────
+func test_layout() {
+    var module = MirModule.init();
+    var ignored = module.functions.push(build_add_function());
+
+    # The same function on both architectures: four bytes per instruction on RISC-V, two on Thumb.
+    var riscv = emit_module(module, "riscv32");
+    var thumb = emit_module(module, "armv6m");
+
+    check_int(riscv.functions.get(0).size() as i64, 12, "three instructions on RISC-V");
+    check_int(thumb.functions.get(0).size() as i64, 6, "three instructions on Thumb");
+
+    # The Thumb return is a halfword, so the last halfword must be bx lr.
+    check_int(thumb.functions.get(0).halfword_at(4) as i64, 0x4770, "the Thumb function ends with bx lr");
+
+    # Two blocks: the second one's offset must equal the first one's size, or a branch to it lands short.
+    var function = make_function("two_blocks");
+    var first = make_block(0);
+    var second = make_block(1);
+
+    var x = make_value(1, "i32");
+    var y = make_value(2, "i32");
+
+    var ignored_add = first.insts.push(make_inst(OP_ADD, y, x, x, 0));
+    var ignored_block_1 = function.blocks.push(first);
+    var ignored_block_2 = function.blocks.push(second);
+
+    var two_block_module = MirModule.init();
+    var ignored_fn = two_block_module.functions.push(function);
+
+    var two = emit_module(two_block_module, "riscv32");
+    var code = two.functions.get(0);
+
+    check_int(code.block_offsets.get(0) as i64, 0, "the first block is at offset zero");
+    check_int(code.block_offsets.get(1) as i64, 8,
+        "the second block starts after the first block's instruction and its terminator");
+}
+
+# ── 3. symbol offsets are cumulative ─────────────────────────────────────
+func test_symbols() {
+    var module = MirModule.init();
+    var ignored_a = module.functions.push(build_add_function());
+    ignored_a = module.functions.push(build_add_function());
+
+    var emitted = emit_module(module, "riscv32");
+
+    check_int(emitted.functions.length() as i64, 2, "two functions are emitted");
+    check_int(emitted.symbol_offset("add_two") as i64, 0, "the first symbol is at zero");
+    check_int(emitted.total_bytes() as i64, 24, "and the total is both functions");
+
+    # A symbol that is not in the module reports -1 rather than zero, because zero is a valid offset.
+    check_int(emitted.symbol_offset("missing") as i64, -1, "an unknown symbol reports -1");
+}
+
+# ── 4. operations with no encoding are reported, not emitted ────────────
+func test_refusals() {
+    var function = make_function("checked_add");
+    var block = make_block(0);
+
+    var a = make_value(1, "i32");
+    var b = make_value(2, "i32");
+    var sum = make_value(3, "i32");
+
+    # A checked add needs a trap path the emitter does not synthesise yet. It must be reported rather than emitted
+    # as an unchecked add, which would silently drop the check the language promises.
+    var ignored_add = block.insts.push(make_inst(OP_ADD_CHECKED, sum, a, b, 0));
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var emitted = emit_module(module, "riscv32");
+
+    check(emitted.is_complete() == false, "an unmapped operation makes the module incomplete");
+    check_int(emitted.refused.length() as i64, 1, "and is reported once");
+    if (emitted.refused.length() == 1) {
+        check(equals(emitted.refused.get(0), "add_checked") == true,
+            "by its operation name, so the caller knows what is missing");
+    }
+}
+
+# ── 5. the same module emits the same bytes twice ───────────────────────
+func test_determinism() {
+    var module = MirModule.init();
+    var ignored = module.functions.push(build_add_function());
+
+    var first = emit_module(module, "riscv32");
+    var second = emit_module(module, "riscv32");
+
+    check_int(first.total_bytes() as i64, second.total_bytes() as i64, "two emissions agree on size");
+
+    var identical = true;
+    var offset: usize = 0;
+    while (offset < first.functions.get(0).size()) {
+        if (first.functions.get(0).word_at(offset) != second.functions.get(0).word_at(offset)) {
+            identical = false;
+        }
+        offset = offset + 4;
+    }
+    check(identical == true, "and byte for byte, which the bootstrap comparison depends on");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
