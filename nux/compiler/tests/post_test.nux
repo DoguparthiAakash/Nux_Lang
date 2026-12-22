@@ -1,0 +1,311 @@
+# post_test.nux — the self test and the configuration store
+#
+# Two things that only matter when something is wrong: a POST that says the hardware is broken, and a
+# configuration store that survives a brownout in the middle of a save. Both are testable without a board,
+# because both are logic over memory the test supplies.
+#
+#   nux run nux/compiler/tests/post_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "bare/selftest";
+import "bare/nvm";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("post and nvm suite\n");
+
+    test_ram();
+    test_flash_crc();
+    test_clock();
+    test_verdicts();
+    test_nvm_roundtrip();
+    test_nvm_torn_write();
+    test_nvm_both_corrupt();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the RAM march test ─────────────────────────────────────────────────
+func test_ram() {
+    var memory: [u32; 64];
+
+    var failures = test_ram(&memory, 64);
+    check_int(failures as i64, 0, "a healthy region passes the pattern test");
+
+    # The test must leave the region zeroed: a POST that changes the system it tests is not a POST.
+    var all_zero = true;
+    var i: usize = 0;
+    while (i < 64) {
+        if (memory[i] != 0) { all_zero = false; }
+        i = i + 1;
+    }
+    check(all_zero == true, "the region is left zeroed");
+
+    var addressing = test_ram_addressing(&memory, 64);
+    check_int(addressing as i64, 0, "a healthy region passes the addressing test");
+
+    # A zero-length region is not an error: it is a region with nothing to test.
+    check_int(test_ram(&memory, 0) as i64, 0, "an empty region reports no failures");
+}
+
+# ── 2. the flash checksum ─────────────────────────────────────────────────
+func test_flash_crc() {
+    var code: [u8; 32];
+    var i: usize = 0;
+    while (i < 32) {
+        code[i] = (0x10 + i) as u8;
+        i = i + 1;
+    }
+
+    var first = crc32_flash(&code as usize, 32);
+    var second = crc32_flash(&code as usize, 32);
+    check_int(first as i64, second as i64, "the checksum is deterministic");
+
+    # One changed byte must change the checksum, or the check is worthless.
+    code[16] = 0xFF;
+    var changed = crc32_flash(&code as usize, 32);
+    check(changed != first, "a single changed byte changes the checksum");
+
+    # And the test result reports both values, so a mismatch is actionable.
+    var result = test_flash(&code as usize, 32, first);
+    check(result.passed == false, "a mismatched checksum fails the test");
+    check(result.is_fatal == true, "and is fatal: the code cannot be trusted");
+
+    # A zero-length range is a failure, not a pass.
+    var empty = test_flash(&code as usize, 0, first);
+    check(empty.passed == false, "an empty flash range is a failure, not a skip");
+}
+
+# ── 3. the clock plausibility check ───────────────────────────────────────
+func test_clock() {
+    var in_range = test_clock(1000, 64000, 60000, 68000);
+    check(in_range.passed == true, "a tick count in range passes");
+
+    var frozen = test_clock(1000, 1000, 60000, 68000);
+    check(frozen.passed == false, "a frozen tick counter fails");
+
+    var too_fast = test_clock(1000, 20000, 60000, 68000);
+    check(too_fast.passed == false, "a clock faster than expected fails");
+
+    var too_slow = test_clock(1000, 90000, 60000, 68000);
+    check(too_slow.passed == false, "a clock slower than expected fails");
+
+    # The check must be wrap-safe: a counter that rolled over mid-measurement is not a failure.
+    var wrapped = test_clock(0xFFFFFF00, 0x00000100, 400, 600);
+    check(wrapped.passed == true, "a wrap during the measurement is handled");
+}
+
+# ── 4. the verdict logic ──────────────────────────────────────────────────
+func test_verdicts() {
+    var clean = SelfTestReport.init();
+    clean.add(TestResult.init("ram", true, "ok", true));
+    clean.add(TestResult.init("flash", true, "ok", true));
+    check(clean.verdict == VERDICT_CONTINUE, "all passing means continue");
+    check(equals(clean.verdict_name(), "continue") == true, "and says so");
+
+    # A non-fatal failure degrades rather than refusing: a watchdog with a different window still protects
+    # the system, and refusing to boot over it would be worse.
+    var degraded = SelfTestReport.init();
+    degraded.add(TestResult.init("ram", true, "ok", true));
+    degraded.add(TestResult.init("watchdog", false, "wrong window", false));
+    check(degraded.verdict == VERDICT_DEGRADE, "a non-fatal failure degrades");
+    check_int(degraded.failures as i64, 1, "the failure is counted");
+    check_int(degraded.fatal_failures as i64, 0, "but not as fatal");
+
+    # A fatal failure refuses, and a later pass does not undo it.
+    var refused = SelfTestReport.init();
+    refused.add(TestResult.init("ram", false, "3 failures", true));
+    refused.add(TestResult.init("flash", true, "ok", true));
+    check(refused.verdict == VERDICT_REFUSE, "a fatal failure refuses to start");
+    check(equals(refused.verdict_name(), "refuse") == true, "and says so");
+}
+
+# ── 5. the configuration store round trip ─────────────────────────────────
+var PAGE_A: [u8; 256];
+var PAGE_B: [u8; 256];
+
+func test_nvm_roundtrip() {
+    var store = NvmStore.init(&PAGE_A, &PAGE_B, 256);
+    store.erase();
+
+    # Nothing saved yet: load must fail rather than return zeros.
+    check(store.load().is_err() == true, "an empty store reports an error, not zeros");
+
+    var config: [u8; 8];
+    config[0] = 1; config[1] = 2; config[2] = 3; config[3] = 4;
+    config[4] = 5; config[5] = 6; config[6] = 7; config[7] = 8;
+
+    var saved = store.save(&config, 8);
+    check(saved.is_ok() == true, "the first save succeeds");
+    check_int(saved.unwrap() as i64, 1, "the sequence number starts at one");
+
+    var loaded = store.load();
+    check(loaded.is_ok() == true, "the record loads back");
+    if (loaded.is_ok() == true) {
+        var record = loaded.unwrap();
+        check_int(record.length as i64, 8, "the length survives");
+        check_int(*(record.payload) as i64, 1, "the first byte survives");
+        check_int(*(record.payload + 7) as i64, 8, "the last byte survives");
+    }
+
+    # A second save goes to the other page, and the sequence increases.
+    config[0] = 99;
+    var second = store.save(&config, 8);
+    check(second.is_ok() == true, "the second save succeeds");
+    check_int(second.unwrap() as i64, 2, "the sequence advances");
+
+    var reloaded = store.load();
+    if (reloaded.is_ok() == true) {
+        check_int(*(reloaded.unwrap().payload) as i64, 99, "the newer record wins");
+    }
+
+    # Both pages hold a valid record, so a torn write on one still leaves the other.
+    check_int(store.writes_a as i64, 1, "page A was written once");
+    check_int(store.writes_b as i64, 1, "page B was written once");
+}
+
+# ── 6. a torn write falls back to the previous record ─────────────────────
+func test_nvm_torn_write() {
+    var store = NvmStore.init(&PAGE_A, &PAGE_B, 256);
+    store.erase();
+
+    var config: [u8; 4];
+    config[0] = 10; config[1] = 20; config[2] = 30; config[3] = 40;
+    var ignored_first = store.save(&config, 4);
+
+    config[0] = 11;
+    var ignored_second = store.save(&config, 4);
+
+    # Now corrupt the newest record's payload: this is what a reset in the middle of a write looks like.
+    var newest_is_b = true;
+    if (*(&PAGE_B + 0) != 78) { newest_is_b = false; }
+
+    if (newest_is_b == true) {
+        PAGE_B[16] = 0xFF;   # flip a payload byte, leaving the header intact
+    } else {
+        PAGE_A[16] = 0xFF;
+    }
+
+    # The store must fall back to the older record rather than returning the corrupt one.
+    var loaded = store.load();
+    check(loaded.is_ok() == true, "a torn write still leaves a readable record");
+
+    if (loaded.is_ok() == true) {
+        var record = loaded.unwrap();
+        check_int(record.sequence as i64, 1, "the older record is the one that survived");
+        check_int(*(record.payload) as i64, 10, "with its original payload");
+    }
+}
+
+# ── 7. both pages corrupt is an error, not a guess ────────────────────────
+func test_nvm_both_corrupt() {
+    var store = NvmStore.init(&PAGE_A, &PAGE_B, 256);
+    store.erase();
+
+    var config: [u8; 4];
+    config[0] = 1; config[1] = 2; config[2] = 3; config[3] = 4;
+    var ignored_a = store.save(&config, 4);
+    var ignored_b = store.save(&config, 4);
+
+    # Destroy both records.
+    PAGE_A[0] = 0;
+    PAGE_B[0] = 0;
+
+    check(store.load().is_err() == true, "both pages corrupt reports an error");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

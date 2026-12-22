@@ -197,6 +197,8 @@ The low-level layer is written in Nux, including the parts that are traditionall
 | `putchar` over UART, `HAL_GetTick` | `nuxstd/bare/sys_bare.nux` — bounded UART writes, wrap-safe ticks |
 | clock/PLL setup with `while (!lock);` | `bare/clock.nux` — bounded lock wait, revert on failure, derived timings checked |
 | watchdog refreshed from a timer ISR | `bare/watchdog.nux` — window watchdog, early and late both counted, reset cause decoded |
+| power-on self test bolted on later | `bare/selftest.nux` — RAM march, flash CRC, clock plausibility, and a verdict the caller cannot reinterpret |
+| config in a single flash page | `bare/nvm.nux` — two pages, CRC and sequence, survives a brownout mid-write |
 | LDREX/STREX or `__atomic_*` | `AtomicU32` with `has_compare_exchange()` telling you the truth per core |
 
 Only three things remain as intrinsics: the stack pointer initialisation the backend emits before `_start`,
