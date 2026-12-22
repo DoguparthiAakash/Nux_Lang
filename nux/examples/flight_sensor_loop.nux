@@ -30,8 +30,8 @@ const RECOVERY_ATTEMPTS: u16 = 3;
 
 # ─── Controller state ───────────────────────────────────────────────────────
 
-/// Critical state is replicated and voted on read. A single upset in one copy
-/// is outvoted; a disagreement is itself a fault worth logging.
+# Critical state is replicated and voted on read. A single upset in one copy
+# is outvoted; a disagreement is itself a fault worth logging.
 var mode: Tmr[u8] = Tmr[u8].new(MODE_IDLE);
 var last_temperature: Tmr[i32] = Tmr[i32].new(0);
 
@@ -109,14 +109,14 @@ func main() -> never {
 
 # ─── Control law with contracts ─────────────────────────────────────────────
 
-/// Temperature in milli-degrees to a heater command in per-mille.
-///
-/// The contracts are the interesting part:
-///   requires  the input is inside the sensor's physical range;
-///   ensures   the output is inside the actuator's range.
-/// In P2 these are runtime checks; move the module to P3 and the same two lines
-/// become proof obligations, so the binary carries no check at all.
-#[total]
+# Temperature in milli-degrees to a heater command in per-mille.
+#
+# The contracts are the interesting part:
+#   requires  the input is inside the sensor's physical range;
+#   ensures   the output is inside the actuator's range.
+# In P2 these are runtime checks; move the module to P3 and the same two lines
+# become proof obligations, so the binary carries no check at all.
+@[total]
 func control_step(temp_milli_c: i32) -> Result[i32, &str]
     requires { temp_milli_c >= SENSOR_MIN && temp_milli_c <= SENSOR_MAX }
     ensures  { result >= 0 && result <= 1000 }

@@ -1,18 +1,18 @@
-/// nuxml::tensor — an N-dimensional array over caller-provided storage
-///
-/// The numpy of this stack, with two deliberate differences: values are Q16.16 fixed point, and
-/// the storage is always supplied by the caller. That means a tensor cannot fail for lack of
-/// memory, its size is visible in the stack analysis, and two runs on two targets produce
-/// identical bits.
-///
-/// Layout: row-major, strides computed once at construction, up to four dimensions. Four is not
-/// a limitation chosen for simplicity — it is the point past which a fixed-rank tensor stops
-/// being simpler than a flat array with index arithmetic, and every operation here is written
-/// against the strides rather than against the rank, so a 3-D call works without new code.
-///
-/// The fixed-point helpers live at the top of this file rather than in a shared module because
-/// every function below uses them, and a tensor whose arithmetic could differ from its
-/// neighbours' arithmetic is a tensor whose results cannot be compared.
+# nuxml::tensor — an N-dimensional array over caller-provided storage
+#
+# The numpy of this stack, with two deliberate differences: values are Q16.16 fixed point, and
+# the storage is always supplied by the caller. That means a tensor cannot fail for lack of
+# memory, its size is visible in the stack analysis, and two runs on two targets produce
+# identical bits.
+#
+# Layout: row-major, strides computed once at construction, up to four dimensions. Four is not
+# a limitation chosen for simplicity — it is the point past which a fixed-rank tensor stops
+# being simpler than a flat array with index arithmetic, and every operation here is written
+# against the strides rather than against the rank, so a 3-D call works without new code.
+#
+# The fixed-point helpers live at the top of this file rather than in a shared module because
+# every function below uses them, and a tensor whose arithmetic could differ from its
+# neighbours' arithmetic is a tensor whose results cannot be compared.
 
 @[no_std]
 
@@ -31,28 +31,28 @@ func fix_from_int(value: i64) -> i64 {
     return value * FIX_ONE;
 }
 
-/// Truncating conversion, toward zero. The result of a division is not rounded here: rounding
-/// is a policy, and a policy that differs between two functions is a source of disagreement.
+# Truncating conversion, toward zero. The result of a division is not rounded here: rounding
+# is a policy, and a policy that differs between two functions is a source of disagreement.
 func fix_to_int(value: i64) -> i64 {
     return value / FIX_ONE;
 }
 
-/// Rounded conversion, for display and for anything a human reads.
+# Rounded conversion, for display and for anything a human reads.
 func fix_to_int_rounded(value: i64) -> i64 {
     if (value >= 0) { return (value + FIX_HALF) / FIX_ONE; }
     return (value - FIX_HALF) / FIX_ONE;
 }
 
-/// Multiply two fixed-point values. The product of two 16.16 numbers is 32.32, so the shift is
-/// what brings it back to 16.16 — and it is why the intermediate must be i64.
+# Multiply two fixed-point values. The product of two 16.16 numbers is 32.32, so the shift is
+# what brings it back to 16.16 — and it is why the intermediate must be i64.
 func fix_mul(a: i64, b: i64) -> i64 {
     var product = a * b;
     return product / FIX_ONE;
 }
 
-/// Divide, saturating instead of trapping: a tensor full of NaNs is not a thing this stack can
-/// represent, and a division by zero in a gradient is common enough that trapping would make the
-/// library unusable. Callers that need to know check the divisor first.
+# Divide, saturating instead of trapping: a tensor full of NaNs is not a thing this stack can
+# represent, and a division by zero in a gradient is common enough that trapping would make the
+# library unusable. Callers that need to know check the divisor first.
 func fix_div(a: i64, b: i64) -> i64 {
     if (b == 0) {
         if (a >= 0) { return FIX_MAX; }
@@ -62,8 +62,8 @@ func fix_div(a: i64, b: i64) -> i64 {
     return scaled / b;
 }
 
-/// Square root by integer Newton iteration on the fixed-point value. Six iterations from a
-/// reasonable seed is exact to the last bit for the range this stack uses.
+# Square root by integer Newton iteration on the fixed-point value. Six iterations from a
+# reasonable seed is exact to the last bit for the range this stack uses.
 func fix_sqrt(value: i64) -> i64 {
     if (value <= 0) { return 0; }
 
@@ -99,10 +99,10 @@ class Tensor {
     var strides: [usize; 4];
     var length: usize;          # product of dims
 
-    /// Create a tensor over `storage`. Dimensions beyond `rank` are ignored. If the requested
-    /// shape needs more elements than the storage has, `is_valid` is false and every operation
-    /// refuses — a tensor that silently writes past its buffer is the failure this check exists
-    /// to prevent.
+    # Create a tensor over `storage`. Dimensions beyond `rank` are ignored. If the requested
+    # shape needs more elements than the storage has, `is_valid` is false and every operation
+    # refuses — a tensor that silently writes past its buffer is the failure this check exists
+    # to prevent.
     func init(storage: *i64, elements: usize, d0: usize, d1: usize, d2: usize, d3: usize) -> Tensor {
         var tensor = Tensor {
             data: storage,
@@ -164,8 +164,8 @@ class Tensor {
         return true;
     }
 
-    /// Element at (row, column) of a 2-D tensor, computed from strides so the same function works
-    /// after a transpose.
+    # Element at (row, column) of a 2-D tensor, computed from strides so the same function works
+    # after a transpose.
     func at2(&self, row: usize, column: usize) -> i64 {
         var offset = (row * this.strides[0]) + (column * this.strides[1]);
         if (offset >= this.length) { return 0; }
@@ -199,8 +199,8 @@ class Tensor {
         return;
     }
 
-    /// Identity matrix for a square 2-D tensor. The one construction every linear-algebra test
-    /// needs and every hand-written loop gets wrong by forgetting the off-diagonal zero.
+    # Identity matrix for a square 2-D tensor. The one construction every linear-algebra test
+    # needs and every hand-written loop gets wrong by forgetting the off-diagonal zero.
     func fill_identity(&mut self) {
         this.fill_zeros();
         var n = this.rows();
@@ -228,8 +228,8 @@ class Tensor {
 
     # ── elementwise arithmetic ─────────────────────────────────────────────
 
-    /// out = a + b. Shapes must match; a mismatch is reported rather than broadcast, because
-    /// broadcasting rules that differ between two functions are worse than none.
+    # out = a + b. Shapes must match; a mismatch is reported rather than broadcast, because
+    # broadcasting rules that differ between two functions are worse than none.
     func add_into(&mut self, a, b) -> Result[void, &str] {
         if (a.length != b.length || this.length < a.length) {
             return Result[void, &str].err_val("shape mismatch in add");
@@ -287,8 +287,8 @@ class Tensor {
         return;
     }
 
-    /// out = a + alpha * b. The fused form exists because gradient accumulation — the most
-    /// frequent operation in a training loop — otherwise needs a temporary tensor.
+    # out = a + alpha * b. The fused form exists because gradient accumulation — the most
+    # frequent operation in a training loop — otherwise needs a temporary tensor.
     func add_scaled_into(&mut self, a, b, alpha: i64) -> Result[void, &str] {
         if (a.length != b.length || this.length < a.length) {
             return Result[void, &str].err_val("shape mismatch in add_scaled");
@@ -356,7 +356,7 @@ class Tensor {
         return best_index;
     }
 
-    /// Sum along a row of a 2-D tensor, the reduction a softmax and a matmul both need.
+    # Sum along a row of a 2-D tensor, the reduction a softmax and a matmul both need.
     func row_sum(&self, row: usize) -> i64 {
         var total: i64 = 0;
         var column: usize = 0;
@@ -389,7 +389,7 @@ class Tensor {
         return total;
     }
 
-    /// Euclidean norm, via the integer square root rather than a loop of divisions.
+    # Euclidean norm, via the integer square root rather than a loop of divisions.
     func norm(&self) -> i64 {
         return fix_sqrt(this.dot(this));
     }
@@ -397,8 +397,8 @@ class Tensor {
 
 # ─── Free functions ────────────────────────────────────────────────────────
 
-/// out = a @ b for 2-D tensors. The inner loop is written so the stride arithmetic is hoisted:
-/// a matmul in a training loop is the one place where index arithmetic dominates.
+# out = a @ b for 2-D tensors. The inner loop is written so the stride arithmetic is hoisted:
+# a matmul in a training loop is the one place where index arithmetic dominates.
 func matmul(a, b, out) -> Result[void, &str> {
     if (a.rank < 2 || b.rank < 2) {
         return Result[void, &str].err_val("matmul needs 2-D tensors");
@@ -428,7 +428,7 @@ func matmul(a, b, out) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// out = a^T for a 2-D tensor. Requires `out` to have swapped dimensions.
+# out = a^T for a 2-D tensor. Requires `out` to have swapped dimensions.
 func transpose(a, out) -> Result[void, &str> {
     if (a.rank < 2) { return Result[void, &str].err_val("transpose needs 2-D"); }
     if (out.rows() != a.cols() || out.cols() != a.rows()) {
@@ -447,12 +447,12 @@ func transpose(a, out) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// Numerically stable softmax over a row of a 2-D tensor: subtract the maximum before
-/// exponentiating, so a large logit cannot overflow the fixed-point range.
-///
-/// The exponential is a fifth-order polynomial approximation on [-1, 0], which is where the
-/// shifted logits live. It is accurate to about 1e-4 over that range, and it uses no table, so it
-/// costs the same everywhere.
+# Numerically stable softmax over a row of a 2-D tensor: subtract the maximum before
+# exponentiating, so a large logit cannot overflow the fixed-point range.
+#
+# The exponential is a fifth-order polynomial approximation on [-1, 0], which is where the
+# shifted logits live. It is accurate to about 1e-4 over that range, and it uses no table, so it
+# costs the same everywhere.
 func softmax_row(input, row, out) -> Result[void, &str> {
     if (input.cols() != out.cols()) {
         return Result[void, &str].err_val("softmax output has the wrong width");
@@ -496,8 +496,8 @@ func softmax_row(input, row, out) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// exp(x) for x in [-16, 0], as a fixed-point polynomial. The input is a shifted logit, so the
-/// range is exactly what is needed and nothing beyond it is pretended.
+# exp(x) for x in [-16, 0], as a fixed-point polynomial. The input is a shifted logit, so the
+# range is exactly what is needed and nothing beyond it is pretended.
 func fix_exp_negative(x: i64) -> i64 {
     if (x >= 0) { return FIX_ONE; }
     if (x < -16 * FIX_ONE) { return 0; }
@@ -516,8 +516,8 @@ func fix_exp_negative(x: i64) -> i64 {
     return total;
 }
 
-/// Rectified linear unit, elementwise: max(0, x). The activation whose gradient is a comparison,
-/// which is why it is the default in a bounded system.
+# Rectified linear unit, elementwise: max(0, x). The activation whose gradient is a comparison,
+# which is why it is the default in a bounded system.
 func relu_in_place(tensor) {
     var i: usize = 0;
     while (i < tensor.length) {

@@ -1,18 +1,18 @@
-/// nux_resolve/modules — the module graph
-///
-/// Every pass so far has worked on one file. A compiler is not one file: the standard
-/// library is seventeen, the compiler is twenty-two, and an `import` statement is a
-/// promise that the other file will be compiled first.
-///
-/// This module keeps that promise. It resolves import paths against search roots,
-/// builds the dependency graph, refuses cycles (a cycle in a build order is a design
-/// error, not something to break arbitrarily), and produces a topological order the
-/// driver can compile in.
-///
-/// Determinism is a requirement, not a nicety: the order must be stable across runs
-/// or the stage1/stage2 comparison fails for a reason that is not a bug. So imports
-/// are ordered by first appearance in the source, and the topological sort is a
-/// stable depth-first walk, never a hash iteration.
+# nux_resolve/modules — the module graph
+#
+# Every pass so far has worked on one file. A compiler is not one file: the standard
+# library is seventeen, the compiler is twenty-two, and an `import` statement is a
+# promise that the other file will be compiled first.
+#
+# This module keeps that promise. It resolves import paths against search roots,
+# builds the dependency graph, refuses cycles (a cycle in a build order is a design
+# error, not something to break arbitrarily), and produces a topological order the
+# driver can compile in.
+#
+# Determinism is a requirement, not a nicety: the order must be stable across runs
+# or the stage1/stage2 comparison fails for a reason that is not a bug. So imports
+# are ordered by first appearance in the source, and the topological sort is a
+# stable depth-first walk, never a hash iteration.
 
 @[profile(P0)]
 
@@ -24,8 +24,8 @@ import "nux_diagnostics/diagnostics";
 
 # ─── Module ────────────────────────────────────────────────────────────────
 
-/// One source file in the build. `path` is the resolved path; `name` is the import
-/// string as written, which is what a diagnostic should show.
+# One source file in the build. `path` is the resolved path; `name` is the import
+# string as written, which is what a diagnostic should show.
 class Module {
     var name: &str;          # "core/sys" — as written in the import
     var path: &str;          # "lib/nuxstd/core/sys.nux" — where it was found
@@ -101,11 +101,11 @@ class Loader {
         this.graph = ModuleGraph.new();
     }
 
-    /// Load a program: the entry file plus everything it imports, transitively.
-    ///
-    /// The entry file is compiled first in dependency order, last in the list — which
-    /// is why `order` ends with it. A linker that placed the entry point anywhere else
-    /// would produce an image that starts in the wrong place.
+    # Load a program: the entry file plus everything it imports, transitively.
+    #
+    # The entry file is compiled first in dependency order, last in the list — which
+    # is why `order` ends with it. A linker that placed the entry point anywhere else
+    # would produce an image that starts in the wrong place.
     func load(entry_path: &str, library_roots) -> ModuleGraph {
         var i: usize = 0;
         while (i < library_roots.length()) {
@@ -119,7 +119,7 @@ class Loader {
         return this.graph;
     }
 
-    /// Depth-first load. Returns the module's compile order position.
+    # Depth-first load. Returns the module's compile order position.
     func load_module(module) -> u32 {
         if (module.state == STATE_DONE) { return module.order; }
 
@@ -176,11 +176,11 @@ class Loader {
         return module.order;
     }
 
-    /// Turn an import string into a file path.
-    ///
-    /// `import "core/sys"` is resolved relative to the importing file's directory
-    /// first, then against each search root. Relative-first is what lets a module
-    /// refer to its sibling by a short name without the roots having to be exhaustive.
+    # Turn an import string into a file path.
+    #
+    # `import "core/sys"` is resolved relative to the importing file's directory
+    # first, then against each search root. Relative-first is what lets a module
+    # refer to its sibling by a short name without the roots having to be exhaustive.
     func resolve_path(import_name: &str, importing_path: &str) -> &str {
         var candidate = with_extension(import_name);
 
@@ -220,13 +220,13 @@ class Loader {
 
 # ─── Import scanning ───────────────────────────────────────────────────────
 
-/// Collect `import "..."` strings from a source file.
-///
-/// This is a deliberate re-scan rather than a reuse of the lexer: the loader runs
-/// before parsing (it has to, to know what to parse), and a full lex of every file in
-/// the graph just to find imports would double the front-end cost of a build. The scan
-/// is narrow enough that a false positive requires the word `import` inside a comment
-/// followed by a quoted string — and a comment is skipped by the same code.
+# Collect `import "..."` strings from a source file.
+#
+# This is a deliberate re-scan rather than a reuse of the lexer: the loader runs
+# before parsing (it has to, to know what to parse), and a full lex of every file in
+# the graph just to find imports would double the front-end cost of a build. The scan
+# is narrow enough that a false positive requires the word `import` inside a comment
+# followed by a quoted string — and a comment is skipped by the same code.
 func collect_imports(text: &str, module) {
     var i: usize = 0;
     while (i < text.len) {
@@ -359,9 +359,9 @@ func is_word_byte(byte: u8) -> bool {
 
 # ─── Paths ─────────────────────────────────────────────────────────────────
 
-/// Append `.nux` unless the import already carries an extension. `import "core/sys"`
-/// and `import "core/sys.nux"` mean the same file, and both are accepted because
-/// people write both.
+# Append `.nux` unless the import already carries an extension. `import "core/sys"`
+# and `import "core/sys.nux"` mean the same file, and both are accepted because
+# people write both.
 func with_extension(name: &str) -> &str {
     var extension = fs.extension(name);
     if (extension.len > 0) { return name; }
@@ -383,21 +383,21 @@ func with_extension(name: &str) -> &str {
     return str_from_raw(&buffer, name.len + 4);
 }
 
-/// The module name for an entry file: `main.nux` -> `main`.
+# The module name for an entry file: `main.nux` -> `main`.
 func derive_name(path: &str) -> &str {
     return fs.stem(path);
 }
 
 # ─── Selective imports ─────────────────────────────────────────────────────
 
-/// Check that every name a module imports selectively is actually declared in the file it
-/// imports from.
-///
-/// This is a text scan rather than a symbol-table lookup because it runs before any module is
-/// parsed — the loader's whole job is to work out what to parse. It is deliberately generous:
-/// a name is accepted if any declaration form mentions it, and the cost of a false negative
-/// (a missing name that is actually there) is one diagnostic, while the cost of no check at
-/// all is a link error much later.
+# Check that every name a module imports selectively is actually declared in the file it
+# imports from.
+#
+# This is a text scan rather than a symbol-table lookup because it runs before any module is
+# parsed — the loader's whole job is to work out what to parse. It is deliberately generous:
+# a name is accepted if any declaration form mentions it, and the cost of a false negative
+# (a missing name that is actually there) is one diagnostic, while the cost of no check at
+# all is a link error much later.
 func verify_selective_imports(graph, diagnostics) -> u32 {
     var missing: u32 = 0;
 
@@ -435,7 +435,7 @@ func verify_selective_imports(graph, diagnostics) -> u32 {
     return missing;
 }
 
-/// Does this source declare a top-level name in any of the forms the language has?
+# Does this source declare a top-level name in any of the forms the language has?
 func declares_name(text: &str, name: &str) -> bool {
     var keywords: [&str; 7] = ["func ", "class ", "interface ", "const ", "var ", "type ", "extern func "];
 
@@ -486,9 +486,9 @@ func is_word_byte(byte: u8) -> bool {
 
 var SOURCE_BUFFER: [u8; 1048576];
 
-/// Read a module's source into a shared static buffer. One megabyte covers any real
-/// source file; a larger one is reported rather than truncated, because a truncated
-/// source that parses is the worst outcome available.
+# Read a module's source into a shared static buffer. One megabyte covers any real
+# source file; a larger one is reported rather than truncated, because a truncated
+# source that parses is the worst outcome available.
 func read_source(path: &str) -> &str {
     var read = fs.read_whole(path, &SOURCE_BUFFER, 1048576);
     if (read.is_err()) { return ""; }

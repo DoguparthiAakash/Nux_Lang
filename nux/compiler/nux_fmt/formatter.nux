@@ -1,24 +1,24 @@
-/// nux_fmt/formatter — indentation and spacing, and nothing else
-///
-/// Most formatters are rewriting engines: they re-wrap lines, move arguments, split long expressions. That
-/// is also how a formatter corrupts a file — a comment that belonged to the next statement gets attached
-/// to the previous one, a string with a `{` inside confuses the brace tracker, a `#` inside a string
-/// becomes a comment.
-///
-/// So this one has a rule, and the rule is the design: **it never moves code across lines.** It fixes
-/// indentation and the spacing inside a line, and it leaves line breaks exactly where the author put them.
-/// The consequences are worth stating:
-///
-///   * it cannot break a comment, because it never joins or splits a line that contains one;
-///   * it cannot break a string, because the spacing pass skips string literals;
-///   * it is trivially idempotent, which is the property every formatter must have and most need a test
-///     suite to demonstrate;
-///   * it will not fix a badly-wrapped expression. That is a deliberate trade: a formatter that cannot
-///     corrupt code is worth more than one that reflows it.
-///
-/// Indentation comes from brace depth, tracked outside strings and comments. Four spaces per level, which
-/// is the convention in every Nux file in this repository — a formatter that disagrees with the existing
-/// code is a formatter nobody runs.
+# nux_fmt/formatter — indentation and spacing, and nothing else
+#
+# Most formatters are rewriting engines: they re-wrap lines, move arguments, split long expressions. That
+# is also how a formatter corrupts a file — a comment that belonged to the next statement gets attached
+# to the previous one, a string with a `{` inside confuses the brace tracker, a `#` inside a string
+# becomes a comment.
+#
+# So this one has a rule, and the rule is the design: **it never moves code across lines.** It fixes
+# indentation and the spacing inside a line, and it leaves line breaks exactly where the author put them.
+# The consequences are worth stating:
+#
+#   * it cannot break a comment, because it never joins or splits a line that contains one;
+#   * it cannot break a string, because the spacing pass skips string literals;
+#   * it is trivially idempotent, which is the property every formatter must have and most need a test
+#     suite to demonstrate;
+#   * it will not fix a badly-wrapped expression. That is a deliberate trade: a formatter that cannot
+#     corrupt code is worth more than one that reflows it.
+#
+# Indentation comes from brace depth, tracked outside strings and comments. Four spaces per level, which
+# is the convention in every Nux file in this repository — a formatter that disagrees with the existing
+# code is a formatter nobody runs.
 
 @[profile(P0)]
 
@@ -29,8 +29,8 @@ const INDENT_WIDTH: usize = 4;
 
 # ─── Formatting ────────────────────────────────────────────────────────────
 
-/// Format a source file. Returns the formatted text in `out`, or an error when the buffer is too small —
-/// a half-written file is worse than an unformatted one.
+# Format a source file. Returns the formatted text in `out`, or an error when the buffer is too small —
+# a half-written file is worse than an unformatted one.
 func format_source(source: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
     var position: usize = 0;
     var depth: usize = 0;
@@ -102,8 +102,8 @@ func format_source(source: &str, out: *u8, capacity: usize) -> Result[usize, &st
     return Result[usize, &str].ok_val(position);
 }
 
-/// Format into a caller-supplied buffer and report whether the result differs from the input. The
-/// difference flag is what `nux fmt --check` uses, and computing it here avoids formatting twice.
+# Format into a caller-supplied buffer and report whether the result differs from the input. The
+# difference flag is what `nux fmt --check` uses, and computing it here avoids formatting twice.
 class FormatResult {
     var text: &str;
     var length: usize;
@@ -147,9 +147,9 @@ class LineParts {
     }
 }
 
-/// Split a line into its code and its trailing comment. A `#` inside a string is not a comment, and a `"`
-/// inside a comment is not a string — which is why this is one pass with a state machine rather than two
-/// searches.
+# Split a line into its code and its trailing comment. A `#` inside a string is not a comment, and a `"`
+# inside a comment is not a string — which is why this is one pass with a state machine rather than two
+# searches.
 func split_code_and_comment(line: &str) -> LineParts {
     var in_string = false;
     var i: usize = 0;
@@ -174,6 +174,12 @@ func split_code_and_comment(line: &str) -> LineParts {
         }
 
         if (byte == 35) {              # '#'
+            # `#[...]` is an attribute, not a comment: the lexer treats it as code, so the formatter must too,
+            # or a legacy attribute line would be indented as prose and lose its meaning.
+            if (i + 1 < line.len && line.byte_at(i + 1) == 91) {
+                i = i + 1;
+                continue;
+            }
             return LineParts.init(slice(line, 0, i), trim_right(slice(line, i, line.len)));
         }
 
@@ -183,8 +189,8 @@ func split_code_and_comment(line: &str) -> LineParts {
     return LineParts.init(line, "");
 }
 
-/// Net brace change for a line, counting only braces outside strings and comments. The caller has already
-/// separated the comment, so only strings remain to worry about.
+# Net brace change for a line, counting only braces outside strings and comments. The caller has already
+# separated the comment, so only strings remain to worry about.
 func brace_delta(code: &str) -> usize {
     var opens: usize = 0;
     var closes: usize = 0;
@@ -211,7 +217,7 @@ func brace_delta(code: &str) -> usize {
     return opens - closes;
 }
 
-/// How many closing braces this line starts with, so a line like `}` or `} else {` dedents.
+# How many closing braces this line starts with, so a line like `}` or `} else {` dedents.
 func count_leading_closes(code: &str) -> usize {
     var count: usize = 0;
     var i: usize = 0;
@@ -231,19 +237,19 @@ func count_leading_closes(code: &str) -> usize {
 
 # ─── Spacing ───────────────────────────────────────────────────────────────
 
-/// Normalise the spaces inside one line of code.
-///
-/// The rules, in the order they matter:
-///   * no space before `,` `;` `)` `]`;
-///   * one space after `,`;
-///   * no space just inside `(` or `[`;
-///   * one space around binary operators and `=`, `->`, `=>`;
-///   * no space after a unary `!` or `&`/`*` in a pointer type — approximated by "no space after a prefix
-///     character at the start of a token run", which is conservative;
-///   * collapse runs of spaces to one, except in strings.
-///
-/// A conservative rule that leaves some spacing alone is better than an aggressive one that changes a
-/// meaning. `&mut x` stays as written; `a  +  b` becomes `a + b`.
+# Normalise the spaces inside one line of code.
+#
+# The rules, in the order they matter:
+#   * no space before `,` `;` `)` `]`;
+#   * one space after `,`;
+#   * no space just inside `(` or `[`;
+#   * one space around binary operators and `=`, `->`, `=>`;
+#   * no space after a unary `!` or `&`/`*` in a pointer type — approximated by "no space after a prefix
+#     character at the start of a token run", which is conservative;
+#   * collapse runs of spaces to one, except in strings.
+#
+# A conservative rule that leaves some spacing alone is better than an aggressive one that changes a
+# meaning. `&mut x` stays as written; `a  +  b` becomes `a + b`.
 func normalize_spacing(code: &str) -> &str {
     var buffer: [u8; 4096];
     var position: usize = 0;

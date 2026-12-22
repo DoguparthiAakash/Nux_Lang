@@ -1,17 +1,17 @@
-/// nuxstd::core::time — monotonic time, deadlines and calendar dates
-///
-/// Two different clocks live in this file, and confusing them is the bug this module
-/// exists to prevent:
-///
-///   * **monotonic** — never goes backwards, never jumps, good for measuring and for
-///     timeouts. This is what `now_ns` returns.
-///   * **civil** — year/month/day/hour, for a log line a human reads. Derived from
-///     the monotonic value plus a boot epoch, and deliberately not used for anything
-///     that decides behaviour.
-///
-/// A deadline computed from the civil clock can be wrong by an hour when the clock
-/// is corrected. A deadline computed from the monotonic clock cannot. Every timer in
-/// this module uses the monotonic one, and the type names say so.
+# nuxstd::core::time — monotonic time, deadlines and calendar dates
+#
+# Two different clocks live in this file, and confusing them is the bug this module
+# exists to prevent:
+#
+#   * **monotonic** — never goes backwards, never jumps, good for measuring and for
+#     timeouts. This is what `now_ns` returns.
+#   * **civil** — year/month/day/hour, for a log line a human reads. Derived from
+#     the monotonic value plus a boot epoch, and deliberately not used for anything
+#     that decides behaviour.
+#
+# A deadline computed from the civil clock can be wrong by an hour when the clock
+# is corrected. A deadline computed from the monotonic clock cannot. Every timer in
+# this module uses the monotonic one, and the type names say so.
 
 @[no_std]
 
@@ -21,9 +21,9 @@ import "core/string";
 
 # ─── Instants and durations ────────────────────────────────────────────────
 
-/// Nanoseconds since boot. A distinct type rather than a bare u64, so a duration and
-/// an instant cannot be added together by accident — a mistake that is invisible in
-/// code and wrong in every case.
+# Nanoseconds since boot. A distinct type rather than a bare u64, so a duration and
+# an instant cannot be added together by accident — a mistake that is invisible in
+# code and wrong in every case.
 class Instant {
     var nanos: u64;
 
@@ -59,9 +59,9 @@ class Instant {
         return this.nanos / 1000000000;
     }
 
-    /// Nanoseconds since `earlier`. Saturating: a value from the future yields zero
-    /// rather than a huge number, because that is the answer that makes a timeout
-    /// fire instead of never firing.
+    # Nanoseconds since `earlier`. Saturating: a value from the future yields zero
+    # rather than a huge number, because that is the answer that makes a timeout
+    # fire instead of never firing.
     func since(&self, earlier: Instant) -> u64 {
         if (this.nanos < earlier.nanos) { return 0; }
         return this.nanos - earlier.nanos;
@@ -78,8 +78,8 @@ class Instant {
 
 # ─── Deadlines and timeouts ────────────────────────────────────────────────
 
-/// A point in time by which something must be done. The check is a comparison
-/// against the monotonic clock, which is why this is safe to use in a control loop.
+# A point in time by which something must be done. The check is a comparison
+# against the monotonic clock, which is why this is safe to use in a control loop.
 class Deadline {
     var expires_at: Instant;
     var started_at: Instant;
@@ -104,15 +104,15 @@ class Deadline {
         return Instant.now().nanos >= this.expires_at.nanos;
     }
 
-    /// Nanoseconds left, or 0 when already expired. Never underflows.
+    # Nanoseconds left, or 0 when already expired. Never underflows.
     func remaining(&self) -> u64 {
         var now = Instant.now().nanos;
         if (now >= this.expires_at.nanos) { return 0; }
         return this.expires_at.nanos - now;
     }
 
-    /// How far past the deadline we are. The number a WCET report cares about: a task
-    /// that finished 40 µs late is a different problem from one that finished on time.
+    # How far past the deadline we are. The number a WCET report cares about: a task
+    # that finished 40 µs late is a different problem from one that finished on time.
     func overrun(&self) -> u64 {
         var now = Instant.now().nanos;
         if (now <= this.expires_at.nanos) { return 0; }
@@ -124,8 +124,8 @@ class Deadline {
     }
 }
 
-/// A stopwatch: start once, read many times. Used by the build driver to report
-/// per-phase timings without threading a start value through every call.
+# A stopwatch: start once, read many times. Used by the build driver to report
+# per-phase timings without threading a start value through every call.
 class Stopwatch {
     var started: Instant;
     var stopped: Instant;
@@ -168,9 +168,9 @@ class Stopwatch {
 
 # ─── Rate limiting ─────────────────────────────────────────────────────────
 
-/// "At most once per interval" — the shape of every housekeeping task, log throttle
-/// and sensor poll in a flight system. The check is two comparisons and an
-/// assignment, so it is safe in a fast loop.
+# "At most once per interval" — the shape of every housekeeping task, log throttle
+# and sensor poll in a flight system. The check is two comparisons and an
+# assignment, so it is safe in a fast loop.
 class RateLimit {
     var interval_ns: u64;
     var last_at: Instant;
@@ -184,7 +184,7 @@ class RateLimit {
         };
     }
 
-    /// True when the interval has elapsed since the last accepted call.
+    # True when the interval has elapsed since the last accepted call.
     func due(&mut self) -> bool {
         var now = Instant.now();
         if (now.since(this.last_at) >= this.interval_ns) {
@@ -195,9 +195,9 @@ class RateLimit {
         return false;
     }
 
-    /// How many calls were dropped since the last accepted one. Reported in
-    /// telemetry: a throttle that is suppressing thousands of events is telling you
-    /// the interval is wrong or the fault is storming.
+    # How many calls were dropped since the last accepted one. Reported in
+    # telemetry: a throttle that is suppressing thousands of events is telling you
+    # the interval is wrong or the fault is storming.
     func dropped(&self) -> u32 {
         return this.suppressed;
     }
@@ -205,7 +205,7 @@ class RateLimit {
 
 # ─── Civil time ────────────────────────────────────────────────────────────
 
-/// A calendar timestamp, for log lines only. Behaviour never depends on this.
+# A calendar timestamp, for log lines only. Behaviour never depends on this.
 class CivilTime {
     var year: i32;
     var month: u32;      # 1..12
@@ -215,9 +215,9 @@ class CivilTime {
     var second: u32;
     var millis: u32;
 
-    /// Convert a Unix-epoch second count to a civil date, by the days-to-civil
-    /// algorithm (Howard Hinnant's version). No leap-second table, no library, and it
-    /// is exact for every date from 1970 to well past the mission.
+    # Convert a Unix-epoch second count to a civil date, by the days-to-civil
+    # algorithm (Howard Hinnant's version). No leap-second table, no library, and it
+    # is exact for every date from 1970 to well past the mission.
     func from_unix_seconds(epoch_seconds: i64) -> CivilTime {
         var seconds_in_day: i64 = 86400;
         var days = epoch_seconds / seconds_in_day;
@@ -255,8 +255,8 @@ class CivilTime {
         return time;
     }
 
-    /// `2026-12-22 14:05:31.250` — sortable, unambiguous, and the format every log
-    /// analyser already understands.
+    # `2026-12-22 14:05:31.250` — sortable, unambiguous, and the format every log
+    # analyser already understands.
     func format(&self) -> Result[String, &str] {
         var out = String.with_capacity(24);
         var year = out.push_str(pad_int(self.year as i64, 4));
@@ -281,9 +281,9 @@ class CivilTime {
 
 # ─── Formatting helpers ────────────────────────────────────────────────────
 
-/// Zero-padded integer as text, for timestamps and hex dumps. The static buffer is
-/// shared, which is safe because the caller copies the bytes immediately — and it is
-/// documented here so nobody stores the result.
+# Zero-padded integer as text, for timestamps and hex dumps. The static buffer is
+# shared, which is safe because the caller copies the bytes immediately — and it is
+# documented here so nobody stores the result.
 var PAD_BUFFER: [u8; 24];
 
 func pad_int(value: i64, width: u32) -> &str {

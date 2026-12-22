@@ -1,20 +1,20 @@
-/// nuxstd::core::mmio — device registers, by field name
-///
-/// Most driver code in C is bit arithmetic: `REG = (REG & ~(0x7 << 4)) | (mode << 4)`. It is correct, it is
-/// unreadable, and every driver reimplements it slightly differently. This module makes the field the unit:
-/// a register is declared once with its fields, and the driver writes `reg.set(reg.MODE, 3)`.
-///
-/// Four rules, and they are the ones that keep a driver from corrupting a peripheral:
-///
-///   1. **A read-modify-write is not atomic.** An interrupt that writes the same register between the read
-///      and the write loses one of the two updates. `modify` documents this and offers the critical-section
-///      form; the caller chooses, because only the caller knows whether the interrupt touches that register.
-///   2. **Every write is followed by a barrier.** A device write that is reordered after the next one is a
-///      bug that appears only at -O2, on one part, on one day.
-///   3. **Write-1-to-clear is its own function.** Status registers clear on writing a one, and using `clear`
-///      on them sets every bit you meant to clear. A separate name is the cheapest possible fix.
-///   4. **Verification is available.** `verify` reads back and compares, for the registers where a silently
-///      failed write is the first sign of a dying bus.
+# nuxstd::core::mmio — device registers, by field name
+#
+# Most driver code in C is bit arithmetic: `REG = (REG & ~(0x7 << 4)) | (mode << 4)`. It is correct, it is
+# unreadable, and every driver reimplements it slightly differently. This module makes the field the unit:
+# a register is declared once with its fields, and the driver writes `reg.set(reg.MODE, 3)`.
+#
+# Four rules, and they are the ones that keep a driver from corrupting a peripheral:
+#
+#   1. **A read-modify-write is not atomic.** An interrupt that writes the same register between the read
+#      and the write loses one of the two updates. `modify` documents this and offers the critical-section
+#      form; the caller chooses, because only the caller knows whether the interrupt touches that register.
+#   2. **Every write is followed by a barrier.** A device write that is reordered after the next one is a
+#      bug that appears only at -O2, on one part, on one day.
+#   3. **Write-1-to-clear is its own function.** Status registers clear on writing a one, and using `clear`
+#      on them sets every bit you meant to clear. A separate name is the cheapest possible fix.
+#   4. **Verification is available.** `verify` reads back and compares, for the registers where a silently
+#      failed write is the first sign of a dying bus.
 
 @[no_std]
 
@@ -23,10 +23,10 @@ import "core/atomic";
 
 # ─── Register ──────────────────────────────────────────────────────────────
 
-/// A 32-bit device register at a fixed address.
-///
-/// The address is a plain integer rather than a pointer so a register can be declared as a constant, and
-/// converted at the point of use — which is where the `unsafe` and its justification belong.
+# A 32-bit device register at a fixed address.
+#
+# The address is a plain integer rather than a pointer so a register can be declared as a constant, and
+# converted at the point of use — which is where the `unsafe` and its justification belong.
 class Register {
     var address: usize;
     var name: &str;
@@ -53,10 +53,10 @@ class Register {
         return;
     }
 
-    /// Read, replace a masked field, write back.
-    ///
-    /// **Not atomic.** If an interrupt writes this register between the read and the write, one update is
-    /// lost. For a register an interrupt also touches, use `modify_critical`.
+    # Read, replace a masked field, write back.
+    #
+    # **Not atomic.** If an interrupt writes this register between the read and the write, one update is
+    # lost. For a register an interrupt also touches, use `modify_critical`.
     func modify(&self, mask: u32, value: u32) -> u32 {
         var current = this.read();
         var updated = (current & ~mask) | (value & mask);
@@ -64,8 +64,8 @@ class Register {
         return updated;
     }
 
-    /// The same read-modify-write with interrupts disabled. Correct on a single core, and documented as not
-    /// being correct across cores — see `core/atomic` for the same caveat.
+    # The same read-modify-write with interrupts disabled. Correct on a single core, and documented as not
+    # being correct across cores — see `core/atomic` for the same caveat.
     func modify_critical(&self, mask: u32, value: u32) -> u32 {
         CRITICAL.enter();
         var current = this.read();
@@ -89,23 +89,23 @@ class Register {
         return current ^ mask;
     }
 
-    /// Write ones to the given bits, leaving the rest alone. This is what a status register means: writing a
-    /// one clears the flag, writing a zero does nothing. Using `clear_bits` on such a register sets every
-    /// bit that was meant to be cleared, which is the classic peripheral bug.
+    # Write ones to the given bits, leaving the rest alone. This is what a status register means: writing a
+    # one clears the flag, writing a zero does nothing. Using `clear_bits` on such a register sets every
+    # bit that was meant to be cleared, which is the classic peripheral bug.
     func write_one_to_clear(&self, mask: u32) {
         this.write(mask);
         return;
     }
 
-    /// Read back and compare. Returns Err when the device did not take the value, which is the first symptom
-    /// of a bus that is failing.
+    # Read back and compare. Returns Err when the device did not take the value, which is the first symptom
+    # of a bus that is failing.
     func verify(&self, expected: u32) -> Result[void, &str> {
         var actual = this.read();
         if (actual == expected) { return Result[void, &str].ok_val(void); }
         return Result[void, &str].err_val("register did not take the written value");
     }
 
-    /// Write and verify, in one call: the form flight code should use.
+    # Write and verify, in one call: the form flight code should use.
     func write_verify(&self, value: u32) -> Result[void, &str> {
         this.write(value);
         return this.verify(value);
@@ -114,10 +114,10 @@ class Register {
 
 # ─── Fields ────────────────────────────────────────────────────────────────
 
-/// A field inside a register: a mask, a shift, and the values it can hold.
-///
-/// Declaring the field once is what makes the driver readable, and declaring its `maximum` is what makes an
-/// out-of-range write visible instead of silently truncating into the neighbouring field.
+# A field inside a register: a mask, a shift, and the values it can hold.
+#
+# Declaring the field once is what makes the driver readable, and declaring its `maximum` is what makes an
+# out-of-range write visible instead of silently truncating into the neighbouring field.
 class Field {
     var mask: u32;
     var shift: u32;
@@ -128,13 +128,13 @@ class Field {
         return Field { mask: m, shift: s, name: n, maximum: max_value };
     }
 
-    /// Extract this field's value from a register value.
+    # Extract this field's value from a register value.
     func extract(&self, register_value: u32) -> u32 {
         return (register_value & this.mask) >> this.shift;
     }
 
-    /// Place a value into the field's position, masked. Does not validate: use `encode_checked` where the
-    /// value comes from outside the program.
+    # Place a value into the field's position, masked. Does not validate: use `encode_checked` where the
+    # value comes from outside the program.
     func encode(&self, value: u32) -> u32 {
         return (value << this.shift) & this.mask;
     }
@@ -146,13 +146,13 @@ class Field {
         return Result[u32, &str].ok_val(this.encode(value));
     }
 
-    /// Is this field set to any non-zero value?
+    # Is this field set to any non-zero value?
     func is_set(&self, register_value: u32) -> bool {
         return (register_value & this.mask) != 0;
     }
 }
 
-/// A field bound to a register: get and set without repeating the address or the mask.
+# A field bound to a register: get and set without repeating the address or the mask.
 class FieldRef {
     var register;
     var field;
@@ -173,7 +173,7 @@ class FieldRef {
         return Result[void, &str].ok_val(void);
     }
 
-    /// Set a field in a register an interrupt also touches.
+    # Set a field in a register an interrupt also touches.
     func set_critical(&self, value: u32) -> Result[void, &str] {
         var encoded = this.field.encode_checked(value);
         if (encoded.is_err()) { return Result[void, &str].err_val(encoded.unwrap_err()); }
@@ -182,7 +182,7 @@ class FieldRef {
         return Result[void, &str].ok_val(void);
     }
 
-    /// Set a field and confirm the device took it.
+    # Set a field and confirm the device took it.
     func set_verify(&self, value: u32) -> Result[void, &str> {
         var encoded = this.field.encode_checked(value);
         if (encoded.is_err()) { return Result[void, &str].err_val(encoded.unwrap_err()); }
@@ -194,8 +194,8 @@ class FieldRef {
 
 # ─── Register blocks ───────────────────────────────────────────────────────
 
-/// A contiguous block of registers, addressed by offset. This is how a peripheral is described in a
-/// datasheet, and how a driver should be written: one base address, then named offsets.
+# A contiguous block of registers, addressed by offset. This is how a peripheral is described in a
+# datasheet, and how a driver should be written: one base address, then named offsets.
 class RegisterBlock {
     var base: usize;
 
@@ -219,9 +219,9 @@ class RegisterBlock {
 
 # ─── Helpers ───────────────────────────────────────────────────────────────
 
-/// A register address from a constant, with the conversion in one place. Every driver needs this and every
-/// driver writes it slightly differently; here it is once, and the `unsafe` that it implies is attached to
-/// the one line that does it.
+# A register address from a constant, with the conversion in one place. Every driver needs this and every
+# driver writes it slightly differently; here it is once, and the `unsafe` that it implies is attached to
+# the one line that does it.
 func register_at(address: usize, name: &str) -> Register {
     return Register.init(address, name);
 }

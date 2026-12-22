@@ -1,20 +1,20 @@
-/// std::string — Nux String Operations
-///
-/// Provides fundamental string manipulation for Nux programs.
-/// All strings in Nux are null-terminated byte arrays (*u8),
-/// identical to C strings — zero runtime overhead.
-///
-/// Usage:
-///   import std::string;
-///   var n = string::len("hello");     # 5
-///   var eq = string::eq("hi", "hi");  # true
+# std::string — Nux String Operations
+#
+# Provides fundamental string manipulation for Nux programs.
+# All strings in Nux are null-terminated byte arrays (*u8),
+# identical to C strings — zero runtime overhead.
+#
+# Usage:
+#   import std::string;
+#   var n = string::len("hello");     # 5
+#   var eq = string::eq("hi", "hi");  # true
 
 @[no_std]
 import std::mem;
 
 # ─── Length & Bounds ──────────────────────────────────────────────────────────
 
-/// Return the length of a null-terminated string (excludes the null byte).
+# Return the length of a null-terminated string (excludes the null byte).
 func len(s: *u8) -> u32 {
     var i: u32 = 0;
     var c: u8 = 0;
@@ -34,8 +34,8 @@ func len(s: *u8) -> u32 {
 
 # ─── Comparison ───────────────────────────────────────────────────────────────
 
-/// Compare two null-terminated strings.
-/// Returns true if they are identical.
+# Compare two null-terminated strings.
+# Returns true if they are identical.
 func eq(a: *u8, b: *u8) -> bool {
     var i: u32 = 0;
     while (true) {
@@ -58,7 +58,7 @@ func eq(a: *u8, b: *u8) -> bool {
     return false;
 }
 
-/// Returns true if `s` starts with `prefix`.
+# Returns true if `s` starts with `prefix`.
 func starts_with(s: *u8, prefix: *u8) -> bool {
     var i: u32 = 0;
     while (true) {
@@ -82,7 +82,7 @@ func starts_with(s: *u8, prefix: *u8) -> bool {
     return false;
 }
 
-/// Returns true if `s` ends with `suffix`.
+# Returns true if `s` ends with `suffix`.
 func ends_with(s: *u8, suffix: *u8) -> bool {
     var slen = len(s);
     var sufflen = len(suffix);
@@ -110,8 +110,8 @@ func ends_with(s: *u8, suffix: *u8) -> bool {
 
 # ─── Copy & Concat ────────────────────────────────────────────────────────────
 
-/// Copy string `src` into buffer `dst`. Buffer must be large enough.
-/// Null-terminates `dst`. Returns number of bytes copied (excluding null).
+# Copy string `src` into buffer `dst`. Buffer must be large enough.
+# Null-terminates `dst`. Returns number of bytes copied (excluding null).
 func str_copy(dst: *u8, src: *u8) -> u32 {
     var i: u32 = 0;
     while (true) {
@@ -131,9 +131,9 @@ func str_copy(dst: *u8, src: *u8) -> u32 {
     return i;
 }
 
-/// Concatenate `src` onto the end of `dst`.
-/// `dst` must have enough space for both strings + null terminator.
-/// Returns total length of the resulting string.
+# Concatenate `src` onto the end of `dst`.
+# `dst` must have enough space for both strings + null terminator.
+# Returns total length of the resulting string.
 func concat(dst: *u8, src: *u8) -> u32 {
     var dst_len = len(dst);
     # Start writing src at the null terminator of dst
@@ -159,8 +159,8 @@ func concat(dst: *u8, src: *u8) -> u32 {
 
 # ─── Search ───────────────────────────────────────────────────────────────────
 
-/// Find first occurrence of byte `ch` in string `s`.
-/// Returns offset of the character, or 0xFFFFFFFF if not found.
+# Find first occurrence of byte `ch` in string `s`.
+# Returns offset of the character, or 0xFFFFFFFF if not found.
 func find_char(s: *u8, ch: u8) -> u32 {
     var i: u32 = 0;
     while (true) {
@@ -179,9 +179,9 @@ func find_char(s: *u8, ch: u8) -> u32 {
 
 # ─── Numeric Conversion ───────────────────────────────────────────────────────
 
-/// Convert an unsigned 32-bit integer to a decimal ASCII string.
-/// Writes result into `buf`. `buf` must be at least 11 bytes.
-/// Returns number of digits written (not counting null terminator).
+# Convert an unsigned 32-bit integer to a decimal ASCII string.
+# Writes result into `buf`. `buf` must be at least 11 bytes.
+# Returns number of digits written (not counting null terminator).
 func u32_to_str(val: u32, buf: *u8) -> u32 {
     if (val == 0) {
         asm("movb $48, (%0)\n\t" : : "r"(buf));     # '0'
@@ -225,8 +225,8 @@ func u32_to_str(val: u32, buf: *u8) -> u32 {
     return digits_len;
 }
 
-/// Convert a decimal ASCII string to a u32.
-/// Stops at the first non-digit character.
+# Convert a decimal ASCII string to a u32.
+# Stops at the first non-digit character.
 func str_to_u32(s: *u8) -> u32 {
     var result: u32 = 0;
     var i: u32 = 0;

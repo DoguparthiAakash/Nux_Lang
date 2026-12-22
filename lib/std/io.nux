@@ -1,15 +1,15 @@
-/// std::io — Nux I/O Standard Library
-///
-/// Provides platform-independent print/read operations for both
-/// bare-metal (VGA text mode) and user-space (Linux/Windows stdout).
-///
-/// On bare metal (Navi OS): writes to VGA text buffer at 0xB8000.
-/// On user-space: the native compiler backend maps to write(1,...).
-///
-/// Usage:
-///   import std::io;
-///   io::print("Hello, World!\n");
-///   io::print_u32(42);
+# std::io — Nux I/O Standard Library
+#
+# Provides platform-independent print/read operations for both
+# bare-metal (VGA text mode) and user-space (Linux/Windows stdout).
+#
+# On bare metal (Navi OS): writes to VGA text buffer at 0xB8000.
+# On user-space: the native compiler backend maps to write(1,...).
+#
+# Usage:
+#   import std::io;
+#   io::print("Hello, World!\n");
+#   io::print_u32(42);
 
 @[no_std]
 import std::hw;
@@ -95,7 +95,7 @@ func scroll_up() {
     }
 }
 
-/// Clear the entire screen (fill with spaces using current color).
+# Clear the entire screen (fill with spaces using current color).
 func clear() {
     vga_col = 0;
     vga_row = 0;
@@ -112,7 +112,7 @@ func clear() {
 
 # ─── Character Output ─────────────────────────────────────────────────────────
 
-/// Print a single character.
+# Print a single character.
 func print_char(ch: u8) {
     if (ch == 10) {   # '\n' newline
         vga_col = 0;
@@ -146,7 +146,7 @@ func print_char(ch: u8) {
 
 # ─── String Output ────────────────────────────────────────────────────────────
 
-/// Print a null-terminated string.
+# Print a null-terminated string.
 func print(str: *u8) {
     var i: u32 = 0;
     while (true) {
@@ -162,20 +162,20 @@ func print(str: *u8) {
     }
 }
 
-/// Print a null-terminated string followed by a newline.
+# Print a null-terminated string followed by a newline.
 func println(s: *u8) {
     print(s);
     print_char(10);
 }
 
-/// Print an unsigned 32-bit integer in decimal.
+# Print an unsigned 32-bit integer in decimal.
 func print_u32(val: u32) {
     var buf: *u8 = 0x00300000;  # scratch buffer in low memory
     string::u32_to_str(val, buf);
     print(buf);
 }
 
-/// Print an unsigned 32-bit integer in hexadecimal (with "0x" prefix).
+# Print an unsigned 32-bit integer in hexadecimal (with "0x" prefix).
 func print_hex(val: u32) {
     print("0x");
     var digits = "0123456789ABCDEF";
@@ -198,7 +198,7 @@ func print_hex(val: u32) {
     }
 }
 
-/// Print an unsigned 32-bit integer in binary (with "0b" prefix).
+# Print an unsigned 32-bit integer in binary (with "0b" prefix).
 func print_bin(val: u32) {
     print("0b");
     var i: u32 = 31;
@@ -218,7 +218,7 @@ func print_bin(val: u32) {
     }
 }
 
-/// Print a panic message and halt the CPU forever.
+# Print a panic message and halt the CPU forever.
 func panic(msg: *u8) {
     set_color(COLOR_WHITE, COLOR_RED);
     print("\n[KERNEL PANIC] ");
@@ -228,13 +228,13 @@ func panic(msg: *u8) {
 
 # ─── Positioned Output (for editor / file manager) ────────────────────────────
 
-/// Write a single character directly to VGA buffer at (col, row).
+# Write a single character directly to VGA buffer at (col, row).
 func print_char_at(ch: u8, col: u32, row: u32) {
     vga_put_at(ch, col, row);
 }
 
-/// Print a null-terminated string starting at (col, row).
-/// Does not wrap — caller must clip.
+# Print a null-terminated string starting at (col, row).
+# Does not wrap — caller must clip.
 func print_at(s: *u8, col: u32, row: u32) {
     var i: u32 = 0;
     var c_col = col;
@@ -249,14 +249,14 @@ func print_at(s: *u8, col: u32, row: u32) {
     }
 }
 
-/// Print a u32 at (col, row) using scratch memory at 0x00310000.
+# Print a u32 at (col, row) using scratch memory at 0x00310000.
 func print_u32_at(val: u32, col: u32, row: u32) {
     var buf: *u8 = 0x00310000;
     string::u32_to_str(val, buf);
     print_at(buf, col, row);
 }
 
-/// Fill an entire row with spaces (using the current VGA color attribute).
+# Fill an entire row with spaces (using the current VGA color attribute).
 func clear_row(row: u32) {
     var col: u32 = 0;
     while (col < hw::VGA_WIDTH) {
@@ -265,7 +265,7 @@ func clear_row(row: u32) {
     }
 }
 
-/// Fill columns [start_col, start_col+len) on the given row with spaces.
+# Fill columns [start_col, start_col+len) on the given row with spaces.
 func clear_cols(start_col: u32, len: u32, row: u32) {
     var col = start_col;
     var end_col = start_col + len;
@@ -275,7 +275,7 @@ func clear_cols(start_col: u32, len: u32, row: u32) {
     }
 }
 
-/// Move the hardware text cursor to (col, row) via VGA port I/O.
+# Move the hardware text cursor to (col, row) via VGA port I/O.
 func set_cursor(col: u32, row: u32) {
     var pos: u32 = row * hw::VGA_WIDTH + col;
     # High byte of position → register 14

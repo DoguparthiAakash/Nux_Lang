@@ -1,22 +1,22 @@
-/// std::crc — checksums that catch a corrupt frame, not just a noisy one
-///
-/// A checksum is the difference between "the sensor said 300 °C" and "the sensor
-/// said something, and we do not know what". Every byte that crosses a wire, and
-/// every record that survives a reset, goes through one of these.
-///
-/// Bitwise implementations are used deliberately in the flight path: a 1 KB table
-/// is 1 KB of flash and 1 KB of cache pressure on a part with 8 KB of RAM, and a
-/// bitwise CRC-32 costs about 30 cycles per byte on an M0 — affordable at the
-/// data rates a flight bus actually runs at. Table-driven variants are provided
-/// for the hosted path where the flash is free.
+# std::crc — checksums that catch a corrupt frame, not just a noisy one
+#
+# A checksum is the difference between "the sensor said 300 °C" and "the sensor
+# said something, and we do not know what". Every byte that crosses a wire, and
+# every record that survives a reset, goes through one of these.
+#
+# Bitwise implementations are used deliberately in the flight path: a 1 KB table
+# is 1 KB of flash and 1 KB of cache pressure on a part with 8 KB of RAM, and a
+# bitwise CRC-32 costs about 30 cycles per byte on an M0 — affordable at the
+# data rates a flight bus actually runs at. Table-driven variants are provided
+# for the hosted path where the flash is free.
 
 @[no_std]
 @[deterministic]
 
 # ─── CRC-8 (poly 0x07, SMBus) ───────────────────────────────────────────────
 
-/// CRC-8/SMBus. Cheap, catches single-bit and burst errors up to 8 bits. Used
-/// for short register-level exchanges where a 32-bit CRC is overkill.
+# CRC-8/SMBus. Cheap, catches single-bit and burst errors up to 8 bits. Used
+# for short register-level exchanges where a 32-bit CRC is overkill.
 func crc8(data: *u8, len: u32) -> u8 {
     var crc: u8 = 0;
     var i: u32 = 0;
@@ -38,8 +38,8 @@ func crc8(data: *u8, len: u32) -> u8 {
 
 # ─── CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) ──────────────────────────
 
-/// CRC-16/CCITT. The standard for telemetry frames: catches all single and double
-/// bit errors, all odd-length bursts, and any burst up to 16 bits.
+# CRC-16/CCITT. The standard for telemetry frames: catches all single and double
+# bit errors, all odd-length bursts, and any burst up to 16 bits.
 func crc16_ccitt(data: *u8, len: u32) -> u16 {
     var crc: u16 = 0xFFFF;
     var i: u32 = 0;
@@ -61,8 +61,8 @@ func crc16_ccitt(data: *u8, len: u32) -> u16 {
 
 # ─── CRC-32 (poly 0xEDB88320, reflected) ────────────────────────────────────
 
-/// CRC-32/ISO-HDLC. Used for memory blocks and persistent state, where the data
-/// is large and a missed error is expensive.
+# CRC-32/ISO-HDLC. Used for memory blocks and persistent state, where the data
+# is large and a missed error is expensive.
 func crc32_bytes(data: *u8, len: u32) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
     var i: u32 = 0;
@@ -84,8 +84,8 @@ func crc32_bytes(data: *u8, len: u32) -> u32 {
 
 # ─── CRC-32 over 32-bit words ──────────────────────────────────────────────
 
-/// Word-at-a-time CRC for a register block or a state struct. Four times fewer
-/// iterations than the byte form, which matters when scrubbing megabytes.
+# Word-at-a-time CRC for a register block or a state struct. Four times fewer
+# iterations than the byte form, which matters when scrubbing megabytes.
 func crc32_words(data: *u8, len_bytes: u32) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
     var offset: u32 = 0;
@@ -129,9 +129,9 @@ func crc32_words(data: *u8, len_bytes: u32) -> u32 {
 
 # ─── Table-driven CRC-32 (hosted path) ─────────────────────────────────────
 
-/// Table-driven CRC-32 for the hosted build. The table is built once, lazily, into
-/// a static array — no heap, no allocation, and the same result as the bitwise
-/// form (the tests check that equivalence).
+# Table-driven CRC-32 for the hosted build. The table is built once, lazily, into
+# a static array — no heap, no allocation, and the same result as the bitwise
+# form (the tests check that equivalence).
 var CRC32_TABLE: [u32; 256];
 var CRC32_TABLE_READY: bool = false;
 
@@ -169,16 +169,16 @@ func crc32_fast(data: *u8, len: u32) -> u32 {
 
 # ─── Frame helpers ─────────────────────────────────────────────────────────
 
-/// Append a CRC-16 to a frame in place. `buffer` must have room for two more
-/// bytes; the caller owns that check (it knows the buffer size).
+# Append a CRC-16 to a frame in place. `buffer` must have room for two more
+# bytes; the caller owns that check (it knows the buffer size).
 func frame_seal16(buffer: *u8, len: u32) {
     var crc = crc16_ccitt(buffer, len);
     mem_write8(buffer + len, (crc >> 8) as u8);
     mem_write8(buffer + len + 1, (crc & 0xFF) as u8);
 }
 
-/// Verify a sealed frame. Returns false on any mismatch — including a truncated
-/// frame, because a short read changes the CRC as surely as a flipped bit does.
+# Verify a sealed frame. Returns false on any mismatch — including a truncated
+# frame, because a short read changes the CRC as surely as a flipped bit does.
 func frame_verify16(buffer: *u8, len: u32) -> bool {
     var expected = crc16_ccitt(buffer, len);
     var high = mem_read8(buffer + len) as u16;

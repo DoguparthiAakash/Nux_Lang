@@ -1,24 +1,24 @@
-/// nux_borrow/borrowck — ownership and borrowing, checked
-///
-/// The rules, stated once so they can be argued with:
-///
-///   1. A value has exactly one owner. Assigning it to another name **moves** it;
-///      the original is unusable afterwards.
-///   2. Any number of shared borrows (`&T`) may exist at once, but they may not
-///      outlive their owner.
-///   3. A mutable borrow (`&mut T`) is exclusive: no other borrow of any kind may
-///      exist while it is live.
-///   4. A borrow may not escape the function that created it, because the owner
-///      does not outlive the call.
-///
-/// Types that are cheap to copy — integers, floats, bools, raw pointers, references
-/// — are `Copy` and are not moved by assignment. Everything else (String, Vec,
-/// structs, slices) moves. That distinction is what keeps the rules from being
-/// annoying in the ninety percent of code that handles numbers.
-///
-/// This pass runs on the AST rather than MIR because the diagnostics are better
-/// there: the author's own expression is the thing being complained about, not a
-/// lowered instruction.
+# nux_borrow/borrowck — ownership and borrowing, checked
+#
+# The rules, stated once so they can be argued with:
+#
+#   1. A value has exactly one owner. Assigning it to another name **moves** it;
+#      the original is unusable afterwards.
+#   2. Any number of shared borrows (`&T`) may exist at once, but they may not
+#      outlive their owner.
+#   3. A mutable borrow (`&mut T`) is exclusive: no other borrow of any kind may
+#      exist while it is live.
+#   4. A borrow may not escape the function that created it, because the owner
+#      does not outlive the call.
+#
+# Types that are cheap to copy — integers, floats, bools, raw pointers, references
+# — are `Copy` and are not moved by assignment. Everything else (String, Vec,
+# structs, slices) moves. That distinction is what keeps the rules from being
+# annoying in the ninety percent of code that handles numbers.
+#
+# This pass runs on the AST rather than MIR because the diagnostics are better
+# there: the author's own expression is the thing being complained about, not a
+# lowered instruction.
 
 @[profile(P0)]
 
@@ -360,8 +360,8 @@ class BorrowChecker {
         return;
     }
 
-    /// `&x` or `&mut x`. The two rules: an exclusive borrow excludes everything, and
-    /// a shared borrow excludes an exclusive one.
+    # `&x` or `&mut x`. The two rules: an exclusive borrow excludes everything, and
+    # a shared borrow excludes an exclusive one.
     func take_borrow(operand, is_mutable, node) {
         if (operand == 0) { return; }
         if (operand.kind != ND_IDENT) {
@@ -405,7 +405,7 @@ class BorrowChecker {
         return;
     }
 
-    /// `return &local` is always wrong: the local dies when the function returns.
+    # `return &local` is always wrong: the local dies when the function returns.
     func check_returning_borrow(node) {
         if (node == 0) { return; }
         if (node.kind != ND_UNARY) { return; }
@@ -437,11 +437,11 @@ class BorrowChecker {
 
 # ─── Copy types ────────────────────────────────────────────────────────────
 
-/// Is a value of this declared type copied rather than moved?
-///
-/// Primitives, pointers and references are Copy. Arrays of Copy types are Copy.
-/// Everything else — a class, a slice, `String`, `Vec` — moves, because copying it
-/// silently would be a hidden allocation and a hidden cost.
+# Is a value of this declared type copied rather than moved?
+#
+# Primitives, pointers and references are Copy. Arrays of Copy types are Copy.
+# Everything else — a class, a slice, `String`, `Vec` — moves, because copying it
+# silently would be a hidden allocation and a hidden cost.
 func is_copy_type(node) -> bool {
     if (node == 0) { return true; }   # untyped: assume Copy, which is the lenient direction
 

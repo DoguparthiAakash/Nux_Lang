@@ -1,14 +1,14 @@
-/// nuxml::features — preparing columns before a model sees them
-///
-/// Most of the distance between "I have data" and "the model works" is here. A feature on the wrong
-/// scale dominates a distance metric; a missing value silently read as zero becomes a real reading;
-/// a constant column adds a dimension of nothing; a category left as an arbitrary integer implies an
-/// ordering that does not exist.
-///
-/// Every function writes into caller buffers and returns the parameters it used, so the same
-/// transformation can be applied to training data and then to live data — which is the bug this
-/// module exists to prevent. A scaler fitted on the training set and re-fitted on the test set makes
-/// a model look better than it is, every time.
+# nuxml::features — preparing columns before a model sees them
+#
+# Most of the distance between "I have data" and "the model works" is here. A feature on the wrong
+# scale dominates a distance metric; a missing value silently read as zero becomes a real reading;
+# a constant column adds a dimension of nothing; a category left as an arbitrary integer implies an
+# ordering that does not exist.
+#
+# Every function writes into caller buffers and returns the parameters it used, so the same
+# transformation can be applied to training data and then to live data — which is the bug this
+# module exists to prevent. A scaler fitted on the training set and re-fitted on the test set makes
+# a model look better than it is, every time.
 
 @[no_std]
 
@@ -18,8 +18,8 @@ import "nuxml/stats";
 
 # ─── Scaling ───────────────────────────────────────────────────────────────
 
-/// The parameters of a min-max scale: `(x - minimum) * scale`. Stored rather than recomputed so a
-/// live reading is scaled exactly as the training data was.
+# The parameters of a min-max scale: `(x - minimum) * scale`. Stored rather than recomputed so a
+# live reading is scaled exactly as the training data was.
 class MinMax {
     var minimum: i64;
     var maximum: i64;
@@ -39,9 +39,9 @@ class MinMax {
     }
 }
 
-/// Fit a min-max scale to one pass of data. Refuses constant data: scaling by a zero range produces
-/// a column of zeros, and a caller who does not know that will spend an hour wondering why the
-/// feature vanished.
+# Fit a min-max scale to one pass of data. Refuses constant data: scaling by a zero range produces
+# a column of zeros, and a caller who does not know that will spend an hour wondering why the
+# feature vanished.
 func fit_min_max(values, count: usize) -> Result[MinMax, &str> {
     if (count == 0) { return Result[MinMax, &str].err_val("no values"); }
 
@@ -57,7 +57,7 @@ func fit_min_max(values, count: usize) -> Result[MinMax, &str> {
     return Result[MinMax, &str].ok_val(scaled);
 }
 
-/// Apply a fitted scale to a buffer, in place.
+# Apply a fitted scale to a buffer, in place.
 func apply_min_max(values, count: usize, scaled) {
     var i: usize = 0;
     while (i < count) {
@@ -67,7 +67,7 @@ func apply_min_max(values, count: usize, scaled) {
     return;
 }
 
-/// The parameters of a z-score: subtract the mean, divide by the standard deviation.
+# The parameters of a z-score: subtract the mean, divide by the standard deviation.
 class ZScore {
     var mean: i64;
     var spread: i64;
@@ -83,8 +83,8 @@ class ZScore {
     }
 }
 
-/// Fit a z-score. Unlike min-max this keeps the shape of the distribution, which matters when an
-/// outlier is meaningful rather than something to squash.
+# Fit a z-score. Unlike min-max this keeps the shape of the distribution, which matters when an
+# outlier is meaningful rather than something to squash.
 func fit_zscore(values, count: usize) -> Result[ZScore, &str> {
     if (count < 2) { return Result[ZScore, &str].err_val("need at least two values"); }
 
@@ -111,10 +111,10 @@ func apply_zscore(values, count: usize, scaled) {
 
 # ─── Missing values ────────────────────────────────────────────────────────
 
-/// Replace a sentinel with the column mean, and report how many were replaced. The simplest
-/// imputation, and the one to try first: it preserves the mean exactly, which is why a model built
-/// on it can look better than it is. `missing_count` in the return value is the number a reviewer
-/// needs in order to judge that.
+# Replace a sentinel with the column mean, and report how many were replaced. The simplest
+# imputation, and the one to try first: it preserves the mean exactly, which is why a model built
+# on it can look better than it is. `missing_count` in the return value is the number a reviewer
+# needs in order to judge that.
 func impute_mean(values, count: usize, sentinel: i64) -> Result[usize, &str> {
     if (count == 0) { return Result[usize, &str].err_val("no values"); }
 
@@ -145,8 +145,8 @@ func impute_mean(values, count: usize, sentinel: i64) -> Result[usize, &str> {
     return Result[usize, &str].ok_val(filled);
 }
 
-/// Replace a sentinel with the previous valid value — the right imputation for a sensor stream,
-/// where the last known reading is a better guess than the average of the whole flight.
+# Replace a sentinel with the previous valid value — the right imputation for a sensor stream,
+# where the last known reading is a better guess than the average of the whole flight.
 func impute_forward(values, count: usize, sentinel: i64) -> usize {
     var filled: usize = 0;
     var last_valid: i64 = 0;
@@ -170,12 +170,12 @@ func impute_forward(values, count: usize, sentinel: i64) -> usize {
 
 # ─── Categories ────────────────────────────────────────────────────────────
 
-/// Map category ids to dense 0..k-1 indices, and report how many distinct values were found.
-///
-/// Dense indices matter because a category stored as 7, 42 and 1000 looks like a number, and any
-/// model that treats it as one will find a relationship that does not exist. `mapping` is a
-/// `limit`-entry table from original value to dense index, which the caller keeps so live data is
-/// encoded the same way.
+# Map category ids to dense 0..k-1 indices, and report how many distinct values were found.
+#
+# Dense indices matter because a category stored as 7, 42 and 1000 looks like a number, and any
+# model that treats it as one will find a relationship that does not exist. `mapping` is a
+# `limit`-entry table from original value to dense index, which the caller keeps so live data is
+# encoded the same way.
 func fit_categories(values, count: usize, mapping, limit: usize) -> Result[usize, &str> {
     var i: usize = 0;
     while (i < limit) {
@@ -217,9 +217,9 @@ func apply_categories(values, count: usize, mapping, limit: usize) -> Result[voi
     return Result[void, &str].ok_val(void);
 }
 
-/// One-hot encode a category column into `classes` output columns of `count` values each. The output
-/// buffers are supplied as an array of pointers, which is how a caller with a fixed set of columns
-/// hands over storage without allocating.
+# One-hot encode a category column into `classes` output columns of `count` values each. The output
+# buffers are supplied as an array of pointers, which is how a caller with a fixed set of columns
+# hands over storage without allocating.
 func one_hot_into(values, count: usize, classes: usize, outputs) -> Result[void, &str> {
     if (classes == 0) { return Result[void, &str].err_val("no classes"); }
 
@@ -247,12 +247,12 @@ func one_hot_into(values, count: usize, classes: usize, outputs) -> Result[void,
 
 # ─── Splitting ─────────────────────────────────────────────────────────────
 
-/// Split row indices into a training part and a test part, every `k`-th row going to test.
-///
-/// Systematic rather than random, on purpose: a deterministic split makes a result reproducible, and
-/// reproducible is worth more than statistically ideal when the alternative is a number nobody can
-/// re-derive. `fold` selects which residue goes to the test set, so this doubles as k-fold
-/// cross-validation by calling it k times.
+# Split row indices into a training part and a test part, every `k`-th row going to test.
+#
+# Systematic rather than random, on purpose: a deterministic split makes a result reproducible, and
+# reproducible is worth more than statistically ideal when the alternative is a number nobody can
+# re-derive. `fold` selects which residue goes to the test set, so this doubles as k-fold
+# cross-validation by calling it k times.
 func split_indices(rows: usize, k: usize, fold: usize, train, test) -> Result[usize, &str> {
     if (k < 2) { return Result[usize, &str].err_val("a split needs at least two folds"); }
     if (fold >= k) { return Result[usize, &str].err_val("fold out of range"); }
@@ -277,7 +277,7 @@ func split_indices(rows: usize, k: usize, fold: usize, train, test) -> Result[us
     return Result[usize, &str].ok_val(train_count);
 }
 
-/// Count the test rows a split would produce, without building the arrays. Used to size buffers.
+# Count the test rows a split would produce, without building the arrays. Used to size buffers.
 func test_count_for(rows: usize, k: usize, fold: usize) -> usize {
     var count: usize = 0;
     var row: usize = 0;
@@ -290,8 +290,8 @@ func test_count_for(rows: usize, k: usize, fold: usize) -> usize {
 
 # ─── Selection ─────────────────────────────────────────────────────────────
 
-/// Rank features by how much they vary, worst first. A column with near-zero variance contributes
-/// almost nothing to most models, and dropping it early is cheaper than discovering it later.
+# Rank features by how much they vary, worst first. A column with near-zero variance contributes
+# almost nothing to most models, and dropping it early is cheaper than discovering it later.
 func variance_ranking(table, order) {
     var columns = table.column_count();
     var i: usize = 0;

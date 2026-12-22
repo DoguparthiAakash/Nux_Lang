@@ -1,21 +1,21 @@
-/// nux_lower/lower — syntax tree in, MIR out
-///
-/// The pass where the language stops looking like a language. Everything above
-/// this point is syntax; everything below is three-address instructions on basic
-/// blocks, which is what register allocation, instruction selection and the
-/// stack/WCET analyses need.
-///
-/// Two things this pass is careful about, because they are where lowering bugs
-/// hide:
-///
-///   1. **Overflow policy survives.** `+` becomes OP_ADD_CHECKED, `+|` becomes
-///      OP_ADD_SAT, `+%` becomes OP_ADD_WRAP. The operator the author wrote is the
-///      instruction the machine gets. A lowering that normalises them all to OP_ADD
-///      would silently undo the whole checked-arithmetic design.
-///
-///   2. **Control flow becomes explicit.** `if`, `while`, `for`, `loop`, `break`
-///      and `continue` all become branches between blocks, with edges recorded on
-///      both ends so the analyses can walk the graph without re-deriving it.
+# nux_lower/lower — syntax tree in, MIR out
+#
+# The pass where the language stops looking like a language. Everything above
+# this point is syntax; everything below is three-address instructions on basic
+# blocks, which is what register allocation, instruction selection and the
+# stack/WCET analyses need.
+#
+# Two things this pass is careful about, because they are where lowering bugs
+# hide:
+#
+#   1. **Overflow policy survives.** `+` becomes OP_ADD_CHECKED, `+|` becomes
+#      OP_ADD_SAT, `+%` becomes OP_ADD_WRAP. The operator the author wrote is the
+#      instruction the machine gets. A lowering that normalises them all to OP_ADD
+#      would silently undo the whole checked-arithmetic design.
+#
+#   2. **Control flow becomes explicit.** `if`, `while`, `for`, `loop`, `break`
+#      and `continue` all become branches between blocks, with edges recorded on
+#      both ends so the analyses can walk the graph without re-deriving it.
 
 @[profile(P0)]
 
@@ -160,9 +160,9 @@ class Lowerer {
         return;
     }
 
-    /// Record requires/ensures/assumes on the MIR function. The obligation
-    /// generation happens in nux_verify; this pass only preserves the expressions
-    /// and the unsafe audit id, so nothing is lost between the two.
+    # Record requires/ensures/assumes on the MIR function. The obligation
+    # generation happens in nux_verify; this pass only preserves the expressions
+    # and the unsafe audit id, so nothing is lost between the two.
     func attach_contracts(fn, ast) {
         var i: usize = 0;
         while (i < ast.contracts.length()) {
@@ -817,8 +817,8 @@ class Lowerer {
         return this.constant(0, "i64");
     }
 
-    /// The overflow policy of the operator survives lowering. This function is the
-    /// only place that decision is made.
+    # The overflow policy of the operator survives lowering. This function is the
+    # only place that decision is made.
     func lower_binary(node) -> MirValue {
         var left = this.lower_expression(node.child(0));
         var right = this.lower_expression(node.child(1));
@@ -1039,8 +1039,8 @@ func comparison_kind(operator: &str) -> u8 {
     return CMP_GE;
 }
 
-/// Bytes a local of this type occupies in the frame. Conservative: an unknown type
-/// is assumed to be one machine word, and a struct is assumed to be eight.
+# Bytes a local of this type occupies in the frame. Conservative: an unknown type
+# is assumed to be one machine word, and a struct is assumed to be eight.
 func type_size(type_name: &str) -> usize {
     if (str_eq(type_name, "u8") == true || str_eq(type_name, "i8") == true) { return 1; }
     if (str_eq(type_name, "u16") == true || str_eq(type_name, "i16") == true) { return 2; }
@@ -1060,7 +1060,7 @@ func str_eq(a: &str, b: &str) -> bool {
     return true;
 }
 
-/// Entry point used by the pipeline: parse tree in, MIR out.
+# Entry point used by the pipeline: parse tree in, MIR out.
 func lower_to_mir(ast, engine) -> MirModule {
     var lowerer = Lowerer.init(engine);
     return lowerer.lower_module(ast);

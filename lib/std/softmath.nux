@@ -1,28 +1,28 @@
-/// std::softmath — integer math for cores that have no multiplier or divider
-///
-/// ARMv6-M has no divide instruction. AVR has neither multiply nor divide. The
-/// instruction selector lowers division to these functions, so a flight build
-/// never picks up `__aeabi_idiv` from a C library that nobody audited.
-///
-/// All four functions are total, bounded, and branch-deterministic:
-///   * division runs at most 32 iterations, no data-dependent early exit in the
-///     signed path (a data-dependent exit is a timing side channel);
-///   * multiply is schoolbook over 16-bit halves, so its cost is constant;
-///   * nothing here allocates or calls out.
-///
-/// Correctness notes are given per function, because a software divide that is
-/// almost right is the worst kind of bug: it works for every test value and fails
-/// on one input in four billion.
+# std::softmath — integer math for cores that have no multiplier or divider
+#
+# ARMv6-M has no divide instruction. AVR has neither multiply nor divide. The
+# instruction selector lowers division to these functions, so a flight build
+# never picks up `__aeabi_idiv` from a C library that nobody audited.
+#
+# All four functions are total, bounded, and branch-deterministic:
+#   * division runs at most 32 iterations, no data-dependent early exit in the
+#     signed path (a data-dependent exit is a timing side channel);
+#   * multiply is schoolbook over 16-bit halves, so its cost is constant;
+#   * nothing here allocates or calls out.
+#
+# Correctness notes are given per function, because a software divide that is
+# almost right is the worst kind of bug: it works for every test value and fails
+# on one input in four billion.
 
 @[no_std]
 @[deterministic]
 
 # ─── Unsigned divide / remainder ───────────────────────────────────────────
 
-/// Restoring division: 32 iterations of shift-compare-subtract.
-///
-/// For a = q*b + r with 0 <= r < b, this produces q and r. The loop is fixed at 32
-/// iterations regardless of operand values, which keeps the timing constant.
+# Restoring division: 32 iterations of shift-compare-subtract.
+#
+# For a = q*b + r with 0 <= r < b, this produces q and r. The loop is fixed at 32
+# iterations regardless of operand values, which keeps the timing constant.
 func udivmod(a: u32, b: u32) -> (u32, u32) {
     if (b == 0) {
         # Division by zero cannot be reported here — this is the layer below the
@@ -46,9 +46,9 @@ func udivmod(a: u32, b: u32) -> (u32, u32) {
     return (quotient, remainder);
 }
 
-/// Signed divide with truncation toward zero, matching C and Nux `a / b`.
-/// The overflow case INT_MIN / -1 is handled explicitly: without it the negation
-/// of INT_MIN wraps and the result is silently wrong.
+# Signed divide with truncation toward zero, matching C and Nux `a / b`.
+# The overflow case INT_MIN / -1 is handled explicitly: without it the negation
+# of INT_MIN wraps and the result is silently wrong.
 func sdiv(a: i32, b: i32) -> i32 {
     if (b == 0) { return -1; }
     if (a == -2147483648 && b == -1) { return -2147483648; }
@@ -73,7 +73,7 @@ func sdiv(a: i32, b: i32) -> i32 {
     return q as i32;
 }
 
-/// Signed remainder. The sign of the result follows the dividend, as in C.
+# Signed remainder. The sign of the result follows the dividend, as in C.
 func smod(a: i32, b: i32) -> i32 {
     if (b == 0) { return 0; }
     if (a == -2147483648 && b == -1) { return 0; }
@@ -92,12 +92,12 @@ func smod(a: i32, b: i32) -> i32 {
 
 # ─── Checked multiply ──────────────────────────────────────────────────────
 
-/// 32x32 -> 64 multiply, then a check that the high half is only the sign
-/// extension of the low half. Returns (low, overflowed) where overflowed is 1 or
-/// 0 — the same contract the instruction selector expects in r0/r1.
-///
-/// Schoolbook over 16-bit halves: four 16x16 multiplies, all exact, no reliance on
-/// a 64-bit register or a hardware multiplier.
+# 32x32 -> 64 multiply, then a check that the high half is only the sign
+# extension of the low half. Returns (low, overflowed) where overflowed is 1 or
+# 0 — the same contract the instruction selector expects in r0/r1.
+#
+# Schoolbook over 16-bit halves: four 16x16 multiplies, all exact, no reliance on
+# a 64-bit register or a hardware multiplier.
 func smul_checked(a: i32, b: i32) -> (i32, u8) {
     var negative = false;
     var ua: u32 = a as u32;
@@ -136,7 +136,7 @@ func smul_checked(a: i32, b: i32) -> (i32, u8) {
     return (low as i32, 0);
 }
 
-/// Plain 32-bit multiply for targets with no multiplier. Used by the AVR path.
+# Plain 32-bit multiply for targets with no multiplier. Used by the AVR path.
 func umul(a: u32, b: u32) -> u32 {
     var result: u32 = 0;
     var multiplicand = a;
@@ -156,9 +156,9 @@ func umul(a: u32, b: u32) -> u32 {
 
 # ─── Fixed-point helpers for cores without an FPU ──────────────────────────
 
-/// Q16.16 multiply in 32-bit arithmetic, saturating instead of wrapping.
-/// Kept here as well as in std/checked so a bare-metal build can use it without
-/// pulling in the wider library.
+# Q16.16 multiply in 32-bit arithmetic, saturating instead of wrapping.
+# Kept here as well as in std/checked so a bare-metal build can use it without
+# pulling in the wider library.
 func fix16_mul(a: i32, b: i32) -> i32 {
     var (low, overflowed) = smul_checked(a, b);
     if (overflowed == 1) {
@@ -171,8 +171,8 @@ func fix16_mul(a: i32, b: i32) -> i32 {
     return shifted;
 }
 
-/// Q16.16 divide, saturating. Returns 0 on a zero divisor rather than trapping:
-/// a fixed-point control law that divides by zero should clamp, not reset.
+# Q16.16 divide, saturating. Returns 0 on a zero divisor rather than trapping:
+# a fixed-point control law that divides by zero should clamp, not reset.
 func fix16_div(a: i32, b: i32) -> i32 {
     if (b == 0) { return 0; }
 
@@ -205,7 +205,7 @@ func nux_smod(a: i32, b: i32) -> i32 {
     return smod(a, b);
 }
 
-/// Returns (low, overflow_flag) — the ABI the ARM isel expects in r0/r1.
+# Returns (low, overflow_flag) — the ABI the ARM isel expects in r0/r1.
 func nux_smul_checked(a: i32, b: i32) -> (i32, u8) {
     return smul_checked(a, b);
 }

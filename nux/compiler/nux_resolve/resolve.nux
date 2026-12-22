@@ -1,20 +1,20 @@
-/// nux_resolve/resolve — names to declarations
-///
-/// Before this pass, an identifier is a string. After it, every identifier either
-/// points at a declaration or is an error the author has to fix — and the error is
-/// reported once, at the use, rather than becoming a confusing type error three
-/// passes later.
-///
-/// Three jobs, in this order:
-///   1. collect every top-level declaration into a symbol table;
-///   2. reject duplicates, because a name with two meanings is a bug that will
-///      surface as something else entirely;
-///   3. walk function bodies and resolve each identifier against the local scopes
-///      (innermost first) and then the module scope.
-///
-/// The resolver does not type anything. It answers "which declaration is this?",
-/// and the type checker answers "is it used correctly?" — keeping those two
-/// questions apart is what makes the diagnostics readable.
+# nux_resolve/resolve — names to declarations
+#
+# Before this pass, an identifier is a string. After it, every identifier either
+# points at a declaration or is an error the author has to fix — and the error is
+# reported once, at the use, rather than becoming a confusing type error three
+# passes later.
+#
+# Three jobs, in this order:
+#   1. collect every top-level declaration into a symbol table;
+#   2. reject duplicates, because a name with two meanings is a bug that will
+#      surface as something else entirely;
+#   3. walk function bodies and resolve each identifier against the local scopes
+#      (innermost first) and then the module scope.
+#
+# The resolver does not type anything. It answers "which declaration is this?",
+# and the type checker answers "is it used correctly?" — keeping those two
+# questions apart is what makes the diagnostics readable.
 
 @[profile(P0)]
 
@@ -57,7 +57,7 @@ class Symbol {
     }
 }
 
-/// Everything the later passes need to know about one module.
+# Everything the later passes need to know about one module.
 class ModuleInfo {
     var symbols: Vec[Symbol];
     var imports: Vec[&str];
@@ -494,9 +494,9 @@ class Resolver {
 
 # ─── Predeclared names ─────────────────────────────────────────────────────
 
-/// Names the language provides without a declaration. Kept as one list so the
-/// surface is reviewable: anything here is a promise the compiler keeps, and
-/// everything else must be declared.
+# Names the language provides without a declaration. Kept as one list so the
+# surface is reviewable: anything here is a promise the compiler keeps, and
+# everything else must be declared.
 func is_predeclared(name: &str) -> bool {
     # types
     if (str_eq(name, "i8") == true || str_eq(name, "i16") == true || str_eq(name, "i32") == true

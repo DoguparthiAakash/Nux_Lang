@@ -1,13 +1,13 @@
-/// nux_lex/token — tokens, source positions, and the map back to the file
-///
-/// Every token carries a byte range into the original source, and the source map
-/// turns that range into a line and column. That is not a nicety: a diagnostic
-/// that says "error at 4123" is useless, and a diagnostic that says
-/// "main.nux:14:9" is a fix in ten seconds.
-///
-/// Tokens hold no text of their own. They point into the source buffer, so
-/// lexing a 2 MB file does not allocate 2 MB of token strings — which matters,
-/// because the compiler lexes every file in the build.
+# nux_lex/token — tokens, source positions, and the map back to the file
+#
+# Every token carries a byte range into the original source, and the source map
+# turns that range into a line and column. That is not a nicety: a diagnostic
+# that says "error at 4123" is useless, and a diagnostic that says
+# "main.nux:14:9" is a fix in ten seconds.
+#
+# Tokens hold no text of their own. They point into the source buffer, so
+# lexing a 2 MB file does not allocate 2 MB of token strings — which matters,
+# because the compiler lexes every file in the build.
 
 @[profile(P0)]
 
@@ -125,9 +125,9 @@ const TK_MINUSEQ: u16        = 154;
 const TK_STAREQ: u16         = 155;
 const TK_SLASHEQ: u16        = 156;
 
-/// The name of a token kind, for diagnostics and for the parser's error messages.
-/// A parser that says "expected RBRACE" instead of "expected }" is a parser nobody
-/// wants to read errors from.
+# The name of a token kind, for diagnostics and for the parser's error messages.
+# A parser that says "expected RBRACE" instead of "expected }" is a parser nobody
+# wants to read errors from.
 func token_name(kind: u16) -> &str {
     if (kind == TK_EOF) { return "end of file"; }
     if (kind == TK_ERROR) { return "invalid token"; }
@@ -199,7 +199,7 @@ func token_name(kind: u16) -> &str {
 
 # ─── Token ─────────────────────────────────────────────────────────────────
 
-/// One token. `text` is a view into the source, valid as long as the source is.
+# One token. `text` is a view into the source, valid as long as the source is.
 class Token {
     var kind: u16;
     var start: usize;      # byte offset of the first character
@@ -232,8 +232,8 @@ class Token {
 
 # ─── Source map ────────────────────────────────────────────────────────────
 
-/// Turns a byte offset into a line and column. Built once per file, by scanning
-/// for newlines, so a diagnostic anywhere in the file is O(1) to locate.
+# Turns a byte offset into a line and column. Built once per file, by scanning
+# for newlines, so a diagnostic anywhere in the file is O(1) to locate.
 class SourceMap {
     var line_starts: Vec[usize];
     var file_name: &str;
@@ -253,9 +253,9 @@ class SourceMap {
         return map;
     }
 
-    /// Line number (1-based) and column (1-based) for a byte offset. A binary
-    /// search would be faster; a linear scan over line starts is fine for the
-    /// number of diagnostics a file produces, and it is obviously correct.
+    # Line number (1-based) and column (1-based) for a byte offset. A binary
+    # search would be faster; a linear scan over line starts is fine for the
+    # number of diagnostics a file produces, and it is obviously correct.
     func locate(&self, offset: usize) -> (u32, u32) {
         var line: usize = 0;
         var i: usize = 0;
@@ -275,12 +275,12 @@ class SourceMap {
 
 # ─── Token stream ──────────────────────────────────────────────────────────
 
-/// The lexer's output, with the lookahead the parser needs.
-///
-/// `peek(n)` is what makes a recursive-descent parser readable, and a bounded
-/// lookahead (2 tokens) is what keeps it fast and keeps the grammar LL(2) —
-/// a parser that needs unbounded lookahead is a parser that needs a different
-/// grammar, not a bigger buffer.
+# The lexer's output, with the lookahead the parser needs.
+#
+# `peek(n)` is what makes a recursive-descent parser readable, and a bounded
+# lookahead (2 tokens) is what keeps it fast and keeps the grammar LL(2) —
+# a parser that needs unbounded lookahead is a parser that needs a different
+# grammar, not a bigger buffer.
 class TokenStream {
     var tokens: Vec[Token];
     var position: usize;

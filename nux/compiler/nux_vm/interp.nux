@@ -1,28 +1,28 @@
-/// nux_vm/interp — a MIR interpreter
-///
-/// Why an interpreter, in a project whose point is native code: because you cannot test a
-/// compiler by compiling. `nux build` proves the pipeline produces output; it does not
-/// prove the output means what the source said. Running the same MIR in an interpreter and
-/// comparing the answer against the expected one is the cheapest way to catch a lowering
-/// bug that would otherwise surface as wrong behaviour on a board.
-///
-/// It is also how the test suite executes anything at all before the bootstrap exists: a
-/// program can be parsed, lowered and run in one process with no seed, no image and no
-/// hardware.
-///
-/// Three properties make it safe to run untrusted test input:
-///
-///   * **A step budget.** Every instruction costs one step, and the budget is finite. An
-///     infinite loop in a test is an error with a line number, not a hung CI job.
-///   * **A call-depth limit.** Recursion is bounded, so a runaway call chain reports
-///     rather than exhausting the host stack.
-///   * **Traps are values.** A checked overflow, a failed unwrap and an out-of-range index
-///     all stop execution with the code the checker would have emitted, so the interpreter
-///     and the backend agree on what a trap means.
-///
-/// The value model is deliberately simple: one 64-bit word plus a tag. This is not a
-/// language with a dynamic type system; the tags exist so the interpreter can report
-/// "expected int, found pointer" instead of quietly reinterpreting bits.
+# nux_vm/interp — a MIR interpreter
+#
+# Why an interpreter, in a project whose point is native code: because you cannot test a
+# compiler by compiling. `nux build` proves the pipeline produces output; it does not
+# prove the output means what the source said. Running the same MIR in an interpreter and
+# comparing the answer against the expected one is the cheapest way to catch a lowering
+# bug that would otherwise surface as wrong behaviour on a board.
+#
+# It is also how the test suite executes anything at all before the bootstrap exists: a
+# program can be parsed, lowered and run in one process with no seed, no image and no
+# hardware.
+#
+# Three properties make it safe to run untrusted test input:
+#
+#   * **A step budget.** Every instruction costs one step, and the budget is finite. An
+#     infinite loop in a test is an error with a line number, not a hung CI job.
+#   * **A call-depth limit.** Recursion is bounded, so a runaway call chain reports
+#     rather than exhausting the host stack.
+#   * **Traps are values.** A checked overflow, a failed unwrap and an out-of-range index
+#     all stop execution with the code the checker would have emitted, so the interpreter
+#     and the backend agree on what a trap means.
+#
+# The value model is deliberately simple: one 64-bit word plus a tag. This is not a
+# language with a dynamic type system; the tags exist so the interpreter can report
+# "expected int, found pointer" instead of quietly reinterpreting bits.
 
 @[profile(P0)]
 
@@ -155,8 +155,8 @@ class Interpreter {
 
     # ── entry ──────────────────────────────────────────────────────────────
 
-    /// Run a function by name with the given arguments. Returns the result, or void when
-    /// the function traps — the trap code and message say why.
+    # Run a function by name with the given arguments. Returns the result, or void when
+    # the function traps — the trap code and message say why.
     func run(function_name: &str, arguments) -> Value {
         var function = this.module.function(function_name);
         if (function == 0) {
@@ -602,8 +602,8 @@ class Interpreter {
         return;
     }
 
-    /// Map a diagnostic code to the numeric trap code the backend would emit, so a test
-    /// asserting "this program traps with NX0301" means the same thing in both paths.
+    # Map a diagnostic code to the numeric trap code the backend would emit, so a test
+    # asserting "this program traps with NX0301" means the same thing in both paths.
     func code_for(diagnostic_code) -> u16 {
         if (equals(diagnostic_code, "NX0301") == true) { return 0x0105; }
         if (equals(diagnostic_code, "NX0302") == true) { return 0x0104; }
@@ -643,8 +643,8 @@ class Control {
 
 # ─── Convenience ───────────────────────────────────────────────────────────
 
-/// Run a module's `main` and return its exit code (the integer it returned, or 1 when it
-/// trapped). This is what a `nux run` command needs.
+# Run a module's `main` and return its exit code (the integer it returned, or 1 when it
+# trapped). This is what a `nux run` command needs.
 func run_main(mir, step_budget) -> i32 {
     var interpreter = Interpreter.init(mir);
     interpreter.set_budget(step_budget);

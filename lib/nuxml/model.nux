@@ -1,21 +1,21 @@
-/// nuxml::model — saving a trained model so it can be shipped, versioned and checked
-///
-/// A model that exists only in RAM is a model that has to be retrained on the target, which means the
-/// target needs the training data. This module is the file format instead: a header with a version and
-/// a CRC, then the parameters as plain 64-bit values.
-///
-/// Three properties, and each is a decision:
-///
-///   1. **The version is checked, and an unknown one is refused.** Loading a model from a newer
-///      trainer with an older runtime is how a vehicle ends up using parameters it does not understand.
-///      The refusal names both versions, the same way `nux_compat/loader` does for images.
-///   2. **The CRC covers the parameters, not the header.** A corrupt header is caught by the magic and
-///      the length; a corrupt parameter is the dangerous case, and it is the one the checksum is for.
-///   3. **The payload is raw i64.** No compression, no encoding: a model file that can be read with a
-///      hex dump is a model file a reviewer can diff between two training runs.
-///
-/// Fixed point makes this exact: the same parameters save and load to the same bits, so a model
-/// trained on a workstation behaves identically on the target.
+# nuxml::model — saving a trained model so it can be shipped, versioned and checked
+#
+# A model that exists only in RAM is a model that has to be retrained on the target, which means the
+# target needs the training data. This module is the file format instead: a header with a version and
+# a CRC, then the parameters as plain 64-bit values.
+#
+# Three properties, and each is a decision:
+#
+#   1. **The version is checked, and an unknown one is refused.** Loading a model from a newer
+#      trainer with an older runtime is how a vehicle ends up using parameters it does not understand.
+#      The refusal names both versions, the same way `nux_compat/loader` does for images.
+#   2. **The CRC covers the parameters, not the header.** A corrupt header is caught by the magic and
+#      the length; a corrupt parameter is the dangerous case, and it is the one the checksum is for.
+#   3. **The payload is raw i64.** No compression, no encoding: a model file that can be read with a
+#      hex dump is a model file a reviewer can diff between two training runs.
+#
+# Fixed point makes this exact: the same parameters save and load to the same bits, so a model
+# trained on a workstation behaves identically on the target.
 
 @[no_std]
 
@@ -37,9 +37,9 @@ const MODEL_TREE: u32 = 2;
 const MODEL_KMEANS: u32 = 3;
 const MODEL_SCALER: u32 = 4;
 
-/// A loaded model: the kind, the parameter count, and a pointer into the file buffer. The caller keeps
-/// the buffer alive for as long as the model is used — which is the honest ownership model for a system
-/// with no allocator, and the reason `load_model` does not copy.
+# A loaded model: the kind, the parameter count, and a pointer into the file buffer. The caller keeps
+# the buffer alive for as long as the model is used — which is the honest ownership model for a system
+# with no allocator, and the reason `load_model` does not copy.
 class Model {
     var kind: u32;
     var version: u32;
@@ -73,15 +73,15 @@ class Model {
 
 # ─── Saving ────────────────────────────────────────────────────────────────
 
-/// Serialise parameters into `out`. Layout, all little-endian:
-///
-///   0..3    magic "NXM1"
-///   4..7    version
-///   8..11   kind
-///   12..15  parameter count
-///   16..19  CRC-32 of the parameter bytes
-///   20..31  reserved (zero), so a new field does not change the header size
-///   32..    parameters, 8 bytes each
+# Serialise parameters into `out`. Layout, all little-endian:
+#
+#   0..3    magic "NXM1"
+#   4..7    version
+#   8..11   kind
+#   12..15  parameter count
+#   16..19  CRC-32 of the parameter bytes
+#   20..31  reserved (zero), so a new field does not change the header size
+#   32..    parameters, 8 bytes each
 func save_model(parameters, count: usize, kind: u32, out: *u8, capacity: usize) -> Result[usize, &str> {
     var needed = MODEL_HEADER_BYTES + (count * 8);
     if (capacity < needed) {
@@ -119,11 +119,11 @@ func save_model(parameters, count: usize, kind: u32, out: *u8, capacity: usize) 
 
 # ─── Loading ───────────────────────────────────────────────────────────────
 
-/// Load a model, checking magic, version, length and checksum.
-///
-/// The order of the checks is deliberate: the cheap ones first, so a file that is not a model at all
-/// says so without hashing anything, and the checksum last, so a corrupt parameter is reported as
-/// corruption rather than as a mysterious version problem.
+# Load a model, checking magic, version, length and checksum.
+#
+# The order of the checks is deliberate: the cheap ones first, so a file that is not a model at all
+# says so without hashing anything, and the checksum last, so a corrupt parameter is reported as
+# corruption rather than as a mysterious version problem.
 func load_model(buffer: *u8, length: usize) -> Result[Model, &str> {
     if (length < MODEL_HEADER_BYTES) {
         return Result[Model, &str].err_val("file is too short to be a model");
@@ -167,8 +167,8 @@ func load_model(buffer: *u8, length: usize) -> Result[Model, &str> {
     return Result[Model, &str].ok_val(model);
 }
 
-/// Does this file hold the kind of model the caller expects? A tree loaded where a linear model was
-/// expected would read plausible numbers and produce nonsense, so the check is worth making explicit.
+# Does this file hold the kind of model the caller expects? A tree loaded where a linear model was
+# expected would read plausible numbers and produce nonsense, so the check is worth making explicit.
 func expect_kind(model, expected: u32) -> Result[void, &str> {
     if (model.is_valid == false) {
         return Result[void, &str].err_val("model is not loaded");
@@ -179,15 +179,15 @@ func expect_kind(model, expected: u32) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// The bytes a model needs, so a caller can size its buffer before saving.
+# The bytes a model needs, so a caller can size its buffer before saving.
 func model_size(count: usize) -> usize {
     return MODEL_HEADER_BYTES + (count * 8);
 }
 
 # ─── CRC-32 ────────────────────────────────────────────────────────────────
 
-/// CRC-32 (the Ethernet/PNG polynomial). Implemented here rather than imported because it is part of
-/// the file format: a checksum whose polynomial could change is not a checksum.
+# CRC-32 (the Ethernet/PNG polynomial). Implemented here rather than imported because it is part of
+# the file format: a checksum whose polynomial could change is not a checksum.
 func crc32(data: *u8, length: usize) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
     var i: usize = 0;
@@ -235,8 +235,8 @@ func get_u32(buffer: *u8, offset: usize) -> u32 {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-/// The i64 read is written out rather than composed from two u32 reads, so the sign extension is in one
-/// place and cannot be forgotten.
+# The i64 read is written out rather than composed from two u32 reads, so the sign extension is in one
+# place and cannot be forgotten.
 func get_i64(buffer: *u8, offset: usize) -> i64 {
     var value: i64 = 0;
     var i: usize = 0;

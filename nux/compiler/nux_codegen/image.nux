@@ -1,23 +1,23 @@
-/// nux_codegen/image — turning selected instructions into bytes
-///
-/// The last gap in the native path. Everything before this produces *text*: assembly lines
-/// from the instruction selector, symbols from the symbol table, sizes from the layout. An
-/// image is what a programmer flashes, and this is the pass that produces one — in Nux,
-/// rather than by handing a list of strings to a builtin that shells out.
-///
-/// Two outputs, one model:
-///
-///   * **ELF** — for anything with a loader, a debugger or a disassembler.
-///   * **raw binary** — for a boot ROM or a programmer that wants a flat blob.
-///
-/// Both are built from the same `Image` value, so the two cannot disagree about what is in
-/// the program. That is the property worth having: a raw binary that differs from the ELF
-/// built in the same run is a class of bug nobody enjoys debugging.
-///
-/// Instruction *encoding* is not here. The selector emits assembly text, and the assembler
-/// turns it into machine code; this pass assembles the sections, the header, the symbol table
-/// and the layout around whatever bytes come back. Keeping encoding out means the image
-/// writer can be tested with synthetic bytes, which is what `image_test` does.
+# nux_codegen/image — turning selected instructions into bytes
+#
+# The last gap in the native path. Everything before this produces *text*: assembly lines
+# from the instruction selector, symbols from the symbol table, sizes from the layout. An
+# image is what a programmer flashes, and this is the pass that produces one — in Nux,
+# rather than by handing a list of strings to a builtin that shells out.
+#
+# Two outputs, one model:
+#
+#   * **ELF** — for anything with a loader, a debugger or a disassembler.
+#   * **raw binary** — for a boot ROM or a programmer that wants a flat blob.
+#
+# Both are built from the same `Image` value, so the two cannot disagree about what is in
+# the program. That is the property worth having: a raw binary that differs from the ELF
+# built in the same run is a class of bug nobody enjoys debugging.
+#
+# Instruction *encoding* is not here. The selector emits assembly text, and the assembler
+# turns it into machine code; this pass assembles the sections, the header, the symbol table
+# and the layout around whatever bytes come back. Keeping encoding out means the image
+# writer can be tested with synthetic bytes, which is what `image_test` does.
 
 @[profile(P0)]
 
@@ -69,10 +69,10 @@ class Image {
 
 # ─── Building ──────────────────────────────────────────────────────────────
 
-/// Assemble an image from its parts. The order of operations matters and is the same as the
-/// loader's reading order: header, text, rodata, data, string table, symbol table. A writer
-/// and a reader that agree on order are the whole of binary compatibility for a format this
-/// simple.
+# Assemble an image from its parts. The order of operations matters and is the same as the
+# loader's reading order: header, text, rodata, data, string table, symbol table. A writer
+# and a reader that agree on order are the whole of binary compatibility for a format this
+# simple.
 func build(text_bytes, rodata_bytes, data_bytes, bss_bytes, symbols, entry, arch, edition) -> Image {
     var image = Image.new();
     image.text = text_bytes;
@@ -86,10 +86,10 @@ func build(text_bytes, rodata_bytes, data_bytes, bss_bytes, symbols, entry, arch
     return image;
 }
 
-/// Encode an image as ELF32 bytes.
-///
-/// Returns Err rather than a partial image: an ELF that is truncated in the middle of its
-/// section table is a file that fails in a debugger with a message about the debugger.
+# Encode an image as ELF32 bytes.
+#
+# Returns Err rather than a partial image: an ELF that is truncated in the middle of its
+# section table is a file that fails in a debugger with a message about the debugger.
 func to_elf(image) -> Result[Vec[u8], &str> {
     var bytes = Vec[u8].new();
 
@@ -162,9 +162,9 @@ func to_elf(image) -> Result[Vec[u8], &str> {
     return Result[Vec[u8], &str].ok_val(bytes);
 }
 
-/// Encode as a flat binary: text, rodata, data, nothing else. A programmer that wants a blob
-/// wants exactly the loadable bytes, and a header in the middle of it would be written to
-/// flash at the wrong address.
+# Encode as a flat binary: text, rodata, data, nothing else. A programmer that wants a blob
+# wants exactly the loadable bytes, and a header in the middle of it would be written to
+# flash at the wrong address.
 func to_binary(image) -> Vec[u8] {
     var bytes = Vec[u8].new();
     append_all(bytes, image.text);
@@ -173,8 +173,8 @@ func to_binary(image) -> Vec[u8] {
     return bytes;
 }
 
-/// Encode as Intel HEX, for the programmers that take it. Sixteen-byte records, which is what
-/// every tool in the ecosystem assumes.
+# Encode as Intel HEX, for the programmers that take it. Sixteen-byte records, which is what
+# every tool in the ecosystem assumes.
 func to_hex(image) -> Vec[u8] {
     var flat = to_binary(image);
     var output = Vec[u8].new();
@@ -221,8 +221,8 @@ func to_hex(image) -> Vec[u8] {
 
 # ─── Verification before writing ───────────────────────────────────────────
 
-/// What is wrong with this image, if anything. Run before writing a file: an image that
-/// overflows its flash is a build error, and finding out at flash time is too late.
+# What is wrong with this image, if anything. Run before writing a file: an image that
+# overflows its flash is a build error, and finding out at flash time is too late.
 func validate(image, target) -> Vec[&str] {
     var problems = Vec[&str].new();
 
@@ -259,8 +259,8 @@ func validate(image, target) -> Vec[&str] {
     return problems;
 }
 
-/// A short description for the build log: sizes, entry, symbol count. One line, because a
-/// build that prints a paragraph per artefact is a build people stop reading.
+# A short description for the build log: sizes, entry, symbol count. One line, because a
+# build that prints a paragraph per artefact is a build people stop reading.
 func describe(image) -> &str {
     var text = "text " + u32_text(image.text.length() as u32) + " B";
     text = text + ", rodata " + u32_text(image.rodata.length() as u32) + " B";

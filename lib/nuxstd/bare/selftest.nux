@@ -1,22 +1,22 @@
-/// nuxstd::bare::selftest — what the system checks about itself before it trusts itself
-///
-/// A power-on self test answers one question: is this hardware in a state where running the mission software
-/// is defensible? Not "does it work" — nothing at boot can answer that — but "is anything obviously wrong, and
-/// if so, should we refuse to start".
-///
-/// The design decisions, all of them about honesty:
-///
-///   1. **Every test reports what it checked, not just pass or fail.** "RAM: 8192 bytes, 0 failures" is
-///      evidence; "RAM: OK" is a claim.
-///   2. **A test that cannot run is a failure, not a skip.** A flash CRC that cannot be computed because the
-///      bounds are wrong is not a pass, and treating it as one is how a system boots with unverified code.
-///   3. **The verdict is a decision, not a summary.** `continue`, `degrade` or `refuse` — the caller does not
-///      get to reinterpret a failure, because the whole point of a POST is that the decision was made by
-///      something that had the evidence.
-///
-/// The RAM test is a march pattern rather than a checksum: writing a pattern and reading it back detects the
-/// addressing faults and stuck bits that a checksum of existing content cannot, and a flight system's SRAM is
-/// exactly where a cosmic ray is most likely to have left a bit flipped.
+# nuxstd::bare::selftest — what the system checks about itself before it trusts itself
+#
+# A power-on self test answers one question: is this hardware in a state where running the mission software
+# is defensible? Not "does it work" — nothing at boot can answer that — but "is anything obviously wrong, and
+# if so, should we refuse to start".
+#
+# The design decisions, all of them about honesty:
+#
+#   1. **Every test reports what it checked, not just pass or fail.** "RAM: 8192 bytes, 0 failures" is
+#      evidence; "RAM: OK" is a claim.
+#   2. **A test that cannot run is a failure, not a skip.** A flash CRC that cannot be computed because the
+#      bounds are wrong is not a pass, and treating it as one is how a system boots with unverified code.
+#   3. **The verdict is a decision, not a summary.** `continue`, `degrade` or `refuse` — the caller does not
+#      get to reinterpret a failure, because the whole point of a POST is that the decision was made by
+#      something that had the evidence.
+#
+# The RAM test is a march pattern rather than a checksum: writing a pattern and reading it back detects the
+# addressing faults and stuck bits that a checksum of existing content cannot, and a flight system's SRAM is
+# exactly where a cosmic ray is most likely to have left a bit flipped.
 
 @[no_std]
 
@@ -42,7 +42,7 @@ class TestResult {
     }
 }
 
-/// The report: every result, and the verdict derived from them.
+# The report: every result, and the verdict derived from them.
 class SelfTestReport {
     var results: Vec[TestResult];
     var failures: u32;
@@ -79,8 +79,8 @@ class SelfTestReport {
         return "refuse";
     }
 
-    /// One line per test plus the verdict. Printed before anything else runs, so a boot that refuses to
-    /// start leaves its reasons in the log rather than in someone's memory.
+    # One line per test plus the verdict. Printed before anything else runs, so a boot that refuses to
+    # start leaves its reasons in the log rather than in someone's memory.
     func report(&self) {
         print("selftest:\n");
 
@@ -114,11 +114,11 @@ class SelfTestReport {
 const PATTERN_A: u32 = 0x55555555;
 const PATTERN_B: u32 = 0xAAAAAAAA;
 
-/// March a pattern through a region and count the words that do not read back.
-///
-/// Two passes with complementary patterns, because a single pattern cannot detect a bit stuck at the value
-/// that pattern happens to write there. The region is word-aligned by the caller; a byte-granular test would
-/// need to know the bus width, and getting that wrong tests the test.
+# March a pattern through a region and count the words that do not read back.
+#
+# Two passes with complementary patterns, because a single pattern cannot detect a bit stuck at the value
+# that pattern happens to write there. The region is word-aligned by the caller; a byte-granular test would
+# need to know the bus width, and getting that wrong tests the test.
 func test_ram(region: *u32, words: usize) -> u32 {
     var failures: u32 = 0;
 
@@ -159,9 +159,9 @@ func test_ram(region: *u32, words: usize) -> u32 {
     return failures;
 }
 
-/// Address-line test: write a walking-one pattern at every word offset and confirm it appears at exactly that
-/// offset. This is the test that catches an address line that is stuck, which a pattern test alone misses
-/// because a stuck address simply overwrites a neighbour.
+# Address-line test: write a walking-one pattern at every word offset and confirm it appears at exactly that
+# offset. This is the test that catches an address line that is stuck, which a pattern test alone misses
+# because a stuck address simply overwrites a neighbour.
 func test_ram_addressing(region: *u32, words: usize) -> u32 {
     var failures: u32 = 0;
     if (words > 32) { words = 32; }      # a walking-one over the first 32 words is enough
@@ -189,8 +189,8 @@ func test_ram_addressing(region: *u32, words: usize) -> u32 {
 
 # ─── Flash ─────────────────────────────────────────────────────────────────
 
-/// CRC-32 over a flash range. The same polynomial as the model files, so one function covers both and a
-/// reviewer only has to trust one implementation.
+# CRC-32 over a flash range. The same polynomial as the model files, so one function covers both and a
+# reviewer only has to trust one implementation.
 func crc32_flash(start: usize, length: usize) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
     var data = start as *u8;
@@ -212,9 +212,9 @@ func crc32_flash(start: usize, length: usize) -> u32 {
     return crc ^ 0xFFFFFFFF;
 }
 
-/// Does the flash contents match the recorded checksum? The image is checksummed at build time and the value
-/// stored in the image header, so this is the check that catches a corrupted flash write or a bit flip in the
-/// code itself.
+# Does the flash contents match the recorded checksum? The image is checksummed at build time and the value
+# stored in the image header, so this is the check that catches a corrupted flash write or a bit flip in the
+# code itself.
 func test_flash(start: usize, length: usize, expected_crc: u32) -> TestResult {
     if (length == 0) {
         return TestResult.init("flash", false, "no range to check", true);
@@ -232,12 +232,12 @@ func test_flash(start: usize, length: usize, expected_crc: u32) -> TestResult {
 
 # ─── Clock ─────────────────────────────────────────────────────────────────
 
-/// Confirm the system clock is in the range the software assumes.
-///
-/// A clock measured against a second reference is the only way to be sure, and a system without one can only
-/// check plausibility: the tick counter must advance, and it must advance at roughly the rate the design
-/// expects. That is enough to catch a fallback to the internal oscillator, which is the common failure and
-/// produces a system that runs at the wrong speed with no error.
+# Confirm the system clock is in the range the software assumes.
+#
+# A clock measured against a second reference is the only way to be sure, and a system without one can only
+# check plausibility: the tick counter must advance, and it must advance at roughly the rate the design
+# expects. That is enough to catch a fallback to the internal oscillator, which is the common failure and
+# produces a system that runs at the wrong speed with no error.
 func test_clock(tick_before: u32, tick_after: u32, expected_min: u32, expected_max: u32) -> TestResult {
     var elapsed = tick_after -% tick_before;
 
@@ -256,11 +256,11 @@ func test_clock(tick_before: u32, tick_after: u32, expected_min: u32, expected_m
 
 # ─── Watchdog ──────────────────────────────────────────────────────────────
 
-/// Confirm the watchdog is armed and its window is the one the loop was designed for.
-///
-/// A watchdog that is not armed is a system with no last line of defence, and a watchdog with the wrong
-/// window is worse: it resets a working system. Both are checked, because both are invisible until they
-/// matter.
+# Confirm the watchdog is armed and its window is the one the loop was designed for.
+#
+# A watchdog that is not armed is a system with no last line of defence, and a watchdog with the wrong
+# window is worse: it resets a working system. Both are checked, because both are invisible until they
+# matter.
 func test_watchdog(base: usize, expected_window: u32) -> TestResult {
     var control = register_at(base + 0x08, "WDT_CTRL");
     var value = control.read();
@@ -284,11 +284,11 @@ func test_watchdog(base: usize, expected_window: u32) -> TestResult {
 
 # ─── The suite ─────────────────────────────────────────────────────────────
 
-/// Run the whole POST.
-///
-/// Order matters: RAM first, because every later test uses the stack and a broken stack corrupts the report
-/// itself. Flash next, because it is the code being run. Then clock and watchdog, which are checks of
-/// configuration rather than of integrity.
+# Run the whole POST.
+#
+# Order matters: RAM first, because every later test uses the stack and a broken stack corrupts the report
+# itself. Flash next, because it is the code being run. Then clock and watchdog, which are checks of
+# configuration rather than of integrity.
 func run(ram_region: *u32, ram_words: usize, flash_start: usize, flash_length: usize,
          flash_crc: u32, tick_before: u32, tick_after: u32,
          clock_min: u32, clock_max: u32,
@@ -318,10 +318,10 @@ func run(ram_region: *u32, ram_words: usize, flash_start: usize, flash_length: u
     return report;
 }
 
-/// Act on the verdict. `continue` returns; the other two do not.
-///
-/// This function never returns for `refuse`, which is the point: a caller cannot ignore a refusal, because
-/// there is no path through the function that would let it.
+# Act on the verdict. `continue` returns; the other two do not.
+#
+# This function never returns for `refuse`, which is the point: a caller cannot ignore a refusal, because
+# there is no path through the function that would let it.
 func enforce(report) {
     if (report.verdict == VERDICT_CONTINUE) { return; }
 

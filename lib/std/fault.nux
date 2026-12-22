@@ -1,27 +1,27 @@
-/// std::fault — surviving broken hardware
-///
-/// The premise of this module: in flight, hardware fails in ways the datasheet
-/// does not mention. A bit flips in RAM from a cosmic ray. A sensor sticks. The
-/// watchdog fires because a task overran. Power sags for 3 ms during a burn.
-///
-/// None of those are exceptions. There is nothing to throw to, nobody to catch.
-/// So faults are values here: a fault is detected, classified, handled in a
-/// fixed order, and if it cannot be handled the machine goes to a defined safe
-/// state instead of continuing in an unknown one.
-///
-/// Constraints this module obeys, enforced by nux check:
-///   * no allocation — the heap may be the thing that is broken;
-///   * no floating point — NaN in a fault handler is a hang;
-///   * every function is total;
-///   * no locks — a fault can arrive in an interrupt handler.
+# std::fault — surviving broken hardware
+#
+# The premise of this module: in flight, hardware fails in ways the datasheet
+# does not mention. A bit flips in RAM from a cosmic ray. A sensor sticks. The
+# watchdog fires because a task overran. Power sags for 3 ms during a burn.
+#
+# None of those are exceptions. There is nothing to throw to, nobody to catch.
+# So faults are values here: a fault is detected, classified, handled in a
+# fixed order, and if it cannot be handled the machine goes to a defined safe
+# state instead of continuing in an unknown one.
+#
+# Constraints this module obeys, enforced by nux check:
+#   * no allocation — the heap may be the thing that is broken;
+#   * no floating point — NaN in a fault handler is a hang;
+#   * every function is total;
+#   * no locks — a fault can arrive in an interrupt handler.
 
 @[no_std]
 @[deterministic]
 
 # ─── Fault kinds ────────────────────────────────────────────────────────────
 
-/// The closed set of faults the system recognises. A fault that is not in this
-/// list cannot be handled, which is why the wildcard arm always exists.
+# The closed set of faults the system recognises. A fault that is not in this
+# list cannot be handled, which is why the wildcard arm always exists.
 const FAULT_NONE: u8          = 0;
 const FAULT_WATCHDOG: u8      = 1;   # a task missed its deadline
 const FAULT_MEMORY_PARITY: u8 = 2;   # RAM/ECC reported an upset
@@ -59,8 +59,8 @@ class FaultRecord {
 
 # ─── Fault registry ─────────────────────────────────────────────────────────
 
-/// Counts faults per kind without allocating: a fixed table of 16 slots, one
-/// per fault kind. This is what the blackbox logs and what the operator sees.
+# Counts faults per kind without allocating: a fixed table of 16 slots, one
+# per fault kind. This is what the blackbox logs and what the operator sees.
 class FaultRegistry {
     var records: [FaultRecord; 16];
     var used: [bool; 16];
@@ -86,9 +86,9 @@ class FaultRegistry {
         return this.records[kind].count;
     }
 
-    /// Is this a persistent fault (recurring) rather than a transient one?
-    /// Transients get retried; persistent faults escalate. Getting this the
-    /// wrong way round is how a system retries itself into a crash.
+    # Is this a persistent fault (recurring) rather than a transient one?
+    # Transients get retried; persistent faults escalate. Getting this the
+    # wrong way round is how a system retries itself into a crash.
     func is_persistent(&self, kind: u8, threshold: u16) -> bool {
         return this.count_of(kind) >= threshold;
     }
@@ -96,10 +96,10 @@ class FaultRegistry {
 
 # ─── Watchdog ───────────────────────────────────────────────────────────────
 
-/// A watchdog is only useful if it is kicked in exactly one place. The policy
-/// here is deliberately restrictive: every supervised task must report, and the
-/// kick happens only when all of them have. A watchdog kicked by a timer is a
-/// watchdog that cannot notice a hung task.
+# A watchdog is only useful if it is kicked in exactly one place. The policy
+# here is deliberately restrictive: every supervised task must report, and the
+# kick happens only when all of them have. A watchdog kicked by a timer is a
+# watchdog that cannot notice a hung task.
 class Watchdog {
     var deadline_ticks: u32;
     var last_kick: u32;
@@ -113,13 +113,13 @@ class Watchdog {
         this.reported_mask = 0;
     }
 
-    /// A task says it completed this cycle.
+    # A task says it completed this cycle.
     func report(&mut self, task_id: u32) {
         this.reported_mask = this.reported_mask | (1 << task_id);
     }
 
-    /// Called once per cycle, from the highest-priority task. Returns the fault
-    /// kind to record, or FAULT_NONE. Never kicks when a task is missing.
+    # Called once per cycle, from the highest-priority task. Returns the fault
+    # kind to record, or FAULT_NONE. Never kicks when a task is missing.
     func service(&mut self, now: u32) -> u8 {
         var missing = this.supervised_mask & ~this.reported_mask;
         if (missing != 0) {
@@ -146,9 +146,9 @@ func hw_watchdog_kick();
 
 # ─── Triple modular redundancy ──────────────────────────────────────────────
 
-/// Critical state stored three times and majority-voted on every read. A single
-/// bit flip in one copy is outvoted; a disagreement is itself a fault, because
-/// it means an upset happened even though the vote succeeded.
+# Critical state stored three times and majority-voted on every read. A single
+# bit flip in one copy is outvoted; a disagreement is itself a fault, because
+# it means an upset happened even though the vote succeeded.
 class Tmr[T] {
     var a: T;
     var b: T;
@@ -165,8 +165,8 @@ class Tmr[T] {
         this.c = value;
     }
 
-    /// Majority vote. Returns (value, agreed) — agreed is false when all three
-    /// differ, in which case the caller must treat the state as lost.
+    # Majority vote. Returns (value, agreed) — agreed is false when all three
+    # differ, in which case the caller must treat the state as lost.
     func read(&mut self) -> (T, bool) {
         if (this.a == this.b || this.a == this.c) {
             # Repair the odd copy out while we are here, so a transient does not
@@ -183,8 +183,8 @@ class Tmr[T] {
         return (this.a, false);
     }
 
-    /// Bitwise majority over a block of memory, for state too large to copy
-    /// into three fields (a whole struct, a control-law buffer).
+    # Bitwise majority over a block of memory, for state too large to copy
+    # into three fields (a whole struct, a control-law buffer).
     func vote_bytes(dst: *u8, src_a: *u8, src_b: *u8, src_c: *u8, len: u32) {
         var i: u32 = 0;
         while (i < len) {
@@ -197,9 +197,9 @@ class Tmr[T] {
     }
 }
 
-/// Bit-by-bit majority of three bytes. A single flipped bit is outvoted at the
-/// bit level, not just the byte level, so two copies agreeing is enough even
-/// when the third differs in one bit.
+# Bit-by-bit majority of three bytes. A single flipped bit is outvoted at the
+# bit level, not just the byte level, so two copies agreeing is enough even
+# when the third differs in one bit.
 func majority_byte(x: u8, y: u8, z: u8) -> u8 {
     var out: u8 = 0;
     var bit = 0;
@@ -217,9 +217,9 @@ func majority_byte(x: u8, y: u8, z: u8) -> u8 {
 
 # ─── Memory scrubbing ───────────────────────────────────────────────────────
 
-/// Cosmic-ray upsets accumulate: a bit flipped in an unused cell today is a
-/// wrong value next week. Scrubbing walks protected memory on a schedule and
-/// corrects what it can before it is read.
+# Cosmic-ray upsets accumulate: a bit flipped in an unused cell today is a
+# wrong value next week. Scrubbing walks protected memory on a schedule and
+# corrects what it can before it is read.
 class Scrubber {
     var start: *u8;
     var len: u32;
@@ -237,8 +237,8 @@ class Scrubber {
         this.detected = 0;
     }
 
-    /// One slice of the region, sized so the call has a known worst case. The
-    /// caller runs this from a low-priority task with a @[wcet] budget.
+    # One slice of the region, sized so the call has a known worst case. The
+    # caller runs this from a low-priority task with a @[wcet] budget.
     func step(&mut self) -> u8 {
         if (this.len == 0) { return FAULT_NONE; }
         var end = this.cursor + this.stride;
@@ -266,12 +266,12 @@ class Scrubber {
 
 # ─── Brownout-safe state store ─────────────────────────────────────────────
 
-/// State that must survive a reset: the last known-good attitude, the cycle
-/// counter, the reason we went down. Written to a two-slot region so a power
-/// loss during the write cannot destroy both copies.
-///
-/// Slot format: [sequence:u32][crc32:u32][payload...]. On boot the slot with the
-/// valid CRC and the higher sequence wins.
+# State that must survive a reset: the last known-good attitude, the cycle
+# counter, the reason we went down. Written to a two-slot region so a power
+# loss during the write cannot destroy both copies.
+#
+# Slot format: [sequence:u32][crc32:u32][payload...]. On boot the slot with the
+# valid CRC and the higher sequence wins.
 class PersistentStore {
     var slot_a: *u8;
     var slot_b: *u8;
@@ -285,8 +285,8 @@ class PersistentStore {
         this.next_sequence = 1;
     }
 
-    /// Recover on boot. Returns (found, payload_ptr) — never assumes the region
-    /// contains anything meaningful after a power cut.
+    # Recover on boot. Returns (found, payload_ptr) — never assumes the region
+    # contains anything meaningful after a power cut.
     func recover(&mut self) -> (bool, *u8) {
         var seq_a = mem_read32(this.slot_a);
         var crc_a = mem_read32(this.slot_a + 4);
@@ -315,8 +315,8 @@ class PersistentStore {
         return (false, 0);
     }
 
-    /// Write to the slot that is not currently newest, so a failure mid-write
-    /// leaves the previous good copy intact.
+    # Write to the slot that is not currently newest, so a failure mid-write
+    # leaves the previous good copy intact.
     func commit(&mut self, payload: *u8) -> bool {
         var target = this.slot_a;
         if (mem_read32(this.slot_a) > mem_read32(this.slot_b)) {
@@ -342,9 +342,9 @@ class PersistentStore {
 
 # ─── Recovery budget ────────────────────────────────────────────────────────
 
-/// Recovery is allowed a fixed number of attempts. Beyond it the system goes to
-/// safe state, because a fault that keeps coming back is not transient and
-/// retrying it is just a slower way to fail.
+# Recovery is allowed a fixed number of attempts. Beyond it the system goes to
+# safe state, because a fault that keeps coming back is not transient and
+# retrying it is just a slower way to fail.
 class RecoveryBudget {
     var remaining: u16;
     var exhausted: bool;
@@ -371,12 +371,12 @@ class RecoveryBudget {
 
 # ─── Fault manager ──────────────────────────────────────────────────────────
 
-/// The one place faults are dispatched. Order is fixed and visible: transient
-/// faults are retried within budget, persistent ones escalate, and anything
-/// unrecognised goes straight to safe state.
-///
-/// `enter_safe_state` is supplied by the application and must be #[total] and
-/// allocation-free — the checker enforces both.
+# The one place faults are dispatched. Order is fixed and visible: transient
+# faults are retried within budget, persistent ones escalate, and anything
+# unrecognised goes straight to safe state.
+#
+# `enter_safe_state` is supplied by the application and must be #[total] and
+# allocation-free — the checker enforces both.
 class FaultManager {
     var registry: FaultRegistry;
     var budget: RecoveryBudget;
@@ -390,8 +390,8 @@ class FaultManager {
         };
     }
 
-    /// Returns true if the caller should continue, false if safe state was
-    /// entered and normal execution must stop.
+    # Returns true if the caller should continue, false if safe state was
+    # entered and normal execution must stop.
     func handle(&mut self, kind: u8, code: u16, tick: u32) -> bool {
         this.registry.record(kind, code, tick);
 
@@ -426,8 +426,8 @@ class FaultManager {
     }
 }
 
-/// Supplied by the application. Must be #[total]: it may loop forever, but it
-/// may not fail, allocate, or return into unknown state.
+# Supplied by the application. Must be #[total]: it may loop forever, but it
+# may not fail, allocate, or return into unknown state.
 #[total]
 func enter_safe_state(kind: u8) {
     # Default: zero the actuators, stop everything, and stay put. Applications

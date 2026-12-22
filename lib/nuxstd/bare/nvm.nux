@@ -1,21 +1,21 @@
-/// nuxstd::bare::nvm — configuration that survives a reset, including a reset in the middle of a write
-///
-/// Flash writes are not atomic. A reset during a page write leaves a half-written page, and a system that
-/// reads it back gets a plausible-looking structure with garbage in it. That is the failure this module is
-/// built around, and it is not theoretical: a brownout during a configuration save is exactly when a system
-/// most needs its configuration to be intact.
-///
-/// The mechanism is two pages and a sequence number:
-///
-///   * each save writes to the page that does **not** hold the newest record, so the newest record is never
-///     the one being overwritten;
-///   * each record carries a magic, a length, a CRC and a sequence number;
-///   * load picks the valid record with the highest sequence, which is the newest one that completed;
-///   * a torn write fails its CRC and is ignored — the previous record is still there and still valid.
-///
-/// Two consequences worth stating. The storage must tolerate at least one page being invalid at any moment,
-/// and the wear is doubled compared with a single page. Both are the price of surviving a brownout, and both
-/// are visible in `wear()` rather than hidden.
+# nuxstd::bare::nvm — configuration that survives a reset, including a reset in the middle of a write
+#
+# Flash writes are not atomic. A reset during a page write leaves a half-written page, and a system that
+# reads it back gets a plausible-looking structure with garbage in it. That is the failure this module is
+# built around, and it is not theoretical: a brownout during a configuration save is exactly when a system
+# most needs its configuration to be intact.
+#
+# The mechanism is two pages and a sequence number:
+#
+#   * each save writes to the page that does **not** hold the newest record, so the newest record is never
+#     the one being overwritten;
+#   * each record carries a magic, a length, a CRC and a sequence number;
+#   * load picks the valid record with the highest sequence, which is the newest one that completed;
+#   * a torn write fails its CRC and is ignored — the previous record is still there and still valid.
+#
+# Two consequences worth stating. The storage must tolerate at least one page being invalid at any moment,
+# and the wear is doubled compared with a single page. Both are the price of surviving a brownout, and both
+# are visible in `wear()` rather than hidden.
 
 @[no_std]
 
@@ -53,8 +53,8 @@ class NvmRecord {
 
 # ─── Store ─────────────────────────────────────────────────────────────────
 
-/// A two-page store over caller-provided memory. In production the two pointers are flash pages; in a test
-/// they are two arrays, which is why the store takes addresses rather than reaching for a peripheral.
+# A two-page store over caller-provided memory. In production the two pointers are flash pages; in a test
+# they are two arrays, which is why the store takes addresses rather than reaching for a peripheral.
 class NvmStore {
     var page_a: *u8;
     var page_b: *u8;
@@ -74,7 +74,7 @@ class NvmStore {
         };
     }
 
-    /// Read one page's record, validating magic, length and checksum.
+    # Read one page's record, validating magic, length and checksum.
     func read_page(&self, page: *u8) -> NvmRecord {
         var record = NvmRecord.init();
 
@@ -112,10 +112,10 @@ class NvmStore {
         return record;
     }
 
-    /// The newest valid record across both pages, or Err when neither is readable.
-    ///
-    /// Returning Err rather than zeros is the important part: a caller that gets an error uses its compiled-in
-    /// defaults, which are known good. A caller that gets zeros uses a configuration nobody chose.
+    # The newest valid record across both pages, or Err when neither is readable.
+    #
+    # Returning Err rather than zeros is the important part: a caller that gets an error uses its compiled-in
+    # defaults, which are known good. A caller that gets zeros uses a configuration nobody chose.
     func load(&mut self) -> Result[NvmRecord, &str> {
         var record_a = this.read_page(this.page_a);
         var record_b = this.read_page(this.page_b);
@@ -146,11 +146,11 @@ class NvmStore {
         return Result[NvmRecord, &str].ok_val(record_a);
     }
 
-    /// Save a payload to the page that does not hold the newest record.
-    ///
-    /// The write order is the crash-safety mechanism: the payload goes first, then the header, and the magic
-    /// last. A reset at any point leaves either the old record intact (the other page) or a record whose
-    /// header is incomplete — never a valid header over a half-written payload.
+    # Save a payload to the page that does not hold the newest record.
+    #
+    # The write order is the crash-safety mechanism: the payload goes first, then the header, and the magic
+    # last. A reset at any point leaves either the old record intact (the other page) or a record whose
+    # header is incomplete — never a valid header over a half-written payload.
     func save(&mut self, payload: *u8, length: usize) -> Result[u32, &str> {
         if (length + NVM_HEADER > this.page_size) {
             return Result[u32, &str].err_val("payload is larger than a page");
@@ -215,9 +215,9 @@ class NvmStore {
         return Result<u32, &str].ok_val(sequence);
     }
 
-    /// How many times each page has been written. Wear is the cost of the double buffer, so it is reported
-    /// rather than assumed away: a page with a 10,000-cycle limit and a save on every boot is a page that
-    /// fails in the field.
+    # How many times each page has been written. Wear is the cost of the double buffer, so it is reported
+    # rather than assumed away: a page with a 10,000-cycle limit and a save on every boot is a page that
+    # fails in the field.
     func wear(&self) {
         print("nvm: page A ");
         print(int_to_str(this.writes_a as i64));
@@ -227,8 +227,8 @@ class NvmStore {
         return;
     }
 
-    /// Clear both pages. Used after a factory reset, and never during normal operation — a system that erases
-    /// its configuration on an error has no configuration.
+    # Clear both pages. Used after a factory reset, and never during normal operation — a system that erases
+    # its configuration on an error has no configuration.
     func erase(&mut self) {
         var i: usize = 0;
         while (i < this.page_size) {
@@ -245,8 +245,8 @@ class NvmStore {
 
 # ─── CRC ───────────────────────────────────────────────────────────────────
 
-/// CRC-32, the same polynomial as the image checksum and the model files. One implementation, three users,
-/// one thing to trust.
+# CRC-32, the same polynomial as the image checksum and the model files. One implementation, three users,
+# one thing to trust.
 func crc32(data: *u8, length: usize) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
     var i: usize = 0;

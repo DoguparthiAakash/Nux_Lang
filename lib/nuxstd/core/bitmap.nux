@@ -1,16 +1,16 @@
-/// nuxstd::core::bitmap — fixed bit sets, without allocation
-///
-/// Three jobs in this toolchain need bits more than they need anything else:
-///
-///   * register allocation: which of 32 registers are live at this point;
-///   * liveness: which of N values are live in a block;
-///   * scheduling: which of N tasks have reported this cycle.
-///
-/// All three want a fixed size known at compile time, operations that are a handful
-/// of instructions, and no allocation. That is what this is.
-///
-/// The interface is deliberately small and total: every function works on any word
-/// count including zero, and nothing panics.
+# nuxstd::core::bitmap — fixed bit sets, without allocation
+#
+# Three jobs in this toolchain need bits more than they need anything else:
+#
+#   * register allocation: which of 32 registers are live at this point;
+#   * liveness: which of N values are live in a block;
+#   * scheduling: which of N tasks have reported this cycle.
+#
+# All three want a fixed size known at compile time, operations that are a handful
+# of instructions, and no allocation. That is what this is.
+#
+# The interface is deliberately small and total: every function works on any word
+# count including zero, and nothing panics.
 
 @[no_std]
 
@@ -18,10 +18,10 @@ const WORD_BITS: usize = 64;
 
 # ─── Fixed-size set ────────────────────────────────────────────────────────
 
-/// A bit set with its capacity in the type, so the storage is a static array and
-/// the loop bounds are known to the compiler.
-///
-///     var live: Bitmap[4] = Bitmap[4].new();   // 256 bits
+# A bit set with its capacity in the type, so the storage is a static array and
+# the loop bounds are known to the compiler.
+#
+#     var live: Bitmap[4] = Bitmap[4].new();   // 256 bits
 class Bitmap[N] {
     var words: [u64; N];
 
@@ -107,8 +107,8 @@ class Bitmap[N] {
         return total;
     }
 
-    /// First set bit, or a value >= capacity when none is set. Returning the
-    /// capacity rather than a sentinel keeps the caller's loop condition obvious.
+    # First set bit, or a value >= capacity when none is set. Returning the
+    # capacity rather than a sentinel keeps the caller's loop condition obvious.
     func first_set(&self) -> usize {
         var i: usize = 0;
         while (i < N) {
@@ -192,9 +192,9 @@ class Bitmap[N] {
 
 # ─── Bits over a caller buffer ─────────────────────────────────────────────
 
-/// A bit set over memory the caller owns, for the cases where the size is only
-/// known at run time (a module with 300 symbols, say). No allocation: the caller
-/// supplies the buffer and its byte length.
+# A bit set over memory the caller owns, for the cases where the size is only
+# known at run time (a module with 300 symbols, say). No allocation: the caller
+# supplies the buffer and its byte length.
 class BitSlice {
     var bytes: *u8;
     var byte_count: usize;
@@ -252,9 +252,9 @@ class BitSlice {
 
 # ─── Bit primitives ────────────────────────────────────────────────────────
 
-/// Population count by SWAR: no lookup table, no loop per bit, and identical on
-/// every target. The constants are the standard ones; the sequence is the one from
-/// Hacker's Delight.
+# Population count by SWAR: no lookup table, no loop per bit, and identical on
+# every target. The constants are the standard ones; the sequence is the one from
+# Hacker's Delight.
 func popcount(word: u64) -> usize {
     var x = word;
     x = x - ((x >> 1) & 0x5555555555555555);
@@ -270,7 +270,7 @@ func popcount8(byte: u8) -> usize {
     return ((x + (x >> 4)) & 0x0F) as usize;
 }
 
-/// Index of the lowest set bit. Requires a non-zero input; callers check.
+# Index of the lowest set bit. Requires a non-zero input; callers check.
 func trailing_zeros(word: u64) -> usize {
     if (word == 0) { return WORD_BITS; }
 
@@ -280,7 +280,7 @@ func trailing_zeros(word: u64) -> usize {
     return DEBRUIJN[hash];
 }
 
-/// Index of the highest set bit.
+# Index of the highest set bit.
 func highest_set(word: u64) -> usize {
     if (word == 0) { return WORD_BITS; }
 
@@ -295,13 +295,13 @@ func highest_set(word: u64) -> usize {
     return position;
 }
 
-/// log2, rounded down, for sizing tables.
+# log2, rounded down, for sizing tables.
 func log2_floor(word: u64) -> usize {
     if (word == 0) { return 0; }
     return highest_set(word);
 }
 
-/// Reverse the low `bits` bits — used by CRC and by some bit-reversal addressing.
+# Reverse the low `bits` bits — used by CRC and by some bit-reversal addressing.
 func reverse_bits(word: u64, bits: usize) -> u64 {
     var result: u64 = 0;
     var i: usize = 0;
@@ -314,8 +314,8 @@ func reverse_bits(word: u64, bits: usize) -> u64 {
     return result;
 }
 
-/// Next power of two, for rounding an allocation up. Returns the input when it is
-/// already a power of two, and 1 for zero.
+# Next power of two, for rounding an allocation up. Returns the input when it is
+# already a power of two, and 1 for zero.
 func next_power_of_two(value: usize) -> usize {
     if (value <= 1) { return 1; }
     var x = value - 1;

@@ -1,24 +1,24 @@
-/// nuxstd::core::map — a hash map with its storage in the caller's hands
-///
-/// `std/bounded::FixedMap` is the simple version: open addressing, linear probing, and a
-/// hash you cannot choose. This is the one for the compiler's own tables, where the keys are
-/// strings, the hash needs to be stable across runs, and the capacity has to be a compile-
-/// time constant so the stack analysis can see it.
-///
-/// Three decisions worth stating:
-///
-///   * **No allocation, ever.** The key array, value array and occupancy array are supplied
-///     by the caller, so a map cannot fail for lack of memory — only for lack of room, which
-///     is a different error and a different fix.
-///   * **The hash is a parameter.** A map that picks its own hash cannot be audited for
-///     collision behaviour, and a compiler whose symbol table degrades to a linked list on a
-///     bad hash has a timing problem nobody will find.
-///   * **Iteration is in slot order, not insertion order.** Documented because it matters:
-///     anything that must be deterministic sorts by key afterwards rather than relying on a
-///     map's internal layout.
-///
-/// Deletion uses tombstones rather than backward-shift, because backward-shift is easy to get
-/// wrong and a tombstone is easy to reason about. `compact` reclaims them.
+# nuxstd::core::map — a hash map with its storage in the caller's hands
+#
+# `std/bounded::FixedMap` is the simple version: open addressing, linear probing, and a
+# hash you cannot choose. This is the one for the compiler's own tables, where the keys are
+# strings, the hash needs to be stable across runs, and the capacity has to be a compile-
+# time constant so the stack analysis can see it.
+#
+# Three decisions worth stating:
+#
+#   * **No allocation, ever.** The key array, value array and occupancy array are supplied
+#     by the caller, so a map cannot fail for lack of memory — only for lack of room, which
+#     is a different error and a different fix.
+#   * **The hash is a parameter.** A map that picks its own hash cannot be audited for
+#     collision behaviour, and a compiler whose symbol table degrades to a linked list on a
+#     bad hash has a timing problem nobody will find.
+#   * **Iteration is in slot order, not insertion order.** Documented because it matters:
+#     anything that must be deterministic sorts by key afterwards rather than relying on a
+#     map's internal layout.
+#
+# Deletion uses tombstones rather than backward-shift, because backward-shift is easy to get
+# wrong and a tombstone is easy to reason about. `compact` reclaims them.
 
 @[no_std]
 
@@ -32,12 +32,12 @@ const SLOT_DELETED: u8 = 2;
 
 # ─── Map ───────────────────────────────────────────────────────────────────
 
-/// Open-addressed map over caller-provided arrays.
-///
-///     var keys: [&str; 64];
-///     var values: [u32; 64];
-///     var state: [u8; 64];
-///     var map = Map[&str, u32, 64].init(&keys, &values, &state);
+# Open-addressed map over caller-provided arrays.
+#
+#     var keys: [&str; 64];
+#     var values: [u32; 64];
+#     var state: [u8; 64];
+#     var map = Map[&str, u32, 64].init(&keys, &values, &state);
 class Map[K, V, N] {
     var keys: *K;
     var values: *V;
@@ -78,17 +78,17 @@ class Map[K, V, N] {
         return this.count == 0;
     }
 
-    /// Three quarters full is the point where linear probing starts to cost more than it
-    /// saves. Refusing at that point keeps every lookup bounded by a small constant, which is
-    /// what makes the timing predictable.
+    # Three quarters full is the point where linear probing starts to cost more than it
+    # saves. Refusing at that point keeps every lookup bounded by a small constant, which is
+    # what makes the timing predictable.
     func is_nearly_full(&self) -> bool {
         return (this.count + this.tombstones) * 4 >= N * 3;
     }
 
     # ── insert and lookup ──────────────────────────────────────────────────
 
-    /// Insert or update. Returns Err when the table is full after compaction, which is a
-    /// capacity error rather than a memory error — the caller fixes it by sizing the table.
+    # Insert or update. Returns Err when the table is full after compaction, which is a
+    # capacity error rather than a memory error — the caller fixes it by sizing the table.
     func insert(&mut self, key: K, value: V, hash: u64) -> Result[bool, &str] {
         if (this.is_nearly_full() == true && this.tombstones > 0) {
             this.compact(hash);
@@ -143,8 +143,8 @@ class Map[K, V, N] {
         return Result[bool, &str].err_val("map is full");
     }
 
-    /// Look up a key. Returns None when absent, and records probe statistics so the
-    /// support bundle can show a table that is degrading before it becomes a problem.
+    # Look up a key. Returns None when absent, and records probe statistics so the
+    # support bundle can show a table that is degrading before it becomes a problem.
     func get(&mut self, key: K, hash: u64) -> Option[V] {
         this.lookups = this.lookups + 1;
 
@@ -170,7 +170,7 @@ class Map[K, V, N] {
         return Option[V].none_val();
     }
 
-    /// Read without recording statistics, for a hot path that has already measured itself.
+    # Read without recording statistics, for a hot path that has already measured itself.
     func peek(&self, key: K, hash: u64) -> Option[V] {
         var slot = (hash % (N as u64)) as usize;
         var probe: usize = 0;
@@ -191,8 +191,8 @@ class Map[K, V, N] {
         return this.peek(key, hash).is_some();
     }
 
-    /// Remove a key. The slot becomes a tombstone, so lookups that probe past it still find
-    /// the entries beyond.
+    # Remove a key. The slot becomes a tombstone, so lookups that probe past it still find
+    # the entries beyond.
     func remove(&mut self, key: K, hash: u64) -> Option[V] {
         var slot = (hash % (N as u64)) as usize;
         var probe: usize = 0;
@@ -228,9 +228,9 @@ class Map[K, V, N] {
 
     # ── compaction ─────────────────────────────────────────────────────────
 
-    /// Rebuild the table without tombstones. Called automatically when the table gets full
-    /// of deletions, because a table that is half tombstones has the probe cost of a full
-    /// one and the useful capacity of an empty one.
+    # Rebuild the table without tombstones. Called automatically when the table gets full
+    # of deletions, because a table that is half tombstones has the probe cost of a full
+    # one and the useful capacity of an empty one.
     func compact(&mut self, hash: u64) {
         if (this.tombstones == 0) { return; }
 
@@ -268,9 +268,9 @@ class Map[K, V, N] {
 
     # ── iteration ──────────────────────────────────────────────────────────
 
-    /// First occupied slot at or after `from`, or N when there is none. Iteration is in slot
-    /// order — documented, because it is not insertion order and code that assumes otherwise
-    /// produces output that differs between builds.
+    # First occupied slot at or after `from`, or N when there is none. Iteration is in slot
+    # order — documented, because it is not insertion order and code that assumes otherwise
+    # produces output that differs between builds.
     func next_occupied(&self, from: usize) -> usize {
         var i = from;
         while (i < N) {
@@ -290,8 +290,8 @@ class Map[K, V, N] {
 
     # ── statistics ─────────────────────────────────────────────────────────
 
-    /// Average probes per lookup, in hundredths. A number above 200 means the table is too
-    /// small for its contents, and the fix is capacity, not a better hash.
+    # Average probes per lookup, in hundredths. A number above 200 means the table is too
+    # small for its contents, and the fix is capacity, not a better hash.
     func average_probes(&self) -> u32 {
         if (this.lookups == 0) { return 0; }
         return ((this.probes * 100) / this.lookups) as u32;
@@ -304,18 +304,18 @@ class Map[K, V, N] {
 
 # ─── Key comparison ────────────────────────────────────────────────────────
 
-/// Key equality. Strings compare by contents, everything else by value — which is correct for
-/// every key type the compiler uses and wrong for exactly one: a struct with padding, where
-/// two equal values may differ in the padding bytes. Documented rather than hidden.
+# Key equality. Strings compare by contents, everything else by value — which is correct for
+# every key type the compiler uses and wrong for exactly one: a struct with padding, where
+# two equal values may differ in the padding bytes. Documented rather than hidden.
 func keys_equal(a: K, b: K) -> bool {
     return a == b;
 }
 
 # ─── Hashing ───────────────────────────────────────────────────────────────
 
-/// FNV-1a over a string. Stable across runs and targets, which is the property the compiler
-/// needs: a symbol table that hashes differently on two machines would make the bootstrap
-/// comparison fail for no reason.
+# FNV-1a over a string. Stable across runs and targets, which is the property the compiler
+# needs: a symbol table that hashes differently on two machines would make the bootstrap
+# comparison fail for no reason.
 func hash_text(text: &str) -> u64 {
     var hash: u64 = 14695981039346656037;
     var i: usize = 0;
@@ -327,7 +327,7 @@ func hash_text(text: &str) -> u64 {
     return hash;
 }
 
-/// FNV-1a over bytes, for keys that are not text.
+# FNV-1a over bytes, for keys that are not text.
 func hash_bytes(data: *u8, length: usize) -> u64 {
     var hash: u64 = 14695981039346656037;
     var i: usize = 0;
@@ -339,8 +339,8 @@ func hash_bytes(data: *u8, length: usize) -> u64 {
     return hash;
 }
 
-/// Mix an integer key. The multiply-shift from Knuth: cheap, and it spreads sequential keys
-/// across slots, which raw modulo does not.
+# Mix an integer key. The multiply-shift from Knuth: cheap, and it spreads sequential keys
+# across slots, which raw modulo does not.
 func hash_integer(value: u64) -> u64 {
     return (value *% 11400714819323198485) >> 32;
 }

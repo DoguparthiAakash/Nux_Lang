@@ -1,20 +1,20 @@
-/// nuxstd::core::net — TCP, for the hosted path
-///
-/// The compiler does not need the network. The tooling around it does: fetching a
-/// dependency, posting a build result, checking a registry. So this module exists, and it
-/// exists with the same discipline as the rest — bounded waits, explicit results, no
-/// allocation hidden behind a friendly name.
-///
-/// The design decisions worth knowing:
-///
-///   * **IPv4 only, numeric only.** No DNS: a resolver is a protocol implementation and
-///     a cache, and neither belongs in the first version of a socket layer.
-///   * **Timeouts are deadlines, not options.** Every blocking call takes a deadline
-///     built from the monotonic clock, so a hung server cannot hang a build.
-///   * **Retries are bounded and only for the retryable errors.** `EINTR` and `EAGAIN`
-///     are normal; anything else is reported immediately.
-///
-/// Nothing here is available on bare metal, and `is_supported` says so.
+# nuxstd::core::net — TCP, for the hosted path
+#
+# The compiler does not need the network. The tooling around it does: fetching a
+# dependency, posting a build result, checking a registry. So this module exists, and it
+# exists with the same discipline as the rest — bounded waits, explicit results, no
+# allocation hidden behind a friendly name.
+#
+# The design decisions worth knowing:
+#
+#   * **IPv4 only, numeric only.** No DNS: a resolver is a protocol implementation and
+#     a cache, and neither belongs in the first version of a socket layer.
+#   * **Timeouts are deadlines, not options.** Every blocking call takes a deadline
+#     built from the monotonic clock, so a hung server cannot hang a build.
+#   * **Retries are bounded and only for the retryable errors.** `EINTR` and `EAGAIN`
+#     are normal; anything else is reported immediately.
+#
+# Nothing here is available on bare metal, and `is_supported` says so.
 
 @[no_std]
 
@@ -65,8 +65,8 @@ func syscall_number(x86_number: u32, arm_number: u32) -> u32 {
 
 # ─── Addresses ─────────────────────────────────────────────────────────────
 
-/// An IPv4 endpoint. Stored in network byte order, because that is what the kernel takes
-/// and converting twice is how a port ends up byte-swapped.
+# An IPv4 endpoint. Stored in network byte order, because that is what the kernel takes
+# and converting twice is how a port ends up byte-swapped.
 class Address {
     var address: u32;    # network byte order
     var port: u16;       # host byte order, converted at the syscall
@@ -75,8 +75,8 @@ class Address {
         return Address { address: a, port: p };
     }
 
-    /// Parse "10.0.0.1:8080". Refuses anything else rather than guessing: a hostname here
-    /// would silently become 0.0.0.0, which is a connection to the wrong place.
+    # Parse "10.0.0.1:8080". Refuses anything else rather than guessing: a hostname here
+    # would silently become 0.0.0.0, which is a connection to the wrong place.
     func parse(text: &str) -> Result[Address, &str> {
         var colon = last_index_of(text, 58);   # ':'
         if (colon < 0) {
@@ -145,7 +145,7 @@ class Address {
         return Result[Address, &str].ok_val(Address.init(packed, port as u16));
     }
 
-    /// "10.0.0.1:8080", into a caller buffer.
+    # "10.0.0.1:8080", into a caller buffer.
     func format(&self, buffer: *u8, capacity: usize) -> usize {
         if (capacity < 22) { return 0; }
 
@@ -218,9 +218,9 @@ class Socket {
         return Result[void, SysError].ok_val(void);
     }
 
-    /// Send every byte, retrying on the two retryable errors until the deadline. A short
-    /// send is normal on a socket, so this loops; a send that makes no progress is a
-    /// failure, not something to spin on.
+    # Send every byte, retrying on the two retryable errors until the deadline. A short
+    # send is normal on a socket, so this loops; a send that makes no progress is a
+    # failure, not something to spin on.
     func send_all(&mut self, data: *u8, length: usize, deadline: Deadline) -> Result[usize, SysError] {
         var sent: usize = 0;
         var stalls: u32 = 0;
@@ -255,8 +255,8 @@ class Socket {
         return Result[usize, SysError].ok_val(sent);
     }
 
-    /// Receive up to `capacity` bytes. Returns the count, which is 0 at end of stream —
-    /// the caller must treat 0 as "closed", not as "nothing yet".
+    # Receive up to `capacity` bytes. Returns the count, which is 0 at end of stream —
+    # the caller must treat 0 as "closed", not as "nothing yet".
     func receive(&mut self, buffer: *u8, capacity: usize, deadline: Deadline) -> Result[usize, SysError> {
         var stalls: u32 = 0;
 
@@ -287,9 +287,9 @@ class Socket {
 
 # ─── Connecting ────────────────────────────────────────────────────────────
 
-/// Open a TCP connection with a timeout. The sockaddr_in is built on the stack: 16 bytes,
-/// laid out as the kernel expects, no allocation and no unsafe pointer games beyond the
-/// buffer the language already gives us.
+# Open a TCP connection with a timeout. The sockaddr_in is built on the stack: 16 bytes,
+# laid out as the kernel expects, no allocation and no unsafe pointer games beyond the
+# buffer the language already gives us.
 func connect(address: Address, timeout_ms: u64) -> Result[Socket, SysError> {
     if (is_supported() == false) {
         return Result[Socket, SysError].err_val(SysError.init(sys.E_INVAL));
@@ -341,9 +341,9 @@ func connect(address: Address, timeout_ms: u64) -> Result[Socket, SysError> {
     return Result[Socket, SysError].ok_val(Socket.init(fd));
 }
 
-/// Read a whole response into a buffer, bounded by both the capacity and the deadline.
-/// Returns the length; a response larger than the buffer is an error rather than a
-/// truncated body, because a truncated JSON document is worse than no document.
+# Read a whole response into a buffer, bounded by both the capacity and the deadline.
+# Returns the length; a response larger than the buffer is an error rather than a
+# truncated body, because a truncated JSON document is worse than no document.
 func receive_all(socket, buffer: *u8, capacity: usize, deadline: Deadline) -> Result[usize, SysError> {
     var total: usize = 0;
     var guard: u32 = 0;

@@ -1,23 +1,23 @@
-/// nuxstd::bare::start — the code that ran in crt0.S, written in Nux
-///
-/// Every C program on bare metal begins with a few hundred bytes of assembly that nobody reads: zero the
-/// bss, copy the data section from flash to RAM, set the stack pointer, call main, and halt if main
-/// returns. It is written in assembly because C cannot express it, and it is wrong more often than anyone
-/// admits — a missed bss range is an uninitialised global, and an uninitialised global is a bug that only
-/// appears on the second boot.
-///
-/// Nux can express it, so here it is in Nux:
-///
-///   * the **stack pointer** is the one thing that must be assembly, and the backend emits it before this
-///     function runs — `@[entry]` marks where control arrives, with the stack already valid;
-///   * **.bss** is zeroed by walking the linker-provided bounds;
-///   * **.data** is copied from its load address to its run address;
-///   * **main** is called, and a return from main halts instead of running into whatever follows.
-///
-/// The two linker symbols this depends on (`__bss_start`, `__bss_end`, `__data_load`, `__data_start`,
-/// `__data_end`) are the same names every C toolchain uses, so an existing linker script works unchanged.
-/// That matters: a language that requires a new linker script is a language nobody adopts on an existing
-/// board.
+# nuxstd::bare::start — the code that ran in crt0.S, written in Nux
+#
+# Every C program on bare metal begins with a few hundred bytes of assembly that nobody reads: zero the
+# bss, copy the data section from flash to RAM, set the stack pointer, call main, and halt if main
+# returns. It is written in assembly because C cannot express it, and it is wrong more often than anyone
+# admits — a missed bss range is an uninitialised global, and an uninitialised global is a bug that only
+# appears on the second boot.
+#
+# Nux can express it, so here it is in Nux:
+#
+#   * the **stack pointer** is the one thing that must be assembly, and the backend emits it before this
+#     function runs — `@[entry]` marks where control arrives, with the stack already valid;
+#   * **.bss** is zeroed by walking the linker-provided bounds;
+#   * **.data** is copied from its load address to its run address;
+#   * **main** is called, and a return from main halts instead of running into whatever follows.
+#
+# The two linker symbols this depends on (`__bss_start`, `__bss_end`, `__data_load`, `__data_start`,
+# `__data_end`) are the same names every C toolchain uses, so an existing linker script works unchanged.
+# That matters: a language that requires a new linker script is a language nobody adopts on an existing
+# board.
 
 @[no_std]
 
@@ -47,8 +47,8 @@ var DATA_END: *u8;
 
 # ─── Startup ───────────────────────────────────────────────────────────────
 
-/// What startup did, for the blackbox and for the boot report. A boot that says "zeroed 4096 bytes" is a
-/// boot whose linker script has been checked by the program itself.
+# What startup did, for the blackbox and for the boot report. A boot that says "zeroed 4096 bytes" is a
+# boot whose linker script has been checked by the program itself.
 class StartupReport {
     var bss_bytes: u32;
     var data_bytes: u32;
@@ -61,12 +61,12 @@ class StartupReport {
 
 var STARTUP: StartupReport;
 
-/// Zero the bss range.
-///
-/// Byte at a time, deliberately: a word-at-a-time version is faster and requires the bounds to be
-/// word-aligned, and a linker script that is one byte off produces a crash inside the startup code with no
-/// evidence. Four kilobytes of byte stores is a few microseconds on any part this runs on, and the
-/// startup is the one place where being obviously correct beats being fast.
+# Zero the bss range.
+#
+# Byte at a time, deliberately: a word-at-a-time version is faster and requires the bounds to be
+# word-aligned, and a linker script that is one byte off produces a crash inside the startup code with no
+# evidence. Four kilobytes of byte stores is a few microseconds on any part this runs on, and the
+# startup is the one place where being obviously correct beats being fast.
 func zero_bss() -> u32 {
     var start = BSS_START as usize;
     var end = BSS_END as usize;
@@ -80,11 +80,11 @@ func zero_bss() -> u32 {
     return (end - start) as u32;
 }
 
-/// Copy the initialised data section from its load address in flash to its run address in RAM.
-///
-/// Forward copy, because the two ranges never overlap in a sane linker script: `.data` is loaded from
-/// flash and runs from RAM. A backward-capable copy would hide a script that overlaps them, and an
-/// overlapping script is a bug worth seeing.
+# Copy the initialised data section from its load address in flash to its run address in RAM.
+#
+# Forward copy, because the two ranges never overlap in a sane linker script: `.data` is loaded from
+# flash and runs from RAM. A backward-capable copy would hide a script that overlaps them, and an
+# overlapping script is a bug worth seeing.
 func copy_data() -> u32 {
     var load = DATA_LOAD as usize;
     var start = DATA_START as usize;
@@ -101,9 +101,9 @@ func copy_data() -> u32 {
     return length as u32;
 }
 
-/// The entry point the backend jumps to. `main` is called once; if it returns, the system halts rather
-/// than running into the next section — which is what a C program does when `main` returns on bare metal,
-/// and why so many embedded bugs end as a silent reset loop.
+# The entry point the backend jumps to. `main` is called once; if it returns, the system halts rather
+# than running into the next section — which is what a C program does when `main` returns on bare metal,
+# and why so many embedded bugs end as a silent reset loop.
 @[entry]
 func _start() {
     STARTUP.bss_bytes = zero_bss();
@@ -119,8 +119,8 @@ func _start() {
     halt_forever();
 }
 
-/// Stop the core, with interrupts disabled, forever. The last line of defence: every path that cannot
-/// continue ends here, so there is exactly one place a hung system can be found.
+# Stop the core, with interrupts disabled, forever. The last line of defence: every path that cannot
+# continue ends here, so there is exactly one place a hung system can be found.
 func halt_forever() {
     disable_interrupts();
     while (true) {

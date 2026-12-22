@@ -1,24 +1,24 @@
-/// nuxstd::bare::sched — a cyclic executive, because that is what flies
-///
-/// Not an RTOS. An RTOS gives priorities, blocking and a scheduler whose timing you then have to prove. A
-/// cyclic executive gives a fixed sequence of tasks at a fixed rate, and its timing is provable by inspection:
-/// every task runs every cycle, in order, and the cycle takes as long as the sum of its parts.
-///
-/// The structure here is the one every certified flight system uses:
-///
-///   * a **task table** — function, period in ticks, deadline in ticks;
-///   * a **tick** from the system timer, which drives the periods;
-///   * **overrun detection** per task: the task ran past its deadline;
-///   * **deadline miss counting**, which is the number a mission review asks for;
-///   * **the watchdog is refreshed here**, in one place, at the end of a cycle that completed;
-///   * **a jitter measurement**, because "50 Hz" means nothing if one cycle took twice as long.
-///
-/// What this deliberately does not do: preempt. A task that overruns delays every task after it, and that is
-/// visible in the counts rather than hidden by a scheduler that quietly reordered things. A bounded system
-/// wants the failure to be legible.
-///
-/// Every function here is total: no allocation, no unbounded loops, and a fixed maximum task count that the
-/// stack and WCET analyses can see.
+# nuxstd::bare::sched — a cyclic executive, because that is what flies
+#
+# Not an RTOS. An RTOS gives priorities, blocking and a scheduler whose timing you then have to prove. A
+# cyclic executive gives a fixed sequence of tasks at a fixed rate, and its timing is provable by inspection:
+# every task runs every cycle, in order, and the cycle takes as long as the sum of its parts.
+#
+# The structure here is the one every certified flight system uses:
+#
+#   * a **task table** — function, period in ticks, deadline in ticks;
+#   * a **tick** from the system timer, which drives the periods;
+#   * **overrun detection** per task: the task ran past its deadline;
+#   * **deadline miss counting**, which is the number a mission review asks for;
+#   * **the watchdog is refreshed here**, in one place, at the end of a cycle that completed;
+#   * **a jitter measurement**, because "50 Hz" means nothing if one cycle took twice as long.
+#
+# What this deliberately does not do: preempt. A task that overruns delays every task after it, and that is
+# visible in the counts rather than hidden by a scheduler that quietly reordered things. A bounded system
+# wants the failure to be legible.
+#
+# Every function here is total: no allocation, no unbounded loops, and a fixed maximum task count that the
+# stack and WCET analyses can see.
 
 @[no_std]
 
@@ -30,11 +30,11 @@ const MAX_TASKS: usize = 8;
 
 # ─── Task table ────────────────────────────────────────────────────────────
 
-/// One task: a function pointer, a period, and a deadline.
-///
-/// The deadline is per task rather than per cycle because the interesting failure is one slow task, not a
-/// slow cycle. A cycle that is slow overall shows up as several missed deadlines at once, which is the right
-/// diagnosis.
+# One task: a function pointer, a period, and a deadline.
+#
+# The deadline is per task rather than per cycle because the interesting failure is one slow task, not a
+# slow cycle. A cycle that is slow overall shows up as several missed deadlines at once, which is the right
+# diagnosis.
 class Task {
     var entry: u64;          # function address
     var name: &str;
@@ -82,8 +82,8 @@ class Executive {
         };
     }
 
-    /// Add a task. Refuses past the table size rather than silently dropping it — a task that was never
-    /// scheduled is a function of the system that does not exist.
+    # Add a task. Refuses past the table size rather than silently dropping it — a task that was never
+    # scheduled is a function of the system that does not exist.
     func add(address: u64, name: &str, period: u32, deadline: u32) -> Result[usize, &str> {
         if (this.tasks.length() >= MAX_TASKS) {
             return Result[usize, &str].err_val("task table is full");
@@ -113,10 +113,10 @@ class Executive {
         return this.tasks.get(index);
     }
 
-    /// Is this task due at the given tick?
-    ///
-    /// Wrap-safe: the comparison is on the signed difference, so a 32-bit tick counter that rolls over does
-    /// not stop the scheduler for two billion ticks — which is the bug that turns up once every 49 days.
+    # Is this task due at the given tick?
+    #
+    # Wrap-safe: the comparison is on the signed difference, so a 32-bit tick counter that rolls over does
+    # not stop the scheduler for two billion ticks — which is the bug that turns up once every 49 days.
     func is_due(&self, index: usize, now: u32) -> bool {
         var task = this.task(index);
         if (task == 0) { return false; }
@@ -124,7 +124,7 @@ class Executive {
         return difference < 0x80000000;
     }
 
-    /// Record that a task ran for `duration` ticks.
+    # Record that a task ran for `duration` ticks.
     func record_run(&mut self, index: usize, duration: u32) {
         var task = this.task(index);
         if (task == 0) { return; }
@@ -155,18 +155,18 @@ class Executive {
         return;
     }
 
-    /// Begin a cycle. Records the start tick so the cycle duration can be measured at the end.
+    # Begin a cycle. Records the start tick so the cycle duration can be measured at the end.
     func begin_cycle(&mut self, now: u32) {
         this.last_cycle_start = now;
         this.tick = now;
         return;
     }
 
-    /// End a cycle: measure it, and refresh the watchdog only if the cycle finished.
-    ///
-    /// The watchdog refresh being conditional is the whole point. A cycle that overran is a cycle where
-    /// something went wrong, and refreshing the watchdog anyway would tell the hardware everything is fine —
-    /// which is how a system hangs with a happy watchdog.
+    # End a cycle: measure it, and refresh the watchdog only if the cycle finished.
+    #
+    # The watchdog refresh being conditional is the whole point. A cycle that overran is a cycle where
+    # something went wrong, and refreshing the watchdog anyway would tell the hardware everything is fine —
+    # which is how a system hangs with a happy watchdog.
     func end_cycle(&mut self, now: u32, watchdog, watchdog_tick: u32) -> Result[void, &str> {
         var duration = now -% this.last_cycle_start;
 
@@ -198,7 +198,7 @@ class Executive {
         return shortest;
     }
 
-    /// Total deadline misses across all tasks: the number a mission review asks for first.
+    # Total deadline misses across all tasks: the number a mission review asks for first.
     func total_misses(&self) -> u32 {
         var total: u32 = 0;
         var i: usize = 0;
@@ -219,10 +219,10 @@ class Executive {
         return total;
     }
 
-    /// The schedule summary: one line per task plus the cycle figures.
-    ///
-    /// Printed on demand rather than every cycle: a report that runs at 50 Hz is a report that costs more than
-    /// the tasks it describes.
+    # The schedule summary: one line per task plus the cycle figures.
+    #
+    # Printed on demand rather than every cycle: a report that runs at 50 Hz is a report that costs more than
+    # the tasks it describes.
     func report(&self) {
         print("executive: ", int_to_str(this.cycles as i64), " cycles, ",
               int_to_str(this.cycle_overruns as i64), " overruns, worst cycle ",
@@ -243,14 +243,14 @@ class Executive {
 
 # ─── The loop ──────────────────────────────────────────────────────────────
 
-/// Run one cycle: call every task that is due, measuring each one.
-///
-/// `now` and the task entry points are supplied by the caller so this function is testable without hardware —
-/// which is the only way the scheduling arithmetic gets tested at all before a board exists.
-///
-/// A task that overruns does not stop the cycle: the remaining tasks still run, because a missed deadline in
-/// one subsystem should not starve the others. The overrun is counted, and the watchdog decision is made in
-/// `end_cycle` on the basis of the whole cycle.
+# Run one cycle: call every task that is due, measuring each one.
+#
+# `now` and the task entry points are supplied by the caller so this function is testable without hardware —
+# which is the only way the scheduling arithmetic gets tested at all before a board exists.
+#
+# A task that overruns does not stop the cycle: the remaining tasks still run, because a missed deadline in
+# one subsystem should not starve the others. The overrun is counted, and the watchdog decision is made in
+# `end_cycle` on the basis of the whole cycle.
 func run_cycle(executive, now: u32, call_task) -> u32 {
     var executed: u32 = 0;
 
@@ -271,11 +271,11 @@ func run_cycle(executive, now: u32, call_task) -> u32 {
     return executed;
 }
 
-/// Check a proposed schedule for feasibility before it runs: does the sum of the worst cases fit in the
-/// shortest period?
-///
-/// This is the arithmetic a timing review does by hand, and doing it at build time is cheaper than doing it
-/// after a flight. `worst_cases` is parallel to the task table.
+# Check a proposed schedule for feasibility before it runs: does the sum of the worst cases fit in the
+# shortest period?
+#
+# This is the arithmetic a timing review does by hand, and doing it at build time is cheaper than doing it
+# after a flight. `worst_cases` is parallel to the task table.
 func check_feasible(executive, worst_cases) -> Result<u32, &str> {
     var total: u32 = 0;
     var i: usize = 0;

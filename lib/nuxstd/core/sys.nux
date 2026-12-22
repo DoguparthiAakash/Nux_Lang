@@ -1,21 +1,21 @@
-/// nuxstd::core::sys — the entire hardware surface, in one file
-///
-/// This is the bottom of the stack and the only place in nuxstd allowed to use a
-/// compiler builtin. Everything above it — memory, strings, formatting, I/O,
-/// containers, the test harness — is ordinary Nux that compiles with the same
-/// code generator as user programs.
-///
-/// The irreducible surface is small on purpose:
-///   * one `syscall` instruction wrapper (hosted)
-///   * one byte-out hook (bare metal)
-///   * one exit hook
-///
-/// If a future port needs more, that is a signal the abstraction is wrong, not
-/// that this file should grow.
-///
-/// Hosted targets use Linux syscall numbers directly; bare-metal targets route the
-/// same calls to the board's console and halt loop, so `io` and `fmt` work
-/// unchanged on both.
+# nuxstd::core::sys — the entire hardware surface, in one file
+#
+# This is the bottom of the stack and the only place in nuxstd allowed to use a
+# compiler builtin. Everything above it — memory, strings, formatting, I/O,
+# containers, the test harness — is ordinary Nux that compiles with the same
+# code generator as user programs.
+#
+# The irreducible surface is small on purpose:
+#   * one `syscall` instruction wrapper (hosted)
+#   * one byte-out hook (bare metal)
+#   * one exit hook
+#
+# If a future port needs more, that is a signal the abstraction is wrong, not
+# that this file should grow.
+#
+# Hosted targets use Linux syscall numbers directly; bare-metal targets route the
+# same calls to the board's console and halt loop, so `io` and `fmt` work
+# unchanged on both.
 
 @[no_std]
 
@@ -41,9 +41,9 @@ const E_PIPE: i32      = 32;
 const E_RANGE: i32     = 34;
 const E_UNKNOWN: i32   = 255;
 
-/// A syscall error, carrying the errno. Kept as its own type rather than a bare
-/// i32 so a function returning `SysError` cannot be confused with one returning a
-/// length or a file descriptor.
+# A syscall error, carrying the errno. Kept as its own type rather than a bare
+# i32 so a function returning `SysError` cannot be confused with one returning a
+# length or a file descriptor.
 class SysError {
     var code: i32;
 
@@ -51,7 +51,7 @@ class SysError {
         this.code = c;
     }
 
-    /// The errno as text, for a log line. No allocation: the string is static.
+    # The errno as text, for a log line. No allocation: the string is static.
     func name(&self) -> &str {
         if (this.code == E_PERM) { return "EPERM"; }
         if (this.code == E_NOENT) { return "ENOENT"; }
@@ -71,9 +71,9 @@ class SysError {
         return "EUNKNOWN";
     }
 
-    /// Should the caller retry? EINTR and EAGAIN are the two that mean "nothing
-    /// is wrong, try again" — and treating them as fatal is a classic bug in I/O
-    /// code, so the answer is written down once, here.
+    # Should the caller retry? EINTR and EAGAIN are the two that mean "nothing
+    # is wrong, try again" — and treating them as fatal is a classic bug in I/O
+    # code, so the answer is written down once, here.
     func is_retryable(&self) -> bool {
         return this.code == E_INTR || this.code == E_AGAIN;
     }
@@ -117,19 +117,19 @@ const AARCH64_YIELD: u32  = 124;
 
 # ─── The single hardware builtin ───────────────────────────────────────────
 
-/// The syscall instruction. Every hosted call in nuxstd goes through this one
-/// function; there is no libc, no vDSO, no runtime shim.
-///
-/// The compiler emits the right instruction per target:
-///   x86_64  syscall
-///   aarch64 svc #0
-///   riscv   ecall
-///
-/// Returns the raw result: non-negative on success, -errno on failure.
+# The syscall instruction. Every hosted call in nuxstd goes through this one
+# function; there is no libc, no vDSO, no runtime shim.
+#
+# The compiler emits the right instruction per target:
+#   x86_64  syscall
+#   aarch64 svc #0
+#   riscv   ecall
+#
+# Returns the raw result: non-negative on success, -errno on failure.
 @[builtin = "nux_syscall"]
 func syscall3(number: u32, a: u64, b: u64, c: u64) -> i64;
 
-/// Convenience wrappers for the arities actually used.
+# Convenience wrappers for the arities actually used.
 func syscall1(number: u32, a: u64) -> i64 {
     return syscall3(number, a, 0, 0);
 }
@@ -156,9 +156,9 @@ func is_baremetal() -> bool {
 
 # ─── write / read ──────────────────────────────────────────────────────────
 
-/// Write bytes to a file descriptor. Returns the count written, which may be
-/// short — a caller that ignores the count loses data silently, so `write_all`
-/// below is the function most code should call.
+# Write bytes to a file descriptor. Returns the count written, which may be
+# short — a caller that ignores the count loses data silently, so `write_all`
+# below is the function most code should call.
 func write(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
     if (is_baremetal() == true) {
         return console_write(fd, buffer, len);
@@ -174,8 +174,8 @@ func write(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
     return Result[usize, SysError].ok_val(raw as usize);
 }
 
-/// Write every byte or report why not. Retries on EINTR and on a short write,
-/// which are the two cases that turn "mostly written" into corrupt output.
+# Write every byte or report why not. Retries on EINTR and on a short write,
+# which are the two cases that turn "mostly written" into corrupt output.
 func write_all(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
     var written: usize = 0;
     var guard = 0;
@@ -218,8 +218,8 @@ func read(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
 
 # ─── process ───────────────────────────────────────────────────────────────
 
-/// Terminate with a status code. On bare metal this stops the core with
-/// interrupts disabled, because there is nothing to return to.
+# Terminate with a status code. On bare metal this stops the core with
+# interrupts disabled, because there is nothing to return to.
 func exit(code: i32) -> never {
     if (is_baremetal() == true) {
         baremetal_halt(code);
@@ -233,8 +233,8 @@ func exit(code: i32) -> never {
     baremetal_halt(code);
 }
 
-/// Give the scheduler a chance to run something else. Used by the test harness
-/// between cases and by the buffered writer when a pipe is full.
+# Give the scheduler a chance to run something else. Used by the test harness
+# between cases and by the buffered writer when a pipe is full.
 func yield() {
     if (is_baremetal() == true) { return; }
     var number = X86_64_YIELD;
@@ -244,9 +244,9 @@ func yield() {
 
 # ─── memory ────────────────────────────────────────────────────────────────
 
-/// Grow the data segment by `delta` bytes and return the previous break. This is
-/// the only way nuxstd gets memory from the OS; the allocator in core/mem.nux
-/// builds on top of it.
+# Grow the data segment by `delta` bytes and return the previous break. This is
+# the only way nuxstd gets memory from the OS; the allocator in core/mem.nux
+# builds on top of it.
 func brk(delta: usize) -> Result[*u8, SysError> {
     var number = X86_64_BRK;
     if (target_arch() == ARCH_AARCH64) { number = AARCH64_BRK; }
@@ -270,8 +270,8 @@ func brk(delta: usize) -> Result[*u8, SysError> {
 
 # ─── time ──────────────────────────────────────────────────────────────────
 
-/// Monotonic nanoseconds since boot. Monotonic, not wall clock: a clock that can
-/// step backwards breaks every timeout and every rate calculation built on it.
+# Monotonic nanoseconds since boot. Monotonic, not wall clock: a clock that can
+# step backwards breaks every timeout and every rate calculation built on it.
 func monotonic_ns() -> u64 {
     if (is_baremetal() == true) {
         return baremetal_ticks_ns();

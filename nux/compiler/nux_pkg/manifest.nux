@@ -1,18 +1,18 @@
-/// nux_pkg/manifest — the project file, parsed and checked
-///
-/// A `nux.toml` says what a project is: its name, its edition, its safety profile, its
-/// target, and what it depends on. That makes it the one place where the compatibility and
-/// safety decisions meet — an edition chosen here decides which rules apply to every file in
-/// the project, and a profile chosen here decides what the build will refuse.
-///
-/// The parser is a deliberately small subset of TOML: sections, `key = value` with a string,
-/// number, boolean or array, and `#` comments. No nested tables, no dates, no multi-line
-/// strings. A build file that needs those is a build file that has outgrown being a config
-/// file, and the error says so rather than half-parsing it.
-///
-/// Validation is separate from parsing, because they answer different questions: "is this
-/// well-formed" and "does this make sense". A manifest can parse and still name an edition
-/// that does not exist.
+# nux_pkg/manifest — the project file, parsed and checked
+#
+# A `nux.toml` says what a project is: its name, its edition, its safety profile, its
+# target, and what it depends on. That makes it the one place where the compatibility and
+# safety decisions meet — an edition chosen here decides which rules apply to every file in
+# the project, and a profile chosen here decides what the build will refuse.
+#
+# The parser is a deliberately small subset of TOML: sections, `key = value` with a string,
+# number, boolean or array, and `#` comments. No nested tables, no dates, no multi-line
+# strings. A build file that needs those is a build file that has outgrown being a config
+# file, and the error says so rather than half-parsing it.
+#
+# Validation is separate from parsing, because they answer different questions: "is this
+# well-formed" and "does this make sense". A manifest can parse and still name an edition
+# that does not exist.
 
 @[profile(P0)]
 
@@ -60,8 +60,8 @@ class Manifest {
         return this.parse_errors.length() == 0 && this.validation_errors.length() == 0;
     }
 
-    /// The edition this project compiles as: the declared one, or the default for files that
-    /// predate editions.
+    # The edition this project compiles as: the declared one, or the default for files that
+    # predate editions.
     func effective_edition(&self) -> u32 {
         if (this.edition == 0) { return default_edition(); }
         return this.edition;
@@ -83,8 +83,8 @@ class Manifest {
 
 # ─── Parsing ───────────────────────────────────────────────────────────────
 
-/// Parse a manifest. Errors are collected rather than thrown, so a manifest with three
-/// mistakes reports three, and the driver can decide whether to proceed.
+# Parse a manifest. Errors are collected rather than thrown, so a manifest with three
+# mistakes reports three, and the driver can decide whether to proceed.
 func parse(text: &str) {
     var manifest = Manifest.init();
     var section = "";
@@ -194,8 +194,8 @@ func apply(manifest, section: &str, key: &str, value: &str, line: u32) {
 
 # ─── Validation ────────────────────────────────────────────────────────────
 
-/// Does the manifest make sense? Separate from parsing, and the checks are the ones that
-/// would otherwise fail much later with a worse message.
+# Does the manifest make sense? Separate from parsing, and the checks are the ones that
+# would otherwise fail much later with a worse message.
 func validate(manifest) {
     if (manifest.name.len == 0) {
         var ignored = manifest.validation_errors.push("package.name is required");
@@ -264,8 +264,8 @@ func is_version_like(version: &str) -> bool {
 
 var MANIFEST_BUFFER: [u8; 65536];
 
-/// Read and parse `nux.toml` from disk. A missing file is not an error: a single-file
-/// project has no manifest, and requiring one would make `nux run hello.nux` fail.
+# Read and parse `nux.toml` from disk. A missing file is not an error: a single-file
+# project has no manifest, and requiring one would make `nux run hello.nux` fail.
 func load(path: &str) {
     if (fs.exists(path) == false) { return 0; }
 
@@ -276,7 +276,7 @@ func load(path: &str) {
     return parse(text);
 }
 
-/// Print a manifest report, the way `nux doctor` and `nux compat` show it.
+# Print a manifest report, the way `nux doctor` and `nux compat` show it.
 func report(manifest) {
     if (manifest == 0) {
         print("manifest: none (single-file project)\n");
@@ -359,8 +359,8 @@ func boolean_value(value: &str) -> bool {
     return false;
 }
 
-/// `["a", "b"]` -> two strings. A malformed array yields an empty list, which the validator
-/// will notice as a missing source rather than as a silently wrong one.
+# `["a", "b"]` -> two strings. A malformed array yields an empty list, which the validator
+# will notice as a missing source rather than as a silently wrong one.
 func string_array(value: &str) -> Vec[&str] {
     var list = Vec[&str].new();
     if (value.len < 2) { return list; }

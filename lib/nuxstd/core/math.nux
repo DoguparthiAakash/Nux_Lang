@@ -1,15 +1,15 @@
-/// nuxstd::core::math — integer and fixed-point maths, no FPU required
-///
-/// Everything here is exact integer arithmetic. Where a float would normally be
-/// used — trigonometry for an attitude calculation, a square root for a distance —
-/// the function takes or returns Q16.16 fixed point instead, so the result is
-/// identical on a Cortex-M0 with no FPU and on a workstation, and so the WCET is a
-/// known number rather than "depends on the FPU".
-///
-/// The one thing this module will not do is pretend. `isqrt` returns the floor, and
-/// says so. `pow` saturates and reports overflow. `sin_fix16` is accurate to about
-/// 1e-4 with linear interpolation, which is right for control loops and wrong for
-/// astronomy — the comment on the function says which.
+# nuxstd::core::math — integer and fixed-point maths, no FPU required
+#
+# Everything here is exact integer arithmetic. Where a float would normally be
+# used — trigonometry for an attitude calculation, a square root for a distance —
+# the function takes or returns Q16.16 fixed point instead, so the result is
+# identical on a Cortex-M0 with no FPU and on a workstation, and so the WCET is a
+# known number rather than "depends on the FPU".
+#
+# The one thing this module will not do is pretend. `isqrt` returns the floor, and
+# says so. `pow` saturates and reports overflow. `sin_fix16` is accurate to about
+# 1e-4 with linear interpolation, which is right for control loops and wrong for
+# astronomy — the comment on the function says which.
 
 @[no_std]
 
@@ -67,8 +67,8 @@ func clamp_u32(value: u32, low: u32, high: u32) -> u32 {
     return value;
 }
 
-/// Linear interpolation in integer space: t is per-mille, 0 to 1000. Used for
-/// ramping setpoints and for the table lookups below.
+# Linear interpolation in integer space: t is per-mille, 0 to 1000. Used for
+# ramping setpoints and for the table lookups below.
 func lerp_i32(a: i32, b: i32, per_mille: u32) -> i32 {
     var t = per_mille;
     if (t > 1000) { t = 1000; }
@@ -78,7 +78,7 @@ func lerp_i32(a: i32, b: i32, per_mille: u32) -> i32 {
 
 # ─── Number theory ─────────────────────────────────────────────────────────
 
-/// Greatest common divisor, Euclid's algorithm. Total: gcd(0, 0) is 0.
+# Greatest common divisor, Euclid's algorithm. Total: gcd(0, 0) is 0.
 func gcd(a: u64, b: u64) -> u64 {
     var x = a;
     var y = b;
@@ -90,8 +90,8 @@ func gcd(a: u64, b: u64) -> u64 {
     return x;
 }
 
-/// Least common multiple. Returns None when the result would overflow rather than
-/// wrapping to a plausible wrong number.
+# Least common multiple. Returns None when the result would overflow rather than
+# wrapping to a plausible wrong number.
 func lcm(a: u64, b: u64) -> Option[u64] {
     if (a == 0 || b == 0) { return Option[u64].some_val(0); }
 
@@ -105,10 +105,10 @@ func lcm(a: u64, b: u64) -> Option[u64] {
     return Option[u64].some_val(quotient * b);
 }
 
-/// Integer square root by Newton's method. Returns the floor.
-///
-/// Newton converges in O(log log n) iterations from a good starting guess, and the
-/// guess here is a bit-shift — no floating point, no table.
+# Integer square root by Newton's method. Returns the floor.
+#
+# Newton converges in O(log log n) iterations from a good starting guess, and the
+# guess here is a bit-shift — no floating point, no table.
 func isqrt(value: u64) -> u64 {
     if (value < 2) { return value; }
 
@@ -131,8 +131,8 @@ func isqrt(value: u64) -> u64 {
     return guess;
 }
 
-/// `base` raised to `exponent`, saturating on overflow. Returns (result, overflowed)
-/// so a caller that cares can tell a saturated result from an exact one.
+# `base` raised to `exponent`, saturating on overflow. Returns (result, overflowed)
+# so a caller that cares can tell a saturated result from an exact one.
 func pow_u64(base: u64, exponent: u32) -> (u64, bool) {
     var result: u64 = 1;
     var factor = base;
@@ -156,8 +156,8 @@ func pow_u64(base: u64, exponent: u32) -> (u64, bool) {
     return (result, false);
 }
 
-/// Modular exponentiation, for checksums and hashing. No overflow: every
-/// intermediate product is reduced before it can grow.
+# Modular exponentiation, for checksums and hashing. No overflow: every
+# intermediate product is reduced before it can grow.
 func pow_mod(base: u64, exponent: u64, modulus: u64) -> u64 {
     if (modulus == 0) { return 0; }
     if (modulus == 1) { return 0; }
@@ -176,8 +176,8 @@ func pow_mod(base: u64, exponent: u64, modulus: u64) -> u64 {
     return result;
 }
 
-/// (a * b) % m without overflow, by doubling. Used by pow_mod above, and by anything
-/// that has to multiply two 64-bit values modulo something.
+# (a * b) % m without overflow, by doubling. Used by pow_mod above, and by anything
+# that has to multiply two 64-bit values modulo something.
 func mul_mod(a: u64, b: u64, modulus: u64) -> u64 {
     var result: u64 = 0;
     var multiplicand = a % modulus;
@@ -195,7 +195,7 @@ func mul_mod(a: u64, b: u64, modulus: u64) -> u64 {
     return result;
 }
 
-/// Integer log2, rounded down. Returns 0 for input 0, so it is total.
+# Integer log2, rounded down. Returns 0 for input 0, so it is total.
 func log2_u64(value: u64) -> u32 {
     if (value == 0) { return 0; }
     var x = value;
@@ -209,7 +209,7 @@ func log2_u64(value: u64) -> u32 {
     return result;
 }
 
-/// Integer log10, rounded down. 0 for 0.
+# Integer log10, rounded down. 0 for 0.
 func log10_u64(value: u64) -> u32 {
     if (value == 0) { return 0; }
 
@@ -230,9 +230,9 @@ func log10_u64(value: u64) -> u32 {
     return 19;
 }
 
-/// Multiply then divide with a 128-bit intermediate, so `(a * b) / c` does not
-/// overflow when the final result would fit. This is the function that makes
-/// scaling factors safe.
+# Multiply then divide with a 128-bit intermediate, so `(a * b) / c` does not
+# overflow when the final result would fit. This is the function that makes
+# scaling factors safe.
 func mul_div(a: i64, b: i64, c: i64) -> Option[i64] {
     if (c == 0) { return Option[i64].none_val(); }
 
@@ -267,8 +267,8 @@ func mul_div(a: i64, b: i64, c: i64) -> Option[i64] {
 
 # ─── Percentages ──────────────────────────────────────────────────────────
 
-/// `part` as a percentage of `whole`, rounded down. 0 when the whole is 0, because
-/// a division by zero in a telemetry calculation should not take the system down.
+# `part` as a percentage of `whole`, rounded down. 0 when the whole is 0, because
+# a division by zero in a telemetry calculation should not take the system down.
 func percent(part: u64, whole: u64) -> u32 {
     if (whole == 0) { return 0; }
     return ((part * 100) / whole) as u32;
@@ -279,8 +279,8 @@ func per_mille(part: u64, whole: u64) -> u32 {
     return ((part * 1000) / whole) as u32;
 }
 
-/// Change from `previous` to `current`, in per-mille, signed. This is the number a
-/// rate-of-change check compares against a limit.
+# Change from `previous` to `current`, in per-mille, signed. This is the number a
+# rate-of-change check compares against a limit.
 func delta_per_mille(previous: i64, current: i64) -> i32 {
     if (previous == 0) {
         if (current == 0) { return 0; }
@@ -324,13 +324,13 @@ func fix_div(a: i32, b: i32) -> i32 {
     return quotient as i32;
 }
 
-/// Sine of an angle given in Q16.16 radians, by table lookup with linear
-/// interpolation.
-///
-/// 64 entries over a quarter turn gives about 1e-4 absolute error after
-/// interpolation — enough for a control loop, not enough for orbit determination.
-/// The table is a quarter wave; the other quadrants are mirrored, which is why it is
-/// 64 entries rather than 256.
+# Sine of an angle given in Q16.16 radians, by table lookup with linear
+# interpolation.
+#
+# 64 entries over a quarter turn gives about 1e-4 absolute error after
+# interpolation — enough for a control loop, not enough for orbit determination.
+# The table is a quarter wave; the other quadrants are mirrored, which is why it is
+# 64 entries rather than 256.
 func sin_fix16(angle: i32) -> i32 {
     # Reduce to [0, 2*pi) in fixed point. 2*pi is about 6.283185, so 411775 in Q16.16.
     var two_pi: i32 = 411775;
@@ -367,16 +367,16 @@ func sin_fix16(angle: i32) -> i32 {
     return interpolated;
 }
 
-/// Cosine, by the same table with a quarter-turn offset. Written as a separate
-/// function rather than `sin(x + pi/2)` so the offset is exact in fixed point.
+# Cosine, by the same table with a quarter-turn offset. Written as a separate
+# function rather than `sin(x + pi/2)` so the offset is exact in fixed point.
 func cos_fix16(angle: i32) -> i32 {
     var quarter: i32 = 102944;
     return sin_fix16(angle + quarter);
 }
 
-/// Atan2 in Q16.16 radians, for computing a bearing from two components. Uses a
-/// piecewise-linear approximation with a maximum error of about 0.005 rad — fine for
-/// pointing, not for surveying.
+# Atan2 in Q16.16 radians, for computing a bearing from two components. Uses a
+# piecewise-linear approximation with a maximum error of about 0.005 rad — fine for
+# pointing, not for surveying.
 func atan2_fix16(y: i32, x: i32) -> i32 {
     if (x == 0 && y == 0) { return 0; }
 
@@ -405,8 +405,8 @@ func atan2_fix16(y: i32, x: i32) -> i32 {
     return angle;
 }
 
-/// Wrap an angle into (-pi, pi]. Used to keep a heading error meaningful: 359 degrees
-/// is 1 degree the other way, not 358 degrees the long way round.
+# Wrap an angle into (-pi, pi]. Used to keep a heading error meaningful: 359 degrees
+# is 1 degree the other way, not 358 degrees the long way round.
 func wrap_angle_fix16(angle: i32) -> i32 {
     var two_pi: i32 = 411775;
     var pi: i32 = 205887;

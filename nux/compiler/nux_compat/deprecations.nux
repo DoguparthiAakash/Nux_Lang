@@ -1,23 +1,23 @@
-/// nux_compat/deprecations — old names keep working
-///
-/// Editions protect the *syntax* of old code; this protects its *vocabulary*. When a
-/// library function is renamed or moved — `std/io::println` becoming `nuxstd/core/io`'s
-/// `println`, `String.from` becoming `String.from_str` — the old name keeps resolving, with
-/// a warning that says what to write instead.
-///
-/// The rules, and they are the difference between a deprecation and a break:
-///
-///   1. **A deprecated name always keeps its behaviour.** Not "usually"; always. A
-///      deprecation that changes semantics is a removal wearing a warning.
-///   2. **Removal is an edition boundary, never a release.** A name is removed only when a
-///      new edition exists that does not have it, so a module pinned to the old edition
-///      keeps compiling.
-///   3. **Nothing is removed silently.** `nux compat` lists every deprecated name a file
-///      uses, and the support bundle carries the same list.
-///
-/// There is no `removed_in` date on any entry here today, and that is deliberate: nothing
-/// has been removed, and adding the field before there is something to put in it would be
-/// the kind of empty promise this project tries not to make.
+# nux_compat/deprecations — old names keep working
+#
+# Editions protect the *syntax* of old code; this protects its *vocabulary*. When a
+# library function is renamed or moved — `std/io::println` becoming `nuxstd/core/io`'s
+# `println`, `String.from` becoming `String.from_str` — the old name keeps resolving, with
+# a warning that says what to write instead.
+#
+# The rules, and they are the difference between a deprecation and a break:
+#
+#   1. **A deprecated name always keeps its behaviour.** Not "usually"; always. A
+#      deprecation that changes semantics is a removal wearing a warning.
+#   2. **Removal is an edition boundary, never a release.** A name is removed only when a
+#      new edition exists that does not have it, so a module pinned to the old edition
+#      keeps compiling.
+#   3. **Nothing is removed silently.** `nux compat` lists every deprecated name a file
+#      uses, and the support bundle carries the same list.
+#
+# There is no `removed_in` date on any entry here today, and that is deliberate: nothing
+# has been removed, and adding the field before there is something to put in it would be
+# the kind of empty promise this project tries not to make.
 
 @[profile(P0)]
 
@@ -43,8 +43,8 @@ class Deprecation {
         };
     }
 
-    /// The line a warning prints. Names the replacement and the edition that introduced it,
-    /// because "deprecated" without "use this instead" is a message people learn to ignore.
+    # The line a warning prints. Names the replacement and the edition that introduced it,
+    # because "deprecated" without "use this instead" is a message people learn to ignore.
     func message(&self) -> &str {
         if (self.new_name.len == 0) {
             return self.old_name + " is deprecated (since edition "
@@ -56,8 +56,8 @@ class Deprecation {
     }
 }
 
-/// The table. Every entry is a promise that the old name still works, so an entry is only
-/// added when the shim behind it exists.
+# The table. Every entry is a promise that the old name still works, so an entry is only
+# added when the shim behind it exists.
 func table() {
     var list = Vec[Deprecation].new();
 
@@ -110,8 +110,8 @@ func find(name: &str) -> Deprecation {
     return 0;
 }
 
-/// The current name for a possibly-deprecated one. Returns the input unchanged when it is
-/// not deprecated, so this is safe to call on every name the resolver sees.
+# The current name for a possibly-deprecated one. Returns the input unchanged when it is
+# not deprecated, so this is safe to call on every name the resolver sees.
 func resolve(name: &str) -> &str {
     var entry = find(name);
     if (entry == 0) { return name; }
@@ -123,8 +123,8 @@ func is_deprecated(name: &str) -> bool {
     return find(name) != 0;
 }
 
-/// Would this name fail to resolve in the given edition? Only true for a removed entry in an
-/// edition at or past its removal — which, today, is nothing.
+# Would this name fail to resolve in the given edition? Only true for a removed entry in an
+# edition at or past its removal — which, today, is nothing.
 func is_unavailable(name: &str, edition_year: u32) -> bool {
     var entry = find(name);
     if (entry == 0) { return false; }
@@ -144,10 +144,10 @@ class Usage {
     }
 }
 
-/// Find deprecated names in a source file, with line numbers.
-///
-/// A word-boundary scan, not a parse: `nux compat` has to work on a file that may not
-/// compile — that is precisely when someone runs it.
+# Find deprecated names in a source file, with line numbers.
+#
+# A word-boundary scan, not a parse: `nux compat` has to work on a file that may not
+# compile — that is precisely when someone runs it.
 func scan(text: &str) -> Vec[Usage] {
     var found = Vec[Usage].new();
     var all = table();
@@ -203,7 +203,7 @@ func scan(text: &str) -> Vec[Usage] {
     return found;
 }
 
-/// Print the scan result the way `nux compat` does: one line per usage, then a summary.
+# Print the scan result the way `nux compat` does: one line per usage, then a summary.
 func report(usages, edition_year: u32) {
     if (usages.length() == 0) {
         print("compat: no deprecated names in use\n");

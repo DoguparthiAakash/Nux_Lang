@@ -1,21 +1,21 @@
-/// nux_self/compiler — the Nux compiler, as a pipeline in Nux
-///
-/// This is the program the bootstrap produces and the program that produces the
-/// next bootstrap. It is the same set of passes a user build runs — lexer, parser,
-/// resolver, type checker, safety checker, verifier, lowering, MIR, register
-/// allocation, instruction selection, image writer — with nothing in between that
-/// is written in another language.
-///
-/// Two properties matter more than speed here:
-///
-///   1. **Determinism.** Same inputs, same bytes out. Iteration is over ordered
-///      lists, never over a hash map's internal order; nothing reads the clock or
-///      the environment into the output. Without this, the stage1/stage2
-///      comparison in build.nux would fail for reasons that are not bugs.
-///
-///   2. **Refusal.** Every stage's failure stops the pipeline with the diagnostic
-///      that caused it. A compiler that continues past an error to see if things
-///      work out produces an image nobody can justify.
+# nux_self/compiler — the Nux compiler, as a pipeline in Nux
+#
+# This is the program the bootstrap produces and the program that produces the
+# next bootstrap. It is the same set of passes a user build runs — lexer, parser,
+# resolver, type checker, safety checker, verifier, lowering, MIR, register
+# allocation, instruction selection, image writer — with nothing in between that
+# is written in another language.
+#
+# Two properties matter more than speed here:
+#
+#   1. **Determinism.** Same inputs, same bytes out. Iteration is over ordered
+#      lists, never over a hash map's internal order; nothing reads the clock or
+#      the environment into the output. Without this, the stage1/stage2
+#      comparison in build.nux would fail for reasons that are not bugs.
+#
+#   2. **Refusal.** Every stage's failure stops the pipeline with the diagnostic
+#      that caused it. A compiler that continues past an error to see if things
+#      work out produces an image nobody can justify.
 
 @[profile(P0)]
 
@@ -83,8 +83,8 @@ class CompileResult {
 
 # ─── The pipeline ──────────────────────────────────────────────────────────
 
-/// Compile one file. This is the function every command in the driver ends up in,
-/// and the one the bootstrap calls to build the stdlib and then itself.
+# Compile one file. This is the function every command in the driver ends up in,
+# and the one the bootstrap calls to build the stdlib and then itself.
 func compile_file(path, options) -> CompileResult {
     var result = CompileResult.init();
     var engine = DiagnosticEngine.init();
@@ -302,9 +302,9 @@ func compile_file(path, options) -> CompileResult {
 
 # ─── Instruction selection dispatch ────────────────────────────────────────
 
-/// One place where architecture becomes a choice. Adding a target means adding a
-/// case here and an `isel_<arch>.nux` file — which is the documented porting cost,
-/// not a hidden one.
+# One place where architecture becomes a choice. Adding a target means adding a
+# case here and an `isel_<arch>.nux` file — which is the documented porting cost,
+# not a hidden one.
 func select_instructions(module, allocs, arch) -> Result[Assembly, &str] {
     if (eq(arch, "riscv32") == true) {
         var output = Assembly.new("riscv32");
@@ -355,9 +355,9 @@ class Assembly {
 
 # ─── Building the library and the compiler ─────────────────────────────────
 
-/// The dependency order of nuxstd. Written down rather than discovered, so a
-/// change in the layering is a deliberate edit to this list — which is exactly
-/// what you want when a library cycle would break the bootstrap.
+# The dependency order of nuxstd. Written down rather than discovered, so a
+# change in the layering is a deliberate edit to this list — which is exactly
+# what you want when a library cycle would break the bootstrap.
 func stdlib_sources() -> Vec[&str] {
     var list = Vec[&str].new();
     var ignored = list.push("lib/nuxstd/core/result.nux");
@@ -387,13 +387,13 @@ func stdlib_sources() -> Vec[&str] {
     return list;
 }
 
-/// The compiler's own sources, in dependency order. This list is the compiler's
-/// build script — and it is Nux source, which is the point.
-/// Sources compiled only for bare-metal targets.
-///
-/// Kept out of `stdlib_sources` on purpose: these modules declare intrinsics the hosted backend does not
-/// provide (`cpu_wfi`, `cpu_disable_interrupts`), so a hosted build that included them would fail to link
-/// for no useful reason. A bare build compiles the hosted core plus this list.
+# The compiler's own sources, in dependency order. This list is the compiler's
+# build script — and it is Nux source, which is the point.
+# Sources compiled only for bare-metal targets.
+#
+# Kept out of `stdlib_sources` on purpose: these modules declare intrinsics the hosted backend does not
+# provide (`cpu_wfi`, `cpu_disable_interrupts`), so a hosted build that included them would fail to link
+# for no useful reason. A bare build compiles the hosted core plus this list.
 func bare_sources() -> Vec[&str] {
     var list = Vec[&str].new();
     var ignored = list.push("lib/nuxstd/core/atomic.nux");
@@ -462,8 +462,8 @@ func compiler_sources() -> Vec[&str] {
     return list;
 }
 
-/// Build nuxstd with the given compiler. Called before the compiler itself so a
-/// library regression fails at the earliest possible step.
+# Build nuxstd with the given compiler. Called before the compiler itself so a
+# library regression fails at the earliest possible step.
 func build_stdlib_with(compiler) -> i32 {
     println("self: building nuxstd");
 
@@ -488,7 +488,7 @@ func build_stdlib_with(compiler) -> i32 {
     return 0;
 }
 
-/// Build the compiler with the given compiler, into `output`.
+# Build the compiler with the given compiler, into `output`.
 func build_compiler_with(compiler, output) -> i32 {
     var options = CompileOptions.init();
     options.profile = "P2";          # the compiler is held to the strict profile

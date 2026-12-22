@@ -1,21 +1,21 @@
-/// nuxml::autograd — gradients on an explicit tape
-///
-/// The torch of this stack, with the machinery visible instead of hidden. There is no graph of
-/// Python objects and no closure capture: a tape is a flat array of nodes, each naming its
-/// operation and its two inputs, and `backward` walks it in reverse applying the chain rule.
-///
-/// Why explicit rather than traced automatically:
-///
-///   * **The cost is bounded and countable.** A tape has a fixed capacity chosen by the caller, so
-///     a training step allocates nothing and its WCET is a number, not a hope.
-///   * **It can be inspected.** `tape_summary` prints the graph. When a gradient is wrong, the
-///     first useful question is "what did you think the graph was", and here that is answerable.
-///   * **It survives without a garbage collector.** Nodes are indices into an array; nothing owns
-///     anything.
-///
-/// Everything is Q16.16 fixed point, so a gradient computed on a workstation is bit-identical to
-/// the same gradient computed on the target. That is the property that makes a trained model
-/// transferable: the training run can be reproduced exactly.
+# nuxml::autograd — gradients on an explicit tape
+#
+# The torch of this stack, with the machinery visible instead of hidden. There is no graph of
+# Python objects and no closure capture: a tape is a flat array of nodes, each naming its
+# operation and its two inputs, and `backward` walks it in reverse applying the chain rule.
+#
+# Why explicit rather than traced automatically:
+#
+#   * **The cost is bounded and countable.** A tape has a fixed capacity chosen by the caller, so
+#     a training step allocates nothing and its WCET is a number, not a hope.
+#   * **It can be inspected.** `tape_summary` prints the graph. When a gradient is wrong, the
+#     first useful question is "what did you think the graph was", and here that is answerable.
+#   * **It survives without a garbage collector.** Nodes are indices into an array; nothing owns
+#     anything.
+#
+# Everything is Q16.16 fixed point, so a gradient computed on a workstation is bit-identical to
+# the same gradient computed on the target. That is the property that makes a trained model
+# transferable: the training run can be reproduced exactly.
 
 @[no_std]
 
@@ -43,9 +43,9 @@ class Tape {
     var capacity: usize;
     var count: usize;
 
-    /// `storage` must provide five arrays of `capacity` elements each: values, grads, ops, left,
-    /// right. Bundling them keeps the tape a single object to pass around, and the caller keeps
-    /// control of where the memory lives.
+    # `storage` must provide five arrays of `capacity` elements each: values, grads, ops, left,
+    # right. Bundling them keeps the tape a single object to pass around, and the caller keeps
+    # control of where the memory lives.
     func init(value_storage: *i64, grad_storage: *i64, op_storage: *u8,
               left_storage: *i64, right_storage: *i64, nodes: usize) -> Tape {
         return Tape {
@@ -148,8 +148,8 @@ func square_node(tape, a: i64) -> Result[i64, &str> {
     return tape.push(NODE_SQUARE, value, a, -1);
 }
 
-/// Mean squared error against a constant target. Written as one node because it is one node in
-/// every training loop, and expanding it into three would triple the tape for no benefit.
+# Mean squared error against a constant target. Written as one node because it is one node in
+# every training loop, and expanding it into three would triple the tape for no benefit.
 func mse_node(tape, prediction: i64, target: i64) -> Result[i64, &str> {
     var error = tape.value_of(prediction) - target;
     var value = fix_mul(error, error);
@@ -160,11 +160,11 @@ func mse_node(tape, prediction: i64, target: i64) -> Result[i64, &str> {
 
 # ─── Backward ──────────────────────────────────────────────────────────────
 
-/// Reverse-mode differentiation from `root`. Every gradient starts at zero and is accumulated, so
-/// a node used twice receives the sum of both contributions — which is the whole reason reverse mode
-/// is cheap for a graph with many inputs and one output.
-///
-/// The root's own gradient is one: d(root)/d(root) = 1.
+# Reverse-mode differentiation from `root`. Every gradient starts at zero and is accumulated, so
+# a node used twice receives the sum of both contributions — which is the whole reason reverse mode
+# is cheap for a graph with many inputs and one output.
+#
+# The root's own gradient is one: d(root)/d(root) = 1.
 func backward(tape, root: i64) -> Result[void, &str> {
     if (root < 0 || (root as usize) >= tape.count) {
         return Result[void, &str].err_val("root is not on the tape");
@@ -235,7 +235,7 @@ func backward(tape, root: i64) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// Print the graph, one node per line. The debugging aid this design exists to make possible.
+# Print the graph, one node per line. The debugging aid this design exists to make possible.
 func tape_summary(tape) {
     print("tape: ", u32_text(tape.count as u32), " nodes\n");
 
@@ -252,11 +252,11 @@ func tape_summary(tape) {
 
 # ─── Layers ────────────────────────────────────────────────────────────────
 
-/// A fully connected layer: y = W x + b, with W of shape outputs x inputs.
-///
-/// Forward and backward are written separately rather than derived from the tape, because a matrix
-/// layer on the tape would need one node per element and the tape would be dominated by bookkeeping.
-/// The gradient arithmetic is the same chain rule, written where it can be read.
+# A fully connected layer: y = W x + b, with W of shape outputs x inputs.
+#
+# Forward and backward are written separately rather than derived from the tape, because a matrix
+# layer on the tape would need one node per element and the tape would be dominated by bookkeeping.
+# The gradient arithmetic is the same chain rule, written where it can be read.
 class Linear {
     var weights;         # Tensor, outputs x inputs
     var biases;          # Tensor, outputs
@@ -276,7 +276,7 @@ class Linear {
         };
     }
 
-    /// y = W x + b. `x` is a 1-D tensor of length `inputs`, `y` receives `outputs` values.
+    # y = W x + b. `x` is a 1-D tensor of length `inputs`, `y` receives `outputs` values.
     func forward(&self, x, y) -> Result[void, &str> {
         if (x.length < this.inputs || y.length < this.outputs) {
             return Result[void, &str].err_val("forward: tensor too small");
@@ -296,8 +296,8 @@ class Linear {
         return Result[void, &str].ok_val(void);
     }
 
-    /// Accumulate dL/dW, dL/db and dL/dx from dL/dy. The gradients are *accumulated*, not assigned:
-    /// a mini-batch calls this once per sample and the caller steps once per batch.
+    # Accumulate dL/dW, dL/db and dL/dx from dL/dy. The gradients are *accumulated*, not assigned:
+    # a mini-batch calls this once per sample and the caller steps once per batch.
     func backward(&mut self, x, dy, dx) -> Result[void, &str> {
         var i: usize = 0;
         while (i < this.outputs) {
@@ -331,9 +331,9 @@ class Linear {
 
 # ─── Optimisers ────────────────────────────────────────────────────────────
 
-/// Stochastic gradient descent: p = p - learning_rate * grad. Written as a subtraction rather than
-/// an addition of a negated value because that is the operation, and a sign error here is the most
-/// common bug in a training loop.
+# Stochastic gradient descent: p = p - learning_rate * grad. Written as a subtraction rather than
+# an addition of a negated value because that is the operation, and a sign error here is the most
+# common bug in a training loop.
 func sgd_step(parameters, gradients, learning_rate: i64) {
     var count = parameters.length;
     if (gradients.length < count) { count = gradients.length; }
@@ -347,11 +347,11 @@ func sgd_step(parameters, gradients, learning_rate: i64) {
     return;
 }
 
-/// Adam, in fixed point: momentum plus a second-moment estimate, both bias-corrected.
-///
-/// `beta1` and `beta2` are fixed point (0.9 and 0.999), `step` is the 1-based iteration count. The
-/// bias correction is what makes Adam work in the first few steps, and omitting it is a bug that
-/// only shows up as a slow first epoch.
+# Adam, in fixed point: momentum plus a second-moment estimate, both bias-corrected.
+#
+# `beta1` and `beta2` are fixed point (0.9 and 0.999), `step` is the 1-based iteration count. The
+# bias correction is what makes Adam work in the first few steps, and omitting it is a bug that
+# only shows up as a slow first epoch.
 func adam_step(parameters, gradients, first_moment, second_moment,
                beta1: i64, beta2: i64, learning_rate: i64, step: u32) {
     var count = parameters.length;

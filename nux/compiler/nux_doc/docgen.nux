@@ -1,20 +1,20 @@
-/// nux_doc/docgen — API documentation generated from the source it documents
-///
-/// The rule that makes generated documentation worth having: **it is generated from the same text the
-/// compiler reads**, so it cannot drift. A hand-written reference is accurate on the day it is written
-/// and misleading a month later; this one is regenerated or it is stale in an obvious way.
-///
-/// It works on the source text rather than the AST, for one reason: doc comments are not in the tree. The
-/// lexer discards them, which is right for compilation — a comment cannot change a program — and wrong
-/// for documentation. So this pass reads the lines and attaches a `///` block to the declaration that
-/// follows it, which is the same association a reader makes.
-///
-/// What it emits, in Markdown:
-///   * a summary table of everything public in the module;
-///   * one section per declaration with its signature, its doc comment, and its contracts;
-///   * a note when a declaration has no doc comment, because silence is the thing to fix.
-///
-/// What it does not do: infer anything. No prose is written that the source did not say.
+# nux_doc/docgen — API documentation generated from the source it documents
+#
+# The rule that makes generated documentation worth having: **it is generated from the same text the
+# compiler reads**, so it cannot drift. A hand-written reference is accurate on the day it is written
+# and misleading a month later; this one is regenerated or it is stale in an obvious way.
+#
+# It works on the source text rather than the AST, for one reason: doc comments are not in the tree. The
+# lexer discards them, which is right for compilation — a comment cannot change a program — and wrong
+# for documentation. So this pass reads the lines and attaches a `#` block to the declaration that
+# follows it, which is the same association a reader makes.
+#
+# What it emits, in Markdown:
+#   * a summary table of everything public in the module;
+#   * one section per declaration with its signature, its doc comment, and its contracts;
+#   * a note when a declaration has no doc comment, because silence is the thing to fix.
+#
+# What it does not do: infer anything. No prose is written that the source did not say.
 
 @[profile(P0)]
 
@@ -55,7 +55,7 @@ class DocEntry {
     }
 }
 
-/// A generated document: the entries found, plus any warnings (a declaration with no doc comment).
+# A generated document: the entries found, plus any warnings (a declaration with no doc comment).
 class Document {
     var module_name: &str;
     var entries: Vec[DocEntry];
@@ -72,11 +72,11 @@ class Document {
 
 # ─── Extraction ────────────────────────────────────────────────────────────
 
-/// Walk the source and collect declarations with the doc comment above each.
-///
-/// The association rule is simple and matches how people read code: a run of `///` lines immediately above
-/// a declaration belongs to it. A blank line or a non-doc comment ends the run, so a doc comment cannot
-/// drift onto the wrong declaration.
+# Walk the source and collect declarations with the doc comment above each.
+#
+# The association rule is simple and matches how people read code: a run of `#` lines immediately above
+# a declaration belongs to it. A blank line or a non-doc comment ends the run, so a doc comment cannot
+# drift onto the wrong declaration.
 func extract(source: &str, module_name: &str) -> Document {
     var document = Document.init(module_name);
 
@@ -100,9 +100,22 @@ func extract(source: &str, module_name: &str) -> Document {
 
         var trimmed = trim_text(line);
 
-        # A doc comment line.
-        if (starts_with(trimmed, "///") == true) {
-            var text = trim_text(slice(trimmed, 3, trimmed.len));
+        # A doc comment line. `#` is the language's comment character, so a run of `#` lines above a
+        # declaration is its documentation; `///` is accepted as the legacy marker so older files still document
+        # themselves.
+        if (is_doc_line(trimmed) == true) {
+            var marker = 1;
+            if (starts_with(trimmed, "///") == true) { marker = 3; }
+
+            var text = trim_text(slice(trimmed, marker, trimmed.len));
+
+            # A divider is not documentation: a run of box-drawing or equals characters separates sections, and
+            # attaching it to the next declaration produces a document that is worse than one with a gap.
+            if (is_divider(text) == true) {
+                doc_lines = Vec[&str].new();
+                continue;
+            }
+
             var ignored_doc = doc_lines.push(text);
             continue;
         }
@@ -152,7 +165,34 @@ func extract(source: &str, module_name: &str) -> Document {
     return document;
 }
 
-/// Which kind of declaration is this line? Returns 9 for "not a declaration".
+# Is this line documentation rather than a plain comment?
+#
+# `#` is the language's only comment character, so a block of `#` lines above a declaration is what a reader
+# treats as its documentation. The exceptions are the two that would produce nonsense: an attribute (`#[...]`,
+# legacy) and a section divider.
+func is_doc_line(trimmed: &str) -> bool {
+    if (starts_with(trimmed, "///") == true) { return true; }
+    if (starts_with(trimmed, "#") == false) { return false; }
+    if (starts_with(trimmed, "#[") == true) { return false; }
+    return true;
+}
+
+# A divider is a line made mostly of a rule character. Section headers in this codebase are written that way,
+# and treating one as documentation attaches a heading to an unrelated function.
+func is_divider(text: &str) -> bool {
+    if (text.len == 0) { return false; }
+
+    var first = text.byte_at(0);
+    var is_rule = first == 45 || first == 61 || first == 42;      # - = *
+    if (is_rule == false) {
+        # The box-drawing characters used in this codebase are multi-byte in UTF-8; the first byte of all of them
+        # is 0xE2, which is enough to recognise the family without decoding it.
+        is_rule = first == 226;
+    }
+    return is_rule;
+}
+
+# Which kind of declaration is this line? Returns 9 for "not a declaration".
 func declaration_kind(line: &str) -> u8 {
     if (starts_with(line, "func ") == true) { return KIND_FUNCTION; }
     if (starts_with(line, "extern func ") == true) { return KIND_FUNCTION; }
@@ -163,9 +203,9 @@ func declaration_kind(line: &str) -> u8 {
     return 9;
 }
 
-/// The signature is the declaration line up to the body brace, trimmed. This is the same text a reader
-/// sees in the source, which is the point: documentation that paraphrases a signature is documentation
-/// that can disagree with it.
+# The signature is the declaration line up to the body brace, trimmed. This is the same text a reader
+# sees in the source, which is the point: documentation that paraphrases a signature is documentation
+# that can disagree with it.
 func signature_of(line: &str) -> &str {
     var brace = index_of(line, 123);   # '{'
     if (brace > 0) { return trim_text(slice(line, 0, brace as usize)); }
@@ -176,7 +216,7 @@ func signature_of(line: &str) -> &str {
     return trim_text(line);
 }
 
-/// The declared name: the identifier after the keyword, or after `func`/`class` etc.
+# The declared name: the identifier after the keyword, or after `func`/`class` etc.
 func name_of(line: &str, kind: u8) -> &str {
     var start: usize = 0;
 
@@ -203,7 +243,7 @@ func name_of(line: &str, kind: u8) -> &str {
 
 # ─── Rendering ─────────────────────────────────────────────────────────────
 
-/// Render the document as Markdown into `out`. Returns bytes written, or 0 when the buffer is too small.
+# Render the document as Markdown into `out`. Returns bytes written, or 0 when the buffer is too small.
 func render(document, out: *u8, capacity: usize) -> usize {
     var position: usize = 0;
 
@@ -278,8 +318,8 @@ func render(document, out: *u8, capacity: usize) -> usize {
     return position;
 }
 
-/// Print the coverage figure: how many declarations have a doc comment. A number to drive up, and one
-/// that makes the gap visible without a lint rule.
+# Print the coverage figure: how many declarations have a doc comment. A number to drive up, and one
+# that makes the gap visible without a lint rule.
 func coverage(document) -> u32 {
     if (document.entries.length() == 0) { return 0; }
 

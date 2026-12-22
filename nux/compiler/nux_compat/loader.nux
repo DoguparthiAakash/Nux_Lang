@@ -1,13 +1,13 @@
-/// nux_compat/loader — reading an image that may be years old
-///
-/// The loader is where binary compatibility is either real or a claim. It reads the header,
-/// upgrades an old format to the current one, then walks the sections and the symbol table
-/// with the same code for every version — because after `upgrade_to_current` there is only
-/// one shape of image in the rest of the program.
-///
-/// Every read is bounds-checked against the file length before it happens. A truncated
-/// image is the normal case for a build that was interrupted, and "the file ended in the
-/// middle of the symbol table" is a far better diagnostic than a read of adjacent memory.
+# nux_compat/loader — reading an image that may be years old
+#
+# The loader is where binary compatibility is either real or a claim. It reads the header,
+# upgrades an old format to the current one, then walks the sections and the symbol table
+# with the same code for every version — because after `upgrade_to_current` there is only
+# one shape of image in the rest of the program.
+#
+# Every read is bounds-checked against the file length before it happens. A truncated
+# image is the normal case for a build that was interrupted, and "the file ended in the
+# middle of the symbol table" is a far better diagnostic than a read of adjacent memory.
 
 @[profile(P0)]
 
@@ -85,7 +85,7 @@ class LoadedImage {
         return this.symbols.length();
     }
 
-    /// Everything a `nux compat --image` report needs, in three lines.
+    # Everything a `nux compat --image` report needs, in three lines.
     func describe(&self) -> &str {
         var text = self.header.describe();
         text = text + ", " + u32_text(self.text_size as u32) + " B text, "
@@ -99,8 +99,8 @@ class LoadedImage {
 
 # ─── Loading ───────────────────────────────────────────────────────────────
 
-/// Load an image from memory. Accepts every format this compiler can read, upgrades older
-/// ones, and refuses newer ones with a message that names both versions.
+# Load an image from memory. Accepts every format this compiler can read, upgrades older
+# ones, and refuses newer ones with a message that names both versions.
 func load(buffer: *u8, length: usize) -> Result[LoadedImage, &str] {
     var read = read_header(buffer, length);
     if (read.ok == false) {
@@ -189,9 +189,9 @@ func load(buffer: *u8, length: usize) -> Result[LoadedImage, &str] {
     return Result[LoadedImage, &str].ok_val(image);
 }
 
-/// Read a NUL-terminated string out of the string table. A missing terminator returns the
-/// rest of the table rather than reading past it — the loader must not be the component
-/// that corrupts memory while reporting that a file is corrupt.
+# Read a NUL-terminated string out of the string table. A missing terminator returns the
+# rest of the table rather than reading past it — the loader must not be the component
+# that corrupts memory while reporting that a file is corrupt.
 func read_string(table: *u8, table_size: usize, offset: u32) -> &str {
     if (table == 0) { return ""; }
     if (offset >= table_size) { return ""; }
@@ -206,8 +206,8 @@ func read_string(table: *u8, table_size: usize, offset: u32) -> &str {
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// A full compatibility report for one image: what built it, what it contains, and whether
-/// this compiler can still run it. This is what `nux compat --image build/main.elf` prints.
+# A full compatibility report for one image: what built it, what it contains, and whether
+# this compiler can still run it. This is what `nux compat --image build/main.elf` prints.
 func report(buffer: *u8, length: usize) {
     var loaded = load(buffer, length);
 

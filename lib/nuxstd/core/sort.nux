@@ -1,18 +1,18 @@
-/// nuxstd::core::sort — sorting and searching without allocation
-///
-/// The compiler sorts every list it has: symbols by name, functions by declaration
-/// order, diagnostics by line. Doing that through a general-purpose sort that
-/// allocates a temporary buffer is a per-file allocation in a build that already
-/// allocates too much.
-///
-/// So: insertion sort for short runs (which is most of them), a merge sort that
-/// takes its scratch space from the caller, and binary search. All operate on a
-/// borrowed slice; none allocate.
-///
-/// Stability matters here and is not an afterthought: diagnostics sorted by line
-/// must keep their original order within a line, or the same build produces
-/// different output on different runs and the stage1/stage2 comparison fails for no
-/// reason.
+# nuxstd::core::sort — sorting and searching without allocation
+#
+# The compiler sorts every list it has: symbols by name, functions by declaration
+# order, diagnostics by line. Doing that through a general-purpose sort that
+# allocates a temporary buffer is a per-file allocation in a build that already
+# allocates too much.
+#
+# So: insertion sort for short runs (which is most of them), a merge sort that
+# takes its scratch space from the caller, and binary search. All operate on a
+# borrowed slice; none allocate.
+#
+# Stability matters here and is not an afterthought: diagnostics sorted by line
+# must keep their original order within a line, or the same build produces
+# different output on different runs and the stage1/stage2 comparison fails for no
+# reason.
 
 @[no_std]
 
@@ -20,9 +20,9 @@ import "core/result";
 
 # ─── Insertion sort ────────────────────────────────────────────────────────
 
-/// Stable, in place, no allocation. O(n²) but with a tiny constant, and for n below
-/// about 32 it beats every alternative — which is why the merge sort below uses it
-/// for its small runs.
+# Stable, in place, no allocation. O(n²) but with a tiny constant, and for n below
+# about 32 it beats every alternative — which is why the merge sort below uses it
+# for its small runs.
 func insertion_sort[T](items: &mut [T], less: func(T, T) -> bool) {
     var i: usize = 1;
     while (i < items.len) {
@@ -42,12 +42,12 @@ func insertion_sort[T](items: &mut [T], less: func(T, T) -> bool) {
 
 # ─── Merge sort ────────────────────────────────────────────────────────────
 
-/// Stable merge sort with caller-supplied scratch space. `scratch` must be at least
-/// as long as `items`; the function returns Err when it is not, rather than
-/// allocating or corrupting memory.
-///
-/// The recursion is bounded by log2(n), which the stack analysis can see: at 64
-/// levels a slice would need 2^64 elements, so the depth is safe on any target.
+# Stable merge sort with caller-supplied scratch space. `scratch` must be at least
+# as long as `items`; the function returns Err when it is not, rather than
+# allocating or corrupting memory.
+#
+# The recursion is bounded by log2(n), which the stack analysis can see: at 64
+# levels a slice would need 2^64 elements, so the depth is safe on any target.
 func merge_sort[T](items: &mut [T], scratch: &mut [T], less: func(T, T) -> bool) -> Result[void, &str] {
     if (scratch.len < items.len) {
         return Result[void, &str].err_val("scratch buffer too small");
@@ -129,9 +129,9 @@ func insertion_sort_range[T](items: &mut [T], start: usize, end: usize, less: fu
 
 # ─── Searching ─────────────────────────────────────────────────────────────
 
-/// Binary search over a sorted slice. Returns the index of a matching element, or
-/// None. The loop is `low < high` with a mid computed as `low + (high-low)/2`, which
-/// cannot overflow for any slice that fits in memory.
+# Binary search over a sorted slice. Returns the index of a matching element, or
+# None. The loop is `low < high` with a mid computed as `low + (high-low)/2`, which
+# cannot overflow for any slice that fits in memory.
 func binary_search[T](items: &[T], key: T, compare: func(T, T) -> i32) -> Option[usize] {
     var low: usize = 0;
     var high: usize = items.len;
@@ -150,8 +150,8 @@ func binary_search[T](items: &[T], key: T, compare: func(T, T) -> i32) -> Option
     return Option[usize].none_val();
 }
 
-/// First position where `key` could be inserted keeping order — the function you
-/// actually want when inserting into a sorted table.
+# First position where `key` could be inserted keeping order — the function you
+# actually want when inserting into a sorted table.
 func lower_bound[T](items: &[T], key: T, compare: func(T, T) -> i32) -> usize {
     var low: usize = 0;
     var high: usize = items.len;
@@ -167,7 +167,7 @@ func lower_bound[T](items: &[T], key: T, compare: func(T, T) -> i32) -> usize {
     return low;
 }
 
-/// First position past every element equal to `key`.
+# First position past every element equal to `key`.
 func upper_bound[T](items: &[T], key: T, compare: func(T, T) -> i32) -> usize {
     var low: usize = 0;
     var high: usize = items.len;
@@ -194,9 +194,9 @@ func is_sorted[T](items: &[T], less: func(T, T) -> bool) -> bool {
 
 # ─── Sorting indices ───────────────────────────────────────────────────────
 
-/// Sort an index array by a key taken from a separate array. This is the trick that
-/// lets a table stay in place while a view of it is ordered — the compiler uses it
-/// for the symbol table, which must keep declaration order but be searchable by name.
+# Sort an index array by a key taken from a separate array. This is the trick that
+# lets a table stay in place while a view of it is ordered — the compiler uses it
+# for the symbol table, which must keep declaration order but be searchable by name.
 func sort_indices(indices: &mut [usize], keys: &[&str], less_text: func(&str, &str) -> bool) {
     var i: usize = 1;
     while (i < indices.len) {
@@ -256,8 +256,8 @@ func less_str(a: &str, b: &str) -> bool {
 
 # ─── Quick select ─────────────────────────────────────────────────────────
 
-/// Find the k-th smallest element in place. Used by the diagnostics printer, which
-/// wants the median of a list of spans without sorting the whole thing.
+# Find the k-th smallest element in place. Used by the diagnostics printer, which
+# wants the median of a list of spans without sorting the whole thing.
 func select_kth[T](items: &mut [T], k: usize, less: func(T, T) -> bool) -> Option[T] {
     if (k >= items.len) { return Option[T].none_val(); }
 

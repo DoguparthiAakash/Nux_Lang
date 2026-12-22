@@ -1,18 +1,18 @@
-/// nux_verify/verify — contract obligations, generated and discharged
-///
-/// The pass behind the P3 claim: "every public function has a contract, and nothing
-/// unproved ships". It turns `requires` / `ensures` / `#[total]` into proof obligations and
-/// tries to close them with a small set of tactics.
-///
-/// This file walks the real syntax tree — `nux_parse/ast` node kinds. An earlier version
-/// dispatched on invented node-type strings ("FuncDef", "IndexExpr") that the parser never
-/// produces, so it generated no obligations at all while the project claimed verification.
-/// `verify_test.nux` asserts that obligations appear for source that should produce them, so
-/// a verifier that silently proves nothing fails loudly.
-///
-/// The honesty rule that shapes everything here: **a goal is only reported as proved when a
-/// tactic actually closed it.** An undecided goal is UNPROVED and fails a strict build. A
-/// verifier that guesses is worse than no verifier, because its output is trusted.
+# nux_verify/verify — contract obligations, generated and discharged
+#
+# The pass behind the P3 claim: "every public function has a contract, and nothing
+# unproved ships". It turns `requires` / `ensures` / `#[total]` into proof obligations and
+# tries to close them with a small set of tactics.
+#
+# This file walks the real syntax tree — `nux_parse/ast` node kinds. An earlier version
+# dispatched on invented node-type strings ("FuncDef", "IndexExpr") that the parser never
+# produces, so it generated no obligations at all while the project claimed verification.
+# `verify_test.nux` asserts that obligations appear for source that should produce them, so
+# a verifier that silently proves nothing fails loudly.
+#
+# The honesty rule that shapes everything here: **a goal is only reported as proved when a
+# tactic actually closed it.** An undecided goal is UNPROVED and fails a strict build. A
+# verifier that guesses is worse than no verifier, because its output is trusted.
 
 @[profile(P0)]
 
@@ -400,9 +400,9 @@ class Verifier {
 
     # ── structural facts ───────────────────────────────────────────────────
 
-    /// Does this function terminate? True when it does not call itself and every loop in it
-    /// has a declared bound or a break. Deliberately conservative: a false "yes" here would
-    /// let an unbounded loop into a flight build.
+    # Does this function terminate? True when it does not call itself and every loop in it
+    # has a declared bound or a break. Deliberately conservative: a false "yes" here would
+    # let an unbounded loop into a flight build.
     func function_terminates(name: &str) -> bool {
         var body = this.find_function_body(name);
         if (body == 0) { return false; }
@@ -453,8 +453,8 @@ class Verifier {
 
 # ─── Expression rendering ──────────────────────────────────────────────────
 
-/// Render an expression as text, for an obligation's goal. This is not a pretty-printer: it
-/// produces the form the tactics understand, which is why it is here rather than in fmt.
+# Render an expression as text, for an obligation's goal. This is not a pretty-printer: it
+# produces the form the tactics understand, which is why it is here rather than in fmt.
 func expr_text(node) -> &str {
     if (node == 0) { return "?"; }
 
@@ -487,7 +487,7 @@ func expr_text(node) -> &str {
     return "?";
 }
 
-/// The text of a contract clause: the expression a `requires`/`ensures` block wraps.
+# The text of a contract clause: the expression a `requires`/`ensures` block wraps.
 func clause_text(clause) -> &str {
     if (clause == 0) { return ""; }
     if (clause.children.length() == 0) { return ""; }
@@ -501,8 +501,8 @@ func is_literal(node) -> bool {
 
 # ─── Constant evaluation ───────────────────────────────────────────────────
 
-/// Evaluate a comparison whose sides are integer literals: 1 = true, 2 = false, 0 = cannot
-/// decide. This is the one piece of real arithmetic the tactics do, and it is exact.
+# Evaluate a comparison whose sides are integer literals: 1 = true, 2 = false, 0 = cannot
+# decide. This is the one piece of real arithmetic the tactics do, and it is exact.
 func eval_comparison(text: &str) -> u8 {
     var operators: [&str; 4] = ["<=", ">=", "<", ">"];
     var i: usize = 0;
@@ -679,8 +679,8 @@ func contains_call(node, name: &str) -> bool {
     return false;
 }
 
-/// A loop with no declared bound, no iterator and no break: the thing that makes a
-/// termination obligation impossible to discharge.
+# A loop with no declared bound, no iterator and no break: the thing that makes a
+# termination obligation impossible to discharge.
 func has_unbounded_loop(node) -> bool {
     if (node == 0) { return false; }
 
@@ -745,7 +745,7 @@ func str_from_raw(pointer: *u8, len: usize) -> &str;
 
 # ─── Entry point ───────────────────────────────────────────────────────────
 
-/// `nux verify [--strict] module.nux`.
+# `nux verify [--strict] module.nux`.
 func verify_module(module_node, diag_engine, is_strict) {
     var verifier = Verifier.init(diag_engine, is_strict);
     verifier.module_root = module_node;

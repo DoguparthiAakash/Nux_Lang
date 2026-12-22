@@ -1,17 +1,17 @@
-/// nuxml::tree — a decision tree you can read out loud
-///
-/// The data-mining model this stack is missing, and the one that suits a bounded system best: it is
-/// a list of if-statements, it trains in one pass per level, it predicts in a number of comparisons
-/// equal to its depth, and its whole state is a fixed array of nodes.
-///
-/// A gradient-boosted forest would predict better. It would also be a black box with a timing profile
-/// that depends on the data, and neither of those is acceptable in a system that has to justify
-/// itself. So: one tree, gini impurity, explicit depth limit, and a `print_rules` that produces the
-/// exact if-statements the model is.
-///
-/// The split search is exhaustive over midpoints between adjacent distinct values, which is exact for
-/// the sizes here and — importantly — deterministic: no random feature subsampling, so training the
-/// same data twice produces the same tree, bit for bit.
+# nuxml::tree — a decision tree you can read out loud
+#
+# The data-mining model this stack is missing, and the one that suits a bounded system best: it is
+# a list of if-statements, it trains in one pass per level, it predicts in a number of comparisons
+# equal to its depth, and its whole state is a fixed array of nodes.
+#
+# A gradient-boosted forest would predict better. It would also be a black box with a timing profile
+# that depends on the data, and neither of those is acceptable in a system that has to justify
+# itself. So: one tree, gini impurity, explicit depth limit, and a `print_rules` that produces the
+# exact if-statements the model is.
+#
+# The split search is exhaustive over midpoints between adjacent distinct values, which is exact for
+# the sizes here and — importantly — deterministic: no random feature subsampling, so training the
+# same data twice produces the same tree, bit for bit.
 
 @[no_std]
 
@@ -84,7 +84,7 @@ class Tree {
         return Result[usize, &str].ok_val(this.nodes.length() - 1);
     }
 
-    /// Predict a class for one row of a table.
+    # Predict a class for one row of a table.
     func predict(&self, table, row: usize) -> i64 {
         var index: usize = 0;
         var guard: usize = 0;
@@ -108,8 +108,8 @@ class Tree {
 
 # ─── Training ──────────────────────────────────────────────────────────────
 
-/// Training input: the table, which column holds the label, and the row indices to learn from. The
-/// row list is what makes a train/test split work without copying the data.
+# Training input: the table, which column holds the label, and the row indices to learn from. The
+# row list is what makes a train/test split work without copying the data.
 class TrainingSet {
     var table;
     var label_column: usize;
@@ -126,11 +126,11 @@ class TrainingSet {
     }
 }
 
-/// Train a tree by recursive splitting.
-///
-/// Stopping conditions, all of them explicit: the node is pure, the depth limit is reached, there are
-/// too few samples to split meaningfully, or no split improves impurity. A tree that stops for any of
-/// these reasons is a tree whose size is bounded before training starts.
+# Train a tree by recursive splitting.
+#
+# Stopping conditions, all of them explicit: the node is pure, the depth limit is reached, there are
+# too few samples to split meaningfully, or no split improves impurity. A tree that stops for any of
+# these reasons is a tree whose size is bounded before training starts.
 func train(table, label_column: usize, row_indices, row_count: usize,
            max_depth: usize, min_samples: usize, class_count: usize, node_limit: usize) -> Result[Tree, &str> {
     if (class_count == 0 || class_count > MAX_CLASSES) {
@@ -148,7 +148,7 @@ func train(table, label_column: usize, row_indices, row_count: usize,
     return Result[Tree, &str].ok_val(tree);
 }
 
-/// Build one node and recurse. Returns the index of the node that was created.
+# Build one node and recurse. Returns the index of the node that was created.
 func build_node(tree, table, label_column: usize, rows, row_count: usize, depth: usize,
                 max_depth: usize, min_samples: usize, class_count: usize, counts) -> Result[usize, &str> {
     var node = TreeNode.init();
@@ -282,11 +282,11 @@ class SplitCandidate {
     }
 }
 
-/// The best threshold for one feature.
-///
-/// The score is the weighted impurity reduction, scaled by the row count so a split that separates
-/// many rows is preferred over one that separates two — without that scaling, a tree happily splits
-/// off a single outlier at every level.
+# The best threshold for one feature.
+#
+# The score is the weighted impurity reduction, scaled by the row count so a split that separates
+# many rows is preferred over one that separates two — without that scaling, a tree happily splits
+# off a single outlier at every level.
 func best_split_for(tree, table, feature: usize, rows, row_count: usize, label_column: usize,
                     class_count: usize, min_samples: usize) -> SplitCandidate {
     var best = 0;
@@ -349,8 +349,8 @@ func best_split_for(tree, table, feature: usize, rows, row_count: usize, label_c
     return best;
 }
 
-/// Gini of the combined set, from the two sides' counts. Computed directly rather than by re-walking
-/// the rows, which would make the split search quadratic in the row count.
+# Gini of the combined set, from the two sides' counts. Computed directly rather than by re-walking
+# the rows, which would make the split search quadratic in the row count.
 func gini_milli_from_children(left_counts, right_counts, class_count: usize,
                             left_size: usize, right_size: usize) -> i64 {
     var total = left_size + right_size;
@@ -371,8 +371,8 @@ func gini_milli_from_children(left_counts, right_counts, class_count: usize,
 
 # ─── Reading the model ────────────────────────────────────────────────────
 
-/// Print the tree as if-statements. This is the point of choosing a tree: the model is a rule list a
-/// reviewer can check against the design, and printing it costs nothing.
+# Print the tree as if-statements. This is the point of choosing a tree: the model is a rule list a
+# reviewer can check against the design, and printing it costs nothing.
 func print_rules(tree, feature_names) {
     print("tree: ", u32_text(tree.node_count() as u32), " nodes, depth limit ",
           u32_text(tree.max_depth as u32), "\n");
@@ -415,8 +415,8 @@ func indent(depth: usize) {
     return;
 }
 
-/// Accuracy of a tree over a set of rows, in per-mille. Integer, because it goes into a report and a
-/// report does not carry fractions.
+# Accuracy of a tree over a set of rows, in per-mille. Integer, because it goes into a report and a
+# report does not carry fractions.
 func accuracy_per_mille(tree, table, label_column: usize, row_indices, row_count: usize) -> u32 {
     if (row_count == 0) { return 0; }
 

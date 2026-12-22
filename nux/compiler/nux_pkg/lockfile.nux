@@ -1,20 +1,20 @@
-/// nux_pkg/lockfile — the file that makes a build repeatable
-///
-/// A resolved dependency graph is only useful if it is the *same* graph next week. The lockfile records
-/// exactly which version of which package was chosen, and a checksum for each, so a build on another
-/// machine — or a year later — either reproduces it or fails loudly.
-///
-/// Two rules, both learned from watching lockfiles go wrong:
-///
-///   1. **Sorted by name, always.** A dependency graph has no inherent order. Writing it in whatever
-///      order the resolver happened to walk means every resolve produces a diff, and a diff nobody reads
-///      is a lockfile nobody reviews.
-///   2. **The checksum is the identity, not the version.** A version is a claim by whoever published it;
-///      a checksum is a fact about the bytes. `verify` compares checksums, so a package that changed
-///      under the same version is caught.
-///
-/// The format is line-oriented and deliberately not TOML: one package per line, `name version checksum`,
-/// so a lockfile can be diffed, grepped and read without a parser.
+# nux_pkg/lockfile — the file that makes a build repeatable
+#
+# A resolved dependency graph is only useful if it is the *same* graph next week. The lockfile records
+# exactly which version of which package was chosen, and a checksum for each, so a build on another
+# machine — or a year later — either reproduces it or fails loudly.
+#
+# Two rules, both learned from watching lockfiles go wrong:
+#
+#   1. **Sorted by name, always.** A dependency graph has no inherent order. Writing it in whatever
+#      order the resolver happened to walk means every resolve produces a diff, and a diff nobody reads
+#      is a lockfile nobody reviews.
+#   2. **The checksum is the identity, not the version.** A version is a claim by whoever published it;
+#      a checksum is a fact about the bytes. `verify` compares checksums, so a package that changed
+#      under the same version is caught.
+#
+# The format is line-oriented and deliberately not TOML: one package per line, `name version checksum`,
+# so a lockfile can be diffed, grepped and read without a parser.
 
 @[profile(P0)]
 
@@ -66,9 +66,9 @@ class LockFile {
 
 # ─── Writing ───────────────────────────────────────────────────────────────
 
-/// Serialise a resolution into `out`. Returns the number of bytes written, or Err when the buffer is
-/// too small — a truncated lockfile is worse than none, because it looks valid until a dependency is
-/// missing.
+# Serialise a resolution into `out`. Returns the number of bytes written, or Err when the buffer is
+# too small — a truncated lockfile is worse than none, because it looks valid until a dependency is
+# missing.
 func write_lock(resolution, edition: u32, out: *u8, capacity: usize) -> Result[usize, &str> {
     if (resolution.ok() == false) {
         return Result[usize, &str].err_val("cannot write a lockfile from a failed resolution");
@@ -111,8 +111,8 @@ func write_lock(resolution, edition: u32, out: *u8, capacity: usize) -> Result[u
 
 # ─── Reading ───────────────────────────────────────────────────────────────
 
-/// Parse a lockfile. A malformed line is an error rather than a skipped entry: a lockfile that silently
-/// loses a package is a lockfile that silently changes the build.
+# Parse a lockfile. A malformed line is an error rather than a skipped entry: a lockfile that silently
+# loses a package is a lockfile that silently changes the build.
 func parse_lock(text: &str) -> LockFile {
     var lock = LockFile.init();
     var rest = text;
@@ -213,12 +213,12 @@ class VerifyResult {
     }
 }
 
-/// Check a lockfile against the registry that is actually available.
-///
-/// Three outcomes, kept separate because the fixes differ:
-///   * **matched** — the version is present and the checksum agrees;
-///   * **changed** — the version is present but the bytes differ, which is the dangerous case;
-///   * **missing** — the version is not available at all.
+# Check a lockfile against the registry that is actually available.
+#
+# Three outcomes, kept separate because the fixes differ:
+#   * **matched** — the version is present and the checksum agrees;
+#   * **changed** — the version is present but the bytes differ, which is the dangerous case;
+#   * **missing** — the version is not available at all.
 func verify(lock, registry) -> VerifyResult {
     var result = VerifyResult.init();
 

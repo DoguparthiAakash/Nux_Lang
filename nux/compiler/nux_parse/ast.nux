@@ -1,12 +1,12 @@
-/// nux_parse/ast — the syntax tree
-///
-/// One node type with a kind tag, rather than forty classes. The trade is
-/// explicit: a visitor switch instead of a method per node, in exchange for a
-/// tree that is trivial to serialise, print, compare and walk generically — which
-/// is what the resolver, the checker, the verifier and the lowerer all need to do.
-///
-/// Every node carries a span, because every later pass will need to point at it.
-/// A pass that cannot say where a problem is produces a diagnostic nobody acts on.
+# nux_parse/ast — the syntax tree
+#
+# One node type with a kind tag, rather than forty classes. The trade is
+# explicit: a visitor switch instead of a method per node, in exchange for a
+# tree that is trivial to serialise, print, compare and walk generically — which
+# is what the resolver, the checker, the verifier and the lowerer all need to do.
+#
+# Every node carries a span, because every later pass will need to point at it.
+# A pass that cannot say where a problem is produces a diagnostic nobody acts on.
 
 @[profile(P0)]
 
@@ -84,11 +84,11 @@ const ND_PROOF_EXPR: u16    = 91;
 
 # ─── Node ──────────────────────────────────────────────────────────────────
 
-/// A syntax tree node.
-///
-/// The field names are generic on purpose (`name`, `text`, `value`, `flags`,
-/// `type_ref`) and each kind documents which ones it uses. That keeps the tree one
-/// type while still letting a pass read what it needs without casting.
+# A syntax tree node.
+#
+# The field names are generic on purpose (`name`, `text`, `value`, `flags`,
+# `type_ref`) and each kind documents which ones it uses. That keeps the tree one
+# type while still letting a pass read what it needs without casting.
 class Node {
     var kind: u16;
     var line: u32;
@@ -215,8 +215,8 @@ func has_flag(node, flag: u16) -> bool {
 
 # ─── Type helpers ──────────────────────────────────────────────────────────
 
-/// Render a type node as text, for diagnostics. A message that says "expected
-/// Vec[i32], found &[u8]" is a message you can act on.
+# Render a type node as text, for diagnostics. A message that says "expected
+# Vec[i32], found &[u8]" is a message you can act on.
 func type_text(node) -> &str {
     if (node == 0) { return "void"; }
 
@@ -261,8 +261,8 @@ func type_text(node) -> &str {
 
 # ─── Tree walking ──────────────────────────────────────────────────────────
 
-/// Depth-first walk with a callback. Every pass that only needs to look at nodes
-/// uses this; passes that restructure the tree do not, and say so.
+# Depth-first walk with a callback. Every pass that only needs to look at nodes
+# uses this; passes that restructure the tree do not, and say so.
 func walk(node, visit: func(Node) -> bool) {
     if (node == 0) { return; }
     if (visit(node) == false) { return; }
@@ -292,7 +292,7 @@ func walk(node, visit: func(Node) -> bool) {
     return;
 }
 
-/// Count nodes of a kind. Used by the tests and by the parser's self-check.
+# Count nodes of a kind. Used by the tests and by the parser's self-check.
 func count_kind(node, kind: u16) -> u32 {
     if (node == 0) { return 0; }
     var count: u32 = 0;

@@ -1,19 +1,19 @@
-/// nuxstd::bare::flash — writing to the memory the code runs from
-///
-/// Flash is not memory. Three properties make it the peripheral that bricks boards:
-///
-///   1. **A write can only clear bits.** Programming turns ones into zeros and nothing else, so writing over
-///      existing data without erasing first produces a value that is the bitwise AND of the two — silently.
-///      This module refuses such a write rather than performing it.
-///   2. **Erase is per page, not per byte.** Erasing to change one byte erases the page that byte lives in,
-///      which is why a configuration store needs two pages (see `bare/nvm.nux`).
-///   3. **Operations take time and can fail.** A flash controller that is not ready is a busy flag that must be
-///      waited on with a bound, and a failed erase that reports success is the corruption nobody sees until
-///      the next boot.
-///
-/// So every function here verifies what it did, refuses what it cannot do, and never assumes the controller
-/// cooperated. That is slower than the usual driver and it is the difference between a board that works and a
-/// board that works until the first configuration save.
+# nuxstd::bare::flash — writing to the memory the code runs from
+#
+# Flash is not memory. Three properties make it the peripheral that bricks boards:
+#
+#   1. **A write can only clear bits.** Programming turns ones into zeros and nothing else, so writing over
+#      existing data without erasing first produces a value that is the bitwise AND of the two — silently.
+#      This module refuses such a write rather than performing it.
+#   2. **Erase is per page, not per byte.** Erasing to change one byte erases the page that byte lives in,
+#      which is why a configuration store needs two pages (see `bare/nvm.nux`).
+#   3. **Operations take time and can fail.** A flash controller that is not ready is a busy flag that must be
+#      waited on with a bound, and a failed erase that reports success is the corruption nobody sees until
+#      the next boot.
+#
+# So every function here verifies what it did, refuses what it cannot do, and never assumes the controller
+# cooperated. That is slower than the usual driver and it is the difference between a board that works and a
+# board that works until the first configuration save.
 
 @[no_std]
 
@@ -23,8 +23,8 @@ import "core/mmio";
 
 # ─── Geometry ──────────────────────────────────────────────────────────────
 
-/// What the part's flash looks like. Comes from the descriptor, because the numbers are the part's and getting
-/// them from a header by hand is how a driver erases the page it is executing from.
+# What the part's flash looks like. Comes from the descriptor, because the numbers are the part's and getting
+# them from a header by hand is how a driver erases the page it is executing from.
 class FlashGeometry {
     var base: usize;
     var size: usize;
@@ -40,7 +40,7 @@ class FlashGeometry {
         };
     }
 
-    /// Is this range entirely inside the flash?
+    # Is this range entirely inside the flash?
     func contains(&self, address: usize, length: usize) -> bool {
         if (address < this.base) { return false; }
         var end = address + length;
@@ -48,8 +48,8 @@ class FlashGeometry {
         return end <= (this.base + this.size);
     }
 
-    /// Is this address the start of a page? Erase requires it, and a driver that rounds down silently erases
-    /// more than it was asked to.
+    # Is this address the start of a page? Erase requires it, and a driver that rounds down silently erases
+    # more than it was asked to.
     func is_page_aligned(&self, address: usize) -> bool {
         if (address < this.base) { return false; }
         return ((address - this.base) % this.page_size) == 0;
@@ -79,10 +79,10 @@ const STATUS_ERROR: u32 = 0x02;
 const CONTROL_ERASE_PAGE: u32 = 0x01;
 const CONTROL_PROGRAM: u32 = 0x02;
 
-/// Wait for the controller to finish, with a bound.
-///
-/// The bound matters because a controller that never clears its busy flag is a controller that is not clocked,
-/// and an unbounded wait there is a hang inside the function that was supposed to make the system safer.
+# Wait for the controller to finish, with a bound.
+#
+# The bound matters because a controller that never clears its busy flag is a controller that is not clocked,
+# and an unbounded wait there is a hang inside the function that was supposed to make the system safer.
 func wait_ready(controller: usize, budget: u32) -> Result[void, &str> {
     var status = register_at(controller + FLASH_STATUS, "FLASH_STATUS");
     var attempts: u32 = 0;
@@ -100,11 +100,11 @@ func wait_ready(controller: usize, budget: u32) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// Erase one page, then confirm it reads as erased.
-///
-/// The verification is not optional. A page that failed to erase reads back as a mix of old and new data, and
-/// the next write over it produces a value that is the AND of both — which is how a configuration becomes
-/// subtly wrong in a way that only appears in the field.
+# Erase one page, then confirm it reads as erased.
+#
+# The verification is not optional. A page that failed to erase reads back as a mix of old and new data, and
+# the next write over it produces a value that is the AND of both — which is how a configuration becomes
+# subtly wrong in a way that only appears in the field.
 func erase_page(geometry, controller: usize, address: usize, budget: u32) -> Result[void, &str> {
     if (geometry.contains(address, geometry.page_size) == false) {
         return Result[void, &str].err_val("erase range is outside flash");
@@ -138,12 +138,12 @@ func erase_page(geometry, controller: usize, address: usize, budget: u32) -> Res
     return Result[void, &str].ok_val(void);
 }
 
-/// Program one word into erased flash.
-///
-/// Two refusals, both of them the rule this module exists for:
-///   * a misaligned address, because the controller silently writes to the aligned word instead;
-///   * a value that would need a zero bit turned back into a one, because flash cannot do that — and performing
-///     the write anyway produces the AND of the old and new values with no error.
+# Program one word into erased flash.
+#
+# Two refusals, both of them the rule this module exists for:
+#   * a misaligned address, because the controller silently writes to the aligned word instead;
+#   * a value that would need a zero bit turned back into a one, because flash cannot do that — and performing
+#     the write anyway produces the AND of the old and new values with no error.
 func program_word(geometry, controller: usize, address: usize, value: u32, budget: u32) -> Result[void, &str> {
     if (geometry.contains(address, 4) == false) {
         return Result[void, &str].err_val("program address is outside flash");
@@ -181,8 +181,8 @@ func program_word(geometry, controller: usize, address: usize, value: u32, budge
     return Result[void, &str].ok_val(void);
 }
 
-/// Program a buffer, word by word, into erased flash. Refuses a length that is not a whole number of words
-/// rather than padding it with a value the caller did not choose.
+# Program a buffer, word by word, into erased flash. Refuses a length that is not a whole number of words
+# rather than padding it with a value the caller did not choose.
 func program_buffer(geometry, controller: usize, address: usize, data: *u8, length: usize, budget: u32) -> Result<usize, &str> {
     if ((length % 4) != 0) {
         return Result[usize, &str].err_val("length is not a whole number of words");
@@ -210,7 +210,7 @@ func program_buffer(geometry, controller: usize, address: usize, data: *u8, leng
     return Result<usize, &str].ok_val(offset);
 }
 
-/// Compare a range against expected contents. Used after programming a configuration or an image.
+# Compare a range against expected contents. Used after programming a configuration or an image.
 func verify_range(geometry, address: usize, expected: *u8, length: usize) -> Result<void, &str> {
     if (geometry.contains(address, length) == false) {
         return Result<void, &str].err_val("verify range is outside flash");

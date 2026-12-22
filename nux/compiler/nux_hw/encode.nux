@@ -1,21 +1,21 @@
-/// nux_hw/encode — turning operations into machine code, in Nux
-///
-/// `nux_backend/isel_*` emits assembly text and an external assembler turns it into bytes. That works, and it
-/// means the last step of a Nux build depends on a tool that is not Nux — which is exactly the dependency this
-/// project is trying to remove.
-///
-/// So this module encodes. The instruction formats are regular enough to be written out: RISC-V has six formats
-/// and the bit fields are in the specification; Thumb-1 has sixteen-bit patterns and a handful of them cover the
-/// operations the selector emits. Both are done here, with the field arithmetic written as arithmetic rather than
-/// as magic numbers, so a wrong encoding is a wrong expression and not a mystery constant.
-///
-/// The scope is stated rather than implied: **this encodes the operations the selector emits**, not every
-/// instruction either architecture has. An operation outside that set returns Err, and the caller falls back to
-/// the assembler. A half-implemented encoder that silently emits a plausible word is far worse than one that
-/// says "not yet".
-///
-/// Every encoding here is asserted against a value that can be checked by hand against the specification — see
-/// `nux/compiler/tests/encode_test.nux`.
+# nux_hw/encode — turning operations into machine code, in Nux
+#
+# `nux_backend/isel_*` emits assembly text and an external assembler turns it into bytes. That works, and it
+# means the last step of a Nux build depends on a tool that is not Nux — which is exactly the dependency this
+# project is trying to remove.
+#
+# So this module encodes. The instruction formats are regular enough to be written out: RISC-V has six formats
+# and the bit fields are in the specification; Thumb-1 has sixteen-bit patterns and a handful of them cover the
+# operations the selector emits. Both are done here, with the field arithmetic written as arithmetic rather than
+# as magic numbers, so a wrong encoding is a wrong expression and not a mystery constant.
+#
+# The scope is stated rather than implied: **this encodes the operations the selector emits**, not every
+# instruction either architecture has. An operation outside that set returns Err, and the caller falls back to
+# the assembler. A half-implemented encoder that silently emits a plausible word is far worse than one that
+# says "not yet".
+#
+# Every encoding here is asserted against a value that can be checked by hand against the specification — see
+# `nux/compiler/tests/encode_test.nux`.
 
 @[profile(P0)]
 
@@ -61,10 +61,10 @@ const RV_F7_ZERO: u32    = 0x00;
 const RV_F7_ALT: u32     = 0x20;   # sub, sra
 const RV_F7_MULDIV: u32  = 0x01;   # the M extension
 
-/// R-type: `funct7 | rs2 | rs1 | funct3 | rd | opcode`.
-///
-/// Written as shifts and masks that mirror the field layout in the specification, so a reader can check the
-/// expression against the table without counting bits.
+# R-type: `funct7 | rs2 | rs1 | funct3 | rd | opcode`.
+#
+# Written as shifts and masks that mirror the field layout in the specification, so a reader can check the
+# expression against the table without counting bits.
 func rv_r(rd: u32, funct3: u32, rs1: u32, rs2: u32, funct7: u32, opcode: u32) -> u32 {
     var word: u32 = 0;
     word = word | ((funct7 & 0x7F) << 25);
@@ -76,11 +76,11 @@ func rv_r(rd: u32, funct3: u32, rs1: u32, rs2: u32, funct7: u32, opcode: u32) ->
     return word;
 }
 
-/// I-type: a twelve-bit signed immediate, `imm[11:0] | rs1 | funct3 | rd | opcode`.
-///
-/// The immediate is truncated to twelve bits and *not* validated: a value that does not fit is a caller error the
-/// selector has already avoided by materialising large constants separately. Checking it here would be the right
-/// thing in a debug build and dead weight in every other.
+# I-type: a twelve-bit signed immediate, `imm[11:0] | rs1 | funct3 | rd | opcode`.
+#
+# The immediate is truncated to twelve bits and *not* validated: a value that does not fit is a caller error the
+# selector has already avoided by materialising large constants separately. Checking it here would be the right
+# thing in a debug build and dead weight in every other.
 func rv_i(rd: u32, funct3: u32, rs1: u32, imm: i32, opcode: u32) -> u32 {
     var word: u32 = 0;
     word = word | (((imm as u32) & 0xFFF) << 20);
@@ -91,8 +91,8 @@ func rv_i(rd: u32, funct3: u32, rs1: u32, imm: i32, opcode: u32) -> u32 {
     return word;
 }
 
-/// S-type: the store format, where the immediate is split across two fields — which is the one thing about RISC-V
-/// encoding that catches everyone, so it gets its own function and a comment.
+# S-type: the store format, where the immediate is split across two fields — which is the one thing about RISC-V
+# encoding that catches everyone, so it gets its own function and a comment.
 func rv_s(funct3: u32, rs1: u32, rs2: u32, imm: i32, opcode: u32) -> u32 {
     var offset = imm as u32;
     var low = offset & 0x1F;            # imm[4:0]
@@ -108,10 +108,10 @@ func rv_s(funct3: u32, rs1: u32, rs2: u32, imm: i32, opcode: u32) -> u32 {
     return word;
 }
 
-/// B-type: branches, where the immediate is scrambled into four pieces and the low bit is always zero.
-///
-/// Every term is parenthesised and shifted into its own variable first, because an expression that relies on the
-/// relative precedence of `|` and `<<` is an expression a reader has to look up rather than check.
+# B-type: branches, where the immediate is scrambled into four pieces and the low bit is always zero.
+#
+# Every term is parenthesised and shifted into its own variable first, because an expression that relies on the
+# relative precedence of `|` and `<<` is an expression a reader has to look up rather than check.
 func rv_b(funct3: u32, rs1: u32, rs2: u32, offset: i32) -> u32 {
     var imm = offset as u32;
 
@@ -132,7 +132,7 @@ func rv_b(funct3: u32, rs1: u32, rs2: u32, offset: i32) -> u32 {
     return word;
 }
 
-/// J-type: `jal`, with the immediate in its own scrambled order. Same reasoning about parentheses as `rv_b`.
+# J-type: `jal`, with the immediate in its own scrambled order. Same reasoning about parentheses as `rv_b`.
 func rv_j(rd: u32, offset: i32) -> u32 {
     var imm = offset as u32;
 
@@ -245,8 +245,8 @@ func rv_jalr(rd: u32, rs1: u32, imm: i32) -> u32 {
     return rv_i(rd, 0x0, rs1, imm, RV_OP_JALR);
 }
 
-/// The system instructions, which are their own format. Written as fixed words with the meaning next to them,
-/// because that is how they appear in the specification.
+# The system instructions, which are their own format. Written as fixed words with the meaning next to them,
+# because that is how they appear in the specification.
 func rv_ecall() -> u32 { return 0x00000073; }
 func rv_ebreak() -> u32 { return 0x00100073; }
 func rv_mret() -> u32 { return 0x30200073; }
@@ -258,12 +258,12 @@ func rv_fence() -> u32 { return 0x0FF0000F; }
 # Sixteen-bit patterns. Thumb-1 is not regular — the fields move between instruction groups — so each group has
 # its own expression and the comment says which group it is.
 
-/// `movs Rd, #imm8`: the 3-bit register is in bits 10:8.
+# `movs Rd, #imm8`: the 3-bit register is in bits 10:8.
 func thumb_movs_imm(rd: u32, imm: u32) -> u16 {
     return (0x2000 | ((rd & 0x07) << 8) | (imm & 0xFF)) as u16;
 }
 
-/// `adds Rdn, Rm`: both registers low, the destination in bits 2:0 as well as 7:4 — a quirk of the format.
+# `adds Rdn, Rm`: both registers low, the destination in bits 2:0 as well as 7:4 — a quirk of the format.
 func thumb_adds_reg(rdn: u32, rm: u32) -> u16 {
     return (0x1800 | ((rm & 0x07) << 6) | ((rdn & 0x07) << 3) | (rdn & 0x07)) as u16;
 }
@@ -272,7 +272,7 @@ func thumb_subs_reg(rdn: u32, rm: u32) -> u16 {
     return (0x1A00 | ((rm & 0x07) << 6) | ((rdn & 0x07) << 3) | (rdn & 0x07)) as u16;
 }
 
-/// `adds Rd, Rn, #imm3`: the small-immediate form, which is what `add r, sp, #n` uses.
+# `adds Rd, Rn, #imm3`: the small-immediate form, which is what `add r, sp, #n` uses.
 func thumb_adds_imm3(rd: u32, rn: u32, imm: u32) -> u16 {
     return (0x1C00 | ((imm & 0x07) << 6) | ((rn & 0x07) << 3) | (rd & 0x07)) as u16;
 }
@@ -281,7 +281,7 @@ func thumb_subs_imm3(rd: u32, rn: u32, imm: u32) -> u16 {
     return (0x1E00 | ((imm & 0x07) << 6) | ((rn & 0x07) << 3) | (rd & 0x07)) as u16;
 }
 
-/// `adds Rd, Rn, #imm8`.
+# `adds Rd, Rn, #imm8`.
 func thumb_adds_imm8(rdn: u32, imm: u32) -> u16 {
     return (0x3000 | ((rdn & 0x07) << 8) | (imm & 0xFF)) as u16;
 }
@@ -290,7 +290,7 @@ func thumb_subs_imm8(rdn: u32, imm: u32) -> u16 {
     return (0x3800 | ((rdn & 0x07) << 8) | (imm & 0xFF)) as u16;
 }
 
-/// `ldr Rd, [Rn, #imm5*4]`: the offset is scaled by the access size, and the scale is not in the encoding.
+# `ldr Rd, [Rn, #imm5*4]`: the offset is scaled by the access size, and the scale is not in the encoding.
 func thumb_ldr_imm(rd: u32, rn: u32, imm_words: u32) -> u16 {
     return (0x6800 | ((imm_words & 0x1F) << 6) | ((rn & 0x07) << 3) | (rd & 0x07)) as u16;
 }
@@ -307,7 +307,7 @@ func thumb_strb_imm(rd: u32, rn: u32, imm: u32) -> u16 {
     return (0x7000 | ((imm & 0x1F) << 6) | ((rn & 0x07) << 3) | (rd & 0x07)) as u16;
 }
 
-/// `lsls Rd, Rm, #imm5` / `lsrs`: the shift amount is a five-bit immediate in its own field.
+# `lsls Rd, Rm, #imm5` / `lsrs`: the shift amount is a five-bit immediate in its own field.
 func thumb_lsls_imm(rd: u32, rm: u32, shift: u32) -> u16 {
     return (0x0000 | ((shift & 0x1F) << 6) | ((rm & 0x07) << 3) | (rd & 0x07)) as u16;
 }
@@ -320,7 +320,7 @@ func thumb_asrs_imm(rd: u32, rm: u32, shift: u32) -> u16 {
     return (0x1000 | ((shift & 0x1F) << 6) | ((rm & 0x07) << 3) | (rd & 0x07)) as u16;
 }
 
-/// `cmp Rn, #imm8` and the register form.
+# `cmp Rn, #imm8` and the register form.
 func thumb_cmp_imm(rn: u32, imm: u32) -> u16 {
     return (0x2800 | ((rn & 0x07) << 8) | (imm & 0xFF)) as u16;
 }
@@ -329,16 +329,16 @@ func thumb_cmp_reg(rn: u32, rm: u32) -> u16 {
     return (0x4280 | ((rm & 0x07) << 3) | (rn & 0x07)) as u16;
 }
 
-/// `b label`: a signed eleven-bit offset in halfwords, relative to the instruction after the branch.
+# `b label`: a signed eleven-bit offset in halfwords, relative to the instruction after the branch.
 func thumb_b(offset_halfwords: i32) -> u16 {
     var field = ((offset_halfwords as u32) & 0x7FF);
     return (0xE000 | field) as u16;
 }
 
-/// `bx lr` — the return. Fixed word.
+# `bx lr` — the return. Fixed word.
 func thumb_bx_lr() -> u16 { return 0x4770; }
 
-/// `push {r4-r7, lr}` and `pop {r4-r7, pc}`: the register list is a bitmap in the low byte.
+# `push {r4-r7, lr}` and `pop {r4-r7, pc}`: the register list is a bitmap in the low byte.
 func thumb_push_lr() -> u16 { return 0xB5F0; }
 func thumb_pop_pc() -> u16 { return 0xBDF0; }
 
@@ -350,7 +350,7 @@ func thumb_cpsie() -> u16 { return 0xB662; }
 
 # ─── Encoding dispatch ─────────────────────────────────────────────────────
 
-/// An encoded instruction: one or two words, depending on the architecture's smallest unit.
+# An encoded instruction: one or two words, depending on the architecture's smallest unit.
 class Encoded {
     var words: Vec[u32];
     var size_bytes: u32;
@@ -366,12 +366,12 @@ class Encoded {
     }
 }
 
-/// Encode an operation for an architecture.
-///
-/// This is a narrow, honest encoder: it covers what the selector emits, and refuses everything else with an
-/// error naming the operation, so a caller can fall back to the assembler rather than ship a wrong word.
-///
-/// Operand order is the one the operation table uses: destination, then sources.
+# Encode an operation for an architecture.
+#
+# This is a narrow, honest encoder: it covers what the selector emits, and refuses everything else with an
+# error naming the operation, so a caller can fall back to the assembler rather than ship a wrong word.
+#
+# Operand order is the one the operation table uses: destination, then sources.
 func encode(arch: &str, operation: &str, rd: u32, rs1: u32, rs2: u32, imm: i32) -> Result[Encoded, &str> {
     var encoded = Encoded.init();
 
@@ -441,8 +441,8 @@ func encode(arch: &str, operation: &str, rd: u32, rs1: u32, rs2: u32, imm: i32) 
         "no encoder for '" + operation + "' on " + arch + "; use the assembler for this instruction");
 }
 
-/// Does this module claim to encode an operation for an architecture? The query a build driver asks before
-/// deciding whether the assembler is needed at all.
+# Does this module claim to encode an operation for an architecture? The query a build driver asks before
+# deciding whether the assembler is needed at all.
 func can_encode(arch: &str, operation: &str) -> bool {
     var attempt = encode(arch, operation, 0, 0, 0, 0);
     return attempt.is_ok();

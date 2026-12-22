@@ -1,20 +1,20 @@
-/// nux_lex/lexer — the scanner
-///
-/// A single pass over the source bytes, producing a TokenStream. It never throws
-/// and never stops at the first bad character: an invalid token is recorded as a
-/// diagnostic and scanning continues, so one typo produces one error instead of a
-/// cascade that buries it.
-///
-/// Design notes that matter for a compiler that must reproduce itself:
-///   * **No floating point in the lexer.** A float literal is stored as a scaled
-///     integer (×1e6), so lexing is bit-identical on a target with an FPU and one
-///     without. A stage1/stage2 comparison would catch a difference here, but it
-///     is cheaper not to have one.
-///   * **Positions are tracked as we go.** Every token knows its line and column,
-///     so diagnostics are accurate without a second pass.
-///   * **Numeric literals are parsed here, not in the parser.** `0xFF_FFu16` is a
-///     single decision: where does the literal end and the suffix begin. Doing it
-///     once, in one place, is what keeps the parser simple.
+# nux_lex/lexer — the scanner
+#
+# A single pass over the source bytes, producing a TokenStream. It never throws
+# and never stops at the first bad character: an invalid token is recorded as a
+# diagnostic and scanning continues, so one typo produces one error instead of a
+# cascade that buries it.
+#
+# Design notes that matter for a compiler that must reproduce itself:
+#   * **No floating point in the lexer.** A float literal is stored as a scaled
+#     integer (×1e6), so lexing is bit-identical on a target with an FPU and one
+#     without. A stage1/stage2 comparison would catch a difference here, but it
+#     is cheaper not to have one.
+#   * **Positions are tracked as we go.** Every token knows its line and column,
+#     so diagnostics are accurate without a second pass.
+#   * **Numeric literals are parsed here, not in the parser.** `0xFF_FFu16` is a
+#     single decision: where does the literal end and the suffix begin. Doing it
+#     once, in one place, is what keeps the parser simple.
 
 @[profile(P0)]
 
@@ -93,9 +93,9 @@ class Lexer {
         this.scan_operator();
     }
 
-    /// Whitespace, line comments and block comments. Block comments nest, because
-    /// a language with block comments that do not nest is a language where you
-    /// cannot comment out code that contains a comment.
+    # Whitespace, line comments and block comments. Block comments nest, because
+    # a language with block comments that do not nest is a language where you
+    # cannot comment out code that contains a comment.
     func skip_trivia() -> bool {
         var skipped = false;
 
@@ -205,8 +205,8 @@ class Lexer {
 
     # ── numbers ────────────────────────────────────────────────────────────
 
-    /// Integers in decimal, hex, binary and octal, with `_` separators and an
-    /// optional width suffix. Floats as a scaled integer.
+    # Integers in decimal, hex, binary and octal, with `_` separators and an
+    # optional width suffix. Floats as a scaled integer.
     func scan_number() {
         var start = this.position;
         var start_line = this.line;
@@ -284,9 +284,9 @@ class Lexer {
         return;
     }
 
-    /// Read digits in `base`, skipping underscores. Stops at the first character
-    /// that is not a digit in that base — including a suffix, which the caller
-    /// then leaves for the next token.
+    # Read digits in `base`, skipping underscores. Stops at the first character
+    # that is not a digit in that base — including a suffix, which the caller
+    # then leaves for the next token.
     func scan_digits(base: u32) -> i64 {
         var value: i64 = 0;
         var digits: u32 = 0;
@@ -319,9 +319,9 @@ class Lexer {
         return value;
     }
 
-    /// Consume a trailing width suffix (`u8`, `i32`, `f64`) if present, then emit.
-    /// The suffix does not change the token's value — the type checker reads it
-    /// from the token text — but it must be consumed as part of the literal.
+    # Consume a trailing width suffix (`u8`, `i32`, `f64`) if present, then emit.
+    # The suffix does not change the token's value — the type checker reads it
+    # from the token text — but it must be consumed as part of the literal.
     func finish_number(kind, start, start_line, start_column, value) {
         var suffix_start = this.position;
         while (this.position < this.length && this.is_ident_body(this.peek()) == true) {
@@ -414,8 +414,8 @@ class Lexer {
 
     # ── operators and punctuation ──────────────────────────────────────────
 
-    /// Two-character operators first, then one-character. The order is the whole
-    /// algorithm: `<<` must win over `<`, and `+%` over `+`.
+    # Two-character operators first, then one-character. The order is the whole
+    # algorithm: `<<` must win over `<`, and `+%` over `+`.
     func scan_operator() {
         var start = this.position;
         var start_line = this.line;
@@ -518,8 +518,8 @@ class Lexer {
 
 # ─── Keyword table ─────────────────────────────────────────────────────────
 
-/// Every keyword, in one place. A language's keyword set is its shape; keeping it
-/// in a single function means the shape is reviewable in twenty lines.
+# Every keyword, in one place. A language's keyword set is its shape; keeping it
+# in a single function means the shape is reviewable in twenty lines.
 func keyword_kind(text: &str) -> u16 {
     if (eq(text, "func") == true) { return TK_FUNC; }
     if (eq(text, "var") == true) { return TK_VAR; }
@@ -573,8 +573,8 @@ func digit_value(byte: u8) -> i32 {
     return -1;
 }
 
-/// Is this a width suffix the type checker understands? Rejecting anything else
-/// turns `123abc` into an error instead of a silent identifier.
+# Is this a width suffix the type checker understands? Rejecting anything else
+# turns `123abc` into an error instead of a silent identifier.
 func is_width_suffix(suffix: &str) -> bool {
     if (eq(suffix, "u8") == true) { return true; }
     if (eq(suffix, "u16") == true) { return true; }
@@ -591,7 +591,7 @@ func is_width_suffix(suffix: &str) -> bool {
     return false;
 }
 
-/// The fraction digits of a float, scaled to six places: "5" in "2.5" is 500000.
+# The fraction digits of a float, scaled to six places: "5" in "2.5" is 500000.
 func scale_fraction(fraction: i64) -> i64 {
     # Count digits without a loop over strings: divide until it is gone.
     var digits: u32 = 0;

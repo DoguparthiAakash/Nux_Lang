@@ -1,16 +1,16 @@
-/// std::fault_inject — prove the fault handling works before the hardware does it for you
-///
-/// A fault handler that has never run is not a fault handler, it is a hypothesis.
-/// This module injects the faults a spacecraft actually sees, deterministically,
-/// so the test suite can assert that each one reaches safe state.
-///
-/// Everything here is compiled out unless `@[cfg(fault_inject)]` is set: a
-/// release image contains none of this code, and `nux support unsafe-report`
-/// shows no injection hooks in the binary.
-///
-/// Determinism is the point. A seeded xorshift generator means the same seed
-/// reproduces the same bit flip at the same instruction, so a failure in CI is
-/// reproducible on a desk.
+# std::fault_inject — prove the fault handling works before the hardware does it for you
+#
+# A fault handler that has never run is not a fault handler, it is a hypothesis.
+# This module injects the faults a spacecraft actually sees, deterministically,
+# so the test suite can assert that each one reaches safe state.
+#
+# Everything here is compiled out unless `@[cfg(fault_inject)]` is set: a
+# release image contains none of this code, and `nux support unsafe-report`
+# shows no injection hooks in the binary.
+#
+# Determinism is the point. A seeded xorshift generator means the same seed
+# reproduces the same bit flip at the same instruction, so a failure in CI is
+# reproducible on a desk.
 
 @[no_std]
 @[deterministic]
@@ -20,9 +20,9 @@ import "std/blackbox";
 
 # ─── Seeded generator ──────────────────────────────────────────────────────
 
-/// xorshift32: three shifts and three xors, no multiply, no table. It is not
-/// cryptographic and does not need to be — it needs to be identical on every
-/// target, and it is.
+# xorshift32: three shifts and three xors, no multiply, no table. It is not
+# cryptographic and does not need to be — it needs to be identical on every
+# target, and it is.
 class Rng {
     var state: u32;
 
@@ -41,8 +41,8 @@ class Rng {
         return x;
     }
 
-    /// A value in [0, bound). Rejection sampling keeps the distribution flat; the
-    /// loop is bounded because each pass halves the rejection probability.
+    # A value in [0, bound). Rejection sampling keeps the distribution flat; the
+    # loop is bounded because each pass halves the rejection probability.
     func below(&mut self, bound: u32) -> u32 {
         if (bound == 0) { return 0; }
         var limit = 0xFFFFFFFF - (0xFFFFFFFF % bound);
@@ -84,9 +84,9 @@ class Injection {
 
 # ─── Harness ───────────────────────────────────────────────────────────────
 
-/// The test-side controller. Kept small on purpose: an injection harness that is
-/// complicated is a harness that has its own bugs, and then you are debugging the
-/// thing that was supposed to find bugs.
+# The test-side controller. Kept small on purpose: an injection harness that is
+# complicated is a harness that has its own bugs, and then you are debugging the
+# thing that was supposed to find bugs.
 class Injector {
     var plan;              # List of Injection
     var rng: Rng;
@@ -109,8 +109,8 @@ class Injector {
         return this;
     }
 
-    /// Advance the harness by one cycle and apply whatever was scheduled for it.
-    /// Returns the number of injections fired this cycle.
+    # Advance the harness by one cycle and apply whatever was scheduled for it.
+    # Returns the number of injections fired this cycle.
     func step(&mut self) -> u32 {
         if (this.enabled == false) { return 0; }
         this.cycle = this.cycle +| 1;
@@ -187,7 +187,7 @@ class Injector {
         }
     }
 
-    /// Clear all injections, so the next test starts from a known state.
+    # Clear all injections, so the next test starts from a known state.
     func reset(&mut self) {
         this.plan = new List();
         this.plan.init();
@@ -223,8 +223,8 @@ var CLOCK_SKEW_PER_MILLE: u32 = 1000;
 
 # ─── Shim helpers ──────────────────────────────────────────────────────────
 
-/// Wraps a sensor read with the injection point. In a release build this is a
-/// direct call: the branch folds away because the flag is a compile-time false.
+# Wraps a sensor read with the injection point. In a release build this is a
+# direct call: the branch folds away because the flag is a compile-time false.
 func inject_sensor(channel: u8, raw: i32) -> i32 {
     if (channel == STUCK_CHANNEL) {
         return STUCK_VALUE;
@@ -232,7 +232,7 @@ func inject_sensor(channel: u8, raw: i32) -> i32 {
     return raw;
 }
 
-/// Wraps a bus address check with the injection point.
+# Wraps a bus address check with the injection point.
 func inject_bus(address: u32) -> Result[void, &str] {
     if (address == BUS_DEAD_ADDRESS && BUS_DEAD_ADDRESS != 0) {
         return Result.err_val("injected bus timeout");
@@ -240,7 +240,7 @@ func inject_bus(address: u32) -> Result[void, &str] {
     return Result.ok_val(void);
 }
 
-/// Wraps a task call with the stall injection.
+# Wraps a task call with the stall injection.
 func inject_task_stall(task_index: u32) {
     if (task_index == STALL_TASK && STALL_US > 0) {
         hw_delay_us(STALL_US);
@@ -248,7 +248,7 @@ func inject_task_stall(task_index: u32) {
     return;
 }
 
-/// Wraps a tick read with the skew injection. 1000 per-mille = no skew.
+# Wraps a tick read with the skew injection. 1000 per-mille = no skew.
 func inject_tick(real_ticks: u32) -> u32 {
     if (CLOCK_SKEW_PER_MILLE == 1000) { return real_ticks; }
     return (real_ticks *% CLOCK_SKEW_PER_MILLE) / 1000;

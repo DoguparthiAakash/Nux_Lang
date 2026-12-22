@@ -1,25 +1,25 @@
-/// nux_compat/abi — old images keep loading, on purpose
-///
-/// The Java half of the compatibility story. A compiled Nux image carries a format version
-/// and an ABI version in its header, and the loader's job is to accept everything it can
-/// still understand — including images built years earlier by a compiler that no longer
-/// exists.
-///
-/// Three rules make that possible, and they are the whole design:
-///
-///   1. **The format only ever grows.** A new field goes at the end, or into a reserved
-///      word. Nothing is ever removed or reordered, because the moment a field moves,
-///      every old image becomes garbage.
-///   2. **Old is upgraded, not rejected.** A version-1 image is read, its missing fields
-///      filled with the documented defaults, and then treated exactly like a version-3
-///      image. `upgrade_to_current` is where that happens, in one place.
-///   3. **New is refused, clearly.** An image from a future compiler is rejected with a
-///      message naming both versions, because guessing at a format you do not know is how
-///      a loader becomes a source of silent corruption.
-///
-/// What is *not* promised: that an old image runs unchanged on new hardware with different
-/// instruction selection. Binary compatibility here means the loader understands the file;
-/// re-targeting an old image is a rebuild, and the compatibility document says so.
+# nux_compat/abi — old images keep loading, on purpose
+#
+# The Java half of the compatibility story. A compiled Nux image carries a format version
+# and an ABI version in its header, and the loader's job is to accept everything it can
+# still understand — including images built years earlier by a compiler that no longer
+# exists.
+#
+# Three rules make that possible, and they are the whole design:
+#
+#   1. **The format only ever grows.** A new field goes at the end, or into a reserved
+#      word. Nothing is ever removed or reordered, because the moment a field moves,
+#      every old image becomes garbage.
+#   2. **Old is upgraded, not rejected.** A version-1 image is read, its missing fields
+#      filled with the documented defaults, and then treated exactly like a version-3
+#      image. `upgrade_to_current` is where that happens, in one place.
+#   3. **New is refused, clearly.** An image from a future compiler is rejected with a
+#      message naming both versions, because guessing at a format you do not know is how
+#      a loader becomes a source of silent corruption.
+#
+# What is *not* promised: that an old image runs unchanged on new hardware with different
+# instruction selection. Binary compatibility here means the loader understands the file;
+# re-targeting an old image is a rebuild, and the compatibility document says so.
 
 @[profile(P0)]
 
@@ -28,17 +28,17 @@ import "core/vec";
 
 # ─── Versions ──────────────────────────────────────────────────────────────
 
-/// The format this compiler writes. Bump only when adding fields; never reuse a number.
+# The format this compiler writes. Bump only when adding fields; never reuse a number.
 const FORMAT_VERSION: u32 = 3;
 
-/// The oldest format this compiler can still read. When this rises, a release note says so
-/// and the compatibility document records the date — that is the whole deprecation policy
-/// for images.
+# The oldest format this compiler can still read. When this rises, a release note says so
+# and the compatibility document records the date — that is the whole deprecation policy
+# for images.
 const MIN_FORMAT_VERSION: u32 = 1;
 
-/// The ABI version: calling convention, struct layout and symbol mangling. Separate from
-/// the format because a new field does not break linkage, while a new calling convention
-/// does.
+# The ABI version: calling convention, struct layout and symbol mangling. Separate from
+# the format because a new field does not break linkage, while a new calling convention
+# does.
 const ABI_VERSION: u32 = 2;
 const MIN_ABI_VERSION: u32 = 1;
 
@@ -51,9 +51,9 @@ const HEADER_BYTES: usize = 64;
 
 # ─── Header ────────────────────────────────────────────────────────────────
 
-/// The first 64 bytes of every image. Fixed layout, little-endian, no padding — a header
-/// you cannot parse with a hex dump is a header that makes debugging harder than it needs
-/// to be.
+# The first 64 bytes of every image. Fixed layout, little-endian, no padding — a header
+# you cannot parse with a hex dump is a header that makes debugging harder than it needs
+# to be.
 class Header {
     var format_version: u32;
     var abi_version: u32;
@@ -94,8 +94,8 @@ class Header {
 
 # ─── Writing ───────────────────────────────────────────────────────────────
 
-/// Serialise a header into 64 bytes. Every field is written explicitly, in order, so the
-/// layout is the code and there is no second description to drift out of date.
+# Serialise a header into 64 bytes. Every field is written explicitly, in order, so the
+# layout is the code and there is no second description to drift out of date.
 func write_header(header, buffer: *u8) {
     var i: usize = 0;
     while (i < HEADER_BYTES) {
@@ -139,13 +139,13 @@ class ReadResult {
     }
 }
 
-/// Parse a header and decide whether this loader can use it.
-///
-/// The three outcomes are deliberately distinct, because "it failed" is not an answer a
-/// build system can act on:
-///   * ok, current version      -> use it directly
-///   * ok, older version        -> upgrade it, then use it
-///   * refused, with a reason   -> the user needs to rebuild, and the message says why
+# Parse a header and decide whether this loader can use it.
+#
+# The three outcomes are deliberately distinct, because "it failed" is not an answer a
+# build system can act on:
+#   * ok, current version      -> use it directly
+#   * ok, older version        -> upgrade it, then use it
+#   * refused, with a reason   -> the user needs to rebuild, and the message says why
 func read_header(buffer: *u8, length: usize) -> ReadResult {
     if (length < HEADER_BYTES) {
         return ReadResult.init(Header.init(), false, "file is too short to be a Nux image");
@@ -198,11 +198,11 @@ func read_header(buffer: *u8, length: usize) -> ReadResult {
 
 # ─── Upgrading ─────────────────────────────────────────────────────────────
 
-/// Bring an old header up to the current format by filling in the fields it did not have.
-///
-/// Each step is written out rather than looped, because a loop over version numbers hides
-/// the one thing that matters: what each version added and what the default means. A
-/// default that is wrong here silently changes the meaning of every old image.
+# Bring an old header up to the current format by filling in the fields it did not have.
+#
+# Each step is written out rather than looped, because a loop over version numbers hides
+# the one thing that matters: what each version added and what the default means. A
+# default that is wrong here silently changes the meaning of every old image.
 func upgrade_to_current(header) -> Header {
     var upgraded = header;
 
@@ -230,33 +230,33 @@ func upgrade_to_current(header) -> Header {
     return upgraded;
 }
 
-/// Is an image written by `writer` readable by a loader at `reader`?
-///
-/// The matrix in one function, so "can we run it" has exactly one answer in the codebase.
+# Is an image written by `writer` readable by a loader at `reader`?
+#
+# The matrix in one function, so "can we run it" has exactly one answer in the codebase.
 func is_readable(reader_version: u32, writer_version: u32) -> bool {
     if (writer_version > reader_version) { return false; }   # future: refuse
     if (writer_version < MIN_FORMAT_VERSION) { return false; } # too old: refuse
     return true;
 }
 
-/// Does this image need an upgrade step before use?
+# Does this image need an upgrade step before use?
 func needs_upgrade(header) -> bool {
     return header.format_version < FORMAT_VERSION || header.abi_version < ABI_VERSION;
 }
 
 # ─── Symbol stability ──────────────────────────────────────────────────────
 
-/// Symbols keep their mangling across format versions. A rename is a *new* symbol, never a
-/// changed one — because the alternative is an old image linking against a new symbol and
-/// calling it with the wrong arguments.
-///
-/// This function is the rule stated as code: a symbol's identity includes its module and
-/// its name, and neither is allowed to drift within an ABI version.
+# Symbols keep their mangling across format versions. A rename is a *new* symbol, never a
+# changed one — because the alternative is an old image linking against a new symbol and
+# calling it with the wrong arguments.
+#
+# This function is the rule stated as code: a symbol's identity includes its module and
+# its name, and neither is allowed to drift within an ABI version.
 func symbol_identity(name: &str, module_name: &str, abi: u32) -> &str {
     return module_name + "::" + name + "@" + u32_text(abi);
 }
 
-/// Would a symbol from an older image still resolve against this build?
+# Would a symbol from an older image still resolve against this build?
 func resolves_across_abi(old_name: &str, old_abi: u32, new_abi: u32) -> bool {
     # The mangling scheme is stable from ABI 1 onward; only the calling convention changed,
     # and that is handled by the header flag rather than by renaming symbols.

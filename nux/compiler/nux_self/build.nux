@@ -1,16 +1,16 @@
-/// nux_self/build — the bootstrap driver
-///
-/// Implements `nux self verify | build | test | hash | diff`. This is the program
-/// that makes the self-sustaining claim checkable: it pins the seed, builds
-/// stage1 with it, builds stage2 with stage1, and then proves the two agree
-/// byte for byte.
-///
-/// The fixed-point check is the point of the whole exercise. A compiler that
-/// miscompiles itself produces a working-looking stage2 that differs from stage1
-/// in some subtle way; comparing bytes catches what testing misses.
-///
-/// Every step refuses to continue when its precondition fails. There is no
-/// `--force`: a bootstrap that proceeds past a failed check is not a bootstrap.
+# nux_self/build — the bootstrap driver
+#
+# Implements `nux self verify | build | test | hash | diff`. This is the program
+# that makes the self-sustaining claim checkable: it pins the seed, builds
+# stage1 with it, builds stage2 with stage1, and then proves the two agree
+# byte for byte.
+#
+# The fixed-point check is the point of the whole exercise. A compiler that
+# miscompiles itself produces a working-looking stage2 that differs from stage1
+# in some subtle way; comparing bytes catches what testing misses.
+#
+# Every step refuses to continue when its precondition fails. There is no
+# `--force`: a bootstrap that proceeds past a failed check is not a bootstrap.
 
 @[profile(P0)]
 
@@ -26,8 +26,8 @@ import "nux_self/compiler";
 
 # ─── Manifest ──────────────────────────────────────────────────────────────
 
-/// The parsed contents of `bootstrap/stage0.lock`. Only the fields the driver
-/// acts on are kept; the rest stays in the file where a reviewer can read it.
+# The parsed contents of `bootstrap/stage0.lock`. Only the fields the driver
+# acts on are kept; the rest stays in the file where a reviewer can read it.
 class Manifest {
     var binary_path: &str;
     var sha256_hex: &str;
@@ -81,10 +81,10 @@ func print_self_usage() {
 
 # ─── verify ────────────────────────────────────────────────────────────────
 
-/// Hash the seed and compare against the manifest. Three outcomes:
-///   * match      -> proceed
-///   * mismatch   -> hard failure, exit 5 (the trust base changed)
-///   * PENDING    -> hard failure, exit 5, with the instruction to pin it
+# Hash the seed and compare against the manifest. Three outcomes:
+#   * match      -> proceed
+#   * mismatch   -> hard failure, exit 5 (the trust base changed)
+#   * PENDING    -> hard failure, exit 5, with the instruction to pin it
 func self_verify() -> i32 {
     var manifest = load_manifest();
     if (manifest == 0) {
@@ -124,8 +124,8 @@ func self_verify() -> i32 {
 
 # ─── build ─────────────────────────────────────────────────────────────────
 
-/// The chain. Each stage is checked and verified before it is used, and the final
-/// step compares stage1 with stage2.
+# The chain. Each stage is checked and verified before it is used, and the final
+# step compares stage1 with stage2.
 func self_build() -> i32 {
     var verify_code = self_verify();
     if (verify_code != 0) { return verify_code; }
@@ -161,9 +161,9 @@ func self_build() -> i32 {
     return check_fixed_point(stage1, stage2);
 }
 
-/// stage1 and stage2 must be identical. If they are not, the difference is a
-/// miscompilation and the build fails: shipping stage2 would mean shipping code
-/// the compiler got wrong about itself.
+# stage1 and stage2 must be identical. If they are not, the difference is a
+# miscompilation and the build fails: shipping stage2 would mean shipping code
+# the compiler got wrong about itself.
 func check_fixed_point(stage1, stage2) -> i32 {
     var hash1 = hash_file(stage1);
     var hash2 = hash_file(stage2);
@@ -194,8 +194,8 @@ func check_fixed_point(stage1, stage2) -> i32 {
 
 # ─── test ──────────────────────────────────────────────────────────────────
 
-/// Run the suite with the freshly built compiler. Deliberately uses stage2: the
-/// compiler that will be shipped is the one that should pass the tests.
+# Run the suite with the freshly built compiler. Deliberately uses stage2: the
+# compiler that will be shipped is the one that should pass the tests.
 func self_test() -> i32 {
     println("self: running the suite with stage2");
     var status = run_test_binary("bootstrap/out/stage2/nuxc", "nux/compiler/tests/fault_injection_test.nux");
@@ -225,8 +225,8 @@ func self_hash(args) -> i32 {
 
 # ─── diff ──────────────────────────────────────────────────────────────────
 
-/// Where do the two stages differ? Reported as the first differing byte, which is
-/// enough to bisect by hand: the offset tells you which section it is in.
+# Where do the two stages differ? Reported as the first differing byte, which is
+# enough to bisect by hand: the offset tells you which section it is in.
 func self_diff() -> i32 {
     var stage1 = read_file("bootstrap/out/stage1/nuxc");
     var stage2 = read_file("bootstrap/out/stage2/nuxc");
@@ -270,8 +270,8 @@ func self_diff() -> i32 {
 
 # ─── Helpers ───────────────────────────────────────────────────────────────
 
-/// Read and parse the manifest. Returns 0 when the file is missing or malformed —
-/// both are configuration errors, not runtime ones.
+# Read and parse the manifest. Returns 0 when the file is missing or malformed —
+# both are configuration errors, not runtime ones.
 func load_manifest() {
     var text = read_file("bootstrap/stage0.lock");
     if (text.is_err()) { return 0; }
@@ -316,7 +316,7 @@ func load_manifest() {
     return manifest;
 }
 
-/// SHA-256 of a file, streamed so a 40 MB binary does not need a 40 MB buffer.
+# SHA-256 of a file, streamed so a 40 MB binary does not need a 40 MB buffer.
 func hash_file(path) -> Result[&str, &str] {
     var content = read_file(path);
     if (content.is_err()) {

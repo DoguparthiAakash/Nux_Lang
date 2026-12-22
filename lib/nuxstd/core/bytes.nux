@@ -1,15 +1,15 @@
-/// nuxstd::core::bytes — reading and writing binary data, exactly
-///
-/// Every format this project touches is a byte layout: an ELF header, a telemetry
-/// frame, a target descriptor, a varint length prefix. All of them fail in the same
-/// way when the code is wrong — silently, with a plausible value.
-///
-/// So the rules here are: every read is bounds-checked and returns `Result`; every
-/// multi-byte access names its endianness in the function name; and the cursor type
-/// keeps position and bounds together so a caller cannot forget one.
-///
-/// There is no `unsafe` in this file and no raw pointer arithmetic outside the
-/// caller-supplied buffer.
+# nuxstd::core::bytes — reading and writing binary data, exactly
+#
+# Every format this project touches is a byte layout: an ELF header, a telemetry
+# frame, a target descriptor, a varint length prefix. All of them fail in the same
+# way when the code is wrong — silently, with a plausible value.
+#
+# So the rules here are: every read is bounds-checked and returns `Result`; every
+# multi-byte access names its endianness in the function name; and the cursor type
+# keeps position and bounds together so a caller cannot forget one.
+#
+# There is no `unsafe` in this file and no raw pointer arithmetic outside the
+# caller-supplied buffer.
 
 @[no_std]
 
@@ -93,9 +93,9 @@ func write_u64_le(data: *u8, offset: usize, value: u64) {
 
 # ─── Cursor ────────────────────────────────────────────────────────────────
 
-/// A read cursor over a borrowed buffer. Position and length travel together, so a
-/// caller cannot read past the end without the cursor noticing — the single most
-/// common bug in hand-written parsers.
+# A read cursor over a borrowed buffer. Position and length travel together, so a
+# caller cannot read past the end without the cursor noticing — the single most
+# common bug in hand-written parsers.
 class Cursor {
     var data: *u8;
     var length: usize;
@@ -154,8 +154,8 @@ class Cursor {
         return Result[u32, &str].ok_val(value);
     }
 
-    /// A view of the next `count` bytes, without copying. The view is valid for as long
-    /// as the underlying buffer is.
+    # A view of the next `count` bytes, without copying. The view is valid for as long
+    # as the underlying buffer is.
     func read_slice(&mut self, count: usize) -> Result[*u8, &str> {
         if (this.position + count > this.length) {
             return Result[*u8, &str].err_val("cursor past end");
@@ -167,8 +167,8 @@ class Cursor {
 
     # ── varints ────────────────────────────────────────────────────────────
 
-    /// LEB128 unsigned. The loop is bounded at ten bytes, which is the maximum a u64
-    /// can occupy — an unbounded varint loop is a denial of service on malformed input.
+    # LEB128 unsigned. The loop is bounded at ten bytes, which is the maximum a u64
+    # can occupy — an unbounded varint loop is a denial of service on malformed input.
     func read_varint(&mut self) -> Result[u64, &str] {
         var result: u64 = 0;
         var shift: u32 = 0;
@@ -190,8 +190,8 @@ class Cursor {
         return Result[u64, &str].err_val("varint too long");
     }
 
-    /// Zigzag-decoded signed varint: small negative numbers stay small, which is why
-    /// this is the encoding to use for deltas.
+    # Zigzag-decoded signed varint: small negative numbers stay small, which is why
+    # this is the encoding to use for deltas.
     func read_svarint(&mut self) -> Result[i64, &str> {
         var raw = this.read_varint();
         if (raw.is_err()) { return Result[i64, &str].err_val(raw.unwrap_err()); }
@@ -207,8 +207,8 @@ class Cursor {
 
 # ─── Write cursor ──────────────────────────────────────────────────────────
 
-/// A write cursor. Same idea as the reader: bounds and position together, and every
-/// write reports failure instead of running off the end of the buffer.
+# A write cursor. Same idea as the reader: bounds and position together, and every
+# write reports failure instead of running off the end of the buffer.
 class Writer {
     var data: *u8;
     var capacity: usize;
@@ -268,8 +268,8 @@ class Writer {
         return Result[void, &str].ok_val(void);
     }
 
-    /// LEB128 unsigned. Always fits, because ten bytes covers any u64 — but it still
-    /// reports failure if the buffer itself is full.
+    # LEB128 unsigned. Always fits, because ten bytes covers any u64 — but it still
+    # reports failure if the buffer itself is full.
     func write_varint(&mut self, value: u64) -> Result[void, &str> {
         var remaining = value;
         while (true) {
@@ -306,9 +306,9 @@ class Writer {
 
 # ─── Varint size ───────────────────────────────────────────────────────────
 
-/// Bytes a varint will occupy, for pre-sizing a buffer. Cheaper than encoding twice,
-/// and it is what the frame builder uses to reserve a length prefix it has not
-/// computed yet.
+# Bytes a varint will occupy, for pre-sizing a buffer. Cheaper than encoding twice,
+# and it is what the frame builder uses to reserve a length prefix it has not
+# computed yet.
 func varint_size(value: u64) -> usize {
     if (value < 128) { return 1; }
     if (value < 16384) { return 2; }

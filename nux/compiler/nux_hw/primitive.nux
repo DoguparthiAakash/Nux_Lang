@@ -1,23 +1,23 @@
-/// nux_hw/primitive — the operation set below assembly
-///
-/// Assembly is a list of mnemonics per CPU. This is a list of *operations* per operation: `LOAD32`, `ADD`,
-/// `BRANCH`, `ATOMIC_CAS`, `BARRIER`. A machine description says which of them a part executes natively and
-/// which it emulates, and the backend emits the lowering for the target.
-///
-/// The reason this is deeper than assembly, and not just a different assembly:
-///
-///   * a new part with the same family does not need a new backend — it needs a description that lists the same
-///     native operations;
-///   * an operation a part lacks is *emulated by a documented rule*, not by a missing instruction: `ATOMIC_CAS`
-///     on a Cortex-M0 becomes a critical section, and that substitution is written down here rather than
-///     discovered by a data race;
-///   * every operation has a cost, so a program's timing is a sum over operations rather than a mystery
-///     multiplied by a clock speed;
-///   * the set is small enough to audit. Twenty-six operations is a page; the instruction set of a modern core
-///     is not.
-///
-/// What this does *not* do: invent instructions the hardware lacks and pretend they are cheap. An emulated
-/// operation carries its real cost and a note saying what it expands to.
+# nux_hw/primitive — the operation set below assembly
+#
+# Assembly is a list of mnemonics per CPU. This is a list of *operations* per operation: `LOAD32`, `ADD`,
+# `BRANCH`, `ATOMIC_CAS`, `BARRIER`. A machine description says which of them a part executes natively and
+# which it emulates, and the backend emits the lowering for the target.
+#
+# The reason this is deeper than assembly, and not just a different assembly:
+#
+#   * a new part with the same family does not need a new backend — it needs a description that lists the same
+#     native operations;
+#   * an operation a part lacks is *emulated by a documented rule*, not by a missing instruction: `ATOMIC_CAS`
+#     on a Cortex-M0 becomes a critical section, and that substitution is written down here rather than
+#     discovered by a data race;
+#   * every operation has a cost, so a program's timing is a sum over operations rather than a mystery
+#     multiplied by a clock speed;
+#   * the set is small enough to audit. Twenty-six operations is a page; the instruction set of a modern core
+#     is not.
+#
+# What this does *not* do: invent instructions the hardware lacks and pretend they are cheap. An emulated
+# operation carries its real cost and a note saying what it expands to.
 
 @[profile(P0)]
 
@@ -94,8 +94,8 @@ func operation_name(op: u8) -> &str {
     return "unknown";
 }
 
-/// Which operations a machine description must list for the language to be usable at all. A part missing one of
-/// these cannot run a Nux program, and saying so early beats a link error naming a builtin.
+# Which operations a machine description must list for the language to be usable at all. A part missing one of
+# these cannot run a Nux program, and saying so early beats a link error naming a builtin.
 func is_required(op: u8) -> bool {
     if (op == P_LOAD8 || op == P_LOAD32 || op == P_STORE8 || op == P_STORE32) { return true; }
     if (op == P_ADD || op == P_SUB || op == P_CMP) { return true; }
@@ -105,7 +105,7 @@ func is_required(op: u8) -> bool {
 
 # ─── Lowering ──────────────────────────────────────────────────────────────
 
-/// How one operation becomes machine code on one architecture.
+# How one operation becomes machine code on one architecture.
 class Lowering {
     var op: u8;
     var arch: &str;
@@ -119,12 +119,12 @@ class Lowering {
     }
 }
 
-/// The table. Adding an architecture means adding a column, which is the whole point: a new part is data, not a
-/// new backend.
-///
-/// The costs are nominal single-cycle figures for the common cores in each family. They are for relative
-/// comparison and for the WCET analysis to have a starting point; a real timing budget on a specific core wants
-/// the datasheet's cycle counts, which is a table swap rather than a code change.
+# The table. Adding an architecture means adding a column, which is the whole point: a new part is data, not a
+# new backend.
+#
+# The costs are nominal single-cycle figures for the common cores in each family. They are for relative
+# comparison and for the WCET analysis to have a starting point; a real timing budget on a specific core wants
+# the datasheet's cycle counts, which is a table swap rather than a code change.
 func lowering_for(op: u8, arch: &str) -> Lowering {
     # ARMv6-M: no divide, no CAS, no multi-register load-store tricks.
     if (equals(arch, "armv6m") == true) {
@@ -242,10 +242,10 @@ func lowering_for(op: u8, arch: &str) -> Lowering {
     return 0;
 }
 
-/// Can this machine execute an operation, and at what cost?
-///
-/// The three answers are deliberately distinct: native, emulated (with the note saying how), or absent. A
-/// machine that cannot do an operation at all must not be silently treated as if it could.
+# Can this machine execute an operation, and at what cost?
+#
+# The three answers are deliberately distinct: native, emulated (with the note saying how), or absent. A
+# machine that cannot do an operation at all must not be silently treated as if it could.
 class Capability {
     var op: u8;
     var available: bool;
@@ -289,8 +289,8 @@ func capability_of(machine, op: u8) -> Capability {
     return Capability.init(op, false, false, 0, "");
 }
 
-/// Ask for an operation, or get a reason. This is the function a driver calls before using an instruction the
-/// part may not have — and the reason it exists is that the alternative is finding out on hardware.
+# Ask for an operation, or get a reason. This is the function a driver calls before using an instruction the
+# part may not have — and the reason it exists is that the alternative is finding out on hardware.
 func require(machine, op: u8) -> Result[Capability, &str> {
     var capability = capability_of(machine, op);
 

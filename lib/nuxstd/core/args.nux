@@ -1,15 +1,15 @@
-/// nuxstd::core::args — command-line parsing with a table instead of a chain of ifs
-///
-/// Every tool in this repository parses flags. Doing that with a hand-written `while` over
-/// `argv` means every tool has its own bug about `--flag=value` versus `--flag value`, its own
-/// behaviour for an unknown flag, and its own help text that drifts from the code.
-///
-/// So the flags are declared once, in a table, and everything else is derived: parsing,
-/// validation, and the `--help` output. A flag that exists in the table appears in the help;
-/// a flag that does not is an error with a suggestion.
-///
-/// No allocation: values are pointers into the argument vector, and the parsed result is a
-/// fixed table of slots.
+# nuxstd::core::args — command-line parsing with a table instead of a chain of ifs
+#
+# Every tool in this repository parses flags. Doing that with a hand-written `while` over
+# `argv` means every tool has its own bug about `--flag=value` versus `--flag value`, its own
+# behaviour for an unknown flag, and its own help text that drifts from the code.
+#
+# So the flags are declared once, in a table, and everything else is derived: parsing,
+# validation, and the `--help` output. A flag that exists in the table appears in the help;
+# a flag that does not is an error with a suggestion.
+#
+# No allocation: values are pointers into the argument vector, and the parsed result is a
+# fixed table of slots.
 
 @[no_std]
 
@@ -93,14 +93,14 @@ class ParsedArgs {
 
 # ─── Parsing ───────────────────────────────────────────────────────────────
 
-/// Parse `argv` against a flag table.
-///
-/// Accepted forms, all of which real command lines contain:
-///     --output path        --output=path        -o path        -o=path
-///     --verbose            -v                   -vvv (counts)  --
-///
-/// After `--`, everything is positional. A tool that cannot accept a file named `-x` is a tool
-/// that will one day refuse a legitimate path.
+# Parse `argv` against a flag table.
+#
+# Accepted forms, all of which real command lines contain:
+#     --output path        --output=path        -o path        -o=path
+#     --verbose            -v                   -vvv (counts)  --
+#
+# After `--`, everything is positional. A tool that cannot accept a file named `-x` is a tool
+# that will one day refuse a legitimate path.
 func parse(argv, flags) -> ParsedArgs {
     var parsed = ParsedArgs.new(flags.length());
     var only_positional = false;
@@ -234,8 +234,8 @@ func parse(argv, flags) -> ParsedArgs {
 
 # ─── Help ──────────────────────────────────────────────────────────────────
 
-/// Print the flag table as help. Generated from the table, so it cannot drift from the code —
-/// which is the entire reason the table exists.
+# Print the flag table as help. Generated from the table, so it cannot drift from the code —
+# which is the entire reason the table exists.
 func print_help(program: &str, usage: &str, flags, positionals_help: &str) {
     print(program);
     print(" — ");
@@ -350,8 +350,8 @@ func slice(text: &str, start: usize, end: usize) -> &str {
     return str_from_raw(text.ptr_at(start), stop - start);
 }
 
-/// A single character as a string, for messages about short flags. A static buffer is safe
-/// because the caller copies it into a message immediately.
+# A single character as a string, for messages about short flags. A static buffer is safe
+# because the caller copies it into a message immediately.
 var CHAR_BUFFER: [u8; 1];
 
 func char_text(byte: u8) -> &str {

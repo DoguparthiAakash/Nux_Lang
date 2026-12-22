@@ -26,8 +26,8 @@ const WATCHDOG_MS: u32 = 2000;
 
 # ─── Entry ──────────────────────────────────────────────────────────────────
 
-/// Reset handler. The backend emits the startup stub that calls this: stack
-/// pointer, .bss zeroing and .data copy all happen before we get here.
+# Reset handler. The backend emits the startup stub that calls this: stack
+# pointer, .bss zeroing and .data copy all happen before we get here.
 @[entry]
 func main() -> never {
     # 1. Say we are alive, and record why we booted (cold start vs watchdog).
@@ -76,9 +76,9 @@ func main() -> never {
 
 # ─── GPIO driver ────────────────────────────────────────────────────────────
 
-/// A minimal GPIO block. Written against the register map, not a HAL, because
-/// this is exactly the "unknown or legacy hardware" case the CUG idea is for:
-/// three registers, ten minutes, done.
+# A minimal GPIO block. Written against the register map, not a HAL, because
+# this is exactly the "unknown or legacy hardware" case the CUG idea is for:
+# three registers, ten minutes, done.
 class Gpio {
     var base: *u8;
 
@@ -86,8 +86,8 @@ class Gpio {
         return Gpio { base: addr as *u8 };
     }
 
-    /// Set the pin as an output. The read-back is not paranoia: on a board where
-    /// the bus is marginal, a write that did not land is the first symptom.
+    # Set the pin as an output. The read-back is not paranoia: on a board where
+    # the bus is marginal, a write that did not land is the first symptom.
     func configure_output(&self, pin: u32) -> Result[void, &str] {
         var direction = hw::mmio_read32(this.base + 0x04);
         direction = direction | pin;

@@ -1,15 +1,15 @@
-/// nuxml::linalg — solving the equations a model reduces to
-///
-/// Fitting a linear model, inverting a covariance matrix, computing a least-squares solution:
-/// they are all the same problem, `A x = b`, and they all go wrong the same way. A matrix that is
-/// singular, or nearly so, produces a solution that looks fine and is nonsense. So every function
-/// here reports conditioning problems instead of returning a number.
-///
-/// Fixed point in, fixed point out, and partial pivoting throughout: without it, an ordinary
-/// matrix with a small leading element produces garbage that is indistinguishable from an answer.
-///
-/// Everything works on caller-supplied buffers, and `n` is the matrix size, so a 2x2 solve and a
-/// 20x20 solve are the same code with different buffers.
+# nuxml::linalg — solving the equations a model reduces to
+#
+# Fitting a linear model, inverting a covariance matrix, computing a least-squares solution:
+# they are all the same problem, `A x = b`, and they all go wrong the same way. A matrix that is
+# singular, or nearly so, produces a solution that looks fine and is nonsense. So every function
+# here reports conditioning problems instead of returning a number.
+#
+# Fixed point in, fixed point out, and partial pivoting throughout: without it, an ordinary
+# matrix with a small leading element produces garbage that is indistinguishable from an answer.
+#
+# Everything works on caller-supplied buffers, and `n` is the matrix size, so a 2x2 solve and a
+# 20x20 solve are the same code with different buffers.
 
 @[no_std]
 
@@ -20,11 +20,11 @@ const LINALG_EPSILON: i64 = 16;      # about 2.4e-4, the smallest pivot worth di
 
 # ─── LU with partial pivoting ──────────────────────────────────────────────
 
-/// Decompose `a` (n x n) into `lu` and a permutation, in place.
-///
-/// `permutation` receives the row order: row `i` of the result came from row `permutation[i]` of
-/// the input. The decomposition is what makes solving several right-hand sides cheap — factor
-/// once, solve many times — which is exactly the pattern a training loop has.
+# Decompose `a` (n x n) into `lu` and a permutation, in place.
+#
+# `permutation` receives the row order: row `i` of the result came from row `permutation[i]` of
+# the input. The decomposition is what makes solving several right-hand sides cheap — factor
+# once, solve many times — which is exactly the pattern a training loop has.
 func lu_decompose(a, n: usize, lu, permutation) -> Result[usize, &str> {
     if (n == 0) { return Result[usize, &str].err_val("empty matrix"); }
 
@@ -100,8 +100,8 @@ func lu_decompose(a, n: usize, lu, permutation) -> Result[usize, &str> {
     return Result[usize, &str].ok_val(swaps);
 }
 
-/// Solve `A x = b` from an existing LU factorisation. `b` is a 1-D tensor of length n, `x` receives
-/// the answer.
+# Solve `A x = b` from an existing LU factorisation. `b` is a 1-D tensor of length n, `x` receives
+# the answer.
 func lu_solve(lu, n: usize, permutation, b, x) -> Result[void, &str> {
     var i: usize = 0;
 
@@ -138,7 +138,7 @@ func lu_solve(lu, n: usize, permutation, b, x) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// Solve `A x = b` in one call: factor, then substitute. This is what a caller usually wants.
+# Solve `A x = b` in one call: factor, then substitute. This is what a caller usually wants.
 func solve(a, n: usize, b, x, lu_scratch, permutation) -> Result[void, &str> {
     var factored = lu_decompose(a, n, lu_scratch, permutation);
     if (factored.is_err()) {
@@ -149,8 +149,8 @@ func solve(a, n: usize, b, x, lu_scratch, permutation) -> Result[void, &str> {
 
 # ─── Determinant and inverse ───────────────────────────────────────────────
 
-/// Determinant from the LU factorisation: the product of the diagonal, negated for each row swap.
-/// Computing it any other way is slower and less stable.
+# Determinant from the LU factorisation: the product of the diagonal, negated for each row swap.
+# Computing it any other way is slower and less stable.
 func determinant(a, n: usize, lu_scratch, permutation) -> Result[i64, &str> {
     var swaps = lu_decompose(a, n, lu_scratch, permutation);
     if (swaps.is_err()) {
@@ -168,10 +168,10 @@ func determinant(a, n: usize, lu_scratch, permutation) -> Result[i64, &str> {
     return Result[i64, &str].ok_val(product);
 }
 
-/// Invert `a` by Gauss-Jordan with partial pivoting on an augmented n x 2n buffer.
-///
-/// Gauss-Jordan rather than LU-then-solve-n-times because the result is the inverse itself, and
-/// the augmented matrix keeps the pivoting and the elimination in one place where it can be read.
+# Invert `a` by Gauss-Jordan with partial pivoting on an augmented n x 2n buffer.
+#
+# Gauss-Jordan rather than LU-then-solve-n-times because the result is the inverse itself, and
+# the augmented matrix keeps the pivoting and the elimination in one place where it can be read.
 func inverse(a, n: usize, out, augmented) -> Result[void, &str> {
     if (n == 0) { return Result[void, &str].err_val("empty matrix"); }
 
@@ -261,15 +261,15 @@ func inverse(a, n: usize, out, augmented) -> Result[void, &str> {
 
 # ─── Least squares ─────────────────────────────────────────────────────────
 
-/// Fit `A x = b` in the least-squares sense, by the normal equations `(A^T A) x = A^T b`.
-///
-/// The normal equations square the condition number, so they are the wrong choice for an
-/// ill-conditioned design matrix — QR is the right one, and it is not here yet. They are the right
-/// choice for the case this library targets: a handful of features, well-scaled sensor data, and a
-/// matrix small enough that the extra conditioning loss is visible in the residual rather than
-/// hidden. The residual is returned so the caller can check that claim.
-///
-/// `a` is rows x columns, `b` is rows, `x` receives `columns` values.
+# Fit `A x = b` in the least-squares sense, by the normal equations `(A^T A) x = A^T b`.
+#
+# The normal equations square the condition number, so they are the wrong choice for an
+# ill-conditioned design matrix — QR is the right one, and it is not here yet. They are the right
+# choice for the case this library targets: a handful of features, well-scaled sensor data, and a
+# matrix small enough that the extra conditioning loss is visible in the residual rather than
+# hidden. The residual is returned so the caller can check that claim.
+#
+# `a` is rows x columns, `b` is rows, `x` receives `columns` values.
 func least_squares(a, rows: usize, columns: usize, b, x, ata_scratch, atb_scratch, lu_scratch, permutation) -> Result[i64, &str> {
     if (rows < columns) {
         return Result[i64, &str].err_val("fewer equations than unknowns");
@@ -331,8 +331,8 @@ func least_squares(a, rows: usize, columns: usize, b, x, ata_scratch, atb_scratc
 
 # ─── Checks ────────────────────────────────────────────────────────────────
 
-/// Is this matrix symmetric to within a tolerance? Covariance matrices must be, and a matrix that
-/// is not is usually a bug in how it was built rather than a property of the data.
+# Is this matrix symmetric to within a tolerance? Covariance matrices must be, and a matrix that
+# is not is usually a bug in how it was built rather than a property of the data.
 func is_symmetric(a, n: usize, tolerance: i64) -> bool {
     var i: usize = 0;
     while (i < n) {
@@ -348,7 +348,7 @@ func is_symmetric(a, n: usize, tolerance: i64) -> bool {
     return true;
 }
 
-/// Trace: the sum of the diagonal. Used as a cheap scale check before inverting.
+# Trace: the sum of the diagonal. Used as a cheap scale check before inverting.
 func trace(a, n: usize) -> i64 {
     var total: i64 = 0;
     var i: usize = 0;
@@ -359,9 +359,9 @@ func trace(a, n: usize) -> i64 {
     return total;
 }
 
-/// A rough condition indicator: the ratio of the largest to the smallest diagonal magnitude after
-/// LU. Not the condition number — that needs a norm and a second solve — but it is enough to warn
-/// that a solve is about to be meaningless, and it costs one pass.
+# A rough condition indicator: the ratio of the largest to the smallest diagonal magnitude after
+# LU. Not the condition number — that needs a norm and a second solve — but it is enough to warn
+# that a solve is about to be meaningless, and it costs one pass.
 func conditioning_hint(lu, n: usize) -> Result[i64, &str> {
     var largest: i64 = 0;
     var smallest: i64 = 0;

@@ -1,25 +1,25 @@
-/// nux_hw/descriptor — hardware, described as data instead of as assembly
-///
-/// The problem this solves: assembly is per-CPU. Every new chip means new mnemonics, a new startup file, a new
-/// register header and a new set of timing assumptions. That is why a language that "runs anywhere" usually
-/// means "runs anywhere somebody already ported it".
-///
-/// So hardware is described here instead. A machine description says what a part *is* — its word size, its
-/// memory map, its peripherals and their register fields, its vectors — and the compiler derives the rest. A
-/// new part is a new description; it is data, it can be reviewed, diffed and tested, and it needs no assembly.
-///
-/// Three properties make a description trustworthy rather than decorative:
-///
-///   1. **It is validated.** Overlapping regions, misaligned registers, a vector table that does not cover the
-///      interrupts the peripherals claim — all caught before a build starts.
-///   2. **It is queried, not assumed.** Code asks whether a part has an operation (`supports(OP_ATOMIC_CAS)`),
-///      and gets a fallback when it does not. That is how the same source runs on a Cortex-M0 with no CAS and a
-///      Cortex-M4 with one.
-///   3. **Every fact is checkable against the datasheet.** A description that says 32 KB of RAM on a part with
-///      8 KB is caught by the footprint check at build time rather than by a crash in the field.
-///
-/// This is the layer below the language: it is what makes `nuxstd/bare/mmio.nux` portable, because the register
-/// addresses it uses come from here rather than from a header nobody maintains.
+# nux_hw/descriptor — hardware, described as data instead of as assembly
+#
+# The problem this solves: assembly is per-CPU. Every new chip means new mnemonics, a new startup file, a new
+# register header and a new set of timing assumptions. That is why a language that "runs anywhere" usually
+# means "runs anywhere somebody already ported it".
+#
+# So hardware is described here instead. A machine description says what a part *is* — its word size, its
+# memory map, its peripherals and their register fields, its vectors — and the compiler derives the rest. A
+# new part is a new description; it is data, it can be reviewed, diffed and tested, and it needs no assembly.
+#
+# Three properties make a description trustworthy rather than decorative:
+#
+#   1. **It is validated.** Overlapping regions, misaligned registers, a vector table that does not cover the
+#      interrupts the peripherals claim — all caught before a build starts.
+#   2. **It is queried, not assumed.** Code asks whether a part has an operation (`supports(OP_ATOMIC_CAS)`),
+#      and gets a fallback when it does not. That is how the same source runs on a Cortex-M0 with no CAS and a
+#      Cortex-M4 with one.
+#   3. **Every fact is checkable against the datasheet.** A description that says 32 KB of RAM on a part with
+#      8 KB is caught by the footprint check at build time rather than by a crash in the field.
+#
+# This is the layer below the language: it is what makes `nuxstd/bare/mmio.nux` portable, because the register
+# addresses it uses come from here rather than from a header nobody maintains.
 
 @[profile(P0)]
 
@@ -29,8 +29,8 @@ import "core/result";
 
 # ─── Machine description ───────────────────────────────────────────────────
 
-/// A region of the address space. Regions are what the linker script is generated from and what a pointer is
-/// validated against.
+# A region of the address space. Regions are what the linker script is generated from and what a pointer is
+# validated against.
 const REGION_FLASH: u8 = 0;
 const REGION_RAM: u8 = 1;
 const REGION_PERIPHERAL: u8 = 2;
@@ -70,8 +70,8 @@ class MemoryRegion {
     }
 }
 
-/// One register inside a peripheral: offset, width, and its named fields. Fields are what make a driver readable
-/// — see `core/mmio` — and declaring them here means the addresses are not repeated in code.
+# One register inside a peripheral: offset, width, and its named fields. Fields are what make a driver readable
+# — see `core/mmio` — and declaring them here means the addresses are not repeated in code.
 class RegisterSpec {
     var name: &str;
     var offset: usize;
@@ -119,8 +119,8 @@ class RegisterSpec {
         return -1;
     }
 
-    /// Is this register naturally aligned for its width? An unaligned 32-bit register is a bus fault on most
-    /// cores, and a description that allows it is a description that produces one.
+    # Is this register naturally aligned for its width? An unaligned 32-bit register is a bus fault on most
+    # cores, and a description that allows it is a description that produces one.
     func is_aligned(&self) -> bool {
         if (this.width == 8) { return true; }
         if (this.width == 16) { return (this.offset % 2) == 0; }
@@ -128,7 +128,7 @@ class RegisterSpec {
     }
 }
 
-/// A peripheral: a named block of registers at a base address.
+# A peripheral: a named block of registers at a base address.
 class PeripheralSpec {
     var name: &str;
     var base: usize;
@@ -172,7 +172,7 @@ class PeripheralSpec {
     }
 }
 
-/// The machine: CPU facts, memory map, peripherals, and the operation set the part can execute.
+# The machine: CPU facts, memory map, peripherals, and the operation set the part can execute.
 class MachineDescription {
     var name: &str;
     var arch: &str;             # "armv6m", "armv7m", "riscv32", "avr8", ...
@@ -270,12 +270,12 @@ class MachineDescription {
 
 # ─── Validation ────────────────────────────────────────────────────────────
 
-/// Check a description before anything is built from it.
-///
-/// Every check here corresponds to a failure that would otherwise appear on hardware: no RAM region means the
-/// linker script has nothing to place .data in; a peripheral outside any region means its addresses are not
-/// modelled; an interrupt the peripheral claims but the vector table cannot reach means a handler that is never
-/// called.
+# Check a description before anything is built from it.
+#
+# Every check here corresponds to a failure that would otherwise appear on hardware: no RAM region means the
+# linker script has nothing to place .data in; a peripheral outside any region means its addresses are not
+# modelled; an interrupt the peripheral claims but the vector table cannot reach means a handler that is never
+# called.
 func validate(machine) -> Vec[&str> {
     var problems = Vec[&str].new();
 
@@ -332,8 +332,8 @@ func validate(machine) -> Vec[&str> {
 
 # ─── Summary ───────────────────────────────────────────────────────────────
 
-/// A one-screen description, for a build log or a review. The numbers a person needs to check against a
-/// datasheet, in the order a datasheet presents them.
+# A one-screen description, for a build log or a review. The numbers a person needs to check against a
+# datasheet, in the order a datasheet presents them.
 func describe(machine) {
     print(machine.name, " (", machine.arch, "): ", u8_text(machine.word_bits), "-bit, ",
           u8_text(machine.register_count), " registers, clock ", u32_text(machine.clock_hz), " Hz\n");

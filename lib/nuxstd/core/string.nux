@@ -1,19 +1,19 @@
-/// nuxstd::core::string — text, in Nux, with UTF-8 handled properly
-///
-/// Two types, and the difference between them is the whole point:
-///
-///   `&str`   — a borrowed view: a pointer and a length. Free to pass around,
-///              cannot be grown, cannot outlive its owner.
-///   `String` — an owned, growable buffer on the heap. Explicit `free`.
-///
-/// There is no garbage collector and no reference counting in this module. A
-/// String that is not freed is a leak the test harness reports, which is the
-/// honest behaviour for a language that wants to run on hardware where a
-/// collector is not an option.
-///
-/// UTF-8 is handled by decoding to a rune and re-encoding, not by treating bytes
-/// as characters. `len` is bytes; `char_count` is characters; both are named so
-/// that neither is used by accident — the classic bug in every string library.
+# nuxstd::core::string — text, in Nux, with UTF-8 handled properly
+#
+# Two types, and the difference between them is the whole point:
+#
+#   `&str`   — a borrowed view: a pointer and a length. Free to pass around,
+#              cannot be grown, cannot outlive its owner.
+#   `String` — an owned, growable buffer on the heap. Explicit `free`.
+#
+# There is no garbage collector and no reference counting in this module. A
+# String that is not freed is a leak the test harness reports, which is the
+# honest behaviour for a language that wants to run on hardware where a
+# collector is not an option.
+#
+# UTF-8 is handled by decoding to a rune and re-encoding, not by treating bytes
+# as characters. `len` is bytes; `char_count` is characters; both are named so
+# that neither is used by accident — the classic bug in every string library.
 
 @[no_std]
 
@@ -25,8 +25,8 @@ import "core/fmt";
 
 const RUNE_ERROR: u32 = 0xFFFD;   # the replacement character
 
-/// Bytes in a UTF-8 sequence, from its first byte. Returns 0 for an invalid lead
-/// byte, so callers can detect corruption rather than mis-slice it.
+# Bytes in a UTF-8 sequence, from its first byte. Returns 0 for an invalid lead
+# byte, so callers can detect corruption rather than mis-slice it.
 func rune_len(first_byte: u8) -> usize {
     if (first_byte < 0x80) { return 1; }
     if ((first_byte & 0xE0) == 0xC0) { return 2; }
@@ -35,9 +35,9 @@ func rune_len(first_byte: u8) -> usize {
     return 0;
 }
 
-/// Decode one rune at `index`. Returns (rune, bytes_consumed). An invalid sequence
-/// yields RUNE_ERROR and consumes one byte, so a decode loop always advances —
-/// a decoder that can stall is a denial of service in a log parser.
+# Decode one rune at `index`. Returns (rune, bytes_consumed). An invalid sequence
+# yields RUNE_ERROR and consumes one byte, so a decode loop always advances —
+# a decoder that can stall is a denial of service in a log parser.
 func decode_rune(s: &str, index: usize) -> (u32, usize) {
     if (index >= s.len) { return (RUNE_ERROR, 0); }
 
@@ -61,8 +61,8 @@ func decode_rune(s: &str, index: usize) -> (u32, usize) {
     return (rune, width);
 }
 
-/// Encode a rune into a buffer, returning the byte count. Used by String.push_rune
-/// and by anything that builds text for a device with a UTF-8 display.
+# Encode a rune into a buffer, returning the byte count. Used by String.push_rune
+# and by anything that builds text for a device with a UTF-8 display.
 func encode_rune(sink: Sink, rune: u32) -> usize {
     if (rune < 0x80) {
         sink.put_byte(rune as u8);
@@ -86,8 +86,8 @@ func encode_rune(sink: Sink, rune: u32) -> usize {
     return 4;
 }
 
-/// Character count, walking the string once. Bytes and characters are different
-/// numbers, and confusing them is how a UI truncates mid-codepoint.
+# Character count, walking the string once. Bytes and characters are different
+# numbers, and confusing them is how a UI truncates mid-codepoint.
 func char_count(s: &str) -> usize {
     var count: usize = 0;
     var i: usize = 0;
@@ -100,7 +100,7 @@ func char_count(s: &str) -> usize {
     return count;
 }
 
-/// Is the whole string valid UTF-8?
+# Is the whole string valid UTF-8?
 func is_valid_utf8(s: &str) -> bool {
     var i: usize = 0;
     while (i < s.len) {
@@ -152,9 +152,9 @@ func ends_with(s: &str, suffix: &str) -> bool {
     return true;
 }
 
-/// First occurrence of `needle`, or 0 when absent. The index is returned as an
-/// Option so "found at 0" and "not found" cannot be confused — an off-by-one in
-/// that distinction is a very common bug in hand-written find functions.
+# First occurrence of `needle`, or 0 when absent. The index is returned as an
+# Option so "found at 0" and "not found" cannot be confused — an off-by-one in
+# that distinction is a very common bug in hand-written find functions.
 func find(s: &str, needle: &str) -> Option[usize] {
     if (needle.len == 0) { return Option[usize].some_val(0); }
     if (needle.len > s.len) { return Option[usize].none_val(); }
@@ -179,7 +179,7 @@ func find(s: &str, needle: &str) -> Option[usize] {
     return Option[usize].none_val();
 }
 
-/// Last occurrence. Implemented backwards so it does not allocate a reversed copy.
+# Last occurrence. Implemented backwards so it does not allocate a reversed copy.
 func rfind(s: &str, needle: &str) -> Option[usize] {
     if (needle.len == 0) { return Option[usize].some_val(s.len); }
     if (needle.len > s.len) { return Option[usize].none_val(); }
@@ -210,8 +210,8 @@ func substring(s: &str, start: usize, end: usize) -> &str {
     return str_from_raw(s.ptr_at(start), stop - start);
 }
 
-/// Split at the first `delimiter`. Returns (before, after) — the iterator
-/// primitive; every other split form is a loop over this one.
+# Split at the first `delimiter`. Returns (before, after) — the iterator
+# primitive; every other split form is a loop over this one.
 func split_first(s: &str, delimiter: u8) -> Option[(&str, &str)] {
     var i: usize = 0;
     while (i < s.len) {
@@ -225,8 +225,8 @@ func split_first(s: &str, delimiter: u8) -> Option[(&str, &str)] {
     return Option[(&str, &str)].none_val();
 }
 
-/// Strip leading and trailing whitespace. Returns a view, not a copy: trimming is
-/// an index adjustment, and copying here would allocate in a parser's hot loop.
+# Strip leading and trailing whitespace. Returns a view, not a copy: trimming is
+# an index adjustment, and copying here would allocate in a parser's hot loop.
 func trim(s: &str) -> &str {
     var start: usize = 0;
     while (start < s.len && is_space(s.byte_at(start)) == true) {
@@ -250,8 +250,8 @@ func is_digit(byte: u8) -> bool {
 
 # ─── Parsing ───────────────────────────────────────────────────────────────
 
-/// Parse a signed decimal integer. Rejects overflow rather than wrapping: a
-/// truncated number that looks plausible is worse than a parse error.
+# Parse a signed decimal integer. Rejects overflow rather than wrapping: a
+# truncated number that looks plausible is worse than a parse error.
 func parse_i64(s: &str) -> Result[i64, &str> {
     var text = trim(s);
     if (text.len == 0) { return Result[i64, &str].err_val("empty"); }
@@ -321,8 +321,8 @@ func parse_u64(s: &str) -> Result[u64, &str> {
     return Result[u64, &str].ok_val(value);
 }
 
-/// Parse `0x`-prefixed or bare hex. Used by the target descriptor reader, where
-/// every address is written as hex.
+# Parse `0x`-prefixed or bare hex. Used by the target descriptor reader, where
+# every address is written as hex.
 func parse_hex(s: &str) -> Result[u64, &str> {
     var text = trim(s);
     var start: usize = 0;
@@ -353,25 +353,25 @@ func parse_hex(s: &str) -> Result[u64, &str> {
 
 # ─── Owned string ──────────────────────────────────────────────────────────
 
-/// A growable UTF-8 buffer. Explicitly freed; no collector, no reference count.
+# A growable UTF-8 buffer. Explicitly freed; no collector, no reference count.
 class String {
     var buffer: *u8;
     var capacity: usize;
     var len: usize;
 
-    /// Empty, with no allocation yet. The first push reserves.
+    # Empty, with no allocation yet. The first push reserves.
     func new() -> String {
         return String { buffer: 0, capacity: 0, len: 0 };
     }
 
-    /// With a known capacity, to avoid the first few reallocations.
+    # With a known capacity, to avoid the first few reallocations.
     func with_capacity(bytes: usize) -> String {
         var s = String { buffer: 0, capacity: 0, len: 0 };
         var ignored = s.reserve(bytes);
         return s;
     }
 
-    /// Copy of a borrowed string.
+    # Copy of a borrowed string.
     func from(text: &str) -> Result[String, &str] {
         var s = String { buffer: 0, capacity: 0, len: 0 };
         var ok = s.push_str(text);
@@ -381,8 +381,8 @@ class String {
         return Result[String, &str].ok_val(s);
     }
 
-    /// Ensure room for `extra` more bytes. Growth doubles, which keeps appends
-    /// amortised constant time without a growth table to tune.
+    # Ensure room for `extra` more bytes. Growth doubles, which keeps appends
+    # amortised constant time without a growth table to tune.
     func reserve(&mut self, extra: usize) -> Result[void, &str] {
         var needed = this.len + extra;
         if (needed <= this.capacity) { return Result[void, &str].ok_val(void); }
@@ -421,8 +421,8 @@ class String {
         return Result[void, &str].ok_val(void);
     }
 
-    /// Append a rune, encoded as UTF-8. This is the only correct way to append a
-    /// character; appending a raw byte can split a codepoint.
+    # Append a rune, encoded as UTF-8. This is the only correct way to append a
+    # character; appending a raw byte can split a codepoint.
     func push_rune(&mut self, rune: u32) -> Result[void, &str] {
         var scratch: [u8; 4];
         var sink = Sink.init(&scratch, 4);
@@ -452,8 +452,8 @@ class String {
         return nuxstd_char_count(this.as_str());
     }
 
-    /// Drop the last rune. Removes a whole codepoint, not a byte — the difference
-    /// between a backspace that works and one that leaves half a character.
+    # Drop the last rune. Removes a whole codepoint, not a byte — the difference
+    # between a backspace that works and one that leaves half a character.
     func pop_rune(&mut self) -> Option[u32] {
         if (this.len == 0) { return Option[u32].none_val(); }
 
@@ -475,9 +475,9 @@ class String {
         return;
     }
 
-    /// Release the buffer. After this the String must not be used; `free` is
-    /// explicit because the language has no destructor and pretending otherwise
-    /// would be the worst of both worlds.
+    # Release the buffer. After this the String must not be used; `free` is
+    # explicit because the language has no destructor and pretending otherwise
+    # would be the worst of both worlds.
     func free(&mut self) {
         if (this.buffer != 0) {
             var ignored = mem.dealloc(this.buffer);
@@ -494,8 +494,8 @@ class String {
 @[builtin = "str_from_raw"]
 func str_from_raw(pointer: *u8, len: usize) -> &str;
 
-/// Character count through the borrowed-string implementation above, so String
-/// and &str agree on what a character is.
+# Character count through the borrowed-string implementation above, so String
+# and &str agree on what a character is.
 func nuxstd_char_count(s: &str) -> usize {
     return char_count(s);
 }

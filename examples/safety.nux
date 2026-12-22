@@ -16,11 +16,11 @@
 
 # ─── 1. Arithmetic says what happens on overflow ───────────────────────────
 
-/// Sum a buffer of readings with saturating addition.
-///
-/// `+|` is saturating: the total stops at the type's limit instead of wrapping to a
-/// negative number. In a telemetry accumulator, a wrap means a full tank reads as an
-/// empty one — the failure mode this operator exists to remove.
+# Sum a buffer of readings with saturating addition.
+#
+# `+|` is saturating: the total stops at the type's limit instead of wrapping to a
+# negative number. In a telemetry accumulator, a wrap means a full tank reads as an
+# empty one — the failure mode this operator exists to remove.
 func accumulate(readings: &[i32], count: usize) -> i32 {
     var total = 0;
     var i = 0;
@@ -33,12 +33,12 @@ func accumulate(readings: &[i32], count: usize) -> i32 {
 
 # ─── 2. A contract the verifier can check ─────────────────────────────────
 
-/// Convert a per-mille command to a percentage, and refuse to guess.
-///
-/// The `requires` clause is the caller's obligation; the `ensures` clause is this
-/// function's promise. In P2 these are runtime checks; move the module to P3 and the
-/// same two lines become proof obligations, so the binary carries no check at all.
-#[total]
+# Convert a per-mille command to a percentage, and refuse to guess.
+#
+# The `requires` clause is the caller's obligation; the `ensures` clause is this
+# function's promise. In P2 these are runtime checks; move the module to P3 and the
+# same two lines become proof obligations, so the binary carries no check at all.
+@[total]
 func per_mille_to_percent(per_mille: i32) -> i32
     requires { per_mille >= 0 && per_mille <= 1000 }
     ensures  { result >= 0 && result <= 100 }
@@ -48,11 +48,11 @@ func per_mille_to_percent(per_mille: i32) -> i32
 
 # ─── 3. Unsafe states its assumption ──────────────────────────────────────
 
-/// Enable a device by writing its control register.
-///
-/// The `assumes` string is not decoration: it carries an audit id, `nux support
-/// unsafe-report` lists it, and a reviewer reads it. An unsafe block without one is
-/// rejected by `NX0401` in any profile above P0.
+# Enable a device by writing its control register.
+#
+# The `assumes` string is not decoration: it carries an audit id, `nux support
+# unsafe-report` lists it, and a reviewer reads it. An unsafe block without one is
+# rejected by `NX0401` in any profile above P0.
 func enable_device(control_register: *u32) -> bool {
     unsafe assumes "HW-014: control register is mapped for the life of the boot"
     {
@@ -63,12 +63,12 @@ func enable_device(control_register: *u32) -> bool {
 
 # ─── 4. A fault path with a defined safe state ────────────────────────────
 
-/// What the system does when nothing else worked.
-///
-/// `safe_state` must be `#[total]` and allocation-free — it runs when the heap may
-/// already be gone. The checker enforces both, because a safe state that can fail is
-/// not a safe state.
-#[total]
+# What the system does when nothing else worked.
+#
+# `safe_state` must be `#[total]` and allocation-free — it runs when the heap may
+# already be gone. The checker enforces both, because a safe state that can fail is
+# not a safe state.
+@[total]
 func enter_safe_state(reason: u16) {
     print("SAFE STATE, reason ");
     print(reason);

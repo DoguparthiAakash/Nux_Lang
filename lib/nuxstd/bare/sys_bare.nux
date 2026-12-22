@@ -1,20 +1,20 @@
-/// nuxstd::bare::sys_bare — the hosted syscall surface, implemented on bare metal
-///
-/// `core/sys` declares the small surface every program uses: write a byte, read a tick, exit, get memory.
-/// On a host those are syscalls. Here they are a UART, a system timer, and a static region — and the point
-/// of this module is that **the layer above it does not change**. `core/io`, `core/fmt` and `core/log` work
-/// unchanged on a board with no operating system, because they only ever called these functions.
-///
-/// Three decisions that matter on real hardware:
-///
-///   1. **The console write is bounded.** Waiting for a UART to become ready is a loop, and an unbounded
-///      loop in a system with a watchdog is a reset. The wait has a count, and a timeout is reported rather
-///      than spun on.
-///   2. **The tick is a counter, not a clock.** `now_ticks` returns the system timer's count, which wraps.
-///      All comparisons are wrap-safe subtractions, which is the only way a wrapping counter can be used
-///      for elapsed time.
-///   3. **There is no heap unless you ask for one.** `brk` hands out a static region and refuses past its
-///      end; profiles P1 and above reject the call entirely, so a flight build never links it in anger.
+# nuxstd::bare::sys_bare — the hosted syscall surface, implemented on bare metal
+#
+# `core/sys` declares the small surface every program uses: write a byte, read a tick, exit, get memory.
+# On a host those are syscalls. Here they are a UART, a system timer, and a static region — and the point
+# of this module is that **the layer above it does not change**. `core/io`, `core/fmt` and `core/log` work
+# unchanged on a board with no operating system, because they only ever called these functions.
+#
+# Three decisions that matter on real hardware:
+#
+#   1. **The console write is bounded.** Waiting for a UART to become ready is a loop, and an unbounded
+#      loop in a system with a watchdog is a reset. The wait has a count, and a timeout is reported rather
+#      than spun on.
+#   2. **The tick is a counter, not a clock.** `now_ticks` returns the system timer's count, which wraps.
+#      All comparisons are wrap-safe subtractions, which is the only way a wrapping counter can be used
+#      for elapsed time.
+#   3. **There is no heap unless you ask for one.** `brk` hands out a static region and refuses past its
+#      end; profiles P1 and above reject the call entirely, so a flight build never links it in anger.
 
 @[no_std]
 
@@ -35,11 +35,11 @@ func uart_status_ready() -> bool {
     return (status.read() & 0x01) != 0;
 }
 
-/// Write one byte, waiting a bounded number of cycles for the transmitter.
-///
-/// The bound is the important part. A UART that never becomes ready — unclocked, misconfigured, or dead —
-/// would otherwise hang the system inside the first `print`, and a hang before the watchdog is armed is an
-/// unrecoverable boot loop.
+# Write one byte, waiting a bounded number of cycles for the transmitter.
+#
+# The bound is the important part. A UART that never becomes ready — unclocked, misconfigured, or dead —
+# would otherwise hang the system inside the first `print`, and a hang before the watchdog is armed is an
+# unrecoverable boot loop.
 func console_write(byte: u8) -> Result[void, &str> {
     var attempts: u32 = 0;
     var limit: u32 = 100000;
@@ -59,8 +59,8 @@ func console_write(byte: u8) -> Result[void, &str> {
     return Result[void, &str].ok_val(void);
 }
 
-/// Write a string, stopping at the first failure. A console that is half broken should not be written to
-/// faster, and the caller already has the error.
+# Write a string, stopping at the first failure. A console that is half broken should not be written to
+# faster, and the caller already has the error.
 func console_write_str(text: &str) -> Result[usize, &str] {
     var written: usize = 0;
 
@@ -81,27 +81,27 @@ const SYSTICK_CTRL: usize = 0x00;
 const SYSTICK_LOAD: usize = 0x04;
 const SYSTICK_VALUE: usize = 0x08;
 
-/// The system timer's current value. It counts down from the reload value and wraps, which is why every use
-/// of it below is a subtraction.
+# The system timer's current value. It counts down from the reload value and wraps, which is why every use
+# of it below is a subtraction.
 func now_ticks() -> u32 {
     var value = register_at(SYSTICK_BASE + SYSTICK_VALUE, "SYSTICK_VALUE");
     return value.read();
 }
 
-/// Elapsed ticks between two readings, correct across a wrap.
-///
-/// `now - then` in unsigned arithmetic is already wrap-safe; writing it as a subtraction and not as a
-/// comparison is the whole trick, and it is worth a function so nobody re-derives it wrongly.
+# Elapsed ticks between two readings, correct across a wrap.
+#
+# `now - then` in unsigned arithmetic is already wrap-safe; writing it as a subtraction and not as a
+# comparison is the whole trick, and it is worth a function so nobody re-derives it wrongly.
 func elapsed_ticks(then: u32, now: u32) -> u32 {
     return now -% then;
 }
 
-/// Has at least `ticks` elapsed since `then`?
+# Has at least `ticks` elapsed since `then`?
 func elapsed_at_least(then: u32, now: u32, ticks: u32) -> bool {
     return elapsed_ticks(then, now) >= ticks;
 }
 
-/// Start the system timer at the given reload value, with the interrupt left to the vector table.
+# Start the system timer at the given reload value, with the interrupt left to the vector table.
 func start_systick(reload: u32) {
     var load = register_at(SYSTICK_BASE + SYSTICK_LOAD, "SYSTICK_LOAD");
     load.write(reload);
@@ -145,8 +145,8 @@ func heap_capacity() -> usize {
 
 # ─── Exit ──────────────────────────────────────────────────────────────────
 
-/// There is nowhere to exit to. A bare-metal program that finishes either halts or resets, and halting is
-/// the honest choice: a reset would look like a crash to the next person reading the logs.
+# There is nowhere to exit to. A bare-metal program that finishes either halts or resets, and halting is
+# the honest choice: a reset would look like a crash to the next person reading the logs.
 func exit(code: i32) {
     console_write_str("\nexit ");
     console_write_str(int_to_str(code as i64));

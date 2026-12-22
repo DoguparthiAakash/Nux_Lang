@@ -1,18 +1,18 @@
-/// nuxstd::core::test — the test harness, written in Nux
-///
-/// A language whose tests need another language's test runner is not
-/// self-sustaining: you cannot test the compiler without a toolchain you are not
-/// claiming to have. So the harness is here, in Nux, and it runs on the hosted
-/// target and on bare metal (where results go out the console instead of an exit
-/// code).
-///
-/// What it gives you, deliberately kept small:
-///   * a static registry — no allocation, no discovery, tests are registered at
-///     startup from a table the compiler can also read;
-///   * `expect` / `expect_eq` with the actual and expected values printed;
-///   * a summary, and an exit code that CI can use;
-///   * heap validation at the end, so a leak fails the run instead of being found
-///     a month later.
+# nuxstd::core::test — the test harness, written in Nux
+#
+# A language whose tests need another language's test runner is not
+# self-sustaining: you cannot test the compiler without a toolchain you are not
+# claiming to have. So the harness is here, in Nux, and it runs on the hosted
+# target and on bare metal (where results go out the console instead of an exit
+# code).
+#
+# What it gives you, deliberately kept small:
+#   * a static registry — no allocation, no discovery, tests are registered at
+#     startup from a table the compiler can also read;
+#   * `expect` / `expect_eq` with the actual and expected values printed;
+#   * a summary, and an exit code that CI can use;
+#   * heap validation at the end, so a leak fails the run instead of being found
+#     a month later.
 
 @[no_std]
 
@@ -27,7 +27,7 @@ import "core/panic";
 const MAX_TESTS: usize = 256;
 const MAX_FAILURES: usize = 64;
 
-/// One registered test. `run` returns true for pass.
+# One registered test. `run` returns true for pass.
 class TestCase {
     var name: &str;
     var run: func() -> bool;
@@ -40,8 +40,8 @@ class TestCase {
     }
 }
 
-/// The registry itself. Static, fixed capacity, zero-initialised — so a test file
-/// can register cases before `main` runs and nothing allocates to do it.
+# The registry itself. Static, fixed capacity, zero-initialised — so a test file
+# can register cases before `main` runs and nothing allocates to do it.
 var TESTS: [TestCase; 256];
 var TEST_COUNT: usize = 0;
 var TESTS_PASSED: u32 = 0;
@@ -49,8 +49,8 @@ var TESTS_FAILED: u32 = 0;
 var TESTS_SKIPPED: u32 = 0;
 var CURRENT_TEST: &str = "";
 
-/// Register a test. Called from a generated registration function, or by hand in a
-/// small suite.
+# Register a test. Called from a generated registration function, or by hand in a
+# small suite.
 func register(name: &str, body: func() -> bool) {
     if (TEST_COUNT >= MAX_TESTS) {
         # A full registry is a build problem, not a runtime one: say so loudly
@@ -65,8 +65,8 @@ func register(name: &str, body: func() -> bool) {
 
 # ─── Assertions ────────────────────────────────────────────────────────────
 
-/// The basic expectation. On failure it prints the expression text and the test
-/// name — the two things you need to find the line without a debugger.
+# The basic expectation. On failure it prints the expression text and the test
+# name — the two things you need to find the line without a debugger.
 func expect(condition: bool, what: &str) -> bool {
     if (condition == true) { return true; }
 
@@ -82,9 +82,9 @@ func expect(condition: bool, what: &str) -> bool {
     return false;
 }
 
-/// Equality with both values printed. Integer-only: comparing floats in a test
-/// needs an epsilon, and offering `expect_eq` for floats invites `==` on f64,
-/// which is the bug this project spends a whole rule (NX0303) forbidding.
+# Equality with both values printed. Integer-only: comparing floats in a test
+# needs an epsilon, and offering `expect_eq` for floats invites `==` on f64,
+# which is the bug this project spends a whole rule (NX0303) forbidding.
 func expect_eq(actual: i64, expected: i64, what: &str) -> bool {
     if (actual == expected) { return true; }
 
@@ -134,17 +134,17 @@ func expect_str_eq(actual: &str, expected: &str, what: &str) -> bool {
     return false;
 }
 
-/// Fail unconditionally, with a message. For the branch that should be impossible.
+# Fail unconditionally, with a message. For the branch that should be impossible.
 func fail(what: &str) -> bool {
     return expect(false, what);
 }
 
 # ─── Runner ────────────────────────────────────────────────────────────────
 
-/// Run every registered test. Returns the process exit code: 0 if all passed.
-///
-/// Ordering is registration order, which is source order — so a failure list reads
-/// top to bottom like the file does.
+# Run every registered test. Returns the process exit code: 0 if all passed.
+#
+# Ordering is registration order, which is source order — so a failure list reads
+# top to bottom like the file does.
 func run_all() -> i32 {
     print("running ");
     print_u64(TEST_COUNT);
@@ -180,8 +180,8 @@ func run_all() -> i32 {
     return 0;
 }
 
-/// Run one test by name — for the `--filter` case, which is what you use while
-/// fixing a single failure.
+# Run one test by name — for the `--filter` case, which is what you use while
+# fixing a single failure.
 func run_one(name: &str) -> i32 {
     var i: usize = 0;
     while (i < TEST_COUNT) {
@@ -213,9 +213,9 @@ func print_summary() {
     return;
 }
 
-/// A test run that leaks is a failing test run. The compiler leaks per file, and
-/// per-file leaks are invisible until CI runs out of memory, so the harness makes
-/// the count visible on every run.
+# A test run that leaks is a failing test run. The compiler leaks per file, and
+# per-file leaks are invisible until CI runs out of memory, so the harness makes
+# the count visible on every run.
 func check_heap() {
     var live = mem.HEAP.live_allocations();
     if (live > 0) {

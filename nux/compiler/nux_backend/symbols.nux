@@ -1,21 +1,21 @@
-/// nux_backend/symbols — names, mangling and the ELF symbol table
-///
-/// A compiled object is not just bytes: it is bytes plus a table saying what each
-/// named thing is and where it lives. Without that table the linker cannot join two
-/// modules, a debugger cannot show a backtrace, and a crash dump is a list of
-/// addresses.
-///
-/// Two decisions worth stating:
-///
-///   * **Mangling is readable, not hashed.** `nuxstd__core__sys__write` beats
-///     `_ZN5nuxstd4core3sys5writeE` in every situation where a human reads a symbol
-///     table — which, in this project, is every situation.
-///   * **Generic instantiations carry a short deterministic suffix.** A hash, not a
-///     counter, because a counter makes the symbol table depend on compilation order
-///     and that breaks reproducibility between stage1 and stage2.
-///
-/// The table is sorted by name on output, so the same program always produces the
-/// same symbol table, byte for byte.
+# nux_backend/symbols — names, mangling and the ELF symbol table
+#
+# A compiled object is not just bytes: it is bytes plus a table saying what each
+# named thing is and where it lives. Without that table the linker cannot join two
+# modules, a debugger cannot show a backtrace, and a crash dump is a list of
+# addresses.
+#
+# Two decisions worth stating:
+#
+#   * **Mangling is readable, not hashed.** `nuxstd__core__sys__write` beats
+#     `_ZN5nuxstd4core3sys5writeE` in every situation where a human reads a symbol
+#     table — which, in this project, is every situation.
+#   * **Generic instantiations carry a short deterministic suffix.** A hash, not a
+#     counter, because a counter makes the symbol table depend on compilation order
+#     and that breaks reproducibility between stage1 and stage2.
+#
+# The table is sorted by name on output, so the same program always produces the
+# same symbol table, byte for byte.
 
 @[profile(P0)]
 
@@ -69,9 +69,9 @@ class Symbol {
 
 # ─── String table ──────────────────────────────────────────────────────────
 
-/// The `.strtab` section: every symbol name once, with an offset for each. Deduplicated
-/// because a symbol table with the same name fifty times is both larger and harder to
-/// read than one with it once.
+# The `.strtab` section: every symbol name once, with an offset for each. Deduplicated
+# because a symbol table with the same name fifty times is both larger and harder to
+# read than one with it once.
 class StringTable {
     var bytes: Vec[u8];
     var count: u32;
@@ -83,7 +83,7 @@ class StringTable {
         return table;
     }
 
-    /// Add a string, returning its offset. Idempotent.
+    # Add a string, returning its offset. Idempotent.
     func add(text: &str) -> u32 {
         var existing = this.find(text);
         if (existing != 0xFFFFFFFF) { return existing; }
@@ -99,8 +99,8 @@ class StringTable {
         return offset;
     }
 
-    /// Linear scan. A hash map would be faster and would make the output depend on
-    /// hash iteration order, which is exactly what this compiler refuses to do.
+    # Linear scan. A hash map would be faster and would make the output depend on
+    # hash iteration order, which is exactly what this compiler refuses to do.
     func find(text: &str) -> u32 {
         var i: usize = 1;
         while (i < this.bytes.length()) {
@@ -145,9 +145,9 @@ class SymbolTable {
         };
     }
 
-    /// Declare a symbol. A second definition of the same name is recorded and
-    /// counted rather than silently accepted: two definitions of one function is
-    /// either a duplicate import or a genuine bug, and both need a diagnostic.
+    # Declare a symbol. A second definition of the same name is recorded and
+    # counted rather than silently accepted: two definitions of one function is
+    # either a duplicate import or a genuine bug, and both need a diagnostic.
     func declare(name: &str, kind: u8, module_name: &str) -> Symbol {
         var mangled = mangle(name, module_name);
         var existing = this.find(mangled);
@@ -183,8 +183,8 @@ class SymbolTable {
         return 0;
     }
 
-    /// Every symbol that is referenced but never defined. The linker's most useful
-    /// error, and the one it should produce first.
+    # Every symbol that is referenced but never defined. The linker's most useful
+    # error, and the one it should produce first.
     func undefined() -> Vec[Symbol] {
         var list = Vec[Symbol].new();
         var i: usize = 0;
@@ -198,8 +198,8 @@ class SymbolTable {
         return list;
     }
 
-    /// Sort by mangled name. Called before emitting, so the table is identical across
-    /// builds and across the two bootstrap stages.
+    # Sort by mangled name. Called before emitting, so the table is identical across
+    # builds and across the two bootstrap stages.
     func sort_by_name() {
         var i: usize = 1;
         while (i < this.symbols.length()) {
@@ -222,12 +222,12 @@ class SymbolTable {
 
 # ─── Mangling ──────────────────────────────────────────────────────────────
 
-/// `core/sys` + `write` becomes `nuxstd__core__sys__write`.
-///
-/// Separators and punctuation are folded to `_`, and a leading digit is prefixed, so
-/// the result is a valid assembler identifier on every target without quoting. The
-/// doubling of `_` for a separator keeps `a_b` and `a/b` distinct, which matters the
-/// moment two modules have similarly named functions.
+# `core/sys` + `write` becomes `nuxstd__core__sys__write`.
+#
+# Separators and punctuation are folded to `_`, and a leading digit is prefixed, so
+# the result is a valid assembler identifier on every target without quoting. The
+# doubling of `_` for a separator keeps `a_b` and `a/b` distinct, which matters the
+# moment two modules have similarly named functions.
 func mangle(name: &str, module_name: &str) -> &str {
     var buffer: [u8; 256];
     var position: usize = 0;
@@ -286,9 +286,9 @@ func mangle(name: &str, module_name: &str) -> &str {
     return copy_from(buffer, position);
 }
 
-/// Generic instantiations need a distinct symbol per type argument, and the suffix has
-/// to be stable across builds. A 32-bit FNV-1a of the argument list gives that: short,
-/// deterministic, and independent of the order modules were compiled in.
+# Generic instantiations need a distinct symbol per type argument, and the suffix has
+# to be stable across builds. A 32-bit FNV-1a of the argument list gives that: short,
+# deterministic, and independent of the order modules were compiled in.
 func mangle_generic(base: &str, type_arguments: &str) -> &str {
     var hash: u32 = 2166136261;
     var i: usize = 0;
@@ -365,9 +365,9 @@ func copy_from(source, length: usize) -> &str {
 
 # ─── ELF emission ──────────────────────────────────────────────────────────
 
-/// One 16-byte ELF32 symbol entry: name offset, value, size, info, other, section.
-/// Returned as words so the image writer can serialise it without a byte loop per
-/// field — and so the layout is testable as numbers.
+# One 16-byte ELF32 symbol entry: name offset, value, size, info, other, section.
+# Returned as words so the image writer can serialise it without a byte loop per
+# field — and so the layout is testable as numbers.
 func elf32_entry(name_offset: u32, value: u32, size: u32, bind: u8, kind: u8, section: u16) -> Vec[u32] {
     var entry = Vec[u32].new();
     var ignored_offset = entry.push(name_offset);
@@ -381,9 +381,9 @@ func elf32_entry(name_offset: u32, value: u32, size: u32, bind: u8, kind: u8, se
     return entry;
 }
 
-/// Build the whole `.symtab` for a table: a null entry first, then every symbol in
-/// name order. The null entry is required by the format, and forgetting it shifts
-/// every index by one in a way that only shows up in a debugger.
+# Build the whole `.symtab` for a table: a null entry first, then every symbol in
+# name order. The null entry is required by the format, and forgetting it shifts
+# every index by one in a way that only shows up in a debugger.
 func emit_symtab(table) -> Vec[u32] {
     table.sort_by_name();
 

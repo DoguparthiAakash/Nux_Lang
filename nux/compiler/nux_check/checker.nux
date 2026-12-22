@@ -423,7 +423,7 @@ class Checker {
         return false;
     }
 
-    /// The text of an `assumes` clause: the string literal a parser attached to it.
+    # The text of an `assumes` clause: the string literal a parser attached to it.
     func assumption_text(clause) -> &str {
         if (clause.children.length() > 0) {
             var literal = clause.children.get(0);
@@ -473,8 +473,8 @@ class Checker {
 
 # ─── Name tables ───────────────────────────────────────────────────────────
 
-/// Functions that allocate. Kept as a table because the list is the rule: a name here is a
-/// promise that the call can fail for lack of memory.
+# Functions that allocate. Kept as a table because the list is the rule: a name here is a
+# promise that the call can fail for lack of memory.
 func is_allocating_name(name: &str) -> bool {
     if (equals(name, "alloc") == true) { return true; }
     if (equals(name, "alloc_zeroed") == true) { return true; }
@@ -493,7 +493,7 @@ func is_mmio_write(name: &str) -> bool {
     return false;
 }
 
-/// Functions with side effects, which a contract may not call.
+# Functions with side effects, which a contract may not call.
 func is_impure_name(name: &str) -> bool {
     if (equals(name, "print") == true) { return true; }
     if (equals(name, "println") == true) { return true; }

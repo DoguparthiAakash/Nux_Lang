@@ -1,18 +1,18 @@
-/// nuxstd::bare::clock — bringing up the clock tree without bricking the part
-///
-/// Clock configuration is the first thing every firmware does and the first thing that can leave a board
-/// unrecoverable. Two failure modes dominate:
-///
-///   1. **Switching to a source that is not ready.** The PLL has not locked, the oscillator has not
-///      stabilised, and the core stops because its clock stopped. The fix is a bounded wait with a
-///      fallback, not a `while (!(reg & LOCK));`.
-///   2. **Recomputing frequencies in your head.** A clock tree is a chain of dividers and multipliers, and
-///      every derived value — baud rate, timer reload, SPI divider — depends on the final number. So the
-///      number is computed here, in integer arithmetic, and everything downstream reads it.
-///
-/// The policy this module implements: **a failed switch leaves the old clock running.** If the PLL does not
-/// lock within its budget, the source stays as it was and the caller gets an error it can act on. A part
-/// that keeps running slowly is diagnosable; a part that stopped is not.
+# nuxstd::bare::clock — bringing up the clock tree without bricking the part
+#
+# Clock configuration is the first thing every firmware does and the first thing that can leave a board
+# unrecoverable. Two failure modes dominate:
+#
+#   1. **Switching to a source that is not ready.** The PLL has not locked, the oscillator has not
+#      stabilised, and the core stops because its clock stopped. The fix is a bounded wait with a
+#      fallback, not a `while (!(reg & LOCK));`.
+#   2. **Recomputing frequencies in your head.** A clock tree is a chain of dividers and multipliers, and
+#      every derived value — baud rate, timer reload, SPI divider — depends on the final number. So the
+#      number is computed here, in integer arithmetic, and everything downstream reads it.
+#
+# The policy this module implements: **a failed switch leaves the old clock running.** If the PLL does not
+# lock within its budget, the source stays as it was and the caller gets an error it can act on. A part
+# that keeps running slowly is diagnosable; a part that stopped is not.
 
 @[no_std]
 
@@ -25,9 +25,9 @@ const SOURCE_HSI: u8 = 0;      # internal RC
 const SOURCE_HSE: u8 = 1;      # external crystal
 const SOURCE_PLL: u8 = 2;      # phase-locked loop off one of the above
 
-/// One node in the tree: where the clock comes from, how it is divided before the PLL, and how it is
-/// multiplied. Values are the register fields, not abstractions, because the register is what the hardware
-/// reads.
+# One node in the tree: where the clock comes from, how it is divided before the PLL, and how it is
+# multiplied. Values are the register fields, not abstractions, because the register is what the hardware
+# reads.
 class ClockNode {
     var source: u8;
     var input_hz: u32;        # the source frequency
@@ -45,11 +45,11 @@ class ClockNode {
         };
     }
 
-    /// The resulting frequency, in hertz, by integer arithmetic.
-    ///
-    /// Truncating division, deliberately: a frequency that is 7999999 instead of 8000000 is a baud rate that
-    /// is 0.01% off, which every UART tolerates; the alternative — rounding — hides which way the error
-    /// went, and the direction is what a timing budget cares about.
+    # The resulting frequency, in hertz, by integer arithmetic.
+    #
+    # Truncating division, deliberately: a frequency that is 7999999 instead of 8000000 is a baud rate that
+    # is 0.01% off, which every UART tolerates; the alternative — rounding — hides which way the error
+    # went, and the direction is what a timing budget cares about.
     func frequency_hz(&self) -> u32 {
         if (this.source != SOURCE_PLL) { return this.input_hz; }
         if (this.divider == 0 || this.post_divider == 0) { return 0; }
@@ -58,8 +58,8 @@ class ClockNode {
         return vco / this.post_divider;
     }
 
-    /// Is this configuration inside the part's limits? The numbers come from the descriptor; a PLL asked to
-    /// run outside its VCO range locks on some parts and not others, which is the worst kind of bug.
+    # Is this configuration inside the part's limits? The numbers come from the descriptor; a PLL asked to
+    # run outside its VCO range locks on some parts and not others, which is the worst kind of bug.
     func is_valid(&self, max_hz: u32) -> bool {
         if (this.divider == 0 || this.post_divider == 0) { return false; }
         var frequency = this.frequency_hz();
@@ -85,12 +85,12 @@ const RCC_READY_SHIFT: u32 = 2;
 
 # ─── Configuration ─────────────────────────────────────────────────────────
 
-/// Configure and enable the PLL, waiting a bounded time for it to lock.
-///
-/// The bound is a loop count rather than a time, because the clock is exactly what is not yet trustworthy
-/// when this runs. A count calibrated for the slowest supported source is the honest choice: too generous
-/// costs a few hundred microseconds at boot, too tight is a board that works on the bench and not in the
-/// cold.
+# Configure and enable the PLL, waiting a bounded time for it to lock.
+#
+# The bound is a loop count rather than a time, because the clock is exactly what is not yet trustworthy
+# when this runs. A count calibrated for the slowest supported source is the honest choice: too generous
+# costs a few hundred microseconds at boot, too tight is a board that works on the bench and not in the
+# cold.
 func enable_pll(base: usize, node, lock_budget: u32) -> Result[u32, &str> {
     var control = register_at(base + PLL_CTRL, "PLL_CTRL");
 
@@ -117,11 +117,11 @@ func enable_pll(base: usize, node, lock_budget: u32) -> Result[u32, &str> {
     return Result[u32, &str].ok_val(node.frequency_hz());
 }
 
-/// Switch the system clock to a source, and verify the switch actually happened.
-///
-/// Verification matters because a source-select field that did not take leaves the part running on the old
-/// clock while the firmware believes it is running on the new one — and every derived timing value is then
-/// wrong by the ratio between them. That is a bug that looks like "the UART is garbled on this board".
+# Switch the system clock to a source, and verify the switch actually happened.
+#
+# Verification matters because a source-select field that did not take leaves the part running on the old
+# clock while the firmware believes it is running on the new one — and every derived timing value is then
+# wrong by the ratio between them. That is a bug that looks like "the UART is garbled on this board".
 func switch_source(base: usize, source: u8, budget: u32) -> Result[void, &str> {
     var config = register_at(base + RCC_CFGR, "RCC_CFGR");
     var current = config.read();
@@ -149,10 +149,10 @@ func switch_source(base: usize, source: u8, budget: u32) -> Result[void, &str> {
 
 # ─── Derived timings ───────────────────────────────────────────────────────
 
-/// A UART divider for a target baud rate, or Err when the clock cannot produce it within tolerance.
-///
-/// The tolerance is not decoration: a divider that is 3% off produces a link that works at room temperature
-/// and fails when the part warms up, and the failure looks like a bad cable.
+# A UART divider for a target baud rate, or Err when the clock cannot produce it within tolerance.
+#
+# The tolerance is not decoration: a divider that is 3% off produces a link that works at room temperature
+# and fails when the part warms up, and the failure looks like a bad cable.
 func uart_divider(clock_hz: u32, baud: u32, tolerance_per_mille: u32) -> Result[u32, &str> {
     if (baud == 0 || clock_hz == 0) {
         return Result[u32, &str].err_val("invalid clock or baud");
@@ -176,7 +176,7 @@ func uart_divider(clock_hz: u32, baud: u32, tolerance_per_mille: u32) -> Result[
     return Result[u32, &str].ok_val(divider);
 }
 
-/// A timer reload value for a desired tick period, or Err when the period is longer than the timer can hold.
+# A timer reload value for a desired tick period, or Err when the period is longer than the timer can hold.
 func timer_reload(timer_clock_hz: u32, period_us: u32) -> Result[u32, &str> {
     if (timer_clock_hz == 0 || period_us == 0) {
         return Result[u32, &str].err_val("invalid clock or period");

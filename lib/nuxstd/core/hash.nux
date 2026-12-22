@@ -1,20 +1,20 @@
-/// nuxstd::core::hash — SHA-256, in Nux
-///
-/// Needed for three things that all matter to a self-hosting toolchain:
-///   * the bootstrap manifest pins the seed binary by hash, so the chain can prove
-///     which compiler produced which stage;
-///   * image integrity — a flight image is hashed and the hash recorded, so a
-///     rebuild that differs is caught before it is flashed;
-///   * content-addressed caching in the build driver, where a file's hash is its
-///     identity.
-///
-/// CRC-32 (in std/crc) is the right tool for a frame on a wire. It is the wrong
-/// tool for a manifest, because it is trivially collidable — a deliberately
-/// different seed with the same CRC is easy to construct, and a hash you can
-/// forge is not a pin.
-///
-/// This is a straight FIPS 180-4 implementation: no tables beyond the round
-/// constants, no allocation, constant memory, and the same result on every target.
+# nuxstd::core::hash — SHA-256, in Nux
+#
+# Needed for three things that all matter to a self-hosting toolchain:
+#   * the bootstrap manifest pins the seed binary by hash, so the chain can prove
+#     which compiler produced which stage;
+#   * image integrity — a flight image is hashed and the hash recorded, so a
+#     rebuild that differs is caught before it is flashed;
+#   * content-addressed caching in the build driver, where a file's hash is its
+#     identity.
+#
+# CRC-32 (in std/crc) is the right tool for a frame on a wire. It is the wrong
+# tool for a manifest, because it is trivially collidable — a deliberately
+# different seed with the same CRC is easy to construct, and a hash you can
+# forge is not a pin.
+#
+# This is a straight FIPS 180-4 implementation: no tables beyond the round
+# constants, no allocation, constant memory, and the same result on every target.
 
 @[no_std]
 
@@ -76,13 +76,13 @@ func small_sigma1(x: u32) -> u32 {
 
 # ─── Digest ────────────────────────────────────────────────────────────────
 
-/// A 32-byte digest. Fixed size, so it can live on the stack and be compared
-/// without a loop over a length.
+# A 32-byte digest. Fixed size, so it can live on the stack and be compared
+# without a loop over a length.
 class Digest {
     var bytes: [u8; 32];
 
-    /// Lower-case hex, into a caller-supplied buffer of at least 64 bytes.
-    /// Returns the view so it can be printed or stored directly.
+    # Lower-case hex, into a caller-supplied buffer of at least 64 bytes.
+    # Returns the view so it can be printed or stored directly.
     func to_hex(&self, buffer: *u8) -> &str {
         var i: usize = 0;
         while (i < 32) {
@@ -94,10 +94,10 @@ class Digest {
         return str_from_raw(buffer, 64);
     }
 
-    /// Constant-time equality. A hash comparison that returns early leaks how many
-    /// leading bytes matched, which is irrelevant for a build manifest and
-    /// important the moment this is used to check anything secret — so it is
-    /// written the safe way once.
+    # Constant-time equality. A hash comparison that returns early leaks how many
+    # leading bytes matched, which is irrelevant for a build manifest and
+    # important the moment this is used to check anything secret — so it is
+    # written the safe way once.
     func equals(&self, other: &Digest) -> bool {
         var difference: u8 = 0;
         var i: usize = 0;
@@ -116,8 +116,8 @@ func hex_digit(nibble: u8) -> u8 {
 
 # ─── Hash ──────────────────────────────────────────────────────────────────
 
-/// SHA-256 of a byte range. No allocation: the message schedule is a 64-word
-/// stack array, and the input is processed in place.
+# SHA-256 of a byte range. No allocation: the message schedule is a 64-word
+# stack array, and the input is processed in place.
 func sha256(data: *u8, len: usize) -> Digest {
     var h0: u32 = 0x6a09e667;
     var h1: u32 = 0xbb67ae85;
@@ -191,8 +191,8 @@ func sha256(data: *u8, len: usize) -> Digest {
 # copy per block, which for a 1 MB binary is 16 000 copies of 32 bytes.
 var LAST_STATE: [u32; 8];
 
-/// Process one 512-bit block. Reads the block big-endian, runs 64 rounds, and
-/// leaves the updated state in LAST_STATE.
+# Process one 512-bit block. Reads the block big-endian, runs 64 rounds, and
+# leaves the updated state in LAST_STATE.
 func compress(block: *u8, h0: u32, h1: u32, h2: u32, h3: u32, h4: u32, h5: u32, h6: u32, h7: u32) {
     var w: [u32; 64];
 
@@ -261,9 +261,9 @@ func store_word(buffer: *u8, offset: usize, value: u32) {
 
 # ─── Streaming form ────────────────────────────────────────────────────────
 
-/// For hashing a file too large to hold in memory: feed 64-byte blocks, then
-/// finish. The build driver uses this to hash the seed binary without reading a
-/// 40 MB file into the heap.
+# For hashing a file too large to hold in memory: feed 64-byte blocks, then
+# finish. The build driver uses this to hash the seed binary without reading a
+# 40 MB file into the heap.
 class Sha256 {
     var state: [u32; 8];
     var pending: [u8; 64];

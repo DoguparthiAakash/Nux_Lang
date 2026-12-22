@@ -1,15 +1,15 @@
-/// nuxml::evaluate — numbers that tell you whether the model is any good
-///
-/// Accuracy is the metric everyone reports and the one that misleads most: a classifier that always
-/// predicts the majority class scores 95% on data that is 95% one class, and it is useless. So this
-/// module reports the confusion matrix first and everything else from it — precision, recall and F1
-/// per class, and the macro averages — because those are the numbers that reveal a model that is
-/// right for the wrong reason.
-///
-/// For regression there is no confusion matrix, so the four error measures that matter are here: mean
-/// absolute error, root mean squared error, mean absolute percentage error, and R².
-///
-/// All integer, all per-mille or fixed point, all written into caller buffers.
+# nuxml::evaluate — numbers that tell you whether the model is any good
+#
+# Accuracy is the metric everyone reports and the one that misleads most: a classifier that always
+# predicts the majority class scores 95% on data that is 95% one class, and it is useless. So this
+# module reports the confusion matrix first and everything else from it — precision, recall and F1
+# per class, and the macro averages — because those are the numbers that reveal a model that is
+# right for the wrong reason.
+#
+# For regression there is no confusion matrix, so the four error measures that matter are here: mean
+# absolute error, root mean squared error, mean absolute percentage error, and R².
+#
+# All integer, all per-mille or fixed point, all written into caller buffers.
 
 @[no_std]
 
@@ -21,8 +21,8 @@ const MAX_EVAL_CLASSES: usize = 8;
 
 # ─── Classification ────────────────────────────────────────────────────────
 
-/// Build the confusion matrix: rows are the true class, columns the predicted class. `matrix` must
-/// hold `classes * classes` entries.
+# Build the confusion matrix: rows are the true class, columns the predicted class. `matrix` must
+# hold `classes * classes` entries.
 func confusion_matrix(predictions, truth, count: usize, classes: usize, matrix) -> Result[void, &str> {
     if (classes == 0 || classes > MAX_EVAL_CLASSES) {
         return Result[void, &str].err_val("class count must be between 1 and 8");
@@ -53,7 +53,7 @@ func confusion_matrix(predictions, truth, count: usize, classes: usize, matrix) 
     return Result[void, &str].ok_val(void);
 }
 
-/// Overall accuracy in per-mille: the diagonal over the total. Reported, but never alone.
+# Overall accuracy in per-mille: the diagonal over the total. Reported, but never alone.
 func accuracy_per_mille(matrix, classes: usize) -> u32 {
     var correct: i64 = 0;
     var total: i64 = 0;
@@ -74,11 +74,11 @@ func accuracy_per_mille(matrix, classes: usize) -> u32 {
     return ((correct * 1000) / total) as u32;
 }
 
-/// Per-class precision and recall, in per-mille.
-///
-/// Precision answers "when it says class c, how often is it right"; recall answers "of the real class c,
-/// how much did it find". They fail in opposite directions, which is why both are here: a model that
-/// misses every positive has perfect precision and zero recall.
+# Per-class precision and recall, in per-mille.
+#
+# Precision answers "when it says class c, how often is it right"; recall answers "of the real class c,
+# how much did it find". They fail in opposite directions, which is why both are here: a model that
+# misses every positive has perfect precision and zero recall.
 func precision_recall(matrix, classes: usize, precision, recall) {
     var c: usize = 0;
     while (c < classes) {
@@ -117,8 +117,8 @@ func precision_recall(matrix, classes: usize, precision, recall) {
     return;
 }
 
-/// F1 per class, the harmonic mean of precision and recall: 2PR/(P+R). Zero when either is zero,
-/// which is the property that makes F1 punish a model that trades one for the other.
+# F1 per class, the harmonic mean of precision and recall: 2PR/(P+R). Zero when either is zero,
+# which is the property that makes F1 punish a model that trades one for the other.
 func f1_scores(precision, recall, classes: usize, f1) {
     var c: usize = 0;
     while (c < classes) {
@@ -135,8 +135,8 @@ func f1_scores(precision, recall, classes: usize, f1) {
     return;
 }
 
-/// Macro averages: the unweighted mean over classes. The right summary when every class matters equally,
-/// which is usually true when a class is a failure mode.
+# Macro averages: the unweighted mean over classes. The right summary when every class matters equally,
+# which is usually true when a class is a failure mode.
 func macro_average(values, classes: usize) -> u32 {
     if (classes == 0) { return 0; }
 
@@ -149,8 +149,8 @@ func macro_average(values, classes: usize) -> u32 {
     return (total / (classes as i64)) as u32;
 }
 
-/// Class balance: the largest class as a fraction of everything, in per-mille. Above about 900 the
-/// dataset is dominated by one class, and accuracy stops meaning anything.
+# Class balance: the largest class as a fraction of everything, in per-mille. Above about 900 the
+# dataset is dominated by one class, and accuracy stops meaning anything.
 func class_balance_per_mille(truth, count: usize, classes: usize) -> u32 {
     if (count == 0 || classes == 0) { return 0; }
 
@@ -180,8 +180,8 @@ func class_balance_per_mille(truth, count: usize, classes: usize) -> u32 {
     return ((largest * 1000) / (count as i64)) as u32;
 }
 
-/// Print the whole classification report: the matrix, then per-class precision/recall/F1, then the
-/// macro average and the class balance.
+# Print the whole classification report: the matrix, then per-class precision/recall/F1, then the
+# macro average and the class balance.
 func print_classification_report(matrix, classes: usize) {
     print("confusion matrix (rows = truth, columns = prediction):\n");
 
@@ -228,8 +228,8 @@ func print_classification_report(matrix, classes: usize) {
 
 # ─── Regression ────────────────────────────────────────────────────────────
 
-/// Mean absolute error, in the units of the data. The metric to quote first for a regression: it is in
-/// the same units as the target, so it can be judged against the physics.
+# Mean absolute error, in the units of the data. The metric to quote first for a regression: it is in
+# the same units as the target, so it can be judged against the physics.
 func mean_absolute_error(predictions, truth, count: usize) -> i64 {
     if (count == 0) { return 0; }
 
@@ -244,8 +244,8 @@ func mean_absolute_error(predictions, truth, count: usize) -> i64 {
     return total / (count as i64);
 }
 
-/// Root mean squared error. Punishes large errors more than MAE, which is what you want when one bad
-/// prediction is worse than several small ones.
+# Root mean squared error. Punishes large errors more than MAE, which is what you want when one bad
+# prediction is worse than several small ones.
 func root_mean_squared_error(predictions, truth, count: usize) -> i64 {
     if (count == 0) { return 0; }
 
@@ -260,8 +260,8 @@ func root_mean_squared_error(predictions, truth, count: usize) -> i64 {
     return fix_sqrt(total / (count as i64));
 }
 
-/// Mean absolute percentage error, in per-mille. Useful for comparing across scales, and misleading
-/// whenever the truth is near zero — which is why the count of near-zero targets is returned too.
+# Mean absolute percentage error, in per-mille. Useful for comparing across scales, and misleading
+# whenever the truth is near zero — which is why the count of near-zero targets is returned too.
 func mean_absolute_percentage_error(predictions, truth, count: usize, tiny: i64) -> Result[u32, &str> {
     if (count == 0) { return Result[u32, &str].err_val("no samples"); }
 
@@ -284,9 +284,9 @@ func mean_absolute_percentage_error(predictions, truth, count: usize, tiny: i64)
     return Result[u32, &str].ok_val((total / (used as i64)) as u32);
 }
 
-/// R²: the fraction of the variance in the target that the model explains. One is perfect, zero is
-/// "no better than predicting the mean", negative is worse than the mean — which is a result worth
-/// being able to see.
+# R²: the fraction of the variance in the target that the model explains. One is perfect, zero is
+# "no better than predicting the mean", negative is worse than the mean — which is a result worth
+# being able to see.
 func r_squared(predictions, truth, count: usize) -> i64 {
     if (count < 2) { return 0; }
 
@@ -314,7 +314,7 @@ func r_squared(predictions, truth, count: usize) -> i64 {
     return FIX_ONE - fix_div(residual, total);
 }
 
-/// Print the regression report.
+# Print the regression report.
 func print_regression_report(predictions, truth, count: usize) {
     print("regression report over ", i64_text(count as i64), " samples:\n");
     print("  mean absolute error:  ", fix_text(mean_absolute_error(predictions, truth, count)), "\n");
@@ -325,8 +325,8 @@ func print_regression_report(predictions, truth, count: usize) {
 
 # ─── Cross-validation ──────────────────────────────────────────────────────
 
-/// Mean and spread of a fold score, so a reported accuracy comes with the variation between folds.
-/// A single fold score is a number; a mean and a range is evidence.
+# Mean and spread of a fold score, so a reported accuracy comes with the variation between folds.
+# A single fold score is a number; a mean and a range is evidence.
 class FoldSummary {
     var mean: u32;
     var minimum: u32;

@@ -1,19 +1,19 @@
-/// nux_parse/parser — recursive descent, LL(2)
-///
-/// Hand-written rather than generated, for one reason that matters to this
-/// project: error recovery. A generated parser tells you the input was wrong; a
-/// hand-written one can skip to the end of the statement and keep going, so a file
-/// with three mistakes produces three errors instead of one and a wall of
-/// cascading noise.
-///
-/// The grammar is LL(2): two tokens of lookahead decide every branch. That is
-/// enough for declarations, types, statements and expressions, and it keeps the
-/// parser fast — which matters when the compiler parses every file in the build
-/// twice per bootstrap stage.
-///
-/// Expression parsing uses precedence climbing, with the table in one function
-/// (`infix_precedence`). Changing an operator's precedence is a one-line edit in a
-/// place a reviewer can find.
+# nux_parse/parser — recursive descent, LL(2)
+#
+# Hand-written rather than generated, for one reason that matters to this
+# project: error recovery. A generated parser tells you the input was wrong; a
+# hand-written one can skip to the end of the statement and keep going, so a file
+# with three mistakes produces three errors instead of one and a wall of
+# cascading noise.
+#
+# The grammar is LL(2): two tokens of lookahead decide every branch. That is
+# enough for declarations, types, statements and expressions, and it keeps the
+# parser fast — which matters when the compiler parses every file in the build
+# twice per bootstrap stage.
+#
+# Expression parsing uses precedence climbing, with the table in one function
+# (`infix_precedence`). Changing an operator's precedence is a one-line edit in a
+# place a reviewer can find.
 
 @[profile(P0)]
 
@@ -93,8 +93,8 @@ class Parser {
 
     # ── attributes ─────────────────────────────────────────────────────────
 
-    /// `@[name]`, `@[name(args)]`, `#[total]`. Both spellings exist in the language
-    /// and mean the same thing; the parser normalises them into one node kind.
+    # `@[name]`, `@[name(args)]`, `#[total]`. Both spellings exist in the language
+    # and mean the same thing; the parser normalises them into one node kind.
     func parse_attributes() -> Vec[Node] {
         var list = Vec[Node].new();
 
@@ -257,11 +257,11 @@ class Parser {
         return this.apply_attributes(node, attributes);
     }
 
-    /// `func name(a: i32, b: &mut T) -> T requires { } ensures { } { body }`
-    ///
-    /// Contracts are parsed before the body, and in any order, because a reviewer
-    /// reads them in the signature — and a parser that only accepts one order
-    /// teaches people to write them in that order.
+    # `func name(a: i32, b: &mut T) -> T requires { } ensures { } { body }`
+    #
+    # Contracts are parsed before the body, and in any order, because a reviewer
+    # reads them in the signature — and a parser that only accepts one order
+    # teaches people to write them in that order.
     func parse_function(attributes, is_extern) -> Node {
         var node = Node.init(ND_FUNC, this.tokens.current());
         var ignored = this.tokens.advance();   # 'func'
@@ -701,9 +701,9 @@ class Parser {
         return node;
     }
 
-    /// Two forms, distinguished by lookahead:
-    ///   for (var i = 0; i < n; i += 1) { }
-    ///   for (item in collection) { }
+    # Two forms, distinguished by lookahead:
+    #   for (var i = 0; i < n; i += 1) { }
+    #   for (item in collection) { }
     func parse_for() -> Node {
         var start = this.tokens.current();
         var ignored = this.tokens.advance();   # 'for'
@@ -838,7 +838,7 @@ class Parser {
         return node;
     }
 
-    /// `on fault { Kind.Watchdog => { }, _ => { } }`
+    # `on fault { Kind.Watchdog => { }, _ => { } }`
     func parse_fault_block() -> Node {
         var node = Node.init(ND_FAULT_BLOCK, this.tokens.current());
         var ignored = this.tokens.advance();   # 'on'
@@ -899,8 +899,8 @@ class Parser {
         return this.parse_binary(0);
     }
 
-    /// Precedence table, lowest first. Everything about operator precedence is in
-    /// this function and nowhere else.
+    # Precedence table, lowest first. Everything about operator precedence is in
+    # this function and nowhere else.
     func infix_precedence(kind: u16) -> u32 {
         if (kind == TK_EQ || kind == TK_PLUSEQ || kind == TK_MINUSEQ
             || kind == TK_STAREQ || kind == TK_SLASHEQ) { return 1; }
@@ -1218,9 +1218,9 @@ class Parser {
         return;
     }
 
-    /// Skip to the end of the current declaration: the next ';' or '}', whichever
-    /// comes first, then one token past it. Recovery that is too eager swallows
-    /// good code; too timid and one error becomes fifty.
+    # Skip to the end of the current declaration: the next ';' or '}', whichever
+    # comes first, then one token past it. Recovery that is too eager swallows
+    # good code; too timid and one error becomes fifty.
     func synchronize() {
         var guard: u32 = 0;
         while (this.tokens.is_at_end() == false && guard < 4096) {
@@ -1245,7 +1245,7 @@ class Parser {
 
 # ─── Convenience entry point ──────────────────────────────────────────────
 
-/// Lex and parse in one call. The pipeline uses this; the tests use it directly.
+# Lex and parse in one call. The pipeline uses this; the tests use it directly.
 func parse_source(source: &str, name: &str, engine) -> Node {
     var lexer = Lexer.init(source, engine);
     var stream = lexer.tokenize();

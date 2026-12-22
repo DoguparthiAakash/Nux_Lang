@@ -1,22 +1,22 @@
-/// nuxstd::core::log — structured logging that survives a reset
-///
-/// A log line has two audiences: a human reading a terminal, and a tool reading a
-/// file after a failure. Both are served by the same format — `timestamp level
-/// subsystem key=value key=value` — which is greppable by eye and parseable by a
-/// script, without a JSON library in the flight path.
-///
-/// Three properties this module takes seriously:
-///
-///   * **No allocation.** A log line is built in a fixed 256-byte stack buffer. A
-///     logger that allocates cannot be called from a fault handler, and the fault
-///     handler is exactly when you most want a log line.
-///   * **Bounded.** Lines are truncated at the buffer and marked as truncated, so a
-///     runaway format string cannot corrupt memory.
-///   * **Remembered.** The last N lines are kept in a static ring, so `nux support
-///     bundle` can include what happened before a reset that the console never saw.
-///
-/// The sink is a function pointer, set once at startup: stderr on a hosted build, the
-/// console UART on a target, a test buffer in a unit test.
+# nuxstd::core::log — structured logging that survives a reset
+#
+# A log line has two audiences: a human reading a terminal, and a tool reading a
+# file after a failure. Both are served by the same format — `timestamp level
+# subsystem key=value key=value` — which is greppable by eye and parseable by a
+# script, without a JSON library in the flight path.
+#
+# Three properties this module takes seriously:
+#
+#   * **No allocation.** A log line is built in a fixed 256-byte stack buffer. A
+#     logger that allocates cannot be called from a fault handler, and the fault
+#     handler is exactly when you most want a log line.
+#   * **Bounded.** Lines are truncated at the buffer and marked as truncated, so a
+#     runaway format string cannot corrupt memory.
+#   * **Remembered.** The last N lines are kept in a static ring, so `nux support
+#     bundle` can include what happened before a reset that the console never saw.
+#
+# The sink is a function pointer, set once at startup: stderr on a hosted build, the
+# console UART on a target, a test buffer in a unit test.
 
 @[no_std]
 
@@ -60,8 +60,8 @@ func level_from_text(text: &str) -> u8 {
 const RING_SLOTS: usize = 32;
 const LINE_BYTES: usize = 256;
 
-/// The post-mortem ring. Static, so it is valid before `main` and after a fault, and
-/// so a reset does not lose it when the region is `@[no_init]` RAM.
+# The post-mortem ring. Static, so it is valid before `main` and after a fault, and
+# so a reset does not lose it when the region is `@[no_init]` RAM.
 var RING: [[u8; 256]; 32];
 var RING_LENGTHS: [u16; 32];
 var RING_LEVELS: [u8; 32];
@@ -76,8 +76,8 @@ var LINE_COUNT: u64 = 0;
 var DROPPED: u64 = 0;
 var BOOT_EPOCH_SECONDS: i64 = 0;
 
-/// Install the sink. Called once at startup: stderr for a hosted program, the console
-/// write for a target, or a capture buffer in a test.
+# Install the sink. Called once at startup: stderr for a hosted program, the console
+# write for a target, or a capture buffer in a test.
 func set_sink(sink: func(*u8, usize)) {
     SINK = sink;
     return;
@@ -88,8 +88,8 @@ func set_min_level(level: u8) {
     return;
 }
 
-/// Set the civil-time base so log lines carry a real date. Without it, timestamps are
-/// seconds since boot — which is still monotonic and still useful.
+# Set the civil-time base so log lines carry a real date. Without it, timestamps are
+# seconds since boot — which is still monotonic and still useful.
 func set_epoch(unix_seconds: i64) {
     BOOT_EPOCH_SECONDS = unix_seconds;
     return;
@@ -102,11 +102,11 @@ func default_sink(buffer: *u8, length: usize) {
 
 # ─── Emitting ──────────────────────────────────────────────────────────────
 
-/// Log one line: `14:05:31.250 INFO  sensor temp=25.5 valid=1`.
-///
-/// `subsystem` is a short static string (`sensor`, `bus`, `mode`, `build`). The
-/// message is a static string too: a log line is not the place for a formatted
-/// allocation, and a static message means the line can be grepped for in the source.
+# Log one line: `14:05:31.250 INFO  sensor temp=25.5 valid=1`.
+#
+# `subsystem` is a short static string (`sensor`, `bus`, `mode`, `build`). The
+# message is a static string too: a log line is not the place for a formatted
+# allocation, and a static message means the line can be grepped for in the source.
 func log(level: u8, subsystem: &str, message: &str) {
     if (level < MIN_LEVEL) { return; }
 
@@ -134,7 +134,7 @@ func log(level: u8, subsystem: &str, message: &str) {
     return;
 }
 
-/// Log with one integer field. The common case: a count, a status code, an address.
+# Log with one integer field. The common case: a count, a status code, an address.
 func log_int(level: u8, subsystem: &str, message: &str, key: &str, value: i64) {
     if (level < MIN_LEVEL) { return; }
 
@@ -159,8 +159,8 @@ func log_int(level: u8, subsystem: &str, message: &str, key: &str, value: i64) {
     return;
 }
 
-/// Log with two integer fields. Beyond two, the fields belong in a dedicated event
-/// rather than a log line — a line nobody can read is a line nobody greps.
+# Log with two integer fields. Beyond two, the fields belong in a dedicated event
+# rather than a log line — a line nobody can read is a line nobody greps.
 func log_pair(level: u8, subsystem: &str, message: &str, key1: &str, value1: i64, key2: &str, value2: i64) {
     if (level < MIN_LEVEL) { return; }
 
@@ -189,16 +189,16 @@ func log_pair(level: u8, subsystem: &str, message: &str, key1: &str, value1: i64
     return;
 }
 
-/// Convenience wrappers, so call sites read as what they are.
+# Convenience wrappers, so call sites read as what they are.
 func trace(subsystem: &str, message: &str) { log(LEVEL_TRACE, subsystem, message); }
 func debug(subsystem: &str, message: &str) { log(LEVEL_DEBUG, subsystem, message); }
 func info(subsystem: &str, message: &str)  { log(LEVEL_INFO, subsystem, message); }
 func warn(subsystem: &str, message: &str)  { log(LEVEL_WARN, subsystem, message); }
 func error(subsystem: &str, message: &str) { log(LEVEL_ERROR, subsystem, message); }
 
-/// Fatal logs, flushes the ring, and stops. Used by the fault path: the last line a
-/// system writes should be the reason it stopped, and it must get out before the
-/// watchdog fires.
+# Fatal logs, flushes the ring, and stops. Used by the fault path: the last line a
+# system writes should be the reason it stopped, and it must get out before the
+# watchdog fires.
 func fatal(subsystem: &str, message: &str) -> never {
     log(LEVEL_FATAL, subsystem, message);
     sys.exit(1);
@@ -250,8 +250,8 @@ func pad_two(sink, value: u32) {
     return;
 }
 
-/// Copy the line into the ring. The ring is the record that survives a reset, so it is
-/// written before the sink is called: if the sink hangs, the line is already saved.
+# Copy the line into the ring. The ring is the record that survives a reset, so it is
+# written before the sink is called: if the sink hangs, the line is already saved.
 func remember(level: u8, sink) {
     var slot = RING_NEXT;
     var length = sink.len;
@@ -282,8 +282,8 @@ func deliver(sink) {
 
 # ─── Post-mortem access ────────────────────────────────────────────────────
 
-/// Write the ring to the sink, oldest first. This is what `nux support bundle`
-/// includes, and what a crash handler prints before it stops.
+# Write the ring to the sink, oldest first. This is what `nux support bundle`
+# includes, and what a crash handler prints before it stops.
 func flush_ring() {
     if (RING_COUNT == 0) { return; }
 
@@ -306,15 +306,15 @@ func flush_ring() {
     return;
 }
 
-/// How many lines have been logged, and how many were dropped by the level filter.
-/// A build that drops thousands of debug lines at INFO level is working as designed;
-/// a flight build that drops *error* lines is a misconfiguration worth catching.
+# How many lines have been logged, and how many were dropped by the level filter.
+# A build that drops thousands of debug lines at INFO level is working as designed;
+# a flight build that drops *error* lines is a misconfiguration worth catching.
 func statistics() -> (u64, u64) {
     return (LINE_COUNT, DROPPED);
 }
 
-/// Count of lines at or above a level, in the ring. Used by the test suite to assert
-/// that a fault path logged something at ERROR before it stopped.
+# Count of lines at or above a level, in the ring. Used by the test suite to assert
+# that a fault path logged something at ERROR before it stopped.
 func count_in_ring(level: u8) -> u32 {
     var count: u32 = 0;
     var i: u32 = 0;

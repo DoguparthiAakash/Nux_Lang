@@ -1,22 +1,22 @@
-/// nuxstd::core::arena — allocation that all goes away at once
-///
-/// A compiler pass allocates a lot of small things that share one lifetime: the AST
-/// for a file, the symbols for a module, the MIR for a function. Freeing them one
-/// at a time costs more than the allocation did, and getting one wrong costs a
-/// debugging afternoon.
-///
-/// An arena inverts that: allocate freely, then drop the whole region. It is the
-/// single biggest reason a compiler can be fast without a sophisticated allocator,
-/// and it is why this module exists alongside `core/mem`.
-///
-/// Guarantees:
-///   * `alloc` never frees, so it never fragments;
-///   * `checkpoint`/`rollback` gives scope-like lifetimes without a stack frame;
-///   * `reset` reuses the whole region for the next file — a build over a thousand
-///     files does not grow, it recycles.
-///
-/// Not provided, deliberately: `free`. An arena with per-object free is a heap with
-/// extra steps.
+# nuxstd::core::arena — allocation that all goes away at once
+#
+# A compiler pass allocates a lot of small things that share one lifetime: the AST
+# for a file, the symbols for a module, the MIR for a function. Freeing them one
+# at a time costs more than the allocation did, and getting one wrong costs a
+# debugging afternoon.
+#
+# An arena inverts that: allocate freely, then drop the whole region. It is the
+# single biggest reason a compiler can be fast without a sophisticated allocator,
+# and it is why this module exists alongside `core/mem`.
+#
+# Guarantees:
+#   * `alloc` never frees, so it never fragments;
+#   * `checkpoint`/`rollback` gives scope-like lifetimes without a stack frame;
+#   * `reset` reuses the whole region for the next file — a build over a thousand
+#     files does not grow, it recycles.
+#
+# Not provided, deliberately: `free`. An arena with per-object free is a heap with
+# extra steps.
 
 @[no_std]
 
@@ -32,8 +32,8 @@ class Arena {
     var allocations: u64;
     var failed: bool;
 
-    /// Wrap a caller-owned region. No syscall, no growth: an arena is a fixed
-    /// resource, and knowing its ceiling is the point.
+    # Wrap a caller-owned region. No syscall, no growth: an arena is a fixed
+    # resource, and knowing its ceiling is the point.
     func init(region: *u8, bytes: usize) -> Arena {
         return Arena {
             base: region,
@@ -47,11 +47,11 @@ class Arena {
 
     # ── allocation ─────────────────────────────────────────────────────────
 
-    /// Hand out `size` bytes aligned to `align` (a power of two).
-    ///
-    /// Returns None when the region is exhausted. It does not grow: a compiler pass
-    /// that silently allocates 2 GB because a file was large is worse than a pass
-    /// that fails and says so.
+    # Hand out `size` bytes aligned to `align` (a power of two).
+    #
+    # Returns None when the region is exhausted. It does not grow: a compiler pass
+    # that silently allocates 2 GB because a file was large is worse than a pass
+    # that fails and says so.
     func alloc(&mut self, size: usize, align: usize) -> Option[*u8] {
         var padding = this.padding_for(align);
         var needed = padding + size;
@@ -69,8 +69,8 @@ class Arena {
         return Option[*u8].some_val(pointer);
     }
 
-    /// Allocate and zero. Useful for AST nodes, where a half-initialised node is a
-    /// crash waiting to happen.
+    # Allocate and zero. Useful for AST nodes, where a half-initialised node is a
+    # crash waiting to happen.
     func alloc_zeroed(&mut self, size: usize, align: usize) -> Option[*u8] {
         var memory = this.alloc(size, align);
         if (memory.is_none()) { return memory; }
@@ -84,8 +84,8 @@ class Arena {
         return memory;
     }
 
-    /// Copy a value into the arena and return a pointer to it. This is how a pass
-    /// keeps a node after its temporary stack frame is gone.
+    # Copy a value into the arena and return a pointer to it. This is how a pass
+    # keeps a node after its temporary stack frame is gone.
     func copy_bytes(&mut self, source: *u8, size: usize) -> Option[*u8] {
         var memory = this.alloc(size, 8);
         if (memory.is_none()) { return memory; }
@@ -109,9 +109,9 @@ class Arena {
 
     # ── scope-like lifetimes ───────────────────────────────────────────────
 
-    /// Save the current position. Everything allocated after this can be released
-    /// with one `rollback`, which is how a pass scopes its temporaries without a
-    /// per-object free.
+    # Save the current position. Everything allocated after this can be released
+    # with one `rollback`, which is how a pass scopes its temporaries without a
+    # per-object free.
     func checkpoint(&self) -> usize {
         return this.used;
     }
@@ -121,8 +121,8 @@ class Arena {
         return;
     }
 
-    /// Reuse the whole region. Called between files in a build: the arena's high
-    /// water mark tells you whether the region is big enough for the next one.
+    # Reuse the whole region. Called between files in a build: the arena's high
+    # water mark tells you whether the region is big enough for the next one.
     func reset(&mut self) {
         this.used = 0;
         this.failed = false;
@@ -144,9 +144,9 @@ class Arena {
         return this.capacity - this.used;
     }
 
-    /// Did any allocation fail since the last reset? A pass should check this once
-    /// at the end rather than after every allocation — the failure is not
-    /// recoverable, so reporting it once is enough.
+    # Did any allocation fail since the last reset? A pass should check this once
+    # at the end rather than after every allocation — the failure is not
+    # recoverable, so reporting it once is enough.
     func exhausted(&self) -> bool {
         return this.failed;
     }
@@ -158,9 +158,9 @@ class Arena {
 
 # ─── Scoped arena ──────────────────────────────────────────────────────────
 
-/// An arena with a scope stack, for passes that nest: a module contains functions,
-/// a function contains blocks. Entering a scope is a checkpoint; leaving it frees
-/// everything the scope allocated.
+# An arena with a scope stack, for passes that nest: a module contains functions,
+# a function contains blocks. Entering a scope is a checkpoint; leaving it frees
+# everything the scope allocated.
 class ScopedArena {
     var arena: Arena;
     var marks: [usize; 32];
@@ -204,22 +204,22 @@ class ScopedArena {
 
 # ─── Static arenas ─────────────────────────────────────────────────────────
 
-/// A fixed region in .bss, for the bare-metal path where there is no syscall to
-/// grow anything. 64 KB is enough for a compiler pass over a large file; the number
-/// is a parameter so a smaller target can use a smaller region.
+# A fixed region in .bss, for the bare-metal path where there is no syscall to
+# grow anything. 64 KB is enough for a compiler pass over a large file; the number
+# is a parameter so a smaller target can use a smaller region.
 var COMPILER_REGION: [u8; 65536];
 
-/// The compiler's arena, initialised lazily on first use. One arena for the whole
-/// build, reset per file — which is why a build over a thousand files uses the same
-/// memory as a build over one.
+# The compiler's arena, initialised lazily on first use. One arena for the whole
+# build, reset per file — which is why a build over a thousand files uses the same
+# memory as a build over one.
 var COMPILER_ARENA: Arena = Arena.init(&COMPILER_REGION, 65536);
 
 func compiler_arena() -> Arena {
     return COMPILER_ARENA;
 }
 
-/// Per-file reset, called by the driver before each file. Keeps the high-water mark
-/// so the support bundle can report the real peak rather than the region size.
+# Per-file reset, called by the driver before each file. Keeps the high-water mark
+# so the support bundle can report the real peak rather than the region size.
 func reset_compiler_arena() {
     COMPILER_ARENA.reset();
     return;

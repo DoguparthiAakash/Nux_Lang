@@ -1,18 +1,18 @@
-/// nuxstd::core::encoding — hex, base64 and percent, in both directions
-///
-/// Three encodings, and each exists for a reason that is not decoration:
-///
-///   * **hex** — a hash, an address, a frame dump. Two characters per byte, and a
-///     reader can see the byte boundaries.
-///   * **base64** — binary inside a text channel (a JSON field, a config file, a log).
-///     4/3 expansion, and the only encoding here that needs padding rules.
-///   * **percent** — a path or query value that must survive a URL. The subtle part is
-///     knowing which characters are safe, and getting it wrong produces a URL that
-///     works until the day a name has a space in it.
-///
-/// Every function writes into a caller-supplied buffer and reports the length it would
-/// need, so a caller can size the buffer on a first pass and fill it on a second. None
-/// of them allocate, and none of them truncate silently.
+# nuxstd::core::encoding — hex, base64 and percent, in both directions
+#
+# Three encodings, and each exists for a reason that is not decoration:
+#
+#   * **hex** — a hash, an address, a frame dump. Two characters per byte, and a
+#     reader can see the byte boundaries.
+#   * **base64** — binary inside a text channel (a JSON field, a config file, a log).
+#     4/3 expansion, and the only encoding here that needs padding rules.
+#   * **percent** — a path or query value that must survive a URL. The subtle part is
+#     knowing which characters are safe, and getting it wrong produces a URL that
+#     works until the day a name has a space in it.
+#
+# Every function writes into a caller-supplied buffer and reports the length it would
+# need, so a caller can size the buffer on a first pass and fill it on a second. None
+# of them allocate, and none of them truncate silently.
 
 @[no_std]
 
@@ -23,13 +23,13 @@ import "core/result";
 const HEX_LOWER: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
 const HEX_UPPER: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70];
 
-/// Bytes needed to hex-encode `length` bytes, excluding a terminator.
+# Bytes needed to hex-encode `length` bytes, excluding a terminator.
 func hex_length(length: usize) -> usize {
     return length * 2;
 }
 
-/// Encode to lower-case hex. Returns the number of bytes written, or 0 when the buffer
-/// is too small — never a partial encoding, because a half-encoded hash looks valid.
+# Encode to lower-case hex. Returns the number of bytes written, or 0 when the buffer
+# is too small — never a partial encoding, because a half-encoded hash looks valid.
 func hex_encode(data: *u8, length: usize, out: *u8, capacity: usize) -> usize {
     if (capacity < length * 2) { return 0; }
 
@@ -56,8 +56,8 @@ func hex_encode_upper(data: *u8, length: usize, out: *u8, capacity: usize) -> us
     return length * 2;
 }
 
-/// Decode hex into bytes. An odd length or a non-hex character is an error: guessing
-/// what a truncated digest meant is worse than refusing it.
+# Decode hex into bytes. An odd length or a non-hex character is an error: guessing
+# what a truncated digest meant is worse than refusing it.
 func hex_decode(text: *u8, length: usize, out: *u8, capacity: usize) -> Result[usize, &str] {
     if (length % 2 != 0) {
         return Result[usize, &str].err_val("odd number of hex digits");
@@ -101,7 +101,7 @@ const B64_ALPHABET: [u8; 64] = [
 
 const B64_PAD: u8 = 61;   # '='
 
-/// Encoded length including padding: every 3 bytes become 4 characters.
+# Encoded length including padding: every 3 bytes become 4 characters.
 func base64_length(length: usize) -> usize {
     var groups = length / 3;
     var remainder = length % 3;
@@ -109,8 +109,8 @@ func base64_length(length: usize) -> usize {
     return (groups * 4) + 4;
 }
 
-/// Encode with the standard alphabet and padding. Returns bytes written, or 0 when the
-/// buffer is too small.
+# Encode with the standard alphabet and padding. Returns bytes written, or 0 when the
+# buffer is too small.
 func base64_encode(data: *u8, length: usize, out: *u8, capacity: usize) -> usize {
     var needed = base64_length(length);
     if (capacity < needed) { return 0; }
@@ -153,8 +153,8 @@ func base64_encode(data: *u8, length: usize, out: *u8, capacity: usize) -> usize
     return position;
 }
 
-/// Decode base64. Padding is optional (a config file written by hand often omits it),
-/// but a bad character is always an error.
+# Decode base64. Padding is optional (a config file written by hand often omits it),
+# but a bad character is always an error.
 func base64_decode(text: *u8, length: usize, out: *u8, capacity: usize) -> Result[usize, &str> {
     if (length % 4 != 0) {
         # Accept unpadded input by rejecting only impossible lengths: a remainder of 1
@@ -227,9 +227,9 @@ func base64_value(byte: u8) -> i32 {
 
 # ─── Percent encoding ─────────────────────────────────────────────────────
 
-/// Is this byte safe unescaped in a URL path segment? The unreserved set from RFC 3986
-/// plus the separators a path needs — and nothing else. `/` is safe in a path but not in
-/// a query value, which is why the two functions below differ.
+# Is this byte safe unescaped in a URL path segment? The unreserved set from RFC 3986
+# plus the separators a path needs — and nothing else. `/` is safe in a path but not in
+# a query value, which is why the two functions below differ.
 func is_unreserved(byte: u8) -> bool {
     if (byte >= 65 && byte <= 90) { return true; }
     if (byte >= 97 && byte <= 122) { return true; }
@@ -254,8 +254,8 @@ func percent_length(text: *u8, length: usize, allow_slash: bool) -> usize {
     return needed;
 }
 
-/// Percent-encode. `allow_slash` is true for a path and false for a query value, which is
-/// the distinction that makes one function correct in both places.
+# Percent-encode. `allow_slash` is true for a path and false for a query value, which is
+# the distinction that makes one function correct in both places.
 func percent_encode(text: *u8, length: usize, out: *u8, capacity: usize, allow_slash: bool) -> usize {
     var needed = percent_length(text, length, allow_slash);
     if (capacity < needed) { return 0; }
@@ -281,8 +281,8 @@ func percent_encode(text: *u8, length: usize, out: *u8, capacity: usize, allow_s
     return position;
 }
 
-/// Decode percent escapes. A malformed escape is an error: guessing which byte `%ZZ`
-/// meant is how a path traversal gets through.
+# Decode percent escapes. A malformed escape is an error: guessing which byte `%ZZ`
+# meant is how a path traversal gets through.
 func percent_decode(text: *u8, length: usize, out: *u8, capacity: usize) -> Result[usize, &str> {
     var position: usize = 0;
     var i: usize = 0;
@@ -319,9 +319,9 @@ func percent_decode(text: *u8, length: usize, out: *u8, capacity: usize) -> Resu
 
 # ─── Round-trip check ─────────────────────────────────────────────────────
 
-/// Encode and decode a buffer to prove the pair agrees. Used by the test suite, and by
-/// anything that has to trust an encoding it did not write — a config file, a wire
-/// format, a stored blob.
+# Encode and decode a buffer to prove the pair agrees. Used by the test suite, and by
+# anything that has to trust an encoding it did not write — a config file, a wire
+# format, a stored blob.
 func roundtrip_ok(data: *u8, length: usize) -> bool {
     var encoded: [u8; 1024];
     var decoded: [u8; 1024];

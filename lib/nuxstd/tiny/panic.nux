@@ -1,15 +1,15 @@
-/// nuxstd::tiny::panic — the fault path on a part with 8 KB of RAM
-///
-/// The full `core/panic` formats a message, walks a frame pointer and records a fault code. On a tiny part none
-/// of that fits, and none of it is useful either: there is no debugger attached to a sensor node.
-///
-/// What is useful is the smallest thing that leaves evidence: a fault code in hex, on one line, and a halt. A
-/// code is enough to tell "watchdog" from "bus fault" from "assertion", which is the entire diagnostic value
-/// available at this size.
-///
-/// The rule this module keeps, even at this size: **nothing on the fault path can fail silently.** If the
-/// console is dead, the halt still happens — the code just does not get out, and the watchdog reports the halt
-/// instead. A fault handler that hangs trying to print is worse than one that halts.
+# nuxstd::tiny::panic — the fault path on a part with 8 KB of RAM
+#
+# The full `core/panic` formats a message, walks a frame pointer and records a fault code. On a tiny part none
+# of that fits, and none of it is useful either: there is no debugger attached to a sensor node.
+#
+# What is useful is the smallest thing that leaves evidence: a fault code in hex, on one line, and a halt. A
+# code is enough to tell "watchdog" from "bus fault" from "assertion", which is the entire diagnostic value
+# available at this size.
+#
+# The rule this module keeps, even at this size: **nothing on the fault path can fail silently.** If the
+# console is dead, the halt still happens — the code just does not get out, and the watchdog reports the halt
+# instead. A fault handler that hangs trying to print is worse than one that halts.
 
 @[no_std]
 
@@ -28,8 +28,8 @@ const FAULT_WATCHDOG: u32 = 0x0007;
 const FAULT_BUS: u32 = 0x0008;
 const FAULT_UNKNOWN: u32 = 0x00FF;
 
-/// A one-word name for a code. Short because every byte of string is flash, and named because a hex code alone
-/// sends whoever reads the log to a header file.
+# A one-word name for a code. Short because every byte of string is flash, and named because a hex code alone
+# sends whoever reads the log to a header file.
 func fault_name(code: u32) -> &str {
     if (code == FAULT_ASSERTION) { return "assert"; }
     if (code == FAULT_OVERFLOW) { return "overflow"; }
@@ -44,9 +44,9 @@ func fault_name(code: u32) -> &str {
 
 # ─── Halt ──────────────────────────────────────────────────────────────────
 
-/// The fault entry point. Reports, then stops the core with interrupts disabled.
-///
-/// This never returns, which is the point: a fault that returns runs the program in a state nobody designed.
+# The fault entry point. Reports, then stops the core with interrupts disabled.
+#
+# This never returns, which is the point: a fault that returns runs the program in a state nobody designed.
 func fault(code: u32) {
     disable_interrupts();
 
@@ -63,9 +63,9 @@ func fault(code: u32) {
     }
 }
 
-/// An assertion, for the checks that must not be compiled out on a small part. The condition is evaluated by the
-/// caller, so this is a plain function rather than a macro — which means it costs one call, and that is the
-/// cheapest form an assertion can take.
+# An assertion, for the checks that must not be compiled out on a small part. The condition is evaluated by the
+# caller, so this is a plain function rather than a macro — which means it costs one call, and that is the
+# cheapest form an assertion can take.
 func assert_true(condition: bool, code: u32) {
     if (condition == false) {
         fault(code);

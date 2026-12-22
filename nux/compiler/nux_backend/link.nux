@@ -1,21 +1,21 @@
-/// nux_backend/link — joining objects into one image
-///
-/// The last step before bytes reach a board. Its job is small and unforgiving: place
-/// each section at an address, resolve every symbol reference to a number, and refuse
-/// to produce output when something is missing.
-///
-/// The refusals are the interesting part. A linker that emits an image with an
-/// unresolved call has produced a binary that jumps to address zero, which on a flight
-/// computer is a reset loop with no evidence. So this linker:
-///
-///   * reports every undefined symbol with the module that needed it;
-///   * reports every duplicate definition with both modules;
-///   * checks that a relocation target is inside its section before patching;
-///   * refuses to place the entry point anywhere but the target descriptor's entry.
-///
-/// Relocation kinds are limited to the four a compiler for this language actually
-/// emits. A linker that implements forty relocation types is a linker with thirty-six
-/// untested paths.
+# nux_backend/link — joining objects into one image
+#
+# The last step before bytes reach a board. Its job is small and unforgiving: place
+# each section at an address, resolve every symbol reference to a number, and refuse
+# to produce output when something is missing.
+#
+# The refusals are the interesting part. A linker that emits an image with an
+# unresolved call has produced a binary that jumps to address zero, which on a flight
+# computer is a reset loop with no evidence. So this linker:
+#
+#   * reports every undefined symbol with the module that needed it;
+#   * reports every duplicate definition with both modules;
+#   * checks that a relocation target is inside its section before patching;
+#   * refuses to place the entry point anywhere but the target descriptor's entry.
+#
+# Relocation kinds are limited to the four a compiler for this language actually
+# emits. A linker that implements forty relocation types is a linker with thirty-six
+# untested paths.
 
 @[profile(P0)]
 
@@ -328,7 +328,7 @@ class Linker {
         return;
     }
 
-    /// Convert section-relative offsets into absolute addresses.
+    # Convert section-relative offsets into absolute addresses.
     func assign_addresses() {
         var i: usize = 0;
         while (i < this.objects.length()) {
@@ -408,9 +408,9 @@ class Linker {
         return object.bss.output_base;
     }
 
-    /// Write a 32-bit value into the output section at the right place. The offsets are
-    /// the input section's, which is why the object's `output_offset` has to be added
-    /// before touching the image.
+    # Write a 32-bit value into the output section at the right place. The offsets are
+    # the input section's, which is why the object's `output_offset` has to be added
+    # before touching the image.
     func patch_word(image, kind, object, offset, value) {
         var buffer = image.text;
         var base_offset: u32 = 0;

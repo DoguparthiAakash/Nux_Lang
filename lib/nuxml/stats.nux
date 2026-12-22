@@ -1,12 +1,12 @@
-/// nuxml::stats — describing data before modelling it
-///
-/// Every modelling mistake this library can catch is caught here first: a column with no
-/// variance, a feature that is constant, an outlier that is a broken sensor rather than a rare
-/// event, a correlation that is really a shared trend over time. None of those are visible in a
-/// mean, which is why this module is longer than "mean and standard deviation".
-///
-/// All of it is fixed point and allocation-free: results go into caller buffers, and every
-/// function that could divide by zero reports instead of producing a value that looks fine.
+# nuxml::stats — describing data before modelling it
+#
+# Every modelling mistake this library can catch is caught here first: a column with no
+# variance, a feature that is constant, an outlier that is a broken sensor rather than a rare
+# event, a correlation that is really a shared trend over time. None of those are visible in a
+# mean, which is why this module is longer than "mean and standard deviation".
+#
+# All of it is fixed point and allocation-free: results go into caller buffers, and every
+# function that could divide by zero reports instead of producing a value that looks fine.
 
 @[no_std]
 
@@ -28,9 +28,9 @@ func mean_of(values, count: usize) -> i64 {
     return total / (count as i64);
 }
 
-/// Population variance: the divisor is N, because the data in hand is the population being
-/// described, not a sample standing in for a larger one. `sample_variance` is the other choice,
-/// and it is a separate function so the choice is visible at the call site.
+# Population variance: the divisor is N, because the data in hand is the population being
+# described, not a sample standing in for a larger one. `sample_variance` is the other choice,
+# and it is a separate function so the choice is visible at the call site.
 func variance_of(values, count: usize) -> i64 {
     if (count < 2) { return 0; }
 
@@ -45,8 +45,8 @@ func variance_of(values, count: usize) -> i64 {
     return total / (count as i64);
 }
 
-/// Sample variance: the divisor is N-1, the Bessel correction. Use this when the values are a
-/// sample and the variance of the wider population is what you want.
+# Sample variance: the divisor is N-1, the Bessel correction. Use this when the values are a
+# sample and the variance of the wider population is what you want.
 func sample_variance_of(values, count: usize) -> i64 {
     if (count < 2) { return 0; }
 
@@ -93,9 +93,9 @@ func range_of(values, count: usize) -> i64 {
 
 # ─── Order statistics ──────────────────────────────────────────────────────
 
-/// Median and percentile need the values sorted, and sorting in place would destroy the caller's
-/// data. So this writes an index array instead: the caller supplies it, and the original order
-/// survives — which matters when the values are time series and the order is the signal.
+# Median and percentile need the values sorted, and sorting in place would destroy the caller's
+# data. So this writes an index array instead: the caller supplies it, and the original order
+# survives — which matters when the values are time series and the order is the signal.
 func sort_indices_into(values, count: usize, indices) {
     var i: usize = 0;
     while (i < count) {
@@ -121,14 +121,14 @@ func sort_indices_into(values, count: usize, indices) {
     return;
 }
 
-/// The value at rank `k` (0-based) of the sorted data, via the index array.
+# The value at rank `k` (0-based) of the sorted data, via the index array.
 func value_at_rank(values, count: usize, indices, k: usize) -> i64 {
     if (count == 0) { return 0; }
     if (k >= count) { k = count - 1; }
     return *(values + (*(indices + k) as usize));
 }
 
-/// Median with the usual even-count rule: the average of the two middle values.
+# Median with the usual even-count rule: the average of the two middle values.
 func median_of(values, count: usize, scratch_indices) -> i64 {
     if (count == 0) { return 0; }
 
@@ -143,9 +143,9 @@ func median_of(values, count: usize, scratch_indices) -> i64 {
     return (lower + upper) / 2;
 }
 
-/// The p-th percentile, p in [0, 100], by nearest-rank. Nearest-rank rather than interpolated
-/// because an interpolated percentile of fixed-point data invents a value that was never
-/// measured, and in a telemetry review that is a lie.
+# The p-th percentile, p in [0, 100], by nearest-rank. Nearest-rank rather than interpolated
+# because an interpolated percentile of fixed-point data invents a value that was never
+# measured, and in a telemetry review that is a lie.
 func percentile_of(values, count: usize, scratch_indices, percent: i64) -> i64 {
     if (count == 0) { return 0; }
     if (percent <= 0) { return min_of(values, count); }
@@ -162,9 +162,9 @@ func percentile_of(values, count: usize, scratch_indices, percent: i64) -> i64 {
 
 # ─── Shape of a distribution ───────────────────────────────────────────────
 
-/// Count values in each of `bins` equal-width buckets between `low` and `high`. Values outside
-/// the range are counted in the first and last bucket rather than dropped, because a histogram
-/// whose totals do not add up is worse than a coarse one.
+# Count values in each of `bins` equal-width buckets between `low` and `high`. Values outside
+# the range are counted in the first and last bucket rather than dropped, because a histogram
+# whose totals do not add up is worse than a coarse one.
 func histogram_into(values, count: usize, low: i64, high: i64, bins, bin_count: usize) -> Result[void, &str> {
     if (bin_count == 0) { return Result[void, &str].err_val("no bins"); }
     if (high <= low) { return Result[void, &str].err_val("empty histogram range"); }
@@ -194,8 +194,8 @@ func histogram_into(values, count: usize, low: i64, high: i64, bins, bin_count: 
     return Result[void, &str].ok_val(void);
 }
 
-/// Count how many values lie more than `k` standard deviations from the mean. The first thing to
-/// check before modelling: three-sigma outliers are usually a sensor, not a sample.
+# Count how many values lie more than `k` standard deviations from the mean. The first thing to
+# check before modelling: three-sigma outliers are usually a sensor, not a sample.
 func outlier_count(values, count: usize, k_sigma: i64) -> u32 {
     if (count < 3) { return 0; }
 
@@ -216,8 +216,8 @@ func outlier_count(values, count: usize, k_sigma: i64) -> u32 {
     return count_out;
 }
 
-/// Replace values with their z-scores, in place. Written to a copy when the original matters —
-/// this is the version that does not, which is why it says so in the name.
+# Replace values with their z-scores, in place. Written to a copy when the original matters —
+# this is the version that does not, which is why it says so in the name.
 func zscore_in_place(values, count: usize) -> Result[void, &str> {
     if (count < 2) { return Result[void, &str].err_val("z-score needs at least two values"); }
 
@@ -254,8 +254,8 @@ func covariance_of(xs, ys, count: usize) -> i64 {
     return total / (count as i64);
 }
 
-/// Pearson correlation. Returns Err when either column is constant, because the correlation of a
-/// constant is undefined and returning 0 would be indistinguishable from "no relationship".
+# Pearson correlation. Returns Err when either column is constant, because the correlation of a
+# constant is undefined and returning 0 would be indistinguishable from "no relationship".
 func correlation_of(xs, ys, count: usize) -> Result[i64, &str> {
     if (count < 2) { return Result[i64, &str].err_val("correlation needs at least two points"); }
 
@@ -272,7 +272,7 @@ func correlation_of(xs, ys, count: usize) -> Result[i64, &str> {
 
 # ─── Simple linear model ───────────────────────────────────────────────────
 
-/// A fitted line: y = slope * x + intercept.
+# A fitted line: y = slope * x + intercept.
 class Line {
     var slope: i64;
     var intercept: i64;
@@ -288,12 +288,12 @@ class Line {
     }
 }
 
-/// Ordinary least squares for one feature.
-///
-/// The closed form is used rather than an iterative fit because it is exact for a line, needs one
-/// pass over the data, and has a bounded cost the WCET analysis can see. A column with no
-/// variance is refused: the slope of a vertical set of points does not exist, and returning a
-/// large number would look like a fit.
+# Ordinary least squares for one feature.
+#
+# The closed form is used rather than an iterative fit because it is exact for a line, needs one
+# pass over the data, and has a bounded cost the WCET analysis can see. A column with no
+# variance is refused: the slope of a vertical set of points does not exist, and returning a
+# large number would look like a fit.
 func fit_line(xs, ys, count: usize) -> Result[Line, &str] {
     if (count < 2) { return Result[Line, &str].err_val("a line needs at least two points"); }
 
@@ -340,9 +340,9 @@ func fit_line(xs, ys, count: usize) -> Result[Line, &str] {
     return Result[Line, &str].ok_val(line);
 }
 
-/// A trailing moving average, written into `out` which must hold `count - window + 1` values.
-/// The window sum is carried rather than recomputed, so the cost is linear in the data and not in
-/// window size times data size.
+# A trailing moving average, written into `out` which must hold `count - window + 1` values.
+# The window sum is carried rather than recomputed, so the cost is linear in the data and not in
+# window size times data size.
 func moving_average_into(values, count: usize, window: usize, out) -> Result[usize, &str> {
     if (window == 0) { return Result[usize, &str].err_val("window must be at least one"); }
     if (window > count) { return Result[usize, &str].err_val("window is larger than the data"); }
@@ -371,9 +371,9 @@ func moving_average_into(values, count: usize, window: usize, out) -> Result[usi
 
 # ─── Categorical data ─────────────────────────────────────────────────────
 
-/// Shannon entropy of a set of counts, in bits, scaled by 1000. The number that tells you whether
-/// a column carries information at all: entropy near zero means one category dominates and the
-/// feature is nearly constant.
+# Shannon entropy of a set of counts, in bits, scaled by 1000. The number that tells you whether
+# a column carries information at all: entropy near zero means one category dominates and the
+# feature is nearly constant.
 func entropy_milli(counts, category_count: usize) -> u32 {
     var total: i64 = 0;
     var i: usize = 0;
@@ -402,9 +402,9 @@ func entropy_milli(counts, category_count: usize) -> u32 {
     return (sum_milli / 1000) as u32;
 }
 
-/// log2 of a value in thousandths (input 500 means 0.5), returned in thousandths. A small helper
-/// rather than a dependency, because it is only needed here and it must not introduce floating
-/// point into a fixed-point stack.
+# log2 of a value in thousandths (input 500 means 0.5), returned in thousandths. A small helper
+# rather than a dependency, because it is only needed here and it must not introduce floating
+# point into a fixed-point stack.
 func log2_milli(value: i64) -> i64 {
     if (value <= 0) { return 0; }
 
@@ -426,7 +426,7 @@ func log2_milli(value: i64) -> i64 {
     return (exponent * 1000) + ((fraction * 1000) / 1000);
 }
 
-/// Gini impurity in thousandths, the split criterion a decision tree uses. Lower is purer.
+# Gini impurity in thousandths, the split criterion a decision tree uses. Lower is purer.
 func gini_milli(counts, category_count: usize) -> u32 {
     var total: i64 = 0;
     var i: usize = 0;

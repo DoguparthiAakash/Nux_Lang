@@ -1,18 +1,18 @@
-/// nuxstd::core::panic — the fault path, with no allocation and no libc
-///
-/// When something goes wrong badly enough to stop, this runs. It must therefore
-/// work when the heap is corrupted, when the stack is nearly full, and when the
-/// console is the only working peripheral. That rules out formatting through
-/// String, and it rules out anything that allocates.
-///
-/// What happens depends on the target:
-///   * hosted: write the fault to stderr through a static buffer, then exit 101.
-///   * bare metal: write to the blackbox, then enter the safe state. Never halt
-///     silently — a silent halt is indistinguishable from a hang, and the next
-///     reset has no evidence in it.
-///
-/// The message format is fixed and short on purpose: a fault handler that prints
-/// three lines may not get the third one out before the watchdog fires.
+# nuxstd::core::panic — the fault path, with no allocation and no libc
+#
+# When something goes wrong badly enough to stop, this runs. It must therefore
+# work when the heap is corrupted, when the stack is nearly full, and when the
+# console is the only working peripheral. That rules out formatting through
+# String, and it rules out anything that allocates.
+#
+# What happens depends on the target:
+#   * hosted: write the fault to stderr through a static buffer, then exit 101.
+#   * bare metal: write to the blackbox, then enter the safe state. Never halt
+#     silently — a silent halt is indistinguishable from a hang, and the next
+#     reset has no evidence in it.
+#
+# The message format is fixed and short on purpose: a fault handler that prints
+# three lines may not get the third one out before the watchdog fires.
 
 @[no_std]
 
@@ -43,8 +43,8 @@ const FAULT_HEAP_CORRUPT: u16    = 0x0302;
 const FAULT_IO: u16              = 0x0401;
 const FAULT_INTERNAL: u16        = 0x0500;
 
-/// Human-readable name for a fault code. A table, not a match with logic: this
-/// must work when nothing else does.
+# Human-readable name for a fault code. A table, not a match with logic: this
+# must work when nothing else does.
 func fault_name(code: u16) -> &str {
     if (code == FAULT_UNWRAP_NONE) { return "unwrap of None"; }
     if (code == FAULT_UNWRAP_ERR) { return "unwrap of Err"; }
@@ -66,8 +66,8 @@ func fault_name(code: u16) -> &str {
 
 # ─── Fault record ──────────────────────────────────────────────────────────
 
-/// What is known at the moment of failure. Filled before the message is written,
-/// so a fault during the fault handler still has something to report.
+# What is known at the moment of failure. Filled before the message is written,
+# so a fault during the fault handler still has something to report.
 class FaultReport {
     var code: u16;
     var file: &str;
@@ -91,11 +91,11 @@ var FAULT_COUNT: u32 = 0;
 
 # ─── The handler ───────────────────────────────────────────────────────────
 
-/// Report a fault and stop. This is the function every `unwrap`, every bounds
-/// check and every failed contract calls.
-///
-/// It writes through a 256-byte stack buffer and a direct syscall — no heap, no
-/// String, no formatter that could fail.
+# Report a fault and stop. This is the function every `unwrap`, every bounds
+# check and every failed contract calls.
+#
+# It writes through a 256-byte stack buffer and a direct syscall — no heap, no
+# String, no formatter that could fail.
 func nux_fault(code: u16) -> never {
     LAST_FAULT.code = code;
     FAULT_COUNT = FAULT_COUNT + 1;
@@ -104,9 +104,9 @@ func nux_fault(code: u16) -> never {
     flush_and_die(code);
 }
 
-/// The richer entry point: the compiler emits a call to this when it can supply
-/// source information, which is every case in a debug build and none in a release
-/// build (where the message is not worth the flash).
+# The richer entry point: the compiler emits a call to this when it can supply
+# source information, which is every case in a debug build and none in a release
+# build (where the message is not worth the flash).
 func nux_fault_at(code: u16, file: &str, line: u32, function: &str) -> never {
     LAST_FAULT.code = code;
     LAST_FAULT.file = file;
@@ -161,8 +161,8 @@ func flush_and_die(code: u16) -> never {
 
 # ─── Assertions ────────────────────────────────────────────────────────────
 
-/// Assert in a debug build. In a release build the compiler removes the call
-/// entirely, because a check whose condition is proven has no work to do.
+# Assert in a debug build. In a release build the compiler removes the call
+# entirely, because a check whose condition is proven has no work to do.
 func assert(condition: bool, code: u16) {
     if (condition == false) {
         nux_fault(code);
@@ -185,7 +185,7 @@ func unreachable() -> never {
 
 # ─── Bare-metal hook ───────────────────────────────────────────────────────
 
-/// The application's terminal state. Declared here so the panic path does not
-/// depend on the whole fault library.
+# The application's terminal state. Declared here so the panic path does not
+# depend on the whole fault library.
 @[builtin = "nux_baremetal_safe_state"]
 func baremetal_safe_state(code: u16) -> never;

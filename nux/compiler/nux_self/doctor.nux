@@ -1,22 +1,22 @@
-/// nux_self/doctor — preflight checks before a bootstrap
-///
-/// A bootstrap fails in ways that are hard to diagnose: a file missing from a build
-/// list, a stale seed, an import that resolves on one machine and not another. All of
-/// them are cheap to detect *before* stage0 runs and expensive to debug afterwards.
-///
-/// So this runs first. It checks the things that are true or false, not the things that
-/// are a matter of taste:
-///
-///   1. every file named in a build list exists;
-///   2. every file in the source tree is named in a build list (no orphans);
-///   3. every import in the tree resolves;
-///   4. the module graph has no cycles;
-///   5. the seed is pinned and its hash matches;
-///   6. no two modules declare the same top-level name.
-///
-/// `nux self doctor` runs it, and `nux self build` calls it first. A bootstrap that
-/// proceeds past a failed doctor check is a bootstrap that will fail later, less
-/// clearly.
+# nux_self/doctor — preflight checks before a bootstrap
+#
+# A bootstrap fails in ways that are hard to diagnose: a file missing from a build
+# list, a stale seed, an import that resolves on one machine and not another. All of
+# them are cheap to detect *before* stage0 runs and expensive to debug afterwards.
+#
+# So this runs first. It checks the things that are true or false, not the things that
+# are a matter of taste:
+#
+#   1. every file named in a build list exists;
+#   2. every file in the source tree is named in a build list (no orphans);
+#   3. every import in the tree resolves;
+#   4. the module graph has no cycles;
+#   5. the seed is pinned and its hash matches;
+#   6. no two modules declare the same top-level name.
+#
+# `nux self doctor` runs it, and `nux self build` calls it first. A bootstrap that
+# proceeds past a failed doctor check is a bootstrap that will fail later, less
+# clearly.
 
 @[profile(P0)]
 
@@ -126,8 +126,8 @@ class Doctor {
         this.compiler_files = Vec[&str].new();
     }
 
-    /// Run every check. The order matters: build-list integrity first, because a
-    /// missing file makes every later check meaningless.
+    # Run every check. The order matters: build-list integrity first, because a
+    # missing file makes every later check meaningless.
     func run() -> DoctorReport {
         this.load_lists();
         this.check_library_files_exist();
@@ -143,10 +143,10 @@ class Doctor {
 
     # ── 1. build lists ─────────────────────────────────────────────────────
 
-    /// The build lists live in `nux_self/compiler.nux`. They are duplicated here rather
-    /// than read out of it, because reading them would mean parsing Nux to check Nux —
-    /// and the doctor is the one tool that must not depend on the thing it checks. The
-    /// duplication is the price of a check that works when the compiler does not.
+    # The build lists live in `nux_self/compiler.nux`. They are duplicated here rather
+    # than read out of it, because reading them would mean parsing Nux to check Nux —
+    # and the doctor is the one tool that must not depend on the thing it checks. The
+    # duplication is the price of a check that works when the compiler does not.
     func load_lists() {
         var library = Vec[&str].new();
         var ignored = library.push("lib/nuxstd/core/result.nux");
@@ -288,9 +288,9 @@ class Doctor {
 
     # ── 2. imports ─────────────────────────────────────────────────────────
 
-    /// Load the graph from every listed file and report what did not resolve. This is
-    /// the check that catches a renamed module: the build list still names the file, but
-    /// an import inside it points at the old name.
+    # Load the graph from every listed file and report what did not resolve. This is
+    # the check that catches a renamed module: the build list still names the file, but
+    # an import inside it points at the old name.
     func check_imports_resolve() {
         this.report.checks_run = this.report.checks_run + 1;
 
@@ -354,9 +354,9 @@ class Doctor {
 
     # ── 3. the project manifest ───────────────────────────────────────────
 
-    /// If the project has a `nux.toml`, it must parse and it must make sense. A manifest
-    /// naming an edition that does not exist would otherwise compile the project under
-    /// different rules than the ones written down.
+    # If the project has a `nux.toml`, it must parse and it must make sense. A manifest
+    # naming an edition that does not exist would otherwise compile the project under
+    # different rules than the ones written down.
     func check_manifest() {
         this.report.checks_run = this.report.checks_run + 1;
 
@@ -390,10 +390,10 @@ class Doctor {
 
     # ── 4. the seed ────────────────────────────────────────────────────────
 
-    /// Is the bootstrap seed pinned, present and unchanged? Three separate questions,
-    /// and the third is the one that matters: a seed that is present but different from
-    /// the recorded hash is a different toolchain, and everything built on it is
-    /// unverifiable.
+    # Is the bootstrap seed pinned, present and unchanged? Three separate questions,
+    # and the third is the one that matters: a seed that is present but different from
+    # the recorded hash is a different toolchain, and everything built on it is
+    # unverifiable.
     func check_seed_pinned() {
         this.report.checks_run = this.report.checks_run + 1;
 
@@ -443,8 +443,8 @@ class Doctor {
 
     # ── 4. the entry point ─────────────────────────────────────────────────
 
-    /// Does the compiler have an entry point, and is it where the build expects it? A
-    /// bootstrap with no `main` fails at the link step with a less helpful message.
+    # Does the compiler have an entry point, and is it where the build expects it? A
+    # bootstrap with no `main` fails at the link step with a less helpful message.
     func check_entry_point() {
         this.report.checks_run = this.report.checks_run + 1;
 
@@ -473,9 +473,9 @@ func read_text(path: &str) -> &str {
     return str_from_raw(&DOCTOR_BUFFER, read.unwrap());
 }
 
-/// Pull `key = value` out of the lock file without a full parser: the format is one pair
-/// per line, and a doctor check that needs a parser is a doctor check that can fail for
-/// the wrong reason.
+# Pull `key = value` out of the lock file without a full parser: the format is one pair
+# per line, and a doctor check that needs a parser is a doctor check that can fail for
+# the wrong reason.
 func lock_value(text: &str, key: &str) -> &str {
     var line_start: usize = 0;
     while (line_start < text.len) {
@@ -588,7 +588,7 @@ func str_from_raw(pointer: *u8, len: usize) -> &str;
 
 # ─── Entry point ───────────────────────────────────────────────────────────
 
-/// `nux self doctor`. Returns 0 when the tree is consistent enough to bootstrap.
+# `nux self doctor`. Returns 0 when the tree is consistent enough to bootstrap.
 func run_doctor() -> i32 {
     print("nux self doctor — preflight checks\n\n");
 

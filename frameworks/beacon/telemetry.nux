@@ -1,21 +1,21 @@
-/// frameworks/beacon — telemetry frames, and the ground side that reads them
-///
-/// A flight computer spends a surprising amount of its life building small packets and handing
-/// them to a radio. That is what this framework is for, and the design decisions are all about
-/// what happens when the link is bad — because the link is always bad.
-///
-///   1. **A frame is self-describing and checksummed.** Header, channels, CRC-16. A frame that
-///      fails the checksum is dropped and counted, never partially decoded.
-///   2. **Channels are declared once, with a scale and a range.** The scale is why a
-///      temperature travels as a `i16` in tenths of a degree instead of a `f32`: four bytes
-///      saved per channel, and a range check for free.
-///   3. **Rate control is per channel.** A 50 Hz control loop does not need to transmit every
-///      cycle, and a downsampling divisor per channel is the whole of the mechanism.
-///   4. **Nothing allocates.** Frames are built into a caller-supplied buffer, so the same
-///      code runs on a target with 8 KB of RAM and on the ground station.
-///
-/// The decoder is here too, in the same file, because a format with only an encoder is half a
-/// format and the two halves must agree about byte order, scale and CRC polynomial.
+# frameworks/beacon — telemetry frames, and the ground side that reads them
+#
+# A flight computer spends a surprising amount of its life building small packets and handing
+# them to a radio. That is what this framework is for, and the design decisions are all about
+# what happens when the link is bad — because the link is always bad.
+#
+#   1. **A frame is self-describing and checksummed.** Header, channels, CRC-16. A frame that
+#      fails the checksum is dropped and counted, never partially decoded.
+#   2. **Channels are declared once, with a scale and a range.** The scale is why a
+#      temperature travels as a `i16` in tenths of a degree instead of a `f32`: four bytes
+#      saved per channel, and a range check for free.
+#   3. **Rate control is per channel.** A 50 Hz control loop does not need to transmit every
+#      cycle, and a downsampling divisor per channel is the whole of the mechanism.
+#   4. **Nothing allocates.** Frames are built into a caller-supplied buffer, so the same
+#      code runs on a target with 8 KB of RAM and on the ground station.
+#
+# The decoder is here too, in the same file, because a format with only an encoder is half a
+# format and the two halves must agree about byte order, scale and CRC polynomial.
 
 @[no_std]
 
@@ -55,9 +55,9 @@ const CH_MODE: u8 = 8;          # flight mode enum
 const CH_FAULTS: u8 = 9;        # fault count since boot
 const CH_CYCLE: u8 = 10;        # control cycle counter, wraps
 
-/// One telemetry channel. `scale` is what the ground station divides by to get engineering
-/// units, and `minimum`/`maximum` are the range the value is clamped to before it is encoded —
-/// so a broken sensor cannot put a value on the wire that the decoder will reject.
+# One telemetry channel. `scale` is what the ground station divides by to get engineering
+# units, and `minimum`/`maximum` are the range the value is clamped to before it is encoded —
+# so a broken sensor cannot put a value on the wire that the decoder will reject.
 class Channel {
     var id: u8;
     var name: &str;
@@ -84,8 +84,8 @@ class Channel {
     }
 }
 
-/// The channel table. Declared once, used by both the builder and the decoder, so the two
-/// cannot disagree about what channel 4 means.
+# The channel table. Declared once, used by both the builder and the decoder, so the two
+# cannot disagree about what channel 4 means.
 func channels() {
     var list = Vec[Channel].new();
 
@@ -134,9 +134,9 @@ class FrameBuilder {
         };
     }
 
-    /// Build one frame. `values` is parallel to `ids`: a channel id and its integer value.
-    /// Channels whose divisor has not elapsed are skipped, so the frame carries only what is
-    /// due — which is how a 50 Hz loop produces a 1 Hz packet without a separate scheduler.
+    # Build one frame. `values` is parallel to `ids`: a channel id and its integer value.
+    # Channels whose divisor has not elapsed are skipped, so the frame carries only what is
+    # due — which is how a 50 Hz loop produces a 1 Hz packet without a separate scheduler.
     func build(ids, values, tick_ms: u32) -> usize {
         if (this.capacity < HEADER_BYTES + TRAILER_BYTES) { return 0; }
 
@@ -234,9 +234,9 @@ class DecodedFrame {
         return 0;
     }
 
-    /// The channel's value in engineering units, as a scaled integer: `tenths` of a degree,
-    /// and so on. Integer in, integer out — the decoder never introduces floating point into a
-    /// ground-station pipeline that may be reading a log on a small machine.
+    # The channel's value in engineering units, as a scaled integer: `tenths` of a degree,
+    # and so on. Integer in, integer out — the decoder never introduces floating point into a
+    # ground-station pipeline that may be reading a log on a small machine.
     func engineering_value(id: u8, scale: i32) -> i32 {
         var raw = this.value_of(id);
         if (scale == 0) { return raw; }
@@ -244,9 +244,9 @@ class DecodedFrame {
     }
 }
 
-/// Decode a frame. Returns a DecodedFrame with `is_valid` false and a reason when the frame is
-/// short, the version is wrong, the count is impossible, or the CRC does not match. Every one
-/// of those is a normal occurrence on a radio link and none of them is an exception.
+# Decode a frame. Returns a DecodedFrame with `is_valid` false and a reason when the frame is
+# short, the version is wrong, the count is impossible, or the CRC does not match. Every one
+# of those is a normal occurrence on a radio link and none of them is an exception.
 func decode(buffer: *u8, length: usize) -> DecodedFrame {
     var frame = DecodedFrame.new();
 
@@ -315,8 +315,8 @@ func decode(buffer: *u8, length: usize) -> DecodedFrame {
 
 # ─── Link statistics ───────────────────────────────────────────────────────
 
-/// What the ground station counts. A link with a rising checksum-error count is a link that is
-/// about to fail, and that number is the only warning it gives.
+# What the ground station counts. A link with a rising checksum-error count is a link that is
+# about to fail, and that number is the only warning it gives.
 class LinkStats {
     var frames_received: u32;
     var frames_dropped: u32;
@@ -334,8 +334,8 @@ class LinkStats {
         };
     }
 
-    /// Record a frame. A gap in the sequence number is the count of frames the radio lost —
-    /// which is a different failure from a checksum error, and worth counting separately.
+    # Record a frame. A gap in the sequence number is the count of frames the radio lost —
+    # which is a different failure from a checksum error, and worth counting separately.
     func record(frame) {
         if (frame.is_valid == false) {
             this.frames_dropped = this.frames_dropped + 1;
@@ -357,8 +357,8 @@ class LinkStats {
         return;
     }
 
-    /// Loss in per-mille: dropped divided by everything seen. Integer, because this goes in a
-    /// telemetry packet and telemetry does not carry fractions.
+    # Loss in per-mille: dropped divided by everything seen. Integer, because this goes in a
+    # telemetry packet and telemetry does not carry fractions.
     func loss_per_mille(&self) -> u32 {
         var total = this.frames_received + this.frames_dropped;
         if (total == 0) { return 0; }
@@ -368,10 +368,10 @@ class LinkStats {
 
 # ─── CRC ───────────────────────────────────────────────────────────────────
 
-/// CRC-16/CCITT-FALSE. Implemented here rather than imported because the polynomial is part of
-/// the wire format: if the ground station and the vehicle disagree about it, every frame is
-/// rejected, and a shared helper whose polynomial could change is a hazard rather than a
-/// convenience.
+# CRC-16/CCITT-FALSE. Implemented here rather than imported because the polynomial is part of
+# the wire format: if the ground station and the vehicle disagree about it, every frame is
+# rejected, and a shared helper whose polynomial could change is a hazard rather than a
+# convenience.
 func crc16_ccitt(data: *u8, length: usize) -> u16 {
     var crc: u16 = 0xFFFF;
     var i: usize = 0;

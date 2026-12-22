@@ -59,7 +59,7 @@ func check_int(actual: i64, expected: i64, name: &str) {
 
 # ─── Harness ───────────────────────────────────────────────────────────────
 
-/// Compile a source string to MIR, failing loudly if the front end rejects it.
+# Compile a source string to MIR, failing loudly if the front end rejects it.
 func compile(source: &str) {
     var engine = DiagnosticEngine.init();
     var ast = parse_source(source, "interp.nux", engine);
@@ -72,7 +72,7 @@ func compile(source: &str) {
     return lower_to_mir(ast, engine);
 }
 
-/// Run `main` with no arguments and return its integer result.
+# Run `main` with no arguments and return its integer result.
 func run_main_int(source: &str) -> i64 {
     var mir = compile(source);
     if (mir == 0) { return -999999; }

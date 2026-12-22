@@ -1,16 +1,16 @@
-/// std::bus — talking to a device that might be lying to you
-///
-/// Every bus failure mode is handled here once, so no driver has to remember it:
-///
-///   * a device that never acknowledges      -> NACK after a bounded number of tries
-///   * a clock line held low by a crashed slave -> bus recovery, then retry
-///   * a transfer that returns the wrong bytes  -> CRC check, then retry
-///   * a bus that has stopped entirely          -> timeout, reported as a fault
-///
-/// The rule that makes this usable in a flight build: **every wait has a bound**.
-/// There is no `while (busy)` anywhere in this file. A driver that spins forever
-/// on a dead peripheral is how a watchdog reset happens with no evidence in the
-/// blackbox.
+# std::bus — talking to a device that might be lying to you
+#
+# Every bus failure mode is handled here once, so no driver has to remember it:
+#
+#   * a device that never acknowledges      -> NACK after a bounded number of tries
+#   * a clock line held low by a crashed slave -> bus recovery, then retry
+#   * a transfer that returns the wrong bytes  -> CRC check, then retry
+#   * a bus that has stopped entirely          -> timeout, reported as a fault
+#
+# The rule that makes this usable in a flight build: **every wait has a bound**.
+# There is no `while (busy)` anywhere in this file. A driver that spins forever
+# on a dead peripheral is how a watchdog reset happens with no evidence in the
+# blackbox.
 
 @[no_std]
 @[deterministic]
@@ -31,10 +31,10 @@ const BUS_UNREACHABLE: u8 = 6;   # no device on this address
 
 # ─── Retry policy ──────────────────────────────────────────────────────────
 
-/// Retries are bounded and back off. Two facts drive the numbers: a single
-/// glitch usually clears on the first retry, and a device that fails three times
-/// in a row is broken, not unlucky — retrying it further just delays the safe
-/// state while the control loop starves.
+# Retries are bounded and back off. Two facts drive the numbers: a single
+# glitch usually clears on the first retry, and a device that fails three times
+# in a row is broken, not unlucky — retrying it further just delays the safe
+# state while the control loop starves.
 class RetryPolicy {
     var attempts;        # total tries, including the first
     var backoff_us;      # wait before retry n = backoff_us << (n-1)
@@ -56,8 +56,8 @@ class RetryPolicy {
 
 # ─── Transaction statistics ────────────────────────────────────────────────
 
-/// Per-bus counters. These go into housekeeping telemetry: a bus whose retry
-/// count climbs slowly is telling you about a connector before it fails open.
+# Per-bus counters. These go into housekeeping telemetry: a bus whose retry
+# count climbs slowly is telling you about a connector before it fails open.
 class BusStats {
     var transactions: u32;
     var retries: u32;
@@ -85,9 +85,9 @@ class BusStats {
         if (result == BUS_STUCK)   { this.recoveries = this.recoveries +| 1; }
     }
 
-    /// A bus is unhealthy when more than one transaction in twenty needed a
-    /// retry. That threshold is a starting point, not a law — but it is written
-    /// down, which is more than most drivers manage.
+    # A bus is unhealthy when more than one transaction in twenty needed a
+    # retry. That threshold is a starting point, not a law — but it is written
+    # down, which is more than most drivers manage.
     func is_unhealthy(&self) -> bool {
         if (this.transactions < 20) { return false; }
         return (this.retries * 20) > this.transactions;
@@ -96,8 +96,8 @@ class BusStats {
 
 # ─── I2C ───────────────────────────────────────────────────────────────────
 
-/// A polled I2C master. Polled, not interrupt-driven, because a bus error inside
-/// an ISR is unrecoverable: there is no context to recover in.
+# A polled I2C master. Polled, not interrupt-driven, because a bus error inside
+# an ISR is unrecoverable: there is no context to recover in.
 class I2c {
     var base: *u8;
     var stats: BusStats;
@@ -113,9 +113,9 @@ class I2c {
         };
     }
 
-    /// Write a register on a device: START, address+W, register, value, STOP.
-    /// The register is written twice with a read-back when the device supports it,
-    /// because a lost write to a configuration register is silent and permanent.
+    # Write a register on a device: START, address+W, register, value, STOP.
+    # The register is written twice with a read-back when the device supports it,
+    # because a lost write to a configuration register is silent and permanent.
     func write_reg(&mut self, device: u8, reg: u8, value: u8) -> Result[void, u8] {
         var attempt = 0;
         var last_error = BUS_OK;
@@ -162,9 +162,9 @@ class I2c {
         return Result.err_val(last_error);
     }
 
-    /// Read `len` bytes starting at a register. CRC-checked when the caller passes
-    /// the expected checksum, which is the only way to tell a good read from a
-    /// device that answered with its last successful value.
+    # Read `len` bytes starting at a register. CRC-checked when the caller passes
+    # the expected checksum, which is the only way to tell a good read from a
+    # device that answered with its last successful value.
     func read_reg(&mut self, device: u8, reg: u8, buffer: *u8, len: u32, expect_crc: u16) -> Result[void, u8] {
         var attempt = 0;
         var last_error = BUS_OK;
@@ -236,12 +236,12 @@ class I2c {
         return Result.err_val(last_error);
     }
 
-    /// Bus recovery: a slave that reset mid-transfer holds SDA low and the bus is
-    /// dead until it lets go. Nine clock pulses with SDA released lets it finish
-    /// the byte it thinks it is sending, then a STOP clears the condition.
-    ///
-    /// This is the single most useful function in this file. Every I2C driver in
-    /// the field eventually needs it, and most do not have it.
+    # Bus recovery: a slave that reset mid-transfer holds SDA low and the bus is
+    # dead until it lets go. Nine clock pulses with SDA released lets it finish
+    # the byte it thinks it is sending, then a STOP clears the condition.
+    #
+    # This is the single most useful function in this file. Every I2C driver in
+    # the field eventually needs it, and most do not have it.
     func recover_bus(&mut self) -> u8 {
         this.stats.recoveries = this.stats.recoveries +| 1;
 
@@ -263,8 +263,8 @@ class I2c {
 
 # ─── SPI ───────────────────────────────────────────────────────────────────
 
-/// A polled SPI master. Simpler than I2C — no addressing, no NACKs — so the only
-/// real failure mode is a device that answers with zeros because it is not there.
+# A polled SPI master. Simpler than I2C — no addressing, no NACKs — so the only
+# real failure mode is a device that answers with zeros because it is not there.
 class Spi {
     var base: *u8;
     var stats: BusStats;
@@ -274,8 +274,8 @@ class Spi {
         return Spi { base: base_addr as *u8, stats: BusStats.new(), policy: policy };
     }
 
-    /// Full-duplex transfer. Returns Err on a timeout, never on "wrong data" —
-    /// interpreting the data is the caller's job, and its checksum is the check.
+    # Full-duplex transfer. Returns Err on a timeout, never on "wrong data" —
+    # interpreting the data is the caller's job, and its checksum is the check.
     func transfer(&mut self, tx: *u8, rx: *u8, len: u32) -> Result[void, u8] {
         var attempt = 0;
         while (attempt < this.policy.attempts) {
@@ -315,9 +315,9 @@ class Spi {
 
 # ─── UART ──────────────────────────────────────────────────────────────────
 
-/// A polled UART with a bounded transmit wait. A UART that blocks forever because
-/// the other end stopped reading is a classic hang, so the wait is a loop with a
-/// counter, not `while (!(sr & TXE))`.
+# A polled UART with a bounded transmit wait. A UART that blocks forever because
+# the other end stopped reading is a classic hang, so the wait is a loop with a
+# counter, not `while (!(sr & TXE))`.
 class Uart {
     var base: *u8;
     var tx_timeout_loops: u32;
@@ -345,9 +345,9 @@ class Uart {
         return Result.ok_val(void);
     }
 
-    /// Write a frame with a CRC-16 trailer. Partial writes are the normal case on a
-    /// bus that dies mid-frame, so this stops at the first failure rather than
-    /// emitting the rest of a frame that is already meaningless.
+    # Write a frame with a CRC-16 trailer. Partial writes are the normal case on a
+    # bus that dies mid-frame, so this stops at the first failure rather than
+    # emitting the rest of a frame that is already meaningless.
     func write_frame(&mut self, buffer: *u8, len: u32) -> Result[void, u8] {
         var i: u32 = 0;
         while (i < len) {

@@ -1,21 +1,21 @@
-/// nuxstd::core::json — a JSON parser with a fixed budget
-///
-/// The target descriptor format and the support bundle both want JSON, and both run in
-/// places where a parser that allocates is a parser that cannot be called. So this one
-/// is given a node array by the caller and fills it; when the array is full it reports
-/// the overflow instead of growing.
-///
-/// Three rules that make it safe on untrusted input:
-///
-///   * **depth-limited.** A `[[[[[…]]]]]` bomb hits the depth limit and returns an
-///     error, rather than recursing until the stack dies.
-///   * **no allocation, no copies.** Strings are views into the source buffer.
-///   * **no implicit numbers.** A number keeps its integer value and a flag saying
-///     whether it had a fraction; the caller decides what to do about the fraction,
-///     because silently truncating a coordinate is how a mission ends up in the wrong
-///     place.
-///
-/// The writer is here too, because a format you can only read is half a format.
+# nuxstd::core::json — a JSON parser with a fixed budget
+#
+# The target descriptor format and the support bundle both want JSON, and both run in
+# places where a parser that allocates is a parser that cannot be called. So this one
+# is given a node array by the caller and fills it; when the array is full it reports
+# the overflow instead of growing.
+#
+# Three rules that make it safe on untrusted input:
+#
+#   * **depth-limited.** A `[[[[[…]]]]]` bomb hits the depth limit and returns an
+#     error, rather than recursing until the stack dies.
+#   * **no allocation, no copies.** Strings are views into the source buffer.
+#   * **no implicit numbers.** A number keeps its integer value and a flag saying
+#     whether it had a fraction; the caller decides what to do about the fraction,
+#     because silently truncating a coordinate is how a mission ends up in the wrong
+#     place.
+#
+# The writer is here too, because a format you can only read is half a format.
 
 @[no_std]
 
@@ -31,8 +31,8 @@ const JSTR: u8   = 3;
 const JARR: u8   = 4;
 const JOBJ: u8   = 5;
 
-/// One node. Flat, index-linked, no pointers: `first_child` and `next_sibling` make the
-/// tree walkable and make the whole structure trivially copyable and serialisable.
+# One node. Flat, index-linked, no pointers: `first_child` and `next_sibling` make the
+# tree walkable and make the whole structure trivially copyable and serialisable.
 class Node {
     var kind: u8;
     var bool_value: bool;
@@ -57,9 +57,9 @@ class Node {
 
 # ─── Document ──────────────────────────────────────────────────────────────
 
-/// A parsed document: the node array plus the root index. The caller owns the array,
-/// so the document's lifetime is the caller's to decide — no hidden allocation, no
-/// destructor to forget.
+# A parsed document: the node array plus the root index. The caller owns the array,
+# so the document's lifetime is the caller's to decide — no hidden allocation, no
+# destructor to forget.
 class Document {
     var nodes: *Node;
     var capacity: usize;
@@ -300,9 +300,9 @@ class Parser {
         return this.document.add(node);
     }
 
-    /// Read a string, handling the escapes JSON requires. A `\u` escape is decoded to
-    /// its UTF-8 bytes only when it is in the basic plane; a surrogate pair is rejected
-    /// rather than mangled, because a half-decoded pair is worse than an error.
+    # Read a string, handling the escapes JSON requires. A `\u` escape is decoded to
+    # its UTF-8 bytes only when it is in the basic plane; a surrogate pair is rejected
+    # rather than mangled, because a half-decoded pair is worse than an error.
     func read_string() -> &str {
         this.position = this.position + 1;   # opening quote
         var start = this.position;
@@ -330,8 +330,8 @@ class Parser {
         return "";
     }
 
-    /// Decode escapes into a static buffer. Bounded: a string longer than the buffer is
-    /// reported, not truncated.
+    # Decode escapes into a static buffer. Bounded: a string longer than the buffer is
+    # reported, not truncated.
     func unescape(start, end) -> &str {
         var buffer: [u8; 512];
         var out: usize = 0;
@@ -526,9 +526,9 @@ class Parser {
 
 # ─── Access ────────────────────────────────────────────────────────────────
 
-/// Look up a member by key. Linear over the sibling chain: a JSON document this project
-/// produces has tens of members, and a hash map would be a larger dependency than the
-/// parser it serves.
+# Look up a member by key. Linear over the sibling chain: a JSON document this project
+# produces has tens of members, and a hash map would be a larger dependency than the
+# parser it serves.
 func get(document, object_index, key: &str) -> i32 {
     var object = document.node(object_index);
     if (object == 0 || object.kind != JOBJ) { return -1; }
@@ -574,8 +574,8 @@ func length_of(document, array_index) -> usize {
     return count;
 }
 
-/// Read an integer member, with a default. The default is what makes a configuration
-/// file usable: a missing key is not an error, it is a default.
+# Read an integer member, with a default. The default is what makes a configuration
+# file usable: a missing key is not an error, it is a default.
 func get_int(document, object_index, key: &str, fallback: i64) -> i64 {
     var found = get(document, object_index, key);
     if (found < 0) { return fallback; }
@@ -602,8 +602,8 @@ func get_bool(document, object_index, key: &str, fallback: bool) -> bool {
 
 # ─── Writer ────────────────────────────────────────────────────────────────
 
-/// Serialise a value into a sink. Compact output: this is for machine consumption, and
-/// a pretty printer is a separate, larger thing than a writer.
+# Serialise a value into a sink. Compact output: this is for machine consumption, and
+# a pretty printer is a separate, larger thing than a writer.
 func write_value(document, index, sink) {
     var node = document.node(index);
     if (node == 0) {
@@ -662,9 +662,9 @@ func write_value(document, index, sink) {
     return;
 }
 
-/// A string with the escapes JSON requires. Everything outside printable ASCII is
-/// passed through as-is: the source is UTF-8, and the output is UTF-8, so re-encoding
-/// it as `\u` sequences would only make it longer.
+# A string with the escapes JSON requires. Everything outside printable ASCII is
+# passed through as-is: the source is UTF-8, and the output is UTF-8, so re-encoding
+# it as `\u` sequences would only make it longer.
 func write_string(text: &str, sink) {
     sink.put_byte(34);
     var i: usize = 0;

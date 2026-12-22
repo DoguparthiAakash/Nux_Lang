@@ -401,13 +401,13 @@ func print_usage() {
 
 # ─── link ──────────────────────────────────────────────────────────────────
 
-/// Build a program with its imports: load the module graph, compile each module to an
-/// object, then link them into one image.
-///
-/// This is the command that makes the compiler a compiler rather than a syntax checker
-/// with an assembler attached. It is separate from `build` because `build` is the
-/// single-file path that the tests and the bootstrap use, and mixing the two would mean
-/// the single-file path could silently acquire multi-file behaviour.
+# Build a program with its imports: load the module graph, compile each module to an
+# object, then link them into one image.
+#
+# This is the command that makes the compiler a compiler rather than a syntax checker
+# with an assembler attached. It is separate from `build` because `build` is the
+# single-file path that the tests and the bootstrap use, and mixing the two would mean
+# the single-file path could silently acquire multi-file behaviour.
 func run_link(options, engine) -> u32 {
     var roots = Vec[&str].new();
     var ignored_root = roots.push("lib");
@@ -474,12 +474,12 @@ func run_link(options, engine) -> u32 {
 
 # ─── run ───────────────────────────────────────────────────────────────────
 
-/// Execute a program in the MIR interpreter.
-///
-/// This is the fastest way to answer "does this program do what it says?" without a
-/// target, an image or a board — and it is the only way to run anything before the
-/// bootstrap exists. The step budget is finite, so a wrong program reports a line rather
-/// than hanging the terminal.
+# Execute a program in the MIR interpreter.
+#
+# This is the fastest way to answer "does this program do what it says?" without a
+# target, an image or a board — and it is the only way to run anything before the
+# bootstrap exists. The step budget is finite, so a wrong program reports a line rather
+# than hanging the terminal.
 func run_interp(ast, options, engine) -> u32 {
     var mir = lower_to_mir(ast, engine);
     if (mir == 0) {
@@ -523,14 +523,14 @@ func run_interp(ast, options, engine) -> u32 {
 
 # ─── compat ────────────────────────────────────────────────────────────────
 
-/// Report what this compiler promises about a file, and what in it is on the way out.
-///
-/// Three questions, one command:
-///   * which edition is this file, and what does that edition guarantee?
-///   * what would change if it moved to the current edition?
-///   * which deprecated names does it use, and what should replace them?
-///
-/// Works on files that do not compile: that is exactly when someone runs it.
+# Report what this compiler promises about a file, and what in it is on the way out.
+#
+# Three questions, one command:
+#   * which edition is this file, and what does that edition guarantee?
+#   * what would change if it moved to the current edition?
+#   * which deprecated names does it use, and what should replace them?
+#
+# Works on files that do not compile: that is exactly when someone runs it.
 func run_compat(options) -> u32 {
     if (options.source == 0) {
         print("usage: nux compat <file.nux>\n");
@@ -600,8 +600,8 @@ func run_compat(options) -> u32 {
     return EXIT_OK;
 }
 
-/// Find `@[edition(NNNN)]` in a file, or return the default. Scanned rather than parsed, so
-/// it works on a file the parser would reject.
+# Find `@[edition(NNNN)]` in a file, or return the default. Scanned rather than parsed, so
+# it works on a file the parser would reject.
 func declared_edition(text: &str) -> u32 {
     var marker = "@[edition(";
     var i: usize = 0;

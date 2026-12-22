@@ -1,13 +1,13 @@
-/// nuxstd::core::io — buffered I/O over raw syscalls, in Nux
-///
-/// Unbuffered writes are a syscall per byte, which turns a compiler's diagnostics
-/// into the slowest part of a build. This module buffers, flushes, and reports
-/// short writes — the three things that separate usable output from output that
-/// is occasionally missing its last line.
-///
-/// The flush discipline is the part that matters in practice: `stdout` is flushed
-/// before reading input, before exiting, and when the buffer is full. A program
-/// that exits without flushing loses the line that explains why it exited.
+# nuxstd::core::io — buffered I/O over raw syscalls, in Nux
+#
+# Unbuffered writes are a syscall per byte, which turns a compiler's diagnostics
+# into the slowest part of a build. This module buffers, flushes, and reports
+# short writes — the three things that separate usable output from output that
+# is occasionally missing its last line.
+#
+# The flush discipline is the part that matters in practice: `stdout` is flushed
+# before reading input, before exiting, and when the buffer is full. A program
+# that exits without flushing loses the line that explains why it exited.
 
 @[no_std]
 
@@ -17,8 +17,8 @@ import "core/fmt";
 
 # ─── Writer ────────────────────────────────────────────────────────────────
 
-/// A buffered writer over a file descriptor. The buffer is caller-owned, so a
-/// writer can live on the stack, in a static, or in an arena — no allocation.
+# A buffered writer over a file descriptor. The buffer is caller-owned, so a
+# writer can live on the stack, in a static, or in an arena — no allocation.
 class Writer {
     var fd: i32;
     var buffer: *u8;
@@ -64,8 +64,8 @@ class Writer {
         return Result[void, SysError].ok_val(void);
     }
 
-    /// Push everything buffered to the descriptor. Called by the destructor-less
-    /// discipline: explicitly, before exit, before input, and on overflow.
+    # Push everything buffered to the descriptor. Called by the destructor-less
+    # discipline: explicitly, before exit, before input, and on overflow.
     func flush(&mut self) -> Result[void, SysError> {
         if (this.len == 0) { return Result[void, SysError].ok_val(void); }
 
@@ -79,14 +79,14 @@ class Writer {
         return Result[void, SysError].ok_val(void);
     }
 
-    /// A Sink view of the buffer, so the formatters in core/fmt write directly
-    /// into it with no intermediate copy.
+    # A Sink view of the buffer, so the formatters in core/fmt write directly
+    # into it with no intermediate copy.
     func sink(&self) -> Sink {
         var s = Sink.init(this.buffer + this.len, this.capacity - this.len);
         return s;
     }
 
-    /// Adopt bytes that a Sink wrote into this writer's buffer.
+    # Adopt bytes that a Sink wrote into this writer's buffer.
     func adopt(&mut self, sink: Sink) {
         this.len = this.len + sink.len;
         return;
@@ -113,7 +113,7 @@ func stderr() -> Writer {
     return STDERR;
 }
 
-/// Print a string to stdout, through the buffer.
+# Print a string to stdout, through the buffer.
 func print(text: &str) {
     var w = STDOUT;
     var result = w.write_str(text);
@@ -127,7 +127,7 @@ func print(text: &str) {
     return;
 }
 
-/// Print with a trailing newline, flushing so a crash still leaves the line.
+# Print with a trailing newline, flushing so a crash still leaves the line.
 func println(text: &str) {
     print(text);
     print("\n");
@@ -166,9 +166,9 @@ func flush_stderr() -> Result[void, SysError] {
 
 # ─── Formatted printing ────────────────────────────────────────────────────
 
-/// Format into a stack buffer and write it. 512 bytes covers every diagnostic
-/// line this compiler produces; a longer line is truncated *and* marked, rather
-/// than silently cut.
+# Format into a stack buffer and write it. 512 bytes covers every diagnostic
+# line this compiler produces; a longer line is truncated *and* marked, rather
+# than silently cut.
 func printf(prefix: &str, value: i64) {
     var scratch: [u8; 512];
     var sink = Sink.init(&scratch, 512);
@@ -183,7 +183,7 @@ func printf(prefix: &str, value: i64) {
     return;
 }
 
-/// Print a labelled number with a unit, the form every build message uses.
+# Print a labelled number with a unit, the form every build message uses.
 func print_metric(label: &str, value: usize) {
     var scratch: [u8; 512];
     var sink = Sink.init(&scratch, 512);
@@ -195,7 +195,7 @@ func print_metric(label: &str, value: usize) {
     return;
 }
 
-/// Print an address, for the register dumps in a fault report.
+# Print an address, for the register dumps in a fault report.
 func print_address(label: &str, address: usize) {
     var scratch: [u8; 128];
     var sink = Sink.init(&scratch, 128);
@@ -209,9 +209,9 @@ func print_address(label: &str, address: usize) {
 
 # ─── Reader ────────────────────────────────────────────────────────────────
 
-/// A buffered reader. `line` returns a view into the buffer, valid until the next
-/// call — no allocation per line, which is what makes reading a large source file
-/// cheap.
+# A buffered reader. `line` returns a view into the buffer, valid until the next
+# call — no allocation per line, which is what makes reading a large source file
+# cheap.
 class Reader {
     var fd: i32;
     var buffer: *u8;
@@ -229,8 +229,8 @@ class Reader {
         this.eof = false;
     }
 
-    /// Refill the buffer, moving any unconsumed tail to the front. Returns the
-    /// number of bytes read; 0 means end of input.
+    # Refill the buffer, moving any unconsumed tail to the front. Returns the
+    # number of bytes read; 0 means end of input.
     func fill(&mut self) -> Result[usize, SysError> {
         var tail = this.len - this.position;
         if (tail > 0 && this.position > 0) {
@@ -257,7 +257,7 @@ class Reader {
         return Result[usize, SysError].ok_val(count);
     }
 
-    /// Read one line, without the newline. Returns None at end of input.
+    # Read one line, without the newline. Returns None at end of input.
     func line(&mut self) -> Option[&str] {
         var scanned: usize = 0;
 

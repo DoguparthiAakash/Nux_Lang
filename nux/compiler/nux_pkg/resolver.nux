@@ -1,21 +1,21 @@
-/// nux_pkg/resolver — picking versions, and saying exactly why when it cannot
-///
-/// Dependency resolution is where a package manager earns or loses trust, and the trust comes from the
-/// error messages. "Unable to resolve dependencies" is useless. "app requires json ^2.0.0 but 2.0.0 is
-/// already selected for core, which requires json ^1.0.0" tells you what to change.
-///
-/// The algorithm is deliberately simple and deliberately total:
-///
-///   * one version per package, chosen as the **highest** that satisfies every requirement on it;
-///   * requirements are walked breadth-first from the root, so the order of discovery is the order in
-///     the graph, not the order of a hash table;
-///   * a conflict is reported with both requirements that caused it;
-///   * the whole walk is bounded by the registry size, so resolution always terminates.
-///
-/// What it does not do: backtrack. If choosing the highest version of A makes B impossible, this
-/// resolver reports the conflict rather than trying a lower A. That is a real limitation and it is
-/// stated here rather than discovered by a user: backtracking is the next thing to add, and until then
-/// a conflicting graph is an error you fix by pinning a version.
+# nux_pkg/resolver — picking versions, and saying exactly why when it cannot
+#
+# Dependency resolution is where a package manager earns or loses trust, and the trust comes from the
+# error messages. "Unable to resolve dependencies" is useless. "app requires json ^2.0.0 but 2.0.0 is
+# already selected for core, which requires json ^1.0.0" tells you what to change.
+#
+# The algorithm is deliberately simple and deliberately total:
+#
+#   * one version per package, chosen as the **highest** that satisfies every requirement on it;
+#   * requirements are walked breadth-first from the root, so the order of discovery is the order in
+#     the graph, not the order of a hash table;
+#   * a conflict is reported with both requirements that caused it;
+#   * the whole walk is bounded by the registry size, so resolution always terminates.
+#
+# What it does not do: backtrack. If choosing the highest version of A makes B impossible, this
+# resolver reports the conflict rather than trying a lower A. That is a real limitation and it is
+# stated here rather than discovered by a user: backtracking is the next thing to add, and until then
+# a conflicting graph is an error you fix by pinning a version.
 
 @[profile(P0)]
 
@@ -26,8 +26,8 @@ import "nux_pkg/semver";
 
 # ─── Registry ──────────────────────────────────────────────────────────────
 
-/// One published version of one package. The registry is a flat list of these — the same shape a
-/// directory of tarballs has, and the shape a lockfile records.
+# One published version of one package. The registry is a flat list of these — the same shape a
+# directory of tarballs has, and the shape a lockfile records.
 class PackageEntry {
     var name: &str;
     var version;
@@ -38,8 +38,8 @@ class PackageEntry {
     }
 }
 
-/// A requirement: a name and the range that accepts it. The `required_by` field is what makes an error
-/// message actionable, so it is carried rather than reconstructed.
+# A requirement: a name and the range that accepts it. The `required_by` field is what makes an error
+# message actionable, so it is carried rather than reconstructed.
 class Requirement {
     var name: &str;
     var range;
@@ -110,11 +110,11 @@ class Resolution {
 
 # ─── Resolution ────────────────────────────────────────────────────────────
 
-/// Resolve the dependency graph for one root requirement.
-///
-/// `registry` is every available package entry, in any order; `dependencies_of` is a table from package
-/// name to its own requirement list, expressed as `"name range"` strings so it can come straight from a
-/// manifest without a second parser.
+# Resolve the dependency graph for one root requirement.
+#
+# `registry` is every available package entry, in any order; `dependencies_of` is a table from package
+# name to its own requirement list, expressed as `"name range"` strings so it can come straight from a
+# manifest without a second parser.
 func resolve(root_name: &str, root_range_text: &str, registry, dependencies_of) -> Resolution {
     var result = Resolution.init();
 
@@ -228,8 +228,8 @@ func resolve(root_name: &str, root_range_text: &str, registry, dependencies_of) 
     return result;
 }
 
-/// Sort selections by name, so a lockfile and a report are byte-identical between runs. A dependency
-/// graph has no inherent order; choosing one and keeping it is what makes the output diffable.
+# Sort selections by name, so a lockfile and a report are byte-identical between runs. A dependency
+# graph has no inherent order; choosing one and keeping it is what makes the output diffable.
 func sort_selections(selections) {
     var i: usize = 1;
     while (i < selections.length()) {
@@ -248,8 +248,8 @@ func sort_selections(selections) {
     return;
 }
 
-/// Print what was resolved, and why each package is there. The `required_by` column is the part that
-/// makes a dependency tree reviewable instead of a list of names.
+# Print what was resolved, and why each package is there. The `required_by` column is the part that
+# makes a dependency tree reviewable instead of a list of names.
 func report(resolution) {
     if (resolution.ok() == false) {
         print("resolution failed:\n");

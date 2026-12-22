@@ -1,23 +1,23 @@
-/// nuxstd::core::mem — a heap written in Nux, for programs that need one
-///
-/// Profiles P1 and above forbid the heap entirely; those programs use the static
-/// containers in `std/bounded` and never reach this file. This exists for the
-/// hosted path — the compiler itself, the test harness, the tooling — which does
-/// need to allocate, and which must therefore allocate through code that is
-/// auditable in the same language as everything else.
-///
-/// Design, and why each choice:
-///   * **first fit over a free list.** Predictable, simple, no size-class tables
-///     to get wrong. Fragmentation is worse than a good allocator; correctness is
-///     easier to argue, which matters more here.
-///   * **explicit block headers.** 16 bytes per block on a 64-bit target. Wasteful
-///     for tiny allocations, honest about its cost.
-///   * **coalescing on free.** Without it, a compiler that allocates and frees
-///     strings fragments itself to death within a build.
-///   * **poisoning on free (debug only).** A use-after-free reads 0xDE, which is
-///     recognisable in a dump, instead of plausible-looking garbage.
-///   * **accounting always on.** Bytes in use and the peak are reported in the
-///     support bundle; a build that quietly grows 4 KB per file is visible.
+# nuxstd::core::mem — a heap written in Nux, for programs that need one
+#
+# Profiles P1 and above forbid the heap entirely; those programs use the static
+# containers in `std/bounded` and never reach this file. This exists for the
+# hosted path — the compiler itself, the test harness, the tooling — which does
+# need to allocate, and which must therefore allocate through code that is
+# auditable in the same language as everything else.
+#
+# Design, and why each choice:
+#   * **first fit over a free list.** Predictable, simple, no size-class tables
+#     to get wrong. Fragmentation is worse than a good allocator; correctness is
+#     easier to argue, which matters more here.
+#   * **explicit block headers.** 16 bytes per block on a 64-bit target. Wasteful
+#     for tiny allocations, honest about its cost.
+#   * **coalescing on free.** Without it, a compiler that allocates and frees
+#     strings fragments itself to death within a build.
+#   * **poisoning on free (debug only).** A use-after-free reads 0xDE, which is
+#     recognisable in a dump, instead of plausible-looking garbage.
+#   * **accounting always on.** Bytes in use and the peak are reported in the
+#     support bundle; a build that quietly grows 4 KB per file is visible.
 
 @[no_std]
 
@@ -32,8 +32,8 @@ const BLOCK_USED: u8    = 2;
 const POISON: u8        = 0xDE;
 const HEADER_BYTES: usize = 32;
 
-/// One allocation block. `size` is the payload size, excluding the header, so a
-/// caller's request is directly comparable to it.
+# One allocation block. `size` is the payload size, excluding the header, so a
+# caller's request is directly comparable to it.
 class Block {
     var magic: u32;
     var size: usize;
@@ -49,8 +49,8 @@ class Block {
 
 # ─── Heap ──────────────────────────────────────────────────────────────────
 
-/// The allocator. One global instance, because a program with two heaps has two
-/// fragmentations and twice the accounting to get wrong.
+# The allocator. One global instance, because a program with two heaps has two
+# fragmentations and twice the accounting to get wrong.
 class Heap {
     var head: *Block;        # first block in address order
     var tail: *Block;
@@ -80,8 +80,8 @@ class Heap {
         this.can_grow = true;
     }
 
-    /// Initialise over a fixed region. Used on bare metal and by the compiler's
-    /// `@[static_pool]` arenas: no syscalls, no growth, a hard ceiling.
+    # Initialise over a fixed region. Used on bare metal and by the compiler's
+    # `@[static_pool]` arenas: no syscalls, no growth, a hard ceiling.
     func init_region(region_start: *u8, region_bytes: usize) {
         this.start = region_start;
         this.end = region_start + region_bytes;
@@ -100,7 +100,7 @@ class Heap {
         this.bytes_mapped = region_bytes;
     }
 
-    /// Initialise by asking the OS for the first chunk.
+    # Initialise by asking the OS for the first chunk.
     func init_hosted(initial_bytes: usize) -> Result[void, SysError] {
         var region = sys.brk(initial_bytes);
         if (region.is_err()) {
@@ -113,8 +113,8 @@ class Heap {
 
     # ── allocation ─────────────────────────────────────────────────────────
 
-    /// Allocate `size` bytes aligned to `align` (a power of two). Returns None
-    /// when the heap is full: there is no overcommit, and no abort.
+    # Allocate `size` bytes aligned to `align` (a power of two). Returns None
+    # when the heap is full: there is no overcommit, and no abort.
     func alloc(&mut self, size: usize, align: usize) -> Option[*u8] {
         if (size == 0) { return Option[*u8].none_val(); }
 
@@ -144,8 +144,8 @@ class Heap {
         return Option[*u8].some_val(block.payload());
     }
 
-    /// Allocate and zero. The zeroing is a loop, not a memset builtin: this file
-    /// is pure Nux, and a byte loop compiles to the same store the builtin would.
+    # Allocate and zero. The zeroing is a loop, not a memset builtin: this file
+    # is pure Nux, and a byte loop compiles to the same store the builtin would.
     func alloc_zeroed(&mut self, size: usize, align: usize) -> Option[*u8] {
         var memory = this.alloc(size, align);
         if (memory.is_none()) { return memory; }
@@ -191,9 +191,9 @@ class Heap {
         return Result[void, u16].ok_val(void);
     }
 
-    /// Resize in place when possible, otherwise copy. Returns None on failure and
-    /// leaves the original allocation untouched — a realloc that loses your data
-    /// on failure is worse than one that returns null.
+    # Resize in place when possible, otherwise copy. Returns None on failure and
+    # leaves the original allocation untouched — a realloc that loses your data
+    # on failure is worse than one that returns null.
     func realloc(&mut self, pointer: *u8, old_size: usize, new_size: usize, align: usize) -> Option[*u8] {
         if (pointer == 0) { return this.alloc(new_size, align); }
         if (new_size == 0) {
@@ -254,9 +254,9 @@ class Heap {
         return 0;
     }
 
-    /// Ensure the payload is aligned, by splitting off a small prefix block when
-    /// it is not. This keeps every block header where it is, so the free list
-    /// stays in address order and coalescing stays correct.
+    # Ensure the payload is aligned, by splitting off a small prefix block when
+    # it is not. This keeps every block header where it is, so the free list
+    # stays in address order and coalescing stays correct.
     func split_for_alignment(block: *Block, size: usize, align: usize) {
         var padding = align_padding(block.payload(), align);
         if (padding > 0) {
@@ -272,8 +272,8 @@ class Heap {
         return;
     }
 
-    /// Turn `block` into one of exactly `wanted` bytes, returning the rest to the
-    /// free list. Used by alignment splitting.
+    # Turn `block` into one of exactly `wanted` bytes, returning the rest to the
+    # free list. Used by alignment splitting.
     func carve(block: *Block, wanted: usize) {
         var extra = block.size - wanted;
         if (extra <= HEADER_BYTES) { return; }
@@ -331,8 +331,8 @@ class Heap {
         return true;
     }
 
-    /// Merge a freed block with its free neighbours. Without this, a compiler that
-    /// allocates and frees one string per token exhausts memory on a large file.
+    # Merge a freed block with its free neighbours. Without this, a compiler that
+    # allocates and frees one string per token exhausts memory on a large file.
     func coalesce(block: *Block) {
         var current = block;
 
@@ -389,9 +389,9 @@ class Heap {
 
     # ── reporting ──────────────────────────────────────────────────────────
 
-    /// Walk the heap and check every header. Returns the first bad address, or 0.
-    /// Run at exit by the test harness: a corrupted heap should be a test failure,
-    /// not a mystery crash in an unrelated module three seconds later.
+    # Walk the heap and check every header. Returns the first bad address, or 0.
+    # Run at exit by the test harness: a corrupted heap should be a test failure,
+    # not a mystery crash in an unrelated module three seconds later.
     func validate(&self) -> *u8 {
         var block = this.head;
         var previous = 0;
@@ -415,8 +415,8 @@ class Heap {
         return this.peak_in_use;
     }
 
-    /// Leak count: allocations minus frees. Non-zero at exit in a compiler means a
-    /// per-file leak, which is worth knowing before it becomes an OOM in CI.
+    # Leak count: allocations minus frees. Non-zero at exit in a compiler means a
+    # per-file leak, which is worth knowing before it becomes an OOM in CI.
     func live_allocations(&self) -> u64 {
         return this.allocations - this.frees;
     }
@@ -428,7 +428,7 @@ class Heap {
 
 # ─── Alignment helper ──────────────────────────────────────────────────────
 
-/// Bytes to skip so that `pointer` is aligned to `align`.
+# Bytes to skip so that `pointer` is aligned to `align`.
 func align_padding(pointer: *u8, align: usize) -> usize {
     if (align <= 1) { return 0; }
     var address = pointer as usize;
@@ -439,18 +439,18 @@ func align_padding(pointer: *u8, align: usize) -> usize {
 
 # ─── Global heap ───────────────────────────────────────────────────────────
 
-/// The program's heap. Zero-initialised, so it is valid before `main` runs and a
-/// module that allocates during initialisation does not need a special case.
+# The program's heap. Zero-initialised, so it is valid before `main` runs and a
+# module that allocates during initialisation does not need a special case.
 var HEAP: Heap = Heap.init();
 
-/// Bring the heap up. Called once from the program entry point; calling it twice
-/// is a no-op rather than a second heap.
+# Bring the heap up. Called once from the program entry point; calling it twice
+# is a no-op rather than a second heap.
 func heap_init(initial_bytes: usize) -> Result[void, SysError] {
     if (HEAP.head != 0) { return Result[void, SysError].ok_val(void); }
     return HEAP.init_hosted(initial_bytes);
 }
 
-/// Allocate from the global heap.
+# Allocate from the global heap.
 func alloc(size: usize) -> Option[*u8] {
     return HEAP.alloc(size, 8);
 }

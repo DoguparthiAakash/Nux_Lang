@@ -1,23 +1,23 @@
-/// std::bounded — containers with their size in the type
-///
-/// In profiles P1 and above there is no heap. That is not a restriction to work
-/// around: it is what makes the stack and timing provable. Every container here
-/// carries its capacity `N` as a type parameter, so:
-///
-///   * `nux check` can bound every loop that iterates it (NX0202);
-///   * the memory is in .bss, known at link time, reported in the support bundle;
-///   * nothing in this module can fail to allocate.
-///
-/// The trade is explicit: you choose the capacity, and `push` tells you when it
-/// is full instead of growing or dropping the value silently.
+# std::bounded — containers with their size in the type
+#
+# In profiles P1 and above there is no heap. That is not a restriction to work
+# around: it is what makes the stack and timing provable. Every container here
+# carries its capacity `N` as a type parameter, so:
+#
+#   * `nux check` can bound every loop that iterates it (NX0202);
+#   * the memory is in .bss, known at link time, reported in the support bundle;
+#   * nothing in this module can fail to allocate.
+#
+# The trade is explicit: you choose the capacity, and `push` tells you when it
+# is full instead of growing or dropping the value silently.
 
 @[no_std]
 @[deterministic]
 
 # ─── StaticVec ──────────────────────────────────────────────────────────────
 
-/// A growable-to-N vector in place. Push beyond capacity returns Err, it does
-/// not truncate — a silently dropped sample is a bug that shows up months later.
+# A growable-to-N vector in place. Push beyond capacity returns Err, it does
+# not truncate — a silently dropped sample is a bug that shows up months later.
 class StaticVec[T, N] {
     var data: [T; N];
     var len: usize;
@@ -51,7 +51,7 @@ class StaticVec[T, N] {
         return Result.ok_val(void);
     }
 
-    /// Pop from the end. Option, because empty is a normal state, not an error.
+    # Pop from the end. Option, because empty is a normal state, not an error.
     func pop(&mut self) -> Option[T] {
         if (this.len == 0) {
             return Option.none_val();
@@ -60,8 +60,8 @@ class StaticVec[T, N] {
         return Option.some_val(this.data[this.len]);
     }
 
-    /// Bounds-checked read. In P2/P3 this becomes a proof obligation rather
-    /// than a runtime branch, so verified code pays nothing for it.
+    # Bounds-checked read. In P2/P3 this becomes a proof obligation rather
+    # than a runtime branch, so verified code pays nothing for it.
     func get(&self, index: usize) -> Option[T] {
         if (index >= this.len) {
             return Option.none_val();
@@ -69,8 +69,8 @@ class StaticVec[T, N] {
         return Option.some_val(this.data[index]);
     }
 
-    /// Proven access: the caller has discharged `index < len`. If it has not,
-    /// `nux verify` rejects the build instead of this trapping at run time.
+    # Proven access: the caller has discharged `index < len`. If it has not,
+    # `nux verify` rejects the build instead of this trapping at run time.
     func at(&self, index: usize) -> T
         requires { index < self.len }
     {
@@ -85,8 +85,8 @@ class StaticVec[T, N] {
         return Result.ok_val(void);
     }
 
-    /// Insert keeping order, shifting the tail. Bounded by N, so the loop is
-    /// provably finite.
+    # Insert keeping order, shifting the tail. Bounded by N, so the loop is
+    # provably finite.
     func insert(&mut self, index: usize, value: T) -> Result[void, &str] {
         if (index > this.len || this.len >= N) {
             return Result.err_val("insert out of bounds");
@@ -119,8 +119,8 @@ class StaticVec[T, N] {
         this.len = 0;
     }
 
-    /// Iterate every element. The bound is the field, not a sentinel, so the
-    /// checker can prove termination.
+    # Iterate every element. The bound is the field, not a sentinel, so the
+    # checker can prove termination.
     func each(&self, f: func(T)) {
         var i = 0;
         while (i < this.len) {
@@ -132,9 +132,9 @@ class StaticVec[T, N] {
 
 # ─── RingBuffer ─────────────────────────────────────────────────────────────
 
-/// Fixed-size FIFO. Overwrite-oldest on push, which is the right policy for
-/// telemetry and the wrong policy for commands — so `push_or_fail` exists for
-/// the second case, and the caller has to pick.
+# Fixed-size FIFO. Overwrite-oldest on push, which is the right policy for
+# telemetry and the wrong policy for commands — so `push_or_fail` exists for
+# the second case, and the caller has to pick.
 class RingBuffer[T, N] {
     var data: [T; N];
     var head: usize;      # next write
@@ -161,8 +161,8 @@ class RingBuffer[T, N] {
         return this.count >= N;
     }
 
-    /// Overwrite the oldest element when full. Returns true if something was
-    /// dropped, so the caller can count it in telemetry.
+    # Overwrite the oldest element when full. Returns true if something was
+    # dropped, so the caller can count it in telemetry.
     func push(&mut self, value: T) -> bool {
         var dropped = false;
         if (this.count >= N) {
@@ -176,8 +176,8 @@ class RingBuffer[T, N] {
         return dropped;
     }
 
-    /// Never drop: fail instead. Used where losing an item is worse than
-    /// refusing a new one (commands, config updates).
+    # Never drop: fail instead. Used where losing an item is worse than
+    # refusing a new one (commands, config updates).
     func push_or_fail(&mut self, value: T) -> Result[void, &str] {
         if (this.count >= N) {
             return Result.err_val("ring full");
@@ -214,9 +214,9 @@ class RingBuffer[T, N] {
 
 # ─── FixedMap ───────────────────────────────────────────────────────────────
 
-/// Open-addressed map with a fixed table. Lookup is bounded by N probes, so it
-/// has a worst case a timing analysis can use — a hash map that rehashes has no
-/// such bound, which is why it cannot appear in a flight profile.
+# Open-addressed map with a fixed table. Lookup is bounded by N probes, so it
+# has a worst case a timing analysis can use — a hash map that rehashes has no
+# such bound, which is why it cannot appear in a flight profile.
 class FixedMap[K, V, N] {
     var keys: [K; N];
     var values: [V; N];
@@ -307,8 +307,8 @@ class FixedMap[K, V, N] {
 
 # ─── BoundedStr ─────────────────────────────────────────────────────────────
 
-/// A string with a fixed buffer. Same idea as StaticVec: the size is in the
-/// type, so formatting into it cannot allocate and cannot fail at run time.
+# A string with a fixed buffer. Same idea as StaticVec: the size is in the
+# type, so formatting into it cannot allocate and cannot fail at run time.
 class BoundedStr[N] {
     var bytes: [u8; N];
     var len: usize;
@@ -321,8 +321,8 @@ class BoundedStr[N] {
         return this.len;
     }
 
-    /// Append; returns Err when the buffer is full rather than truncating, so a
-    /// half-written telemetry record is never sent.
+    # Append; returns Err when the buffer is full rather than truncating, so a
+    # half-written telemetry record is never sent.
     func push_str(&mut self, s: &str) -> Result[void, &str] {
         if (this.len + s.len > N) {
             return Result.err_val("string buffer full");

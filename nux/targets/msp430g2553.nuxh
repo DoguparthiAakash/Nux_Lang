@@ -1,18 +1,18 @@
-/// msp430g2553.nuxh — a real 8 KB part, described instead of ported
-///
-/// This is what "a new part is a description" means in practice. There is no assembly in this file, no startup
-/// file, no linker script and no register header: it says what the part is, and the compiler derives the rest.
-///
-/// The MSP430G2553 is a good test of the claim because it is genuinely small and genuinely awkward:
-///
-///   * 16 KB of flash and **512 bytes of RAM** — not 8 KB, half a kilobyte, which is where the tiny runtime in
-///     `lib/nuxstd/tiny` stops being a preference and becomes the only option;
-///   * a 16-bit word size, so every 32-bit value is two registers;
-///   * no multiply on the base part, no divide at all, no compare-and-swap;
-///   * peripherals addressed as memory, which is why the register map below is just offsets.
-///
-/// The description is checked by `nux_hw/descriptor.validate` and its capability set by
-/// `nux_hw/primitive.capability_of`, so a mistake here is a build error rather than a board that misbehaves.
+# msp430g2553.nuxh — a real 8 KB part, described instead of ported
+#
+# This is what "a new part is a description" means in practice. There is no assembly in this file, no startup
+# file, no linker script and no register header: it says what the part is, and the compiler derives the rest.
+#
+# The MSP430G2553 is a good test of the claim because it is genuinely small and genuinely awkward:
+#
+#   * 16 KB of flash and **512 bytes of RAM** — not 8 KB, half a kilobyte, which is where the tiny runtime in
+#     `lib/nuxstd/tiny` stops being a preference and becomes the only option;
+#   * a 16-bit word size, so every 32-bit value is two registers;
+#   * no multiply on the base part, no divide at all, no compare-and-swap;
+#   * peripherals addressed as memory, which is why the register map below is just offsets.
+#
+# The description is checked by `nux_hw/descriptor.validate` and its capability set by
+# `nux_hw/primitive.capability_of`, so a mistake here is a build error rather than a board that misbehaves.
 
 import "nux_hw/descriptor";
 

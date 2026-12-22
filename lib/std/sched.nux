@@ -1,19 +1,19 @@
-/// std::sched — a cyclic executive, because that is what flight software is
-///
-/// Not an RTOS. An RTOS gives you priorities, blocking and a scheduler whose
-/// timing you then have to prove. A cyclic executive gives you a fixed sequence
-/// of slots at a fixed rate, and its timing is provable by inspection: every task
-/// runs every cycle, in order, and the cycle takes as long as the sum of its
-/// parts. That is why almost every certified flight system is one.
-///
-/// The scheduler's job here is narrow and total:
-///   * run each task in its slot, in a fixed order;
-///   * measure each task against its budget;
-///   * record an overrun as a fault instead of silently slipping the cycle;
-///   * feed the watchdog only when the whole cycle completed.
-///
-/// No heap, no locks, no dynamic task creation: the table is static and the
-/// number of tasks is known at compile time.
+# std::sched — a cyclic executive, because that is what flight software is
+#
+# Not an RTOS. An RTOS gives you priorities, blocking and a scheduler whose
+# timing you then have to prove. A cyclic executive gives you a fixed sequence
+# of slots at a fixed rate, and its timing is provable by inspection: every task
+# runs every cycle, in order, and the cycle takes as long as the sum of its
+# parts. That is why almost every certified flight system is one.
+#
+# The scheduler's job here is narrow and total:
+#   * run each task in its slot, in a fixed order;
+#   * measure each task against its budget;
+#   * record an overrun as a fault instead of silently slipping the cycle;
+#   * feed the watchdog only when the whole cycle completed.
+#
+# No heap, no locks, no dynamic task creation: the table is static and the
+# number of tasks is known at compile time.
 
 @[no_std]
 @[deterministic]
@@ -23,8 +23,8 @@ import "std/blackbox";
 
 # ─── Task description ──────────────────────────────────────────────────────
 
-/// One slot in the cycle. `budget_us` is the WCET the analysis reported for this
-/// task; the scheduler treats exceeding it as an overrun, not a slow cycle.
+# One slot in the cycle. `budget_us` is the WCET the analysis reported for this
+# task; the scheduler treats exceeding it as an overrun, not a slow cycle.
 class Task {
     var name: &str;
     var run: func();
@@ -41,8 +41,8 @@ class Task {
     }
 }
 
-/// Measured timing per task, kept across cycles. The maximum is the number that
-/// matters — an average hides the overrun that causes the reset.
+# Measured timing per task, kept across cycles. The maximum is the number that
+# matters — an average hides the overrun that causes the reset.
 class TaskStats {
     var last_us: u32;
     var max_us: u32;
@@ -111,8 +111,8 @@ class CyclicExecutive {
         return this;
     }
 
-    /// Run one cycle and return what happened. The caller owns the outer loop and
-    /// the sleep until the next period, so the executive itself stays testable.
+    # Run one cycle and return what happened. The caller owns the outer loop and
+    # the sleep until the next period, so the executive itself stays testable.
     func run_cycle(&mut self) -> u8 {
         var cycle_start = now_us();
         this.cycle_count = this.cycle_count +| 1;
@@ -165,15 +165,15 @@ class CyclicExecutive {
         return result;
     }
 
-    /// Fraction of cycles that overran, in per-mille. Integer, because this is
-    /// telemetry and telemetry does not need floating point.
+    # Fraction of cycles that overran, in per-mille. Integer, because this is
+    # telemetry and telemetry does not need floating point.
     func lateness_per_mille(&self) -> u32 {
         if (this.cycle_count == 0) { return 0; }
         return (this.late_cycles * 1000) / this.cycle_count;
     }
 
-    /// The task with the worst measured time relative to its budget — the one to
-    /// look at when the cycle starts slipping.
+    # The task with the worst measured time relative to its budget — the one to
+    # look at when the cycle starts slipping.
     func worst_task_index(&self) -> u32 {
         var worst = 0;
         var worst_ratio = 0;
@@ -193,7 +193,7 @@ class CyclicExecutive {
         return worst;
     }
 
-    /// Per-task report for the support bundle: name, worst case, budget, overruns.
+    # Per-task report for the support bundle: name, worst case, budget, overruns.
     func report(&self) -> [BoundedStr[80]; 32] {
         var lines: [BoundedStr[80]; 32];
         var i = 0;
@@ -217,9 +217,9 @@ class CyclicExecutive {
 
 # ─── Jitter measurement ────────────────────────────────────────────────────
 
-/// Period jitter, the number that actually matters for a control loop. A loop
-/// that is always 20 ms is fine; a loop that averages 20 ms but occasionally takes
-/// 21 ms is a loop whose filter coefficients are wrong once in a while.
+# Period jitter, the number that actually matters for a control loop. A loop
+# that is always 20 ms is fine; a loop that averages 20 ms but occasionally takes
+# 21 ms is a loop whose filter coefficients are wrong once in a while.
 class Jitter {
     var expected_us: u32;
     var last_start: u32;
@@ -255,8 +255,8 @@ class Jitter {
         }
     }
 
-    /// Jitter as a fraction of the period, in per-mille. Above 50 (5%) a control
-    /// loop should be re-tuned or the scheduler fixed.
+    # Jitter as a fraction of the period, in per-mille. Above 50 (5%) a control
+    # loop should be re-tuned or the scheduler fixed.
     func jitter_per_mille(&self) -> u32 {
         if (this.expected_us == 0) { return 0; }
         var worst = this.max_late_us;

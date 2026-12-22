@@ -147,8 +147,8 @@ class Unit {
         return this.dimension.same(&other.dimension);
     }
 
-    /// Convert a value into `target`. Refuses when the dimensions differ, which is
-    /// the check that would have saved Mars Climate Orbiter.
+    # Convert a value into `target`. Refuses when the dimensions differ, which is
+    # the check that would have saved Mars Climate Orbiter.
     func convert(&self, value: f64, target: &Unit) -> Result[f64, &str] {
         if (this.compatible(target) == false) {
             return Result.err_val("incompatible units");
@@ -178,14 +178,14 @@ var UNIT_DEG: Unit   = Unit { name: "deg", dimension: RADIAN, scale: 0.017453292
 # These are what nux_typeck calls when it meets an annotated value. Each returns 0
 # for "fine" or a diagnostic code for "reject".
 
-/// `a + b` requires identical dimensions. Adding a velocity to a position is
-/// always a mistake, even when both are f32.
+# `a + b` requires identical dimensions. Adding a velocity to a position is
+# always a mistake, even when both are f32.
 func check_add(a: &Dimension, b: &Dimension) -> u8 {
     if (a.same(b) == true) { return 0; }
     return 1;   # NX0306: dimension mismatch in addition
 }
 
-/// `a * b` multiplies dimensions. `a / b` divides them.
+# `a * b` multiplies dimensions. `a / b` divides them.
 func result_of_mul(a: &Dimension, b: &Dimension) -> Dimension {
     return a.multiply(b);
 }
@@ -194,21 +194,21 @@ func result_of_div(a: &Dimension, b: &Dimension) -> Dimension {
     return a.divide(b);
 }
 
-/// Comparison requires identical dimensions — `<` between metres and feet is a
-/// bug even though both are lengths.
+# Comparison requires identical dimensions — `<` between metres and feet is a
+# bug even though both are lengths.
 func check_compare(a: &Dimension, b: &Dimension) -> u8 {
     if (a.same(b) == true) { return 0; }
     return 2;   # NX0307: dimension mismatch in comparison
 }
 
-/// Assignment requires identical dimensions, or an explicit conversion. There is
-/// deliberately no "close enough" path.
+# Assignment requires identical dimensions, or an explicit conversion. There is
+# deliberately no "close enough" path.
 func check_assign(target: &Dimension, source: &Dimension) -> u8 {
     if (target.same(source) == true) { return 0; }
     return 3;   # NX0308: dimension mismatch in assignment
 }
 
-/// Argument passing follows the same rule as assignment.
+# Argument passing follows the same rule as assignment.
 func check_argument(parameter: &Dimension, argument: &Dimension) -> u8 {
     return check_assign(parameter, argument);
 }
@@ -228,15 +228,15 @@ func code_for(rule: u8) -> &str {
 
 # ─── The classic case, as a regression test ────────────────────────────────
 
-/// The Mars Climate Orbiter check, in eleven lines. A thruster impulse delivered
-/// in pound-force seconds and consumed in newton seconds must not typecheck.
-///
-/// The test suite asserts that check_assign returns 3 here.
+# The Mars Climate Orbiter check, in eleven lines. A thruster impulse delivered
+# in pound-force seconds and consumed in newton seconds must not typecheck.
+#
+# The test suite asserts that check_assign returns 3 here.
 func orbiter_mismatch() -> u8 {
     return check_assign(UNIT_NS.dimension, UNIT_LBFS.dimension);
 }
 
-/// And the correct case: the same quantity, explicitly converted, must pass.
+# And the correct case: the same quantity, explicitly converted, must pass.
 func orbiter_correct() -> Result[f64, &str] {
     var impulse_lbf_s = 12.0;
     var in_newton_seconds = UNIT_LBFS.convert(impulse_lbf_s, &UNIT_NS)?;

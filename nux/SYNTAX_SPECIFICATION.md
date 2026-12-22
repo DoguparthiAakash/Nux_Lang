@@ -438,6 +438,25 @@ comptime func is_debug() -> bool { return DEBUG_MODE; }
 @[no_std]
 
 # ========================================
+# 20b. DOCUMENTATION COMMENTS
+# ========================================
+# `#` is the language's only comment character, so a run of `#` lines
+# immediately above a declaration is that declaration's documentation:
+#
+#   # Adds two readings, saturating so the sum cannot overflow.
+#   # The result is clamped to the type's range.
+#   func add(a: i32, b: i32) -> i32 { return a +| b; }
+#
+# The rule the tooling implements: a `#` block belongs to the declaration
+# that follows it, and a blank line, a divider or any other code ends it.
+# `nux doc` reads exactly this association, which is why the documentation
+# cannot drift from the code it describes.
+#
+# There is no separate doc-comment marker. A language with two comment
+# characters has two ways to write the same thing, and one of them is always
+# the one nobody documents.
+
+# ========================================
 # 21. ARITHMETIC STATES ITS OVERFLOW POLICY
 # ========================================
 # The policy is part of the operator, so it can never be implicit.

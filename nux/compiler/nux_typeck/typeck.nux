@@ -1,22 +1,22 @@
-/// nux_typeck/typeck — types, checked
-///
-/// The pass that turns "this looks like a program" into "this program means
-/// something". It answers four questions and refuses to guess at any of them:
-///
-///   * what is the type of this expression?
-///   * does this argument match this parameter?
-///   * does this function return what it promised, on every path?
-///   * are these two values compatible without a conversion the author did not
-///     write?
-///
-/// The fourth is the one that matters most in practice: there is no implicit
-/// numeric conversion beyond widening, no implicit pointer cast, and no
-/// truthiness. `if (count)` is an error in a language where a missing `> 0` has
-/// caused more incidents than any other single-line bug.
-///
-/// Unit refinement lives in `nux_typeck/units.nux` and is consulted from here, so
-/// a dimension mismatch is reported as a type error at the operator that caused
-/// it, not as a mysterious failure later.
+# nux_typeck/typeck — types, checked
+#
+# The pass that turns "this looks like a program" into "this program means
+# something". It answers four questions and refuses to guess at any of them:
+#
+#   * what is the type of this expression?
+#   * does this argument match this parameter?
+#   * does this function return what it promised, on every path?
+#   * are these two values compatible without a conversion the author did not
+#     write?
+#
+# The fourth is the one that matters most in practice: there is no implicit
+# numeric conversion beyond widening, no implicit pointer cast, and no
+# truthiness. `if (count)` is an error in a language where a missing `> 0` has
+# caused more incidents than any other single-line bug.
+#
+# Unit refinement lives in `nux_typeck/units.nux` and is consulted from here, so
+# a dimension mismatch is reported as a type error at the operator that caused
+# it, not as a mysterious failure later.
 
 @[profile(P0)]
 
@@ -234,12 +234,12 @@ func same_type(a, b) -> bool {
     return true;
 }
 
-/// Can a value of type `source` be used where `target` is expected, without a
-/// written conversion?
-///
-/// Widening only: i8 -> i32 is fine, i32 -> i8 is not (that is the truncation
-/// NX0302 exists for). References coerce to slices. Everything else needs an
-/// explicit cast or an explicit conversion function.
+# Can a value of type `source` be used where `target` is expected, without a
+# written conversion?
+#
+# Widening only: i8 -> i32 is fine, i32 -> i8 is not (that is the truncation
+# NX0302 exists for). References coerce to slices. Everything else needs an
+# explicit cast or an explicit conversion function.
 func assignable(target, source) -> bool {
     if (target == 0 || source == 0) { return true; }
     if (target.kind == TY_ERROR || source.kind == TY_ERROR) { return true; }
@@ -289,8 +289,8 @@ func is_integer(t) -> bool {
 
 # ─── Checker ───────────────────────────────────────────────────────────────
 
-/// What the later passes need from this one: the type of every function
-/// signature, so a call can be checked without re-deriving it.
+# What the later passes need from this one: the type of every function
+# signature, so a call can be checked without re-deriving it.
 class TypeInfo {
     var signatures: Vec[Symbol];
     var function_count: u32;
@@ -391,8 +391,8 @@ class TypeChecker {
         return;
     }
 
-    /// Returns true when the block always terminates (ends in return/break/
-    /// continue), which is what the return-path check needs.
+    # Returns true when the block always terminates (ends in return/break/
+    # continue), which is what the return-path check needs.
     func check_block(block) -> bool {
         var terminates = false;
 
@@ -871,8 +871,8 @@ func type_name(t) -> &str {
     return t.name;
 }
 
-/// Resolve a type written as text (the resolver stores types as text, because a
-/// symbol table with a string field is easier to serialise than one with a graph).
+# Resolve a type written as text (the resolver stores types as text, because a
+# symbol table with a string field is easier to serialise than one with a graph).
 func type_from_name(text: &str, info) -> Type {
     if (text.len == 0) { return T_ERROR; }
     var builtin = primitive(text);
@@ -911,9 +911,9 @@ func is_comparison_op(operator: &str) -> bool {
     return false;
 }
 
-/// Casts are allowed between numerics and between pointers, and nowhere else. A
-/// struct-to-struct cast is not a cast, it is a reinterpretation, and this language
-/// does not have one.
+# Casts are allowed between numerics and between pointers, and nowhere else. A
+# struct-to-struct cast is not a cast, it is a reinterpretation, and this language
+# does not have one.
 func cast_allowed(source, target) -> bool {
     if (source.kind == TY_ERROR || target.kind == TY_ERROR) { return true; }
     if (is_numeric(source) == true && is_numeric(target) == true) { return true; }

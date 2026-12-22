@@ -1,20 +1,20 @@
-/// nux_backend/script — the linker script, generated from the target descriptor
-///
-/// `nuxstd/bare/start.nux` walks `__bss_start`, `__bss_end`, `__data_load`, `__data_start` and
-/// `__data_end`. Something has to define those, and in a C project that something is a linker script
-/// written by hand, copied between projects, and usually wrong in one of the ways that only shows up on
-/// the second boot.
-///
-/// Here the script is generated from the target descriptor, which means:
-///
-///   * the memory regions come from the same numbers the size check uses, so the script and the build
-///     cannot disagree about how much flash the part has;
-///   * the symbols startup depends on are emitted by construction, not by memory;
-///   * the vector table is placed first, because on every ARM and RISC-V part the hardware reads it from
-///     address zero (or from the vector base) and a table anywhere else is a part that will not boot.
-///
-/// The output is plain GNU ld syntax, so it can be inspected, diffed, and — when a board needs something
-/// unusual — edited by hand and passed with `--script`.
+# nux_backend/script — the linker script, generated from the target descriptor
+#
+# `nuxstd/bare/start.nux` walks `__bss_start`, `__bss_end`, `__data_load`, `__data_start` and
+# `__data_end`. Something has to define those, and in a C project that something is a linker script
+# written by hand, copied between projects, and usually wrong in one of the ways that only shows up on
+# the second boot.
+#
+# Here the script is generated from the target descriptor, which means:
+#
+#   * the memory regions come from the same numbers the size check uses, so the script and the build
+#     cannot disagree about how much flash the part has;
+#   * the symbols startup depends on are emitted by construction, not by memory;
+#   * the vector table is placed first, because on every ARM and RISC-V part the hardware reads it from
+#     address zero (or from the vector base) and a table anywhere else is a part that will not boot.
+#
+# The output is plain GNU ld syntax, so it can be inspected, diffed, and — when a board needs something
+# unusual — edited by hand and passed with `--script`.
 
 @[profile(P0)]
 
@@ -24,8 +24,8 @@ import "nux_backend/baremetal";
 
 # ─── Generation ────────────────────────────────────────────────────────────
 
-/// Generate a linker script for a target. Returns the byte count written, or Err when the buffer is too
-/// small — a truncated script is worse than none, because ld will happily produce an image from it.
+# Generate a linker script for a target. Returns the byte count written, or Err when the buffer is too
+# small — a truncated script is worse than none, because ld will happily produce an image from it.
 func generate_script(target, stack_size: usize, out: *u8, capacity: usize) -> Result[usize, &str> {
     var position: usize = 0;
 
@@ -108,8 +108,8 @@ func generate_script(target, stack_size: usize, out: *u8, capacity: usize) -> Re
     return Result[usize, &str].ok_val(position);
 }
 
-/// The symbols the script defines, in one place. `nux check` can compare a hand-written script against this
-/// list, and the startup module's comments can point at it — which is what keeps the two in step.
+# The symbols the script defines, in one place. `nux check` can compare a hand-written script against this
+# list, and the startup module's comments can point at it — which is what keeps the two in step.
 func required_symbols() -> Vec[&str> {
     var symbols = Vec[&str].new();
     var ignored = symbols.push("__bss_start");
@@ -124,11 +124,11 @@ func required_symbols() -> Vec[&str> {
     return symbols;
 }
 
-/// Check that a script defines every symbol startup needs.
-///
-/// This is the check that would have caught every "uninitialised global on the second boot" bug: the
-/// startup code silently does nothing when a symbol is missing, because a missing symbol in a generated
-/// script is a zero address rather than a link error.
+# Check that a script defines every symbol startup needs.
+#
+# This is the check that would have caught every "uninitialised global on the second boot" bug: the
+# startup code silently does nothing when a symbol is missing, because a missing symbol in a generated
+# script is a zero address rather than a link error.
 func verify_script(script_text: &str) -> Result[usize, &str> {
     var required = required_symbols();
     var found: usize = 0;
@@ -170,8 +170,8 @@ func line(out: *u8, capacity: usize, position: usize, text: &str) -> usize {
     return position + text.len + 1;
 }
 
-/// Hex, eight digits, lower case, with no `0x` prefix — the caller adds it so a memory address and a size
-/// read differently in the script.
+# Hex, eight digits, lower case, with no `0x` prefix — the caller adds it so a memory address and a size
+# read differently in the script.
 func hex(value: u32) -> &str {
     var buffer: [u8; 8];
     var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
@@ -185,7 +185,7 @@ func hex(value: u32) -> &str {
     return str_from_raw(&buffer, 8);
 }
 
-/// Decimal, for sizes. A length in hex is a length nobody checks against the datasheet.
+# Decimal, for sizes. A length in hex is a length nobody checks against the datasheet.
 func dec(value: u32) -> &str {
     return u32_to_str(value);
 }

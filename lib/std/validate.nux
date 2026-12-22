@@ -1,21 +1,21 @@
-/// std::validate — is this input believable?
-///
-/// In a system that must survive broken hardware, the dangerous case is not a
-/// missing value: it is a plausible wrong one. A sensor that fails high reads
-/// 65535, which is a legal number; a stuck sensor reads the same value forever,
-/// which is also legal. This module is the layer that says "legal but not
-/// believable" and refuses the reading before it reaches the control loop.
-///
-/// Every function here is allocation-free, total, and takes no locks, so it is
-/// safe to call from an interrupt handler.
+# std::validate — is this input believable?
+#
+# In a system that must survive broken hardware, the dangerous case is not a
+# missing value: it is a plausible wrong one. A sensor that fails high reads
+# 65535, which is a legal number; a stuck sensor reads the same value forever,
+# which is also legal. This module is the layer that says "legal but not
+# believable" and refuses the reading before it reaches the control loop.
+#
+# Every function here is allocation-free, total, and takes no locks, so it is
+# safe to call from an interrupt handler.
 
 @[no_std]
 @[deterministic]
 
 # ─── Why a reading was rejected ─────────────────────────────────────────────
 
-/// Rejection reasons are a closed set, so a fault log can count them without
-/// parsing strings. Values are stable and go into the blackbox verbatim.
+# Rejection reasons are a closed set, so a fault log can count them without
+# parsing strings. Values are stable and go into the blackbox verbatim.
 const REASON_NONE: u8        = 0;
 const REASON_NOT_A_NUMBER: u8 = 1;   # NaN / infinity
 const REASON_OUT_OF_RANGE: u8 = 2;   # outside the sensor's physical limits
@@ -24,7 +24,7 @@ const REASON_STUCK: u8        = 4;   # unchanged for too long
 const REASON_IMPLAUSIBLE: u8  = 5;   # outside the operating envelope
 const REASON_DISAGREEMENT: u8 = 6;   # channels disagree beyond tolerance
 
-/// A validated reading: the value, plus what the validator did to it.
+# A validated reading: the value, plus what the validator did to it.
 class Reading {
     var value: f32;
     var valid: bool;
@@ -47,8 +47,8 @@ class Reading {
 
 # ─── Range ──────────────────────────────────────────────────────────────────
 
-/// Physical limits of a channel. Outside these the sensor is broken, not the
-/// process, so this check runs before anything else.
+# Physical limits of a channel. Outside these the sensor is broken, not the
+# process, so this check runs before anything else.
 class Range {
     var lo: f32;
     var hi: f32;
@@ -68,9 +68,9 @@ class Range {
 
 # ─── Rate of change ─────────────────────────────────────────────────────────
 
-/// A temperature cannot go from 20 °C to 300 °C between two samples 10 ms
-/// apart. If it did, the wire is broken — the value itself may still be in
-/// range, which is why range checking alone is not enough.
+# A temperature cannot go from 20 °C to 300 °C between two samples 10 ms
+# apart. If it did, the wire is broken — the value itself may still be in
+# range, which is why range checking alone is not enough.
 class RateLimiter {
     var last: f32;
     var max_delta_per_sample: f32;
@@ -100,8 +100,8 @@ class RateLimiter {
 
 # ─── Stuck value ────────────────────────────────────────────────────────────
 
-/// A sensor that returns the same value N times in a row is either perfectly
-/// stable or dead. In flight, assume dead until proven otherwise.
+# A sensor that returns the same value N times in a row is either perfectly
+# stable or dead. In flight, assume dead until proven otherwise.
 class StuckDetector {
     var last: f32;
     var identical_count: u32;
@@ -129,9 +129,9 @@ class StuckDetector {
 
 # ─── Cross-channel voting ───────────────────────────────────────────────────
 
-/// Three redundant sensors, one believable value. Median of three rejects a
-/// single channel that fails high, fails low, or sticks — which is why TMR
-/// hardware is only half the job and this is the other half.
+# Three redundant sensors, one believable value. Median of three rejects a
+# single channel that fails high, fails low, or sticks — which is why TMR
+# hardware is only half the job and this is the other half.
 class ChannelVote {
     var tolerance: f32;
 
@@ -139,10 +139,10 @@ class ChannelVote {
         this.tolerance = tol;
     }
 
-    /// Returns the median when all three agree within tolerance, otherwise a
-    /// rejected reading carrying REASON_DISAGREEMENT. Never returns an average:
-    /// averaging a broken channel with two good ones moves the value toward the
-    /// fault, which is exactly wrong.
+    # Returns the median when all three agree within tolerance, otherwise a
+    # rejected reading carrying REASON_DISAGREEMENT. Never returns an average:
+    # averaging a broken channel with two good ones moves the value toward the
+    # fault, which is exactly wrong.
     func vote(&self, a: f32, b: f32, c: f32) -> Reading {
         if (a != a || b != b || c != c) {
             var bad = Reading { value: 0.0 };
@@ -181,9 +181,9 @@ func min3(a: f32, b: f32, c: f32) -> f32 {
 
 # ─── Composite pipeline ─────────────────────────────────────────────────────
 
-/// The validator a driver actually holds: range, then rate, then stuck. Order
-/// matters — rate checking an out-of-range value would poison the baseline for
-/// the next good sample.
+# The validator a driver actually holds: range, then rate, then stuck. Order
+# matters — rate checking an out-of-range value would poison the baseline for
+# the next good sample.
 class ChannelValidator {
     var range: Range;
     var rate: RateLimiter;
@@ -228,9 +228,9 @@ class ChannelValidator {
         return good;
     }
 
-    /// Fraction of samples rejected since boot. A driver that reports this in
-    /// telemetry turns "the sensor is flaky" into a number an operator can act
-    /// on before the control loop does.
+    # Fraction of samples rejected since boot. A driver that reports this in
+    # telemetry turns "the sensor is flaky" into a number an operator can act
+    # on before the control loop does.
     func reject_rate(&self) -> f32 {
         if (this.samples == 0) { return 0.0; }
         return (this.rejects as f32) / (this.samples as f32);
@@ -239,9 +239,9 @@ class ChannelValidator {
 
 # ─── Input validation for commands ──────────────────────────────────────────
 
-/// Validate a command before it moves an actuator. Commands come from outside
-/// (ground, an operator, a parsed packet) and are the least trustworthy data in
-/// the system.
+# Validate a command before it moves an actuator. Commands come from outside
+# (ground, an operator, a parsed packet) and are the least trustworthy data in
+# the system.
 func validate_command(value: f32, lo: f32, hi: f32) -> Result[f32, u8] {
     if (value != value) { return Result.err_val(REASON_NOT_A_NUMBER); }
     if (value < lo || value > hi) { return Result.err_val(REASON_OUT_OF_RANGE); }

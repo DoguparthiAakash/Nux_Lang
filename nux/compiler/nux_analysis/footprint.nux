@@ -1,21 +1,21 @@
-/// nux_analysis/footprint — what the program costs, measured and enforced
-///
-/// "Runs on very little memory" is a claim until something counts the bytes. This module counts them, compares
-/// them against the budget the program declared, and names the functions responsible when the budget is blown.
-///
-/// The four numbers that matter, and why each is separate:
-///
-///   * **static RAM** — globals, statics and pools. Known at link time, and the number that decides whether the
-///     program fits a part at all.
-///   * **stack** — the worst-case chain, which is *not* the sum of all frames. A program can have a large
-///     total frame size and a small stack, and the other way round.
-///   * **code** — flash. Cheap on most parts and the binding constraint on the smallest ones.
-///   * **per-function cost** — the only number that tells you what to fix. A total that is 200 bytes over is
-///     useless without knowing that one function's frame is 180 of them.
-///
-/// The estimates are stated as estimates. Instruction bytes come from a per-architecture average rather than a
-/// real encoding, because the encoder lives in the assembler and this pass runs before it. A budget check that
-/// pretends to be exact is worse than one that says "within 5%".
+# nux_analysis/footprint — what the program costs, measured and enforced
+#
+# "Runs on very little memory" is a claim until something counts the bytes. This module counts them, compares
+# them against the budget the program declared, and names the functions responsible when the budget is blown.
+#
+# The four numbers that matter, and why each is separate:
+#
+#   * **static RAM** — globals, statics and pools. Known at link time, and the number that decides whether the
+#     program fits a part at all.
+#   * **stack** — the worst-case chain, which is *not* the sum of all frames. A program can have a large
+#     total frame size and a small stack, and the other way round.
+#   * **code** — flash. Cheap on most parts and the binding constraint on the smallest ones.
+#   * **per-function cost** — the only number that tells you what to fix. A total that is 200 bytes over is
+#     useless without knowing that one function's frame is 180 of them.
+#
+# The estimates are stated as estimates. Instruction bytes come from a per-architecture average rather than a
+# real encoding, because the encoder lives in the assembler and this pass runs before it. A budget check that
+# pretends to be exact is worse than one that says "within 5%".
 
 @[profile(P0)]
 
@@ -26,8 +26,8 @@ import "nux_lower/mir";
 
 # ─── Budget ────────────────────────────────────────────────────────────────
 
-/// What a program is allowed to cost. Declared per project — `@[budget(ram = 8192, flash = 65536)]` — because
-/// the numbers belong to the part, not to the language.
+# What a program is allowed to cost. Declared per project — `@[budget(ram = 8192, flash = 65536)]` — because
+# the numbers belong to the part, not to the language.
 class Budget {
     var ram_bytes: u32;
     var flash_bytes: u32;
@@ -50,7 +50,7 @@ class Budget {
 
 # ─── Measurement ───────────────────────────────────────────────────────────
 
-/// One function's contribution. Kept per function because the aggregate is not actionable and this is.
+# One function's contribution. Kept per function because the aggregate is not actionable and this is.
 class FunctionCost {
     var name: &str;
     var frame_bytes: u32;
@@ -88,8 +88,8 @@ class Footprint {
         };
     }
 
-    /// Total RAM the program needs at run time: statics plus the stack. This is the number to compare against
-    /// the part's SRAM, and the number that decides whether an 8 KB part can run it.
+    # Total RAM the program needs at run time: statics plus the stack. This is the number to compare against
+    # the part's SRAM, and the number that decides whether an 8 KB part can run it.
     func total_ram(&self) -> u32 {
         return this.static_ram + this.stack_bytes;
     }
@@ -98,8 +98,8 @@ class Footprint {
         return this.functions.length();
     }
 
-    /// The largest frames, biggest first. This is the list that makes a budget failure actionable: nine times
-    /// out of ten, one function is the problem.
+    # The largest frames, biggest first. This is the list that makes a budget failure actionable: nine times
+    # out of ten, one function is the problem.
     func largest_frames(&self, count: usize) -> Vec[FunctionCost] {
         var sorted = Vec[FunctionCost].new();
 
@@ -135,11 +135,11 @@ class Footprint {
 
 # ─── Estimation ────────────────────────────────────────────────────────────
 
-/// Average encoded size of one MIR instruction, per architecture.
-///
-/// These are averages measured over the instruction mix this compiler emits: loads and stores dominate, and
-/// they are the wide ones on both architectures. The figure is used to answer "is this function unusually
-/// large", not "will the image be exactly this size" — the linker knows the latter.
+# Average encoded size of one MIR instruction, per architecture.
+#
+# These are averages measured over the instruction mix this compiler emits: loads and stores dominate, and
+# they are the wide ones on both architectures. The figure is used to answer "is this function unusually
+# large", not "will the image be exactly this size" — the linker knows the latter.
 func average_instruction_bytes(arch: &str) -> u32 {
     if (equals(arch, "armv6m") == true) { return 3; }     # Thumb: 2-byte common, 4-byte wide
     if (equals(arch, "armv7m") == true) { return 3; }
@@ -149,10 +149,10 @@ func average_instruction_bytes(arch: &str) -> u32 {
     return 4;
 }
 
-/// Measure a module against a target architecture.
-///
-/// `stack_report` comes from `nux_analysis/stack`; it is passed in rather than recomputed because the call-graph
-/// walk is the expensive part and it has already been done.
+# Measure a module against a target architecture.
+#
+# `stack_report` comes from `nux_analysis/stack`; it is passed in rather than recomputed because the call-graph
+# walk is the expensive part and it has already been done.
 func measure(module, arch: &str, stack_report) -> Footprint {
     var footprint = Footprint.init();
     var per_instruction = average_instruction_bytes(arch);
@@ -219,11 +219,11 @@ class Verdict {
     }
 }
 
-/// Compare a measurement against a budget.
-///
-/// Three separate comparisons, because the fixes differ: RAM over means fewer globals or a smaller pool, flash
-/// over means less code, and stack over means a shallower call chain. One combined "does not fit" would tell a
-/// developer nothing about which of the three to change.
+# Compare a measurement against a budget.
+#
+# Three separate comparisons, because the fixes differ: RAM over means fewer globals or a smaller pool, flash
+# over means less code, and stack over means a shallower call chain. One combined "does not fit" would tell a
+# developer nothing about which of the three to change.
 func check(footprint, budget) -> Verdict {
     var verdict = Verdict.init();
     if (budget.is_declared == false) { return verdict; }
@@ -266,8 +266,8 @@ func describe_overage(verdict) -> &str {
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// The size report. Totals first, then the worst offenders, because a total tells you whether there is a
-/// problem and the list tells you what to do about it.
+# The size report. Totals first, then the worst offenders, because a total tells you whether there is a
+# problem and the list tells you what to do about it.
 func report(footprint, budget) {
     print("footprint:\n");
     print("  static RAM: ", u32_text(footprint.static_ram), " bytes (",
@@ -295,8 +295,8 @@ func report(footprint, budget) {
     return;
 }
 
-/// A one-line summary for the build log. The full report is for a person; this is for CI, where a line per
-/// build is all anyone reads.
+# A one-line summary for the build log. The full report is for a person; this is for CI, where a line per
+# build is all anyone reads.
 func summary_line(footprint, budget) -> &str {
     var verdict = check(footprint, budget);
     var text = "footprint: " + u32_text(footprint.total_ram()) + " B RAM, "
@@ -310,8 +310,8 @@ func summary_line(footprint, budget) -> &str {
 
 # ─── Advice ────────────────────────────────────────────────────────────────
 
-/// What to do about a footprint that does not fit. Returned as a list because the useful answer depends on
-/// which of the three budgets was blown, and a generic suggestion is a suggestion nobody follows.
+# What to do about a footprint that does not fit. Returned as a list because the useful answer depends on
+# which of the three budgets was blown, and a generic suggestion is a suggestion nobody follows.
 func suggestions(footprint, budget) -> Vec[&str] {
     var advice = Vec[&str].new();
     var verdict = check(footprint, budget);

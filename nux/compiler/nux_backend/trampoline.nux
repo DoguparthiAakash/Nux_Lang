@@ -1,23 +1,23 @@
-/// nux_backend/trampoline — the code around an interrupt handler
-///
-/// `nuxstd/bare/vectors.nux` registers handlers and counts dispatch. This is the part that actually runs
-/// when the hardware vectors: save the caller's registers, tell the dispatcher which interrupt fired, call
-/// the handler, restore, return.
-///
-/// It is generated rather than written in a library because the correct sequence depends on the core:
-///
-///   * **ARMv6-M / ARMv7-M** stack r0-r3, r12, lr and pc on exception entry, so a handler written in a
-///     high-level language must save r4-r7 and the callee-saved registers the compiler will use.
-///   * **RISC-V** stacks nothing, so every register the handler touches must be saved by the trampoline.
-///
-/// Getting this wrong is not a subtle bug: it corrupts the interrupted context and the system fails in a
-/// place unrelated to the interrupt. So the sequence lives in one function per architecture, with the
-/// reasoning next to it, instead of being copied into every driver.
-///
-/// The one rule the handler itself must follow is in the contract this module emits: **acknowledge the
-/// source before returning**, or the interrupt fires again immediately and the system never leaves the
-/// handler. That is the single most common embedded hang, and it is a review item, not something a
-/// trampoline can check at run time.
+# nux_backend/trampoline — the code around an interrupt handler
+#
+# `nuxstd/bare/vectors.nux` registers handlers and counts dispatch. This is the part that actually runs
+# when the hardware vectors: save the caller's registers, tell the dispatcher which interrupt fired, call
+# the handler, restore, return.
+#
+# It is generated rather than written in a library because the correct sequence depends on the core:
+#
+#   * **ARMv6-M / ARMv7-M** stack r0-r3, r12, lr and pc on exception entry, so a handler written in a
+#     high-level language must save r4-r7 and the callee-saved registers the compiler will use.
+#   * **RISC-V** stacks nothing, so every register the handler touches must be saved by the trampoline.
+#
+# Getting this wrong is not a subtle bug: it corrupts the interrupted context and the system fails in a
+# place unrelated to the interrupt. So the sequence lives in one function per architecture, with the
+# reasoning next to it, instead of being copied into every driver.
+#
+# The one rule the handler itself must follow is in the contract this module emits: **acknowledge the
+# source before returning**, or the interrupt fires again immediately and the system never leaves the
+# handler. That is the single most common embedded hang, and it is a review item, not something a
+# trampoline can check at run time.
 
 @[profile(P0)]
 
@@ -27,11 +27,11 @@ import "nux_backend/baremetal";
 
 # ─── Vector table emission ─────────────────────────────────────────────────
 
-/// Emit the vector table as words: the initial stack pointer, then one address per vector.
-///
-/// An unregistered vector gets the default handler's address rather than zero. A zero entry in a vector
-/// table is a jump to address zero, which on most parts is a hard fault loop with no evidence; a default
-/// handler that names the vector is a crash you can read.
+# Emit the vector table as words: the initial stack pointer, then one address per vector.
+#
+# An unregistered vector gets the default handler's address rather than zero. A zero entry in a vector
+# table is a jump to address zero, which on most parts is a hard fault loop with no evidence; a default
+# handler that names the vector is a crash you can read.
 func emit_vector_table(table, target, default_handler_address: usize, out: *u8, capacity: usize) -> Result[usize, &str> {
     var words = table.entries.length() + 1;      # +1 for the initial stack pointer
     if (capacity < words * 4) {
@@ -57,18 +57,18 @@ func emit_vector_table(table, target, default_handler_address: usize, out: *u8, 
     return Result[usize, &str].ok_val(position);
 }
 
-/// How many bytes a vector table needs. Used to size the section before the layout pass runs.
+# How many bytes a vector table needs. Used to size the section before the layout pass runs.
 func vector_table_size(table) -> usize {
     return (table.entries.length() + 1) * 4;
 }
 
 # ─── Handler trampolines ───────────────────────────────────────────────────
 
-/// Emit the prologue for an interrupt handler on the given architecture.
-///
-/// The saved set is the callee-saved registers plus the link register, which is exactly what the ABI says a
-/// called function may not clobber. Saving more is wasted cycles in the one place where they cost most;
-/// saving less is corruption that appears somewhere else entirely.
+# Emit the prologue for an interrupt handler on the given architecture.
+#
+# The saved set is the callee-saved registers plus the link register, which is exactly what the ABI says a
+# called function may not clobber. Saving more is wasted cycles in the one place where they cost most;
+# saving less is corruption that appears somewhere else entirely.
 func emit_prologue(arch: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
     var position: usize = 0;
 
@@ -106,8 +106,8 @@ func emit_prologue(arch: &str, out: *u8, capacity: usize) -> Result[usize, &str>
     return Result[usize, &str].err_val("no trampoline for this architecture");
 }
 
-/// Emit the epilogue. The inverse of the prologue, in reverse order, ending in the return-from-exception
-/// the core expects.
+# Emit the epilogue. The inverse of the prologue, in reverse order, ending in the return-from-exception
+# the core expects.
 func emit_epilogue(arch: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
     var position: usize = 0;
 
@@ -145,12 +145,12 @@ func emit_epilogue(arch: &str, out: *u8, capacity: usize) -> Result[usize, &str>
     return Result[usize, &str].err_val("no trampoline for this architecture");
 }
 
-/// Emit a complete handler: prologue, call the dispatcher with the interrupt number, call the registered
-/// handler, epilogue.
-///
-/// The two calls are separate on purpose. `nux_isr_enter` does the bookkeeping that must happen even when
-/// the handler is missing (the nesting count, the unhandled tally), and the handler call is what the driver
-/// registered. Collapsing them would put bookkeeping in every driver.
+# Emit a complete handler: prologue, call the dispatcher with the interrupt number, call the registered
+# handler, epilogue.
+#
+# The two calls are separate on purpose. `nux_isr_enter` does the bookkeeping that must happen even when
+# the handler is missing (the nesting count, the unhandled tally), and the handler call is what the driver
+# registered. Collapsing them would put bookkeeping in every driver.
 func emit_handler(arch: &str, irq: usize, handler_symbol: &str, out: *u8, capacity: usize) -> Result[usize, &str> {
     var position: usize = 0;
 
@@ -178,8 +178,8 @@ func emit_handler(arch: &str, irq: usize, handler_symbol: &str, out: *u8, capaci
 
 # ─── Contract ──────────────────────────────────────────────────────────────
 
-/// The rules an interrupt handler must follow. Emitted as a comment into generated assembly and printed by
-/// `nux doc`, because the trampoline can enforce the register discipline but not these.
+# The rules an interrupt handler must follow. Emitted as a comment into generated assembly and printed by
+# `nux doc`, because the trampoline can enforce the register discipline but not these.
 func handler_contract() -> Vec[&str> {
     var rules = Vec[&str].new();
 
@@ -193,10 +193,10 @@ func handler_contract() -> Vec[&str> {
     return rules;
 }
 
-/// Check a handler against the rules that are mechanically checkable: no allocation, no unbounded loop.
-///
-/// The rest are review items. A checker that pretends to verify "acknowledge the source" would be wrong
-/// often enough to be ignored, and a checker people ignore is worse than a checklist people read.
+# Check a handler against the rules that are mechanically checkable: no allocation, no unbounded loop.
+#
+# The rest are review items. A checker that pretends to verify "acknowledge the source" would be wrong
+# often enough to be ignored, and a checker people ignore is worse than a checklist people read.
 func check_handler(body_text: &str) -> Result<u32, &str> {
     var problems: u32 = 0;
 
