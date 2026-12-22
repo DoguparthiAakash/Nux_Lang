@@ -141,6 +141,27 @@ The design and the honest status of each piece are in
 Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fault`,
 `std/blackbox`, `std/contracts`) live in `lib/std/`.
 
+### Toolchain internals
+
+| Path | What it does |
+|---|---|
+| `nux/compiler/nux_lower/mir.nux` | typed MIR, structural verifier, call graph |
+| `nux/compiler/nux_backend/regalloc.nux` | linear-scan allocation with a known worst case |
+| `nux/compiler/nux_backend/isel_riscv32.nux` | RV32IM selection, checked-arithmetic lowering |
+| `nux/compiler/nux_backend/isel_armv6m.nux` | Thumb-1 selection, software divide |
+| `nux/compiler/nux_backend/baremetal.nux` | target descriptors, layout, vectors, image writers |
+| `nux/compiler/nux_analysis/stack.nux` | worst-case stack depth and chain |
+| `nux/compiler/nux_analysis/wcet.nux` | static timing bound, per-instruction costs |
+| `nux/compiler/nux_typeck/units.nux` | dimension checking, erased before codegen |
+| `nux/compiler/nux_driver/commands.nux` | `nux build/check/verify/stack/wcet/support` |
+
+### Guides
+
+- [Porting to a new chip](docs/PORTING_GUIDE.md) — descriptor to blinking LED,
+  including the parts that are genuinely hard.
+- [Safety case template](docs/SAFETY_CASE_TEMPLATE.md) — the argument and the
+  evidence, section by section.
+
 ## License
 
 MIT License
