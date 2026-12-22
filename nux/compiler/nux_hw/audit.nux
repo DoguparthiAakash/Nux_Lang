@@ -1,0 +1,273 @@
+# nux_hw/audit — checking a program's device accesses against the description
+#
+# A driver that resolves its registers from a description is only as safe as the accesses it makes: a stray write
+# to an address that happens to be inside a peripheral is not caught by the type system, and on real hardware it is
+# how a GPIO driver disables the UART next door.
+#
+# So this module takes the device accesses a program makes — address, width, read or write, and where in the source
+# it came from — and checks each one against the machine description:
+#
+#   * is the address inside a peripheral the description knows about?
+#   * is the offset a register that peripheral describes?
+#   * does the access width match the register's width?
+#   * is it a write to a read-only register, or a read of a write-only one?
+#
+# Every finding carries the reason and the address, because "device access violation" sends a developer to a
+# debugger while "write to 0x40004008, which is TXBUF, a write-only register, width 8, accessed as 32" does not.
+#
+# What this is not: a memory-safety check. An address outside every peripheral is not an error here — it may be a
+# stack write — it is simply not a device access, and the audit ignores it. The distinction is what keeps the report
+# readable on a real program.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "nux_hw/descriptor";
+
+# One device access, as the lowering pass records it.
+class Access {
+    var address: usize;
+    var width: u8;            # 8, 16 or 32
+    var is_write: bool;
+    var source_line: u32;
+
+    func init(addr: usize, w: u8, write: bool, line: u32) -> Access {
+        return Access { address: addr, width: w, is_write: write, source_line: line };
+    }
+}
+
+# How serious a finding is. Severity exists because a report that treats every finding the same gets ignored as a
+# whole; a write to an undescribed address is a bug, a width mismatch is usually a typo, and neither should drown
+# the other out.
+const AUDIT_INFO: u8 = 0;
+const AUDIT_WARNING: u8 = 1;
+const AUDIT_ERROR: u8 = 2;
+
+class Finding {
+    var severity: u8;
+    var code: &str;
+    var address: usize;
+    var message: &str;
+    var source_line: u32;
+
+    func init(sev: u8, c: &str, addr: usize, msg: &str, line: u32) -> Finding {
+        return Finding {
+            severity: sev,
+            code: c,
+            address: addr,
+            message: msg,
+            source_line: line
+        };
+    }
+}
+
+class AuditReport {
+    var findings: Vec[Finding];
+    var accesses_checked: u32;
+    var device_accesses: u32;
+    var errors: u32;
+    var warnings: u32;
+
+    func init() {
+        return AuditReport {
+            findings: Vec[Finding].new(),
+            accesses_checked: 0,
+            device_accesses: 0,
+            errors: 0,
+            warnings: 0
+        };
+    }
+
+    func add(finding) {
+        var ignored = this.findings.push(finding);
+
+        if (finding.severity == AUDIT_ERROR) { this.errors = this.errors + 1; }
+        else if (finding.severity == AUDIT_WARNING) { this.warnings = this.warnings + 1; }
+        return this;
+    }
+
+    func is_clean(&self) -> bool {
+        return this.errors == 0;
+    }
+}
+
+# ─── The audit ─────────────────────────────────────────────────────────────
+
+# Find the peripheral containing an address, or zero.
+func peripheral_at(machine, address: usize) {
+    var i: usize = 0;
+    while (i < machine.peripherals.length()) {
+        var peripheral = machine.peripherals.get(i);
+
+        # A peripheral's extent is its highest described register offset plus the register's width. Deriving it
+        # rather than declaring it means the description cannot disagree with itself about how big a peripheral is.
+        var extent = 0;
+        var r: usize = 0;
+        while (r < peripheral.registers.length()) {
+            var register = peripheral.registers.get(r);
+            var end = register.offset + (register.width as usize);
+            if (end > extent) { extent = end; }
+            r = r + 1;
+        }
+
+        if (address >= peripheral.base && address < peripheral.base + extent) {
+            return peripheral;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The register described at an exact address inside a peripheral, or zero.
+func register_at(peripheral, address: usize) {
+    var i: usize = 0;
+    while (i < peripheral.registers.length()) {
+        var register = peripheral.registers.get(i);
+        if (peripheral.base + register.offset == address) {
+            return register;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Register access modes, matching `descriptor.nux`.
+const ACCESS_READ_ONLY: u8 = 0;
+const ACCESS_WRITE_ONLY: u8 = 1;
+const ACCESS_READ_WRITE: u8 = 2;
+const ACCESS_WRITE_ONE_TO_CLEAR: u8 = 3;
+
+/// Check one access against the description.
+func check_access(machine, access) -> Vec[Finding] {
+    var findings = Vec[Finding].new();
+
+    var peripheral = peripheral_at(machine, access.address);
+    if (peripheral == 0) {
+        # Not a device access at all: it is somebody else's memory, and this audit has nothing to say about it.
+        return findings;
+    }
+
+    var register = register_at(peripheral, access.address);
+    if (register == 0) {
+        var message = "access at 0x" + hex(access.address as u32)
+            + " is inside " + peripheral.name + " but is not a described register";
+        var ignored = findings.push(
+            Finding.init(AUDIT_ERROR, "NX0510", access.address, message, access.source_line));
+        return findings;
+    }
+
+    # Width: a 32-bit access to an 8-bit register reads or writes its neighbours on most parts.
+    if (access.width != register.width) {
+        var message = "access to " + register.name + " at 0x" + hex(access.address as u32)
+            + " is " + u8_text(access.width) + " bits but the register is " + u8_text(register.width);
+        var ignored_width = findings.push(
+            Finding.init(AUDIT_WARNING, "NX0511", access.address, message, access.source_line));
+    }
+
+    # Direction: the two ways to get this wrong are both silent.
+    if (access.is_write == true && register.access == ACCESS_READ_ONLY) {
+        var message = "write to " + register.name + " at 0x" + hex(access.address as u32)
+            + ", which the description marks read-only";
+        var ignored_ro = findings.push(
+            Finding.init(AUDIT_ERROR, "NX0512", access.address, message, access.source_line));
+    }
+
+    if (access.is_write == false && register.access == ACCESS_WRITE_ONLY) {
+        var message = "read of " + register.name + " at 0x" + hex(access.address as u32)
+            + ", which the description marks write-only";
+        var ignored_wo = findings.push(
+            Finding.init(AUDIT_WARNING, "NX0513", access.address, message, access.source_line));
+    }
+
+    return findings;
+}
+
+/// Audit a whole program's access list.
+func audit(machine, accesses) -> AuditReport {
+    var report = AuditReport.init();
+
+    var i: usize = 0;
+    while (i < accesses.length()) {
+        var access = accesses.get(i);
+        report.accesses_checked = report.accesses_checked + 1;
+
+        var peripheral = peripheral_at(machine, access.address);
+        if (peripheral != 0) { report.device_accesses = report.device_accesses + 1; }
+
+        var findings = check_access(machine, access);
+        var f: usize = 0;
+        while (f < findings.length()) {
+            report.add(findings.get(f));
+            f = f + 1;
+        }
+
+        i = i + 1;
+    }
+
+    return report;
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+/// The report. Totals first, then the findings by severity, because a program with one error and forty warnings
+/// needs the error at the top of the list.
+func report(audit_report) {
+    print("device audit: ", u32_text(audit_report.device_accesses), " device accesses of ",
+          u32_text(audit_report.accesses_checked), " checked, ",
+          u32_text(audit_report.errors), " errors, ",
+          u32_text(audit_report.warnings), " warnings\n");
+
+    var severity: u8 = AUDIT_ERROR;
+    var pass: u32 = 0;
+    while (pass < 2) {
+        var i: usize = 0;
+        while (i < audit_report.findings.length()) {
+            var finding = audit_report.findings.get(i);
+
+            if (finding.severity == severity) {
+                if (finding.severity == AUDIT_ERROR) { print("  error   "); }
+                else { print("  warning "); }
+
+                print(finding.code, " line ", u32_text(finding.source_line), ": ");
+                print(finding.message);
+                print("\n");
+            }
+            i = i + 1;
+        }
+
+        severity = AUDIT_WARNING;
+        pass = pass + 1;
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func u8_text(value: u8) -> &str {
+    return u32_text(value as u32);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

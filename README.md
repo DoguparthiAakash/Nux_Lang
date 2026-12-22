@@ -199,6 +199,10 @@ executes natively — and the compiler derives the rest.
   compare, and a field in the wrong bits is caught without hardware
 - `nux_hw/driver_uart.nux` — one UART driver for every described part: it resolves the status and data registers
   by field name from the description, so there is nothing to port
+- `nux_hw/driver_gpio.nux` — the same for pins, including the parts where direction is one bit per pin and the
+  parts where it is two
+- `nux_hw/audit.nux` — checks every device access in a program against the description: undescribed registers,
+  width mismatches, writes to read-only registers, reads of write-only ones
 - `nux/targets/msp430g2553.nuxh` — a real 512-byte-RAM part described in full, with no assembly anywhere
 
 ### Fitting in kilobytes

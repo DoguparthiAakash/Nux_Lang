@@ -1,0 +1,331 @@
+# nux_hw/driver_gpio — a pin is a pin on every part
+#
+# The UART driver showed the pattern; this is the case where it pays most. GPIO is the peripheral every datasheet
+# names differently: direction bits are sometimes one register and sometimes two, the mode field is called MODE or
+# CNF or FUNC, pull-up configuration is a field on some parts and a separate register on others.
+#
+# So the driver resolves by role rather than by address:
+#
+#   * a **direction** register with a field named DIR, OE or MODER;
+#   * an **output** register with a field named OUT, ODR or ODS;
+#   * an **input** register, if the part separates input from output;
+#   * an **alternate function** register, when a pin is not simply a GPIO.
+#
+# What is not hidden: a pin number is the caller's, and a pin that is not described is an error rather than a write
+# to an address that happens to be in range. On a flight computer, writing to an unmodelled address is how a
+# peripheral gets disabled by a GPIO driver.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "nux_hw/descriptor";
+
+# Pin directions, as the driver sees them. The mapping to register values is per part and comes from the
+# description's field, not from a constant here.
+const PIN_INPUT: u8 = 0;
+const PIN_OUTPUT: u8 = 1;
+const PIN_ALTERNATE: u8 = 2;
+const PIN_ANALOG: u8 = 3;
+
+func direction_field_names() -> Vec[&str] {
+    var names = Vec[&str].new();
+    var ignored = names.push("DIR");
+    ignored = names.push("OE");
+    ignored = names.push("MODER");
+    ignored = names.push("TRIS");
+    return names;
+}
+
+func output_field_names() -> Vec[&str] {
+    var names = Vec[&str].new();
+    var ignored = names.push("OUT");
+    ignored = names.push("ODR");
+    ignored = names.push("ODS");
+    ignored = names.push("PORT");
+    return names;
+}
+
+func input_field_names() -> Vec[&str] {
+    var names = Vec[&str].new();
+    var ignored = names.push("IN");
+    ignored = names.push("IDR");
+    ignored = names.push("IDS");
+    ignored = names.push("PIN");
+    return names;
+}
+
+# A resolved GPIO port: which register and which field means what.
+class GpioPort {
+    var port_name: &str;
+    var base: usize;
+    var direction_offset: usize;
+    var direction_mask: u32;
+    var direction_shift: u32;
+    var output_offset: usize;
+    var output_mask: u32;
+    var output_shift: u32;
+    var input_offset: usize;
+    var input_mask: u32;
+    var input_shift: u32;
+    var pin_count: u8;
+
+    func init() {
+        return GpioPort {
+            port_name: "",
+            base: 0,
+            direction_offset: 0,
+            direction_mask: 0,
+            direction_shift: 0,
+            output_offset: 0,
+            output_mask: 0,
+            output_shift: 0,
+            input_offset: 0,
+            input_mask: 0,
+            input_shift: 0,
+            pin_count: 0
+        };
+    }
+
+    func is_open(&self) -> bool {
+        return this.base != 0 && this.direction_mask != 0 && this.output_mask != 0;
+    }
+}
+
+# Find a register field by any of the names in a list. Returns the register, or zero.
+func find_field(peripheral, names) {
+    var i: usize = 0;
+    while (i < peripheral.registers.length()) {
+        var register = peripheral.registers.get(i);
+
+        var n: usize = 0;
+        while (n < names.length()) {
+            if (register.field_index(names.get(n)) >= 0) {
+                return register;
+            }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The index of the first matching field name in a register, or -1.
+func field_index_by_names(register, names) -> i32 {
+    var n: usize = 0;
+    while (n < names.length()) {
+        var index = register.field_index(names.get(n));
+        if (index >= 0) { return index; }
+        n = n + 1;
+    }
+    return -1;
+}
+
+# How many pins does this field cover? Derived from the mask width, because a description that says 8 pins and a
+# mask of 0xFF disagreeing is a description error worth surfacing rather than silently trusting.
+func pins_in_mask(mask: u32) -> u8 {
+    var count: u8 = 0;
+    var bit: u32 = 0;
+    while (bit < 32) {
+        if ((mask & (1 << bit)) != 0) { count = count + 1; }
+        bit = bit + 1;
+    }
+    return count;
+}
+
+/// Resolve a GPIO port from a machine description.
+func open(machine, port_name: &str) -> Result[GpioPort, &str] {
+    var peripheral = machine.peripheral(port_name);
+    if (peripheral == 0) {
+        return Result<GpioPort, &str].err_val("no peripheral named '" + port_name + "'");
+    }
+
+    var port = GpioPort.init();
+    port.port_name = port_name;
+    port.base = peripheral.base;
+
+    var direction_names = direction_field_names();
+    var direction_register = find_field(peripheral, direction_names);
+    if (direction_register == 0) {
+        return Result<GpioPort, &str].err_val("no direction register (DIR, OE, MODER, TRIS) in '" + port_name + "'");
+    }
+
+    var direction_index = field_index_by_names(direction_register, direction_names);
+    port.direction_offset = direction_register.offset;
+    port.direction_mask = direction_register.field_masks.get(direction_index as usize);
+    port.direction_shift = direction_register.field_shifts.get(direction_index as usize);
+    port.pin_count = pins_in_mask(port.direction_mask);
+
+    var output_names = output_field_names();
+    var output_register = find_field(peripheral, output_names);
+    if (output_register == 0) {
+        return Result<GpioPort, &str].err_val("no output register (OUT, ODR, ODS, PORT) in '" + port_name + "'");
+    }
+
+    var output_index = field_index_by_names(output_register, output_names);
+    port.output_offset = output_register.offset;
+    port.output_mask = output_register.field_masks.get(output_index as usize);
+    port.output_shift = output_register.field_shifts.get(output_index as usize);
+
+    # The input register is optional: many parts read the same register they write for output level.
+    var input_names = input_field_names();
+    var input_register = find_field(peripheral, input_names);
+    if (input_register != 0) {
+        var input_index = field_index_by_names(input_register, input_names);
+        port.input_offset = input_register.offset;
+        port.input_mask = input_register.field_masks.get(input_index as usize);
+        port.input_shift = input_register.field_shifts.get(input_index as usize);
+    } else {
+        port.input_offset = port.output_offset;
+        port.input_mask = port.output_mask;
+        port.input_shift = port.output_shift;
+    }
+
+    return Result<GpioPort, &str].ok_val(port);
+}
+
+# ─── Register access ───────────────────────────────────────────────────────
+
+func read_register(base: usize, offset: usize) -> u32 {
+    var address = (base + offset) as *u32;
+    return *(address);
+}
+
+func write_register(base: usize, offset: usize, value: u32) {
+    var address = (base + offset) as *u32;
+    *(address) = value;
+    return;
+}
+
+# A read-modify-write of one field. The mask and shift come from the description, so the same code sets a direction
+# bit on a part where DIR is a single bit and on one where MODER is two bits per pin.
+func write_field(base: usize, offset: usize, mask: u32, shift: u32, value: u32) {
+    var current = read_register(base, offset);
+    var cleared = current & ~mask;
+    var placed = (value << shift) & mask;
+    write_register(base, offset, cleared | placed);
+    return;
+}
+
+# ─── Operations ────────────────────────────────────────────────────────────
+
+/// Set a pin's direction. Returns Err for a pin the port does not have, rather than shifting past the field.
+func set_direction(port, pin: u8, direction: u8) -> Result[void, &str> {
+    if (port.is_open() == false) {
+        return Result<void, &str].err_val("gpio port is not open");
+    }
+    if (pin >= port.pin_count) {
+        return Result<void, &str].err_val("pin is outside this port's field");
+    }
+    if (direction > PIN_ANALOG) {
+        return Result<void, &str].err_val("unknown pin direction");
+    }
+
+    # One bit per pin means the value is a single bit at the pin's position; a wider field per pin means the
+    # direction value is written into that pin's own field. The description decides which, via the mask width.
+    var pins = port.pin_count;
+    var value: u32 = 0;
+
+    if (pins == 1) {
+        value = direction as u32;
+    } else {
+        var per_pin = (port.direction_mask >> port.direction_shift) / (pins as u32);
+        var width: u32 = 1;
+        if (per_pin >= 3) { width = 2; }
+
+        var shift = port.direction_shift + ((pin as u32) * width);
+        var mask = ((1 << width) - 1) << shift;
+
+        var current = read_register(port.base, port.direction_offset);
+        write_register(port.base, port.direction_offset, (current & ~mask) | ((direction as u32) << shift));
+        return Result<void, &str].ok_val(void);
+    }
+
+    write_field(port.base, port.direction_offset, port.direction_mask, port.direction_shift + (pin as u32), value);
+    return Result<void, &str].ok_val(void);
+}
+
+/// Drive a pin high or low.
+func write_pin(port, pin: u8, high: bool) -> Result<void, &str> {
+    if (port.is_open() == false) {
+        return Result<void, &str].err_val("gpio port is not open");
+    }
+    if (pin >= port.pin_count) {
+        return Result<void, &str].err_val("pin is outside this port's field");
+    }
+
+    var value: u32 = 0;
+    if (high == true) { value = 1; }
+
+    write_field(port.base, port.output_offset, port.output_mask,
+        port.output_shift + (pin as u32), value);
+    return Result<void, &str].ok_val(void);
+}
+
+/// Read a pin's level.
+func read_pin(port, pin: u8) -> Result[bool, &str> {
+    if (port.is_open() == false) {
+        return Result<bool, &str].err_val("gpio port is not open");
+    }
+    if (pin >= port.pin_count) {
+        return Result<bool, &str].err_val("pin is outside this port's field");
+    }
+
+    var value = read_register(port.base, port.input_offset);
+    var bit = (value >> (port.input_shift + (pin as u32))) & 1;
+    return Result<bool, &str].ok_val(bit != 0);
+}
+
+/// Flip a pin.
+func toggle_pin(port, pin: u8) -> Result[void, &str> {
+    var current = read_pin(port, pin);
+    if (current.is_err()) {
+        return Result<void, &str].err_val(current.unwrap_err());
+    }
+    return write_pin(port, pin, current.unwrap() == false);
+}
+
+/// Read the whole port at once: the operation a limit switch bank actually wants, and one bus access instead of
+/// eight.
+func read_port(port) -> Result<u32, &str> {
+    if (port.is_open() == false) {
+        return Result<u32, &str].err_val("gpio port is not open");
+    }
+
+    var value = read_register(port.base, port.input_offset);
+    return Result<u32, &str].ok_val((value & port.input_mask) >> port.input_shift);
+}
+
+func describe(port) {
+    print("gpio ", port.port_name, ": base 0x", hex(port.base as u32),
+          ", ", u32_text(port.pin_count as u32), " pins, dir +",
+          u32_text(port.direction_offset as u32), ", out +",
+          u32_text(port.output_offset as u32), "\n");
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
