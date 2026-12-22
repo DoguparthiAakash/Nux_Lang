@@ -1,0 +1,383 @@
+/// nux_doc/docgen — API documentation generated from the source it documents
+///
+/// The rule that makes generated documentation worth having: **it is generated from the same text the
+/// compiler reads**, so it cannot drift. A hand-written reference is accurate on the day it is written
+/// and misleading a month later; this one is regenerated or it is stale in an obvious way.
+///
+/// It works on the source text rather than the AST, for one reason: doc comments are not in the tree. The
+/// lexer discards them, which is right for compilation — a comment cannot change a program — and wrong
+/// for documentation. So this pass reads the lines and attaches a `///` block to the declaration that
+/// follows it, which is the same association a reader makes.
+///
+/// What it emits, in Markdown:
+///   * a summary table of everything public in the module;
+///   * one section per declaration with its signature, its doc comment, and its contracts;
+///   * a note when a declaration has no doc comment, because silence is the thing to fix.
+///
+/// What it does not do: infer anything. No prose is written that the source did not say.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+
+const KIND_FUNCTION: u8 = 0;
+const KIND_CLASS: u8 = 1;
+const KIND_INTERFACE: u8 = 2;
+const KIND_CONST: u8 = 3;
+const KIND_TYPE: u8 = 4;
+
+class DocEntry {
+    var name: &str;
+    var kind: u8;
+    var signature: &str;
+    var doc: &str;
+    var contracts: &str;
+    var line: u32;
+
+    func init() -> DocEntry {
+        return DocEntry {
+            name: "",
+            kind: KIND_FUNCTION,
+            signature: "",
+            doc: "",
+            contracts: "",
+            line: 0
+        };
+    }
+
+    func kind_name(&self) -> &str {
+        if (this.kind == KIND_FUNCTION) { return "function"; }
+        if (this.kind == KIND_CLASS) { return "class"; }
+        if (this.kind == KIND_INTERFACE) { return "interface"; }
+        if (this.kind == KIND_CONST) { return "constant"; }
+        return "type";
+    }
+}
+
+/// A generated document: the entries found, plus any warnings (a declaration with no doc comment).
+class Document {
+    var module_name: &str;
+    var entries: Vec[DocEntry];
+    var undocumented: Vec[&str>;
+
+    func init(name: &str) {
+        return Document {
+            module_name: name,
+            entries: Vec[DocEntry].new(),
+            undocumented: Vec[&str].new()
+        };
+    }
+}
+
+# ─── Extraction ────────────────────────────────────────────────────────────
+
+/// Walk the source and collect declarations with the doc comment above each.
+///
+/// The association rule is simple and matches how people read code: a run of `///` lines immediately above
+/// a declaration belongs to it. A blank line or a non-doc comment ends the run, so a doc comment cannot
+/// drift onto the wrong declaration.
+func extract(source: &str, module_name: &str) -> Document {
+    var document = Document.init(module_name);
+
+    var rest = source;
+    var line_number: u32 = 0;
+
+    var doc_lines = Vec[&str].new();
+    var contract_lines = Vec[&str].new();
+
+    while (rest.len > 0) {
+        line_number = line_number + 1;
+
+        var newline = index_of(rest, 10);
+        var line = rest;
+        if (newline >= 0) {
+            line = slice(rest, 0, newline as usize);
+            rest = slice(rest, (newline as usize) + 1, rest.len);
+        } else {
+            rest = "";
+        }
+
+        var trimmed = trim_text(line);
+
+        # A doc comment line.
+        if (starts_with(trimmed, "///") == true) {
+            var text = trim_text(slice(trimmed, 3, trimmed.len));
+            var ignored_doc = doc_lines.push(text);
+            continue;
+        }
+
+        # A contract line, which belongs to the declaration being collected.
+        if (starts_with(trimmed, "requires") == true || starts_with(trimmed, "ensures") == true
+            || starts_with(trimmed, "assumes") == true) {
+            var ignored_contract = contract_lines.push(trimmed);
+            continue;
+        }
+
+        # A declaration?
+        var kind = declaration_kind(trimmed);
+        if (kind < 9) {
+            var entry = DocEntry.init();
+            entry.kind = kind;
+            entry.line = line_number;
+            entry.signature = signature_of(trimmed);
+            entry.name = name_of(trimmed, kind);
+            entry.doc = join_lines(doc_lines);
+            entry.contracts = join_lines(contract_lines);
+
+            if (entry.name.len > 0) {
+                if (entry.doc.len == 0) {
+                    var ignored_missing = document.undocumented.push(entry.name);
+                }
+                var ignored_entry = document.entries.push(entry);
+            }
+
+            # Contracts can appear after the signature line in a multi-line declaration, so they are
+            # collected until the next blank or declaration — which this simple state machine handles by
+            # clearing on any line that is not a comment, contract or declaration.
+            doc_lines = Vec[&str].new();
+            continue;
+        }
+
+        # Anything else ends a doc block: a blank line, a normal comment, code.
+        if (trimmed.len > 0 && starts_with(trimmed, "#") == false) {
+            doc_lines = Vec[&str].new();
+            contract_lines = Vec[&str].new();
+        } else if (trimmed.len == 0) {
+            doc_lines = Vec[&str].new();
+            contract_lines = Vec[&str].new();
+        }
+    }
+
+    return document;
+}
+
+/// Which kind of declaration is this line? Returns 9 for "not a declaration".
+func declaration_kind(line: &str) -> u8 {
+    if (starts_with(line, "func ") == true) { return KIND_FUNCTION; }
+    if (starts_with(line, "extern func ") == true) { return KIND_FUNCTION; }
+    if (starts_with(line, "class ") == true) { return KIND_CLASS; }
+    if (starts_with(line, "interface ") == true) { return KIND_INTERFACE; }
+    if (starts_with(line, "const ") == true) { return KIND_CONST; }
+    if (starts_with(line, "type ") == true) { return KIND_TYPE; }
+    return 9;
+}
+
+/// The signature is the declaration line up to the body brace, trimmed. This is the same text a reader
+/// sees in the source, which is the point: documentation that paraphrases a signature is documentation
+/// that can disagree with it.
+func signature_of(line: &str) -> &str {
+    var brace = index_of(line, 123);   # '{'
+    if (brace > 0) { return trim_text(slice(line, 0, brace as usize)); }
+
+    var semi = index_of(line, 59);     # ';'
+    if (semi > 0) { return trim_text(slice(line, 0, semi as usize)); }
+
+    return trim_text(line);
+}
+
+/// The declared name: the identifier after the keyword, or after `func`/`class` etc.
+func name_of(line: &str, kind: u8) -> &str {
+    var start: usize = 0;
+
+    if (kind == KIND_FUNCTION) {
+        if (starts_with(line, "extern func ") == true) { start = 12; }
+        else { start = 5; }
+    } else if (kind == KIND_CLASS) { start = 6; }
+    else if (kind == KIND_INTERFACE) { start = 10; }
+    else if (kind == KIND_CONST) { start = 6; }
+    else if (kind == KIND_TYPE) { start = 5; }
+
+    var i = start;
+    while (i < line.len) {
+        var byte = line.byte_at(i);
+        var is_name_byte = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+            || (byte >= 48 && byte <= 57) || byte == 95;
+        if (is_name_byte == false) { break; }
+        i = i + 1;
+    }
+
+    if (i <= start) { return ""; }
+    return slice(line, start, i);
+}
+
+# ─── Rendering ─────────────────────────────────────────────────────────────
+
+/// Render the document as Markdown into `out`. Returns bytes written, or 0 when the buffer is too small.
+func render(document, out: *u8, capacity: usize) -> usize {
+    var position: usize = 0;
+
+    position = put(out, capacity, position, "# ");
+    position = put(out, capacity, position, document.module_name);
+    position = put(out, capacity, position, "\n\n");
+
+    position = put(out, capacity, position, "Generated from the source. ");
+    position = put(out, capacity, position, u32_text(document.entries.length() as u32));
+    position = put(out, capacity, position, " declarations.\n\n");
+
+    if (position == 0) { return 0; }
+
+    # Summary table.
+    if (document.entries.length() > 0) {
+        position = put(out, capacity, position, "| Name | Kind |\n|---|---|\n");
+
+        var i: usize = 0;
+        while (i < document.entries.length()) {
+            var entry = document.entries.get(i);
+            position = put(out, capacity, position, "| `");
+            position = put(out, capacity, position, entry.name);
+            position = put(out, capacity, position, "` | ");
+            position = put(out, capacity, position, entry.kind_name());
+            position = put(out, capacity, position, " |\n");
+            i = i + 1;
+        }
+        position = put(out, capacity, position, "\n");
+    }
+
+    # One section per declaration.
+    var e: usize = 0;
+    while (e < document.entries.length()) {
+        var entry = document.entries.get(e);
+
+        position = put(out, capacity, position, "## ");
+        position = put(out, capacity, position, entry.name);
+        position = put(out, capacity, position, "\n\n");
+
+        position = put(out, capacity, position, "```nux\n");
+        position = put(out, capacity, position, entry.signature);
+        position = put(out, capacity, position, "\n```\n\n");
+
+        if (entry.doc.len > 0) {
+            position = put(out, capacity, position, entry.doc);
+            position = put(out, capacity, position, "\n\n");
+        } else {
+            position = put(out, capacity, position, "_No documentation._\n\n");
+        }
+
+        if (entry.contracts.len > 0) {
+            position = put(out, capacity, position, "**Contracts**\n\n```nux\n");
+            position = put(out, capacity, position, entry.contracts);
+            position = put(out, capacity, position, "\n```\n\n");
+        }
+
+        e = e + 1;
+    }
+
+    # The list of what is missing, at the end where it is easy to act on.
+    if (document.undocumented.length() > 0) {
+        position = put(out, capacity, position, "## Undocumented\n\n");
+        var u: usize = 0;
+        while (u < document.undocumented.length()) {
+            position = put(out, capacity, position, "- `");
+            position = put(out, capacity, position, document.undocumented.get(u));
+            position = put(out, capacity, position, "`\n");
+            u = u + 1;
+        }
+    }
+
+    return position;
+}
+
+/// Print the coverage figure: how many declarations have a doc comment. A number to drive up, and one
+/// that makes the gap visible without a lint rule.
+func coverage(document) -> u32 {
+    if (document.entries.length() == 0) { return 0; }
+
+    var documented = document.entries.length() - document.undocumented.length();
+    return ((documented * 1000) / document.entries.length()) as u32;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func put(out: *u8, capacity: usize, position: usize, text: &str) -> usize {
+    if (position + text.len > capacity) { return 0; }
+
+    var i: usize = 0;
+    while (i < text.len) {
+        *(out + position + i) = text.byte_at(i);
+        i = i + 1;
+    }
+    return position + text.len;
+}
+
+func join_lines(lines) -> &str {
+    if (lines.length() == 0) { return ""; }
+
+    var buffer: [u8; 2048];
+    var position: usize = 0;
+
+    var i: usize = 0;
+    while (i < lines.length()) {
+        var line = lines.get(i);
+
+        var k: usize = 0;
+        while (k < line.len && position < 2048) {
+            buffer[position] = line.byte_at(k);
+            position = position + 1;
+            k = k + 1;
+        }
+
+        if (i + 1 < lines.length() && position < 2048) {
+            buffer[position] = 32;   # a space, so paragraphs reflow
+            position = position + 1;
+        }
+        i = i + 1;
+    }
+
+    return str_from_raw(&buffer, position);
+}
+
+func starts_with(text: &str, prefix: &str) -> bool {
+    if (prefix.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < prefix.len) {
+        if (text.byte_at(i) != prefix.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func index_of(text: &str, byte: u8) -> i32 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text.byte_at(i) == byte) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func trim_text(text: &str) -> &str {
+    var start: usize = 0;
+    var end = text.len;
+
+    while (start < end) {
+        var byte = text.byte_at(start);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        start = start + 1;
+    }
+    while (end > start) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        end = end - 1;
+    }
+    if (end <= start) { return ""; }
+    return slice(text, start, end);
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

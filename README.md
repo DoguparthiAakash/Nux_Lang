@@ -181,6 +181,16 @@ for bit on any target:
 | scipy.stats | `nuxml/stats.nux` — variance, percentiles, correlation, line fit, entropy |
 | torch | `nuxml/autograd.nux` — explicit tape, reverse-mode gradients, Linear, SGD, Adam |
 
+### Packages and documentation
+
+- `nux_pkg/semver.nux` — `1.2.3`, `^1.2.3`, `~1.2.3`, `>=1.2.3`, with the caret's 0.x rule handled
+- `nux_pkg/resolver.nux` — one version per package, highest that satisfies every requirement, conflicts
+  reported with **both** requirements named
+- `nux_pkg/lockfile.nux` — sorted, checksummed, and verified: a package that changed bytes under the same
+  version is caught
+- `nux_doc/docgen.nux` — API documentation generated from the source, with undocumented declarations listed
+  rather than omitted
+
 ### Guides
 
 - [Porting to a new chip](docs/PORTING_GUIDE.md) — descriptor to blinking LED,

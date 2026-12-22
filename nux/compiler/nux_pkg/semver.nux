@@ -1,0 +1,273 @@
+/// nux_pkg/semver — versions and ranges, parsed and compared
+///
+/// A package manager is a version resolver, and a version resolver is only as good as its version
+/// comparison. This module is deliberately boring about it: `major.minor.patch`, integers only, no
+/// pre-release tags and no build metadata, because a comparison that is ambiguous is worse than a
+/// comparison that is missing.
+///
+/// Ranges are the four people actually write:
+///
+///     1.2.3      exactly that version
+///     ^1.2.3     compatible: >= 1.2.3 and < 2.0.0     (a minor bump is safe, a major is not)
+///     ~1.2.3     patch-level: >= 1.2.3 and < 1.3.0
+///     >=1.2.3    at least that version
+///
+/// The distinction between `^` and `~` is the whole compatibility contract in two characters, which is
+/// why both are implemented rather than one being declared "close enough".
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+
+# ─── Version ───────────────────────────────────────────────────────────────
+
+class Version {
+    var major: u32;
+    var minor: u32;
+    var patch: u32;
+
+    func init(major: u32, minor: u32, patch: u32) -> Version {
+        return Version { major: major, minor: minor, patch: patch };
+    }
+
+    func text(&self) -> &str {
+        return u32_text(this.major) + "." + u32_text(this.minor) + "." + u32_text(this.patch);
+    }
+
+    func compare(&self, other) -> i32 {
+        if (this.major != other.major) {
+            if (this.major < other.major) { return -1; }
+            return 1;
+        }
+        if (this.minor != other.minor) {
+            if (this.minor < other.minor) { return -1; }
+            return 1;
+        }
+        if (this.patch != other.patch) {
+            if (this.patch < other.patch) { return -1; }
+            return 1;
+        }
+        return 0;
+    }
+}
+
+/// Parse "1.2.3". A missing component is an error rather than a zero: `1.2` could mean 1.2.0 or 1.2.x,
+/// and guessing is how two machines end up with different dependency graphs.
+func parse_version(text: &str) -> Result[Version, &str> {
+    var trimmed = trim_text(text);
+    if (trimmed.len == 0) { return Result[Version, &str].err_val("empty version"); }
+
+    var first = dot_component(trimmed, 0);
+    if (first.next <= 0) { return Result[Version, &str].err_val("version needs major.minor.patch"); }
+
+    var major = parse_u32(trimmed, 0, first.next);
+    if (major < 0) { return Result[Version, &str].err_val("major is not a number"); }
+
+    var second = dot_component(trimmed, first.next);
+    if (second.next <= 0) { return Result[Version, &str].err_val("version needs a minor component"); }
+
+    var minor = parse_u32(trimmed, first.next, second.next);
+    if (minor < 0) { return Result[Version, &str].err_val("minor is not a number"); }
+
+    var patch = parse_u32(trimmed, second.next, trimmed.len);
+    if (patch < 0) { return Result[Version, &str].err_val("patch is not a number"); }
+
+    return Result[Version, &str].ok_val(
+        Version.init(major as u32, minor as u32, patch as u32));
+}
+
+/// Find the next '.' at or after `from`, returning the position before it and the position after.
+class Dot {
+    var before: usize;
+    var next: usize;
+
+    func init(b: usize, n: usize) -> Dot {
+        return Dot { before: b, next: n };
+    }
+}
+
+func dot_component(text: &str, from: usize) -> Dot {
+    var i = from;
+    while (i < text.len) {
+        if (text.byte_at(i) == 46) { return Dot.init(i, i + 1); }
+        i = i + 1;
+    }
+    return Dot.init(text.len, text.len);
+}
+
+func parse_u32(text: &str, start: usize, end: usize) -> i32 {
+    if (start >= end) { return -1; }
+
+    var value: i32 = 0;
+    var i = start;
+    while (i < end) {
+        var byte = text.byte_at(i);
+        if (byte < 48 || byte > 57) { return -1; }
+        value = (value * 10) + ((byte - 48) as i32);
+        if (value > 1000000) { return -1; }
+        i = i + 1;
+    }
+    return value;
+}
+
+# ─── Ranges ────────────────────────────────────────────────────────────────
+
+const RANGE_EXACT: u8  = 0;
+const RANGE_CARET: u8  = 1;
+const RANGE_TILDE: u8  = 2;
+const RANGE_AT_LEAST: u8 = 3;
+const RANGE_ANY: u8     = 4;
+
+class VersionRange {
+    var kind: u8;
+    var base: Version;
+    var text: &str;
+
+    func init(k: u8, b: Version, t: &str) -> VersionRange {
+        return VersionRange { kind: k, base: b, text: t };
+    }
+
+    /// Does this range accept a version?
+    func accepts(&self, candidate) -> bool {
+        if (this.kind == RANGE_ANY) { return true; }
+
+        var ordering = candidate.compare(this.base);
+
+        if (this.kind == RANGE_EXACT) { return ordering == 0; }
+        if (this.kind == RANGE_AT_LEAST) { return ordering >= 0; }
+
+        if (this.kind == RANGE_CARET) {
+            # >= base, and the major must match. 0.x is special: the minor is the breaking component,
+            # so ^0.2.3 allows 0.2.x and not 0.3.0.
+            if (ordering < 0) { return false; }
+            if (this.base.major == 0) {
+                return candidate.major == 0 && candidate.minor == this.base.minor;
+            }
+            return candidate.major == this.base.major;
+        }
+
+        if (this.kind == RANGE_TILDE) {
+            if (ordering < 0) { return false; }
+            return candidate.major == this.base.major && candidate.minor == this.base.minor;
+        }
+
+        return false;
+    }
+
+    /// The lowest version this range accepts, which is what a resolver sorts by.
+    func floor(&self) -> Version {
+        if (this.kind == RANGE_ANY) { return Version.init(0, 0, 0); }
+        return this.base;
+    }
+}
+
+/// Parse a range. `*` or an empty string means any version — an explicit choice, not a fallback.
+func parse_range(text: &str) -> Result[VersionRange, &str> {
+    var trimmed = trim_text(text);
+    if (trimmed.len == 0 || equals(trimmed, "*") == true) {
+        return Result[VersionRange, &str].ok_val(
+            VersionRange.init(RANGE_ANY, Version.init(0, 0, 0), "*"));
+    }
+
+    var first = trimmed.byte_at(0);
+
+    if (first == 94) {          # '^'
+        var version = parse_version(slice(trimmed, 1, trimmed.len));
+        if (version.is_err()) { return Result[VersionRange, &str].err_val(version.unwrap_err()); }
+        return Result[VersionRange, &str].ok_val(
+            VersionRange.init(RANGE_CARET, version.unwrap(), trimmed));
+    }
+
+    if (first == 126) {         # '~'
+        var version = parse_version(slice(trimmed, 1, trimmed.len));
+        if (version.is_err()) { return Result[VersionRange, &str].err_val(version.unwrap_err()); }
+        return Result[VersionRange, &str].ok_val(
+            VersionRange.init(RANGE_TILDE, version.unwrap(), trimmed));
+    }
+
+    if (first == 62 && trimmed.len > 1 && trimmed.byte_at(1) == 61) {   # ">="
+        var version = parse_version(slice(trimmed, 2, trimmed.len));
+        if (version.is_err()) { return Result[VersionRange, &str].err_val(version.unwrap_err()); }
+        return Result[VersionRange, &str].ok_val(
+            VersionRange.init(RANGE_AT_LEAST, version.unwrap(), trimmed));
+    }
+
+    var exact = parse_version(trimmed);
+    if (exact.is_err()) { return Result[VersionRange, &str].err_val(exact.unwrap_err()); }
+    return Result[VersionRange, &str].ok_val(
+        VersionRange.init(RANGE_EXACT, exact.unwrap(), trimmed));
+}
+
+/// Do two ranges have any version in common? Used to report a conflict before resolving rather than
+/// discovering it as "no version satisfies" halfway through a graph walk.
+func overlap(a, b) -> bool {
+    var low: Version = a.floor();
+    var high: Version = b.floor();
+    if (high.compare(low) > 0) { low = b.floor(); }
+
+    # Probe upward from the higher floor. Ranges are simple enough that the first accepted version wins:
+    # caret and tilde bounds differ only in which component is pinned, so a probe at each boundary
+    # component is exhaustive.
+    var candidate = low;
+    if (a.accepts(candidate) == true && b.accepts(candidate) == true) { return true; }
+
+    candidate = Version.init(low.major, low.minor + 1, 0);
+    if (a.accepts(candidate) == true && b.accepts(candidate) == true) { return true; }
+
+    candidate = Version.init(low.major, low.minor, low.patch + 1);
+    if (a.accepts(candidate) == true && b.accepts(candidate) == true) { return true; }
+
+    candidate = Version.init(low.major + 1, 0, 0);
+    if (a.accepts(candidate) == true && b.accepts(candidate) == true) { return true; }
+
+    return false;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func trim_text(text: &str) -> &str {
+    var start: usize = 0;
+    var end = text.len;
+
+    while (start < end) {
+        var byte = text.byte_at(start);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        start = start + 1;
+    }
+    while (end > start) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        end = end - 1;
+    }
+    if (end <= start) { return ""; }
+    return slice(text, start, end);
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

@@ -1,0 +1,361 @@
+/// nux_pkg/resolver — picking versions, and saying exactly why when it cannot
+///
+/// Dependency resolution is where a package manager earns or loses trust, and the trust comes from the
+/// error messages. "Unable to resolve dependencies" is useless. "app requires json ^2.0.0 but 2.0.0 is
+/// already selected for core, which requires json ^1.0.0" tells you what to change.
+///
+/// The algorithm is deliberately simple and deliberately total:
+///
+///   * one version per package, chosen as the **highest** that satisfies every requirement on it;
+///   * requirements are walked breadth-first from the root, so the order of discovery is the order in
+///     the graph, not the order of a hash table;
+///   * a conflict is reported with both requirements that caused it;
+///   * the whole walk is bounded by the registry size, so resolution always terminates.
+///
+/// What it does not do: backtrack. If choosing the highest version of A makes B impossible, this
+/// resolver reports the conflict rather than trying a lower A. That is a real limitation and it is
+/// stated here rather than discovered by a user: backtracking is the next thing to add, and until then
+/// a conflicting graph is an error you fix by pinning a version.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_pkg/semver";
+
+# ─── Registry ──────────────────────────────────────────────────────────────
+
+/// One published version of one package. The registry is a flat list of these — the same shape a
+/// directory of tarballs has, and the shape a lockfile records.
+class PackageEntry {
+    var name: &str;
+    var version;
+    var checksum: &str;
+
+    func init(n: &str, v, c: &str) -> PackageEntry {
+        return PackageEntry { name: n, version: v, checksum: c };
+    }
+}
+
+/// A requirement: a name and the range that accepts it. The `required_by` field is what makes an error
+/// message actionable, so it is carried rather than reconstructed.
+class Requirement {
+    var name: &str;
+    var range;
+    var required_by: &str;
+    var range_text: &str;
+
+    func init(n: &str, r, by: &str, r_text: &str) -> Requirement {
+        return Requirement { name: n, range: r, required_by: by, range_text: r_text };
+    }
+}
+
+class Selection {
+    var name: &str;
+    var version;
+    var required_by: &str;
+    var range_text: &str;
+    var is_direct: bool;
+
+    func init(n: &str, v, by: &str, r_text: &str, direct: bool) -> Selection {
+        return Selection {
+            name: n,
+            version: v,
+            required_by: by,
+            range_text: r_text,
+            is_direct: direct
+        };
+    }
+}
+
+class Resolution {
+    var selections: Vec[Selection];
+    var errors: Vec[&str];
+    var is_complete: bool;
+
+    func init() {
+        return Resolution {
+            selections: Vec[Selection].new(),
+            errors: Vec[&str].new(),
+            is_complete: false
+        };
+    }
+
+    func ok(&self) -> bool {
+        return this.errors.length() == 0 && this.is_complete == true;
+    }
+
+    func find(&self, name: &str) {
+        var i: usize = 0;
+        while (i < this.selections.length()) {
+            if (equals(this.selections.get(i).name, name) == true) {
+                return this.selections.get(i);
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func direct_count(&self) -> usize {
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < this.selections.length()) {
+            if (this.selections.get(i).is_direct == true) { count = count + 1; }
+            i = i + 1;
+        }
+        return count;
+    }
+}
+
+# ─── Resolution ────────────────────────────────────────────────────────────
+
+/// Resolve the dependency graph for one root requirement.
+///
+/// `registry` is every available package entry, in any order; `dependencies_of` is a table from package
+/// name to its own requirement list, expressed as `"name range"` strings so it can come straight from a
+/// manifest without a second parser.
+func resolve(root_name: &str, root_range_text: &str, registry, dependencies_of) -> Resolution {
+    var result = Resolution.init();
+
+    var root_range = parse_range(root_range_text);
+    if (root_range.is_err()) {
+        var ignored = result.errors.push("root range '" + root_range_text + "' is not valid");
+        return result;
+    }
+
+    # Breadth-first over requirements. The queue is a plain list with an index, because a queue with a
+    # pop_front would be a queue with a memmove.
+    var queue = Vec[Requirement].new();
+    var ignored_push = queue.push(Requirement.init(root_name, root_range.unwrap(), "<root>", root_range_text));
+
+    var cursor: usize = 0;
+    var guard: u32 = 0;
+
+    while (cursor < queue.length()) {
+        # A bound on the walk: the queue can only grow by the registry size per selection, so this is
+        # generous and still finite.
+        guard = guard + 1;
+        if (guard > 4096) {
+            var ignored_guard = result.errors.push("resolution did not terminate");
+            return result;
+        }
+
+        var requirement = queue.get(cursor);
+        cursor = cursor + 1;
+
+        # Already selected?
+        var existing = result.find(requirement.name);
+        if (existing != 0) {
+            if (requirement.range.accepts(existing.version) == false) {
+                var ignored_conflict = result.errors.push(
+                    "version conflict for '" + requirement.name + "': "
+                    + existing.version.text() + " was selected because " + existing.required_by
+                    + " requires " + existing.range_text + ", but " + requirement.required_by
+                    + " requires " + requirement.range_text);
+            }
+            continue;
+        }
+
+        # Pick the highest version in the registry that satisfies this requirement.
+        var best = 0;
+        var i: usize = 0;
+        while (i < registry.length()) {
+            var entry = registry.get(i);
+            if (equals(entry.name, requirement.name) == true) {
+                if (requirement.range.accepts(entry.version) == true) {
+                    if (best == 0 || entry.version.compare(best.version) > 0) {
+                        best = entry;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+
+        if (best == 0) {
+            # Distinguish "unknown package" from "known package, no acceptable version": the fixes are
+            # different, so the messages are.
+            var known = false;
+            var k: usize = 0;
+            while (k < registry.length()) {
+                if (equals(registry.get(k).name, requirement.name) == true) { known = true; }
+                k = k + 1;
+            }
+
+            if (known == true) {
+                var ignored_range = result.errors.push(
+                    "no version of '" + requirement.name + "' satisfies "
+                    + requirement.range_text + " (required by " + requirement.required_by + ")");
+            } else {
+                var ignored_missing = result.errors.push(
+                    "unknown package '" + requirement.name + "' (required by "
+                    + requirement.required_by + ")");
+            }
+            continue;
+        }
+
+        var is_direct = equals(requirement.required_by, "<root>") == true;
+        var ignored_selection = result.selections.push(
+            Selection.init(best.name, best.version, requirement.required_by, requirement.range_text, is_direct));
+
+        # Enqueue this package's own dependencies.
+        var own = dependencies_of.find(best.name);
+        if (own != 0) {
+            var d: usize = 0;
+            while (d < own.length()) {
+                var line = own.get(d);
+                var space = index_of(line, 32);
+                if (space > 0) {
+                    var dependency_name = slice(line, 0, space as usize);
+                    var dependency_range_text = trim_text(slice(line, (space as usize) + 1, line.len));
+
+                    var dependency_range = parse_range(dependency_range_text);
+                    if (dependency_range.is_err()) {
+                        var ignored_bad = result.errors.push(
+                            "'" + best.name + "' declares an invalid range: " + line);
+                    } else {
+                        var ignored_dep = queue.push(Requirement.init(dependency_name,
+                            dependency_range.unwrap(), best.name + " " + best.version.text(),
+                            dependency_range_text));
+                    }
+                }
+                d = d + 1;
+            }
+        }
+    }
+
+    result.is_complete = true;
+    return result;
+}
+
+/// Sort selections by name, so a lockfile and a report are byte-identical between runs. A dependency
+/// graph has no inherent order; choosing one and keeping it is what makes the output diffable.
+func sort_selections(selections) {
+    var i: usize = 1;
+    while (i < selections.length()) {
+        var key = selections.get(i);
+        var j = i;
+
+        while (j > 0) {
+            if (compare_text(selections.get(j - 1).name, key.name) <= 0) { break; }
+            selections.set(j, selections.get(j - 1));
+            j = j - 1;
+        }
+
+        selections.set(j, key);
+        i = i + 1;
+    }
+    return;
+}
+
+/// Print what was resolved, and why each package is there. The `required_by` column is the part that
+/// makes a dependency tree reviewable instead of a list of names.
+func report(resolution) {
+    if (resolution.ok() == false) {
+        print("resolution failed:\n");
+        var e: usize = 0;
+        while (e < resolution.errors.length()) {
+            print("  error: ");
+            print(resolution.errors.get(e));
+            print("\n");
+            e = e + 1;
+        }
+        return;
+    }
+
+    sort_selections(resolution.selections);
+
+    print("resolved ", u32_text(resolution.selections.length() as u32), " packages (",
+          u32_text(resolution.direct_count() as u32), " direct):\n");
+
+    var i: usize = 0;
+    while (i < resolution.selections.length()) {
+        var selection = resolution.selections.get(i);
+        print("  ");
+        print(selection.name);
+        print(" ");
+        print(selection.version.text());
+        print("  <- ");
+        print(selection.required_by);
+        print(" ");
+        print(selection.range_text);
+        print("\n");
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func index_of(text: &str, byte: u8) -> i32 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text.byte_at(i) == byte) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func trim_text(text: &str) -> &str {
+    var start: usize = 0;
+    var end = text.len;
+
+    while (start < end) {
+        var byte = text.byte_at(start);
+        if (byte != 32 && byte != 9) { break; }
+        start = start + 1;
+    }
+    while (end > start) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9) { break; }
+        end = end - 1;
+    }
+    if (end <= start) { return ""; }
+    return slice(text, start, end);
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func compare_text(a: &str, b: &str) -> i32 {
+    var length = a.len;
+    if (b.len < length) { length = b.len; }
+
+    var i: usize = 0;
+    while (i < length) {
+        var left = a.byte_at(i);
+        var right = b.byte_at(i);
+        if (left < right) { return -1; }
+        if (left > right) { return 1; }
+        i = i + 1;
+    }
+
+    if (a.len < b.len) { return -1; }
+    if (a.len > b.len) { return 1; }
+    return 0;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
