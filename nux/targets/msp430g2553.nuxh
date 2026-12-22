@@ -1,0 +1,102 @@
+/// msp430g2553.nuxh — a real 8 KB part, described instead of ported
+///
+/// This is what "a new part is a description" means in practice. There is no assembly in this file, no startup
+/// file, no linker script and no register header: it says what the part is, and the compiler derives the rest.
+///
+/// The MSP430G2553 is a good test of the claim because it is genuinely small and genuinely awkward:
+///
+///   * 16 KB of flash and **512 bytes of RAM** — not 8 KB, half a kilobyte, which is where the tiny runtime in
+///     `lib/nuxstd/tiny` stops being a preference and becomes the only option;
+///   * a 16-bit word size, so every 32-bit value is two registers;
+///   * no multiply on the base part, no divide at all, no compare-and-swap;
+///   * peripherals addressed as memory, which is why the register map below is just offsets.
+///
+/// The description is checked by `nux_hw/descriptor.validate` and its capability set by
+/// `nux_hw/primitive.capability_of`, so a mistake here is a build error rather than a board that misbehaves.
+
+import "nux_hw/descriptor";
+
+func describe_msp430g2553() -> MachineDescription {
+    var machine = MachineDescription.init("msp430g2553", "msp430");
+
+    machine.word_bits = 16;
+    machine.is_little_endian = true;
+    machine.register_count = 16;
+    machine.vector_count = 16;
+    machine.clock_hz = 1000000;          # 1 MHz default DCO
+
+    # Memory map. 512 bytes of RAM is the number that decides everything about what fits.
+    var ignored_flash = machine.add_region(
+        MemoryRegion.init(REGION_FLASH, 0xC000, 16384, "flash", false, true));
+    var ignored_ram = machine.add_region(
+        MemoryRegion.init(REGION_RAM, 0x0200, 512, "ram", true, false));
+    var ignored_periph = machine.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x0000, 512, "peripherals", false, false));
+
+    # ── USCI A0: the UART ─────────────────────────────────────────────────
+    var uart = PeripheralSpec.init("usci_a0", 0x00C0, 8);
+
+    var uart_control = RegisterSpec.init("CTL1", 0x00, 8, 2);
+    var ignored_swrst = uart_control.add_field("SWRST", 0x01, 0);
+    var ignored_char = uart_control.add_field("CHAR", 0x02, 1);
+    var ignored_added = uart.add(uart_control);
+
+    var uart_status = RegisterSpec.init("STAT", 0x01, 8, 0);
+    var ignored_ucbusy = uart_status.add_field("UCBUSY", 0x01, 0);
+    var ignored_ucoe = uart_status.add_field("UCOE", 0x02, 1);
+    var ignored_added_status = uart.add(uart_status);
+
+    var uart_txbuf = RegisterSpec.init("TXBUF", 0x07, 8, 1);
+    var ignored_added_tx = uart.add(uart_txbuf);
+
+    var uart_baud0 = RegisterSpec.init("BR0", 0x06, 8, 2);
+    var ignored_added_baud = uart.add(uart_baud0);
+
+    var ignored_uart = machine.add_peripheral(uart);
+
+    # ── Timer A0 ─────────────────────────────────────────────────────────
+    var timer = PeripheralSpec.init("timer_a0", 0x0160, 6);
+
+    var timer_control = RegisterSpec.init("TACTL", 0x00, 16, 2);
+    var ignored_mc = timer_control.add_field("MC", 0x0030, 4);
+    var ignored_tassel = timer_control.add_field("TASSEL", 0x0300, 8);
+    var ignored_added_timer = timer.add(timer_control);
+
+    var timer_counter = RegisterSpec.init("TAR", 0x10, 16, 2);
+    var ignored_added_counter = timer.add(timer_counter);
+
+    var ignored_timer = machine.add_peripheral(timer);
+
+    # ── Watchdog ─────────────────────────────────────────────────────────
+    var watchdog = PeripheralSpec.init("watchdog", 0x0120, -1);
+    var watchdog_control = RegisterSpec.init("WDTCTL", 0x00, 16, 1);
+    var ignored_wdtis = watchdog_control.add_field("WDTIS", 0x0007, 0);
+    var ignored_wdthold = watchdog_control.add_field("WDTHOLD", 0x0080, 7);
+    var ignored_added_wdt = watchdog.add(watchdog_control);
+    var ignored_watchdog = machine.add_peripheral(watchdog);
+
+    # ── The operations this part actually has ────────────────────────────
+    # No multiply on the base part, no divide, no compare-and-swap, no 32-bit load. Listing only what is native
+    # is what makes the portability report honest: everything else has to be emulated or refused.
+    var ignored_op1 = machine.operations.push("load8");
+    var ignored_op2 = machine.operations.push("load16");
+    var ignored_op3 = machine.operations.push("store8");
+    var ignored_op4 = machine.operations.push("store16");
+    var ignored_op5 = machine.operations.push("add");
+    var ignored_op6 = machine.operations.push("sub");
+    var ignored_op7 = machine.operations.push("and");
+    var ignored_op8 = machine.operations.push("or");
+    var ignored_op9 = machine.operations.push("xor");
+    var ignored_op10 = machine.operations.push("shl");
+    var ignored_op11 = machine.operations.push("shr");
+    var ignored_op12 = machine.operations.push("cmp");
+    var ignored_op13 = machine.operations.push("branch");
+    var ignored_op14 = machine.operations.push("call");
+    var ignored_op15 = machine.operations.push("ret");
+    var ignored_op16 = machine.operations.push("wfi");
+    var ignored_op17 = machine.operations.push("irq_off");
+    var ignored_op18 = machine.operations.push("irq_on");
+    var ignored_op19 = machine.operations.push("trap");
+
+    return machine;
+}

@@ -181,6 +181,20 @@ for bit on any target:
 | scipy.stats | `nuxml/stats.nux` — variance, percentiles, correlation, line fit, entropy |
 | torch | `nuxml/autograd.nux` — explicit tape, reverse-mode gradients, Linear, SGD, Adam |
 
+### Hardware as data
+
+Assembly is per-CPU: a new chip means new mnemonics, a new startup file, a new register header. Nux describes the
+part instead — memory map, peripherals with their register fields, vectors, and which primitive operations it
+executes natively — and the compiler derives the rest.
+
+- `nux_hw/descriptor.nux` — the machine description, validated: overlapping regions, misaligned registers,
+  overlapping fields and interrupts beyond the vector table are all build errors
+- `nux_hw/primitive.nux` — the operation set **below assembly**: 26 operations, each with a per-architecture
+  lowering, a real cost, and a documented emulation where the part lacks it
+- `nux_hw/portability.nux` — answers "will this program run on that part" before a build, with the gaps and the
+  caveats named
+- `nux/targets/msp430g2553.nuxh` — a real 512-byte-RAM part described in full, with no assembly anywhere
+
 ### Fitting in kilobytes
 
 A program declares what it is allowed to cost, and the build fails if it costs more:

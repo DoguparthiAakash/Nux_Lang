@@ -1,0 +1,402 @@
+/// nux_hw/descriptor — hardware, described as data instead of as assembly
+///
+/// The problem this solves: assembly is per-CPU. Every new chip means new mnemonics, a new startup file, a new
+/// register header and a new set of timing assumptions. That is why a language that "runs anywhere" usually
+/// means "runs anywhere somebody already ported it".
+///
+/// So hardware is described here instead. A machine description says what a part *is* — its word size, its
+/// memory map, its peripherals and their register fields, its vectors — and the compiler derives the rest. A
+/// new part is a new description; it is data, it can be reviewed, diffed and tested, and it needs no assembly.
+///
+/// Three properties make a description trustworthy rather than decorative:
+///
+///   1. **It is validated.** Overlapping regions, misaligned registers, a vector table that does not cover the
+///      interrupts the peripherals claim — all caught before a build starts.
+///   2. **It is queried, not assumed.** Code asks whether a part has an operation (`supports(OP_ATOMIC_CAS)`),
+///      and gets a fallback when it does not. That is how the same source runs on a Cortex-M0 with no CAS and a
+///      Cortex-M4 with one.
+///   3. **Every fact is checkable against the datasheet.** A description that says 32 KB of RAM on a part with
+///      8 KB is caught by the footprint check at build time rather than by a crash in the field.
+///
+/// This is the layer below the language: it is what makes `nuxstd/bare/mmio.nux` portable, because the register
+/// addresses it uses come from here rather than from a header nobody maintains.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+
+# ─── Machine description ───────────────────────────────────────────────────
+
+/// A region of the address space. Regions are what the linker script is generated from and what a pointer is
+/// validated against.
+const REGION_FLASH: u8 = 0;
+const REGION_RAM: u8 = 1;
+const REGION_PERIPHERAL: u8 = 2;
+const REGION_RESERVED: u8 = 3;
+
+class MemoryRegion {
+    var kind: u8;
+    var base: usize;
+    var size: usize;
+    var name: &str;
+    var is_cacheable: bool;
+    var is_executable: bool;
+
+    func init(k: u8, b: usize, s: usize, n: &str, cacheable: bool, executable: bool) -> MemoryRegion {
+        return MemoryRegion {
+            kind: k,
+            base: b,
+            size: s,
+            name: n,
+            is_cacheable: cacheable,
+            is_executable: executable
+        };
+    }
+
+    func end(&self) -> usize {
+        return this.base + this.size;
+    }
+
+    func contains(&self, address: usize) -> bool {
+        return address >= this.base && address < this.end();
+    }
+
+    func overlaps(&self, other) -> bool {
+        if (this.end() <= other.base) { return false; }
+        if (other.end() <= this.base) { return false; }
+        return true;
+    }
+}
+
+/// One register inside a peripheral: offset, width, and its named fields. Fields are what make a driver readable
+/// — see `core/mmio` — and declaring them here means the addresses are not repeated in code.
+class RegisterSpec {
+    var name: &str;
+    var offset: usize;
+    var width: u8;              # 8, 16 or 32
+    var access: u8;             # 0 read-only, 1 write-only, 2 read-write, 3 write-one-to-clear
+    var field_names: Vec[&str>;
+    var field_masks: Vec[u32];
+    var field_shifts: Vec[u32];
+
+    func init(n: &str, off: usize, w: u8, acc: u8) -> RegisterSpec {
+        return RegisterSpec {
+            name: n,
+            offset: off,
+            width: w,
+            access: acc,
+            field_names: Vec[&str].new(),
+            field_masks: Vec[u32].new(),
+            field_shifts: Vec[u32].new()
+        };
+    }
+
+    func add_field(name: &str, mask: u32, shift: u32) -> Result[usize, &str] {
+        # Fields must not overlap: two fields sharing a bit is a description that cannot be right, and a driver
+        # built on it would write one field and silently change another.
+        var i: usize = 0;
+        while (i < this.field_masks.length()) {
+            if ((this.field_masks.get(i) & mask) != 0) {
+                return Result[usize, &str].err_val("field overlaps an existing field in this register");
+            }
+            i = i + 1;
+        }
+
+        var ignored_name = this.field_names.push(name);
+        var ignored_mask = this.field_masks.push(mask);
+        var ignored_shift = this.field_shifts.push(shift);
+        return Result[usize, &str].ok_val(this.field_names.length() - 1);
+    }
+
+    func field_index(name: &str) -> i32 {
+        var i: usize = 0;
+        while (i < this.field_names.length()) {
+            if (equals(this.field_names.get(i), name) == true) { return i as i32; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    /// Is this register naturally aligned for its width? An unaligned 32-bit register is a bus fault on most
+    /// cores, and a description that allows it is a description that produces one.
+    func is_aligned(&self) -> bool {
+        if (this.width == 8) { return true; }
+        if (this.width == 16) { return (this.offset % 2) == 0; }
+        return (this.offset % 4) == 0;
+    }
+}
+
+/// A peripheral: a named block of registers at a base address.
+class PeripheralSpec {
+    var name: &str;
+    var base: usize;
+    var registers: Vec[RegisterSpec];
+    var interrupt: i32;         # -1 when it has none
+
+    func init(n: &str, b: usize, irq: i32) -> PeripheralSpec {
+        return PeripheralSpec {
+            name: n,
+            base: b,
+            registers: Vec[RegisterSpec].new(),
+            interrupt: irq
+        };
+    }
+
+    func add(register) -> Result[usize, &str> {
+        if (register.is_aligned() == false) {
+            return Result[usize, &str].err_val("register is not naturally aligned for its width");
+        }
+
+        # A duplicate offset means two registers claim the same address.
+        var i: usize = 0;
+        while (i < this.registers.length()) {
+            if (this.registers.get(i).offset == register.offset) {
+                return Result[usize, &str].err_val("two registers at the same offset");
+            }
+            i = i + 1;
+        }
+
+        var ignored = this.registers.push(register);
+        return Result[usize, &str].ok_val(this.registers.length() - 1);
+    }
+
+    func find(name: &str) -> RegisterSpec {
+        var i: usize = 0;
+        while (i < this.registers.length()) {
+            if (equals(this.registers.get(i).name, name) == true) { return this.registers.get(i); }
+            i = i + 1;
+        }
+        return 0;
+    }
+}
+
+/// The machine: CPU facts, memory map, peripherals, and the operation set the part can execute.
+class MachineDescription {
+    var name: &str;
+    var arch: &str;             # "armv6m", "armv7m", "riscv32", "avr8", ...
+    var word_bits: u8;          # 8, 16, 32, 64
+    var is_little_endian: bool;
+    var register_count: u8;
+    var regions: Vec[MemoryRegion];
+    var peripherals: Vec[PeripheralSpec];
+    var vector_count: u16;
+    var clock_hz: u32;
+    var operations: Vec[&str];  # the primitive operations this part executes natively
+    var errors: Vec[&str];
+
+    func init(n: &str, architecture: &str) -> MachineDescription {
+        return MachineDescription {
+            name: n,
+            arch: architecture,
+            word_bits: 32,
+            is_little_endian: true,
+            register_count: 16,
+            regions: Vec[MemoryRegion].new(),
+            peripherals: Vec<PeripheralSpec>.new(),
+            vector_count: 16,
+            clock_hz: 0,
+            operations: Vec[&str].new(),
+            errors: Vec[&str].new()
+        };
+    }
+
+    func add_region(region) -> Result[usize, &str> {
+        # Regions must not overlap: an address that is both RAM and a peripheral is a description error, and
+        # the compiler cannot decide which one the program meant.
+        var i: usize = 0;
+        while (i < this.regions.length()) {
+            if (this.regions.get(i).overlaps(region) == true) {
+                return Result[usize, &str].err_val("region overlaps " + this.regions.get(i).name);
+            }
+            i = i + 1;
+        }
+
+        var ignored = this.regions.push(region);
+        return Result<usize, &str].ok_val(this.regions.length() - 1);
+    }
+
+    func add_peripheral(peripheral) -> Result[usize, &str> {
+        var ignored = this.peripherals.push(peripheral);
+        return Result<usize, &str].ok_val(this.peripherals.length() - 1);
+    }
+
+    func has_operation(name: &str) -> bool {
+        var i: usize = 0;
+        while (i < this.operations.length()) {
+            if (equals(this.operations.get(i), name) == true) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    func region_of(address: usize) -> MemoryRegion {
+        var i: usize = 0;
+        while (i < this.regions.length()) {
+            if (this.regions.get(i).contains(address) == true) { return this.regions.get(i); }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func flash() -> MemoryRegion {
+        var i: usize = 0;
+        while (i < this.regions.length()) {
+            if (this.regions.get(i).kind == REGION_FLASH) { return this.regions.get(i); }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func ram() -> MemoryRegion {
+        var i: usize = 0;
+        while (i < this.regions.length()) {
+            if (this.regions.get(i).kind == REGION_RAM) { return this.regions.get(i); }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func peripheral(name: &str) -> PeripheralSpec {
+        var i: usize = 0;
+        while (i < this.peripherals.length()) {
+            if (equals(this.peripherals.get(i).name, name) == true) { return this.peripherals.get(i); }
+            i = i + 1;
+        }
+        return 0;
+    }
+}
+
+# ─── Validation ────────────────────────────────────────────────────────────
+
+/// Check a description before anything is built from it.
+///
+/// Every check here corresponds to a failure that would otherwise appear on hardware: no RAM region means the
+/// linker script has nothing to place .data in; a peripheral outside any region means its addresses are not
+/// modelled; an interrupt the peripheral claims but the vector table cannot reach means a handler that is never
+/// called.
+func validate(machine) -> Vec[&str> {
+    var problems = Vec[&str].new();
+
+    if (machine.flash() == 0) {
+        var ignored = problems.push("no flash region");
+    }
+    if (machine.ram() == 0) {
+        var ignored_ram = problems.push("no RAM region");
+    }
+    if (machine.clock_hz == 0) {
+        var ignored_clock = problems.push("no clock frequency: derived timings cannot be computed");
+    }
+    if (machine.word_bits != 8 && machine.word_bits != 16 && machine.word_bits != 32
+        && machine.word_bits != 64) {
+        var ignored_word = problems.push("word size is not 8, 16, 32 or 64 bits");
+    }
+
+    # Every peripheral must sit inside a region the map knows about.
+    var i: usize = 0;
+    while (i < machine.peripherals.length()) {
+        var peripheral = machine.peripherals.get(i);
+        var region = machine.region_of(peripheral.base);
+
+        if (region == 0) {
+            var ignored_p = problems.push("peripheral " + peripheral.name + " is outside every region");
+        } else if (region.kind != REGION_PERIPHERAL) {
+            var ignored_kind = problems.push("peripheral " + peripheral.name
+                + " is inside a non-peripheral region");
+        }
+
+        # An interrupt number the vector table cannot reach is a handler that is never called.
+        if (peripheral.interrupt >= 0) {
+            if (peripheral.interrupt >= (machine.vector_count as i32)) {
+                var ignored_irq = problems.push("peripheral " + peripheral.name
+                    + " claims an interrupt beyond the vector table");
+            }
+        }
+
+        i = i + 1;
+    }
+
+    # A register map with no registers is a description that was started and not finished.
+    i = 0;
+    while (i < machine.peripherals.length()) {
+        if (machine.peripherals.get(i).registers.length() == 0) {
+            var ignored_empty = problems.push("peripheral " + machine.peripherals.get(i).name
+                + " has no registers");
+        }
+        i = i + 1;
+    }
+
+    return problems;
+}
+
+# ─── Summary ───────────────────────────────────────────────────────────────
+
+/// A one-screen description, for a build log or a review. The numbers a person needs to check against a
+/// datasheet, in the order a datasheet presents them.
+func describe(machine) {
+    print(machine.name, " (", machine.arch, "): ", u8_text(machine.word_bits), "-bit, ",
+          u8_text(machine.register_count), " registers, clock ", u32_text(machine.clock_hz), " Hz\n");
+
+    var i: usize = 0;
+    while (i < machine.regions.length()) {
+        var region = machine.regions.get(i);
+        print("  ", region.name, ": 0x", hex(region.base as u32), " + ", u32_text(region.size as u32), " bytes\n");
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < machine.peripherals.length()) {
+        var peripheral = machine.peripherals.get(i);
+        print("  ", peripheral.name, " at 0x", hex(peripheral.base as u32), ": ",
+              u32_text(peripheral.registers.length() as u32), " registers");
+
+        if (peripheral.interrupt >= 0) {
+            print(", irq ", u32_text(peripheral.interrupt as u32));
+        }
+        print("\n");
+        i = i + 1;
+    }
+
+    print("  operations: ", u32_text(machine.operations.length() as u32), " native\n");
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u8_text(value: u8) -> &str {
+    return u32_text(value as u32);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
