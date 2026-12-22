@@ -1,226 +1,1067 @@
-# Nux Lowering (TST to CIR)
-# Flattens nested expressions into basic blocks with explicit temporaries and control flow.
+/// nux_lower/lower — syntax tree in, MIR out
+///
+/// The pass where the language stops looking like a language. Everything above
+/// this point is syntax; everything below is three-address instructions on basic
+/// blocks, which is what register allocation, instruction selection and the
+/// stack/WCET analyses need.
+///
+/// Two things this pass is careful about, because they are where lowering bugs
+/// hide:
+///
+///   1. **Overflow policy survives.** `+` becomes OP_ADD_CHECKED, `+|` becomes
+///      OP_ADD_SAT, `+%` becomes OP_ADD_WRAP. The operator the author wrote is the
+///      instruction the machine gets. A lowering that normalises them all to OP_ADD
+///      would silently undo the whole checked-arithmetic design.
+///
+///   2. **Control flow becomes explicit.** `if`, `while`, `for`, `loop`, `break`
+///      and `continue` all become branches between blocks, with edges recorded on
+///      both ends so the analyses can walk the graph without re-deriving it.
 
-class CIRStatement {
-    var opcode; # e.g. "Assign", "Borrow", "Deref", "Drop"
-    var target; # The temporary/local being assigned to
-    var operands; 
-    var is_mut; # Relevant for Borrow
+@[profile(P0)]
 
-    func init(op, tgt) {
-        this.opcode = op;
-        this.target = tgt;
-        this.operands = new List();
-        this.operands.init();
-        this.is_mut = 0;
+import "core/string";
+import "core/vec";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/ast";
+import "nux_lower/mir";
+
+class Scope {
+    var names: Vec[&str];
+    var values: Vec[MirValue];
+
+    func new() -> Scope {
+        return Scope { names: Vec[&str].new(), values: Vec[MirValue].new() };
+    }
+
+    func bind(name: &str, value) {
+        var ignored_name = this.names.push(name);
+        var ignored_value = this.values.push(value);
+        return;
+    }
+
+    func lookup(name: &str) -> MirValue {
+        # Search backwards: the innermost binding wins, which is what shadowing
+        # means and what a reader expects.
+        var i = this.names.length();
+        while (i > 0) {
+            i = i - 1;
+            if (str_eq(this.names.get(i), name) == true) {
+                return this.values.get(i);
+            }
+        }
+        return 0;
+    }
+
+    func depth(&self) -> usize {
+        return this.names.length();
     }
 }
 
-class CIRBasicBlock {
-    var id;
-    var statements;
-    var terminator; # Jump, Branch, or Return
-    
-    func init(block_id) {
-        this.id = block_id;
-        this.statements = new List();
-        this.statements.init();
-        this.terminator = 0;
-    }
-    
-    func add_borrow(target, source_local, is_mut) {
-        var stmt = new CIRStatement();
-        stmt.init("Borrow", target);
-        stmt.operands.append(source_local);
-        stmt.is_mut = is_mut;
-        this.statements.append(stmt);
-    }
-    
-    func add_deref(target, ptr_local) {
-        var stmt = new CIRStatement();
-        stmt.init("Deref", target);
-        stmt.operands.append(ptr_local);
-        this.statements.append(stmt);
-    }
-    
-    func add_drop(local_id) {
-        var stmt = new CIRStatement();
-        stmt.init("Drop", local_id);
-        this.statements.append(stmt);
-    }
-    
-    func add_extern_call(target, function_name, args_list) {
-        var stmt = new CIRStatement();
-        stmt.init("ExternCall", target);
-        # operand 0 is the function string, the rest are arguments
-        stmt.operands.append(function_name);
-        
-        var iter = args_list.iterator();
-        while (iter.has_next()) {
-            stmt.operands.append(iter.next());
-        }
-        
-        this.statements.append(stmt);
-    }
-    
-    func add_intrinsic_call(target, intrinsic_name, args_list) {
-        var stmt = new CIRStatement();
-        stmt.init("Intrinsic", target);
-        # Maps directly to a hardware instruction, e.g. "popcnt" or "memcpy"
-        stmt.operands.append(intrinsic_name);
-        
-        var iter = args_list.iterator();
-        while (iter.has_next()) {
-            stmt.operands.append(iter.next());
-        }
-        
-        this.statements.append(stmt);
+class LoopContext {
+    var break_block: u32;
+    var continue_block: u32;
+
+    func init(b, c) {
+        this.break_block = b;
+        this.continue_block = c;
     }
 }
 
-class CIRFunction {
-    var def_id;
-    var blocks;
-    var local_decls; # Tracks all variables and temporaries
+class Lowerer {
+    var diagnostics: DiagnosticEngine;
+    var module: MirModule;
+    var function: MirFunction;
+    var block: BasicBlock;
+    var scopes: Vec[Scope];
+    var loops: Vec[LoopContext];
+    var next_block_label: u32;
 
-    func init(id) {
-        this.def_id = id;
-        this.blocks = new List();
-        this.blocks.init();
-        this.local_decls = new List();
-        this.local_decls.init();
+    func init(diag_engine) {
+        this.diagnostics = diag_engine;
+        this.module = MirModule.init();
+        this.function = 0;
+        this.block = 0;
+        this.scopes = Vec[Scope].new();
+        this.loops = Vec[LoopContext].new();
+        this.next_block_label = 0;
+    }
+
+    # ── module ─────────────────────────────────────────────────────────────
+
+    func lower_module(ast) -> MirModule {
+        this.module = MirModule.init();
+
+        var i: usize = 0;
+        while (i < ast.children.length()) {
+            var declaration = ast.children.get(i);
+            if (declaration.kind == ND_FUNC) {
+                this.lower_function(declaration);
+            }
+            if (declaration.kind == ND_EXTERN_FUNC) {
+                # An extern declaration contributes a symbol, not a body. Recording
+                # it as an empty function keeps the call graph complete.
+                var stub = MirFunction.init(declaration.name);
+                var stub_block = stub.new_block();
+                var terminator = MirInst.init(OP_RET, declaration);
+                stub_block.push(terminator);
+                var pushed = this.module.functions.push(stub);
+            }
+            i = i + 1;
+        }
+        return this.module;
+    }
+
+    func lower_function(ast) {
+        var fn = MirFunction.init(ast.name);
+
+        fn.is_entry = has_flag(ast, F_ENTRY);
+        fn.is_total = has_flag(ast, F_TOTAL);
+        if (fn.is_entry == true) { this.module.entry_name = ast.name; }
+
+        # Parameters become MIR values bound in the function scope.
+        this.scopes = Vec[Scope].new();
+        var scope = Scope.new();
+        var ignored_scope = this.scopes.push(scope);
+
+        var p: usize = 0;
+        while (p < ast.children.length()) {
+            var parameter = ast.children.get(p);
+            var type_text = type_text(parameter.type_ref);
+            var value = fn.new_value(type_text);
+            scope.bind(parameter.name, value);
+            var ignored_param = fn.params.push(value);
+            p = p + 1;
+        }
+
+        if (ast.type_ref != 0) {
+            fn.ret_type = type_text(ast.type_ref);
+        }
+
+        # Contracts travel with the function so the verifier can find them.
+        this.attach_contracts(fn, ast);
+
+        this.function = fn;
+        this.block = fn.new_block();
+
+        if (ast.body != 0) {
+            this.lower_block(ast.body);
+        }
+
+        # A function that can fall off the end still needs a terminator, and it must
+        # not silently become "return whatever is in the result register".
+        if (this.block.terminator() == 0) {
+            var ret = MirInst.init(OP_RET, ast);
+            this.block.push(ret);
+        }
+
+        var pushed_function = this.module.functions.push(fn);
+        this.function = 0;
+        this.block = 0;
+        return;
+    }
+
+    /// Record requires/ensures/assumes on the MIR function. The obligation
+    /// generation happens in nux_verify; this pass only preserves the expressions
+    /// and the unsafe audit id, so nothing is lost between the two.
+    func attach_contracts(fn, ast) {
+        var i: usize = 0;
+        while (i < ast.contracts.length()) {
+            var clause = ast.contracts.get(i);
+            if (str_eq(clause.text, "requires") == true) {
+                fn.requires_clauses = clause;
+            }
+            if (str_eq(clause.text, "ensures") == true) {
+                fn.ensures_clauses = clause;
+            }
+            if (str_eq(clause.text, "assumes") == true) {
+                fn.assumption = clause;
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    # ── blocks and statements ──────────────────────────────────────────────
+
+    func lower_block(node) {
+        var pushed = this.scopes.push(Scope.new());
+
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            this.lower_statement(node.children.get(i));
+            i = i + 1;
+        }
+
+        var popped = this.scopes.pop();
+        return;
+    }
+
+    func lower_statement(node) {
+        if (node == 0) { return; }
+        if (this.block.terminator() != 0) {
+            # Unreachable code after a return. Lower it into a fresh block so the
+            # MIR verifier's "no instruction after the terminator" rule holds, and
+            # the orphan-block check reports it.
+            this.block = this.function.new_block();
+        }
+
+        if (node.kind == ND_LET) { this.lower_let(node); return; }
+        if (node.kind == ND_EXPR_STMT) { this.lower_expr_statement(node); return; }
+        if (node.kind == ND_BLOCK) { this.lower_block(node); return; }
+        if (node.kind == ND_IF) { this.lower_if(node); return; }
+        if (node.kind == ND_WHILE) { this.lower_while(node); return; }
+        if (node.kind == ND_FOR_C) { this.lower_for_c(node); return; }
+        if (node.kind == ND_FOR_IN) { this.lower_for_in(node); return; }
+        if (node.kind == ND_LOOP) { this.lower_loop(node); return; }
+        if (node.kind == ND_RETURN) { this.lower_return(node); return; }
+        if (node.kind == ND_BREAK) { this.lower_break(node); return; }
+        if (node.kind == ND_CONTINUE) { this.lower_continue(node); return; }
+        if (node.kind == ND_UNSAFE) { this.lower_unsafe(node); return; }
+        if (node.kind == ND_FAULT_BLOCK) { this.lower_fault_block(node); return; }
+        if (node.kind == ND_SAFE_STATE) { this.lower_block(node.body); return; }
+        if (node.kind == ND_MATCH) { this.lower_match(node); return; }
+        if (node.kind == ND_CONST || node.kind == ND_VAR) {
+            # A declaration inside a function body behaves like a let.
+            this.lower_let(node);
+            return;
+        }
+
+        this.note("NX0200", node, "statement kind is not implemented yet");
+        return;
+    }
+
+    func lower_let(node) {
+        var value = 0;
+        if (node.init != 0) {
+            value = this.lower_expression(node.init);
+        } else {
+            value = this.constant(0, type_text(node.type_ref));
+        }
+
+        if (value == 0) { return; }
+
+        # Give the local a name in the current scope. The MIR value carries the
+        # declared type, which is what the stack analysis needs for the frame size.
+        var declared = type_text(node.type_ref);
+        var local = this.function.new_value(declared);
+
+        var move = MirInst.init(OP_MOVE, node);
+        move.dst = local;
+        move.a = value;
+        this.block.push(move);
+
+        this.function.local_bytes = this.function.local_bytes + type_size(declared);
+
+        var scope = this.scopes.get(this.scopes.length() - 1);
+        scope.bind(node.name, local);
+        return;
+    }
+
+    func lower_expr_statement(node) {
+        if (node.children.length() == 0) { return; }
+        var ignored = this.lower_expression(node.children.get(0));
+        return;
+    }
+
+    # ── control flow ───────────────────────────────────────────────────────
+
+    func lower_if(node) {
+        var condition = this.lower_expression(node.condition);
+
+        var then_block = this.function.new_block();
+        var else_block = this.function.new_block();
+        var join_block = this.function.new_block();
+
+        var branch = MirInst.init(OP_BR_COND, node);
+        branch.a = condition;
+        branch.target_block = then_block.id;
+        branch.false_block = else_block.id;
+        this.block.push(branch);
+
+        this.function.add_edge(this.block.id, then_block.id);
+        this.function.add_edge(this.block.id, else_block.id);
+
+        this.block = then_block;
+        this.lower_block(node.body);
+        if (this.block.terminator() == 0) {
+            var to_join = MirInst.init(OP_BR, node);
+            to_join.target_block = join_block.id;
+            this.block.push(to_join);
+            this.function.add_edge(this.block.id, join_block.id);
+        }
+
+        this.block = else_block;
+        if (node.else_branch != 0) {
+            if (node.else_branch.kind == ND_IF) {
+                this.lower_if(node.else_branch);
+            } else {
+                this.lower_block(node.else_branch);
+            }
+        }
+        if (this.block.terminator() == 0) {
+            var else_to_join = MirInst.init(OP_BR, node);
+            else_to_join.target_block = join_block.id;
+            this.block.push(else_to_join);
+            this.function.add_edge(this.block.id, join_block.id);
+        }
+
+        this.block = join_block;
+        return;
+    }
+
+    func lower_while(node) {
+        var header = this.function.new_block();
+        var body = this.function.new_block();
+        var exit = this.function.new_block();
+
+        # Entry into the header.
+        var to_header = MirInst.init(OP_BR, node);
+        to_header.target_block = header.id;
+        this.block.push(to_header);
+        this.function.add_edge(this.block.id, header.id);
+
+        this.block = header;
+        var condition = this.lower_expression(node.condition);
+
+        var branch = MirInst.init(OP_BR_COND, node);
+        branch.a = condition;
+        branch.target_block = body.id;
+        branch.false_block = exit.id;
+        this.block.push(branch);
+        this.function.add_edge(header.id, body.id);
+        this.function.add_edge(header.id, exit.id);
+
+        var context = LoopContext.init(exit.id, header.id);
+        var ignored = this.loops.push(context);
+
+        this.block = body;
+        this.lower_block(node.body);
+        if (this.block.terminator() == 0) {
+            var back = MirInst.init(OP_BR, node);
+            back.target_block = header.id;
+            this.block.push(back);
+            this.function.add_edge(this.block.id, header.id);
+        }
+
+        var popped = this.loops.pop();
+        this.block = exit;
+        return;
+    }
+
+    func lower_for_c(node) {
+        # `for (var i = 0; i < n; i += 1)` is a while loop with an initialiser and a
+        # step. Lowering it that way means the analyses only ever see one loop form.
+        var pushed = this.scopes.push(Scope.new());
+
+        if (node.init != 0) { this.lower_statement(node.init); }
+
+        var header = this.function.new_block();
+        var body = this.function.new_block();
+        var step_block = this.function.new_block();
+        var exit = this.function.new_block();
+
+        var to_header = MirInst.init(OP_BR, node);
+        to_header.target_block = header.id;
+        this.block.push(to_header);
+        this.function.add_edge(this.block.id, header.id);
+
+        this.block = header;
+        var condition = this.constant(1, "bool");
+        if (node.condition != 0) {
+            condition = this.lower_expression(node.condition);
+        }
+
+        var branch = MirInst.init(OP_BR_COND, node);
+        branch.a = condition;
+        branch.target_block = body.id;
+        branch.false_block = exit.id;
+        this.block.push(branch);
+        this.function.add_edge(header.id, body.id);
+        this.function.add_edge(header.id, exit.id);
+
+        var context = LoopContext.init(exit.id, step_block.id);
+        var ignored = this.loops.push(context);
+
+        this.block = body;
+        this.lower_block(node.body);
+        if (this.block.terminator() == 0) {
+            var to_step = MirInst.init(OP_BR, node);
+            to_step.target_block = step_block.id;
+            this.block.push(to_step);
+            this.function.add_edge(this.block.id, step_block.id);
+        }
+
+        this.block = step_block;
+        if (node.step != 0) {
+            var ignored_step = this.lower_expression(node.step);
+        }
+        var back = MirInst.init(OP_BR, node);
+        back.target_block = header.id;
+        this.block.push(back);
+        this.function.add_edge(step_block.id, header.id);
+
+        var popped_loop = this.loops.pop();
+        var popped_scope = this.scopes.pop();
+        this.block = exit;
+        return;
+    }
+
+    func lower_for_in(node) {
+        # `for (x in collection)` needs an iterator protocol to be fully general.
+        # Lowering it as "call len, index in a loop" covers arrays, slices and the
+        # bounded containers, which is every collection a flight build may use —
+        # and the checker rejects the rest.
+        var collection = this.lower_expression(node.condition);
+
+        var index = this.function.new_value("usize");
+        var zero = this.constant(0, "usize");
+        var initialise = MirInst.init(OP_MOVE, node);
+        initialise.dst = index;
+        initialise.a = zero;
+        this.block.push(initialise);
+
+        var length = this.function.new_value("usize");
+        var length_call = MirInst.init(OP_CALL, node);
+        length_call.dst = length;
+        length_call.callee = "nux_len";
+        length_call.args = Vec[MirValue].new();
+        var ignored_arg = length_call.args.push(collection);
+        this.block.push(length_call);
+
+        var header = this.function.new_block();
+        var body = this.function.new_block();
+        var step_block = this.function.new_block();
+        var exit = this.function.new_block();
+
+        var to_header = MirInst.init(OP_BR, node);
+        to_header.target_block = header.id;
+        this.block.push(to_header);
+        this.function.add_edge(this.block.id, header.id);
+
+        this.block = header;
+        var comparison = this.function.new_value("bool");
+        var less = MirInst.init(OP_CMP, node);
+        less.dst = comparison;
+        less.a = index;
+        less.b = length;
+        less.cmp = CMP_LT;
+        this.block.push(less);
+
+        var branch = MirInst.init(OP_BR_COND, node);
+        branch.a = comparison;
+        branch.target_block = body.id;
+        branch.false_block = exit.id;
+        this.block.push(branch);
+        this.function.add_edge(header.id, body.id);
+        this.function.add_edge(header.id, exit.id);
+
+        var context = LoopContext.init(exit.id, step_block.id);
+        var ignored_loop = this.loops.push(context);
+
+        this.block = body;
+        var element = this.function.new_value("element");
+        var load = MirInst.init(OP_INDEX, node);
+        load.dst = element;
+        load.a = collection;
+        load.b = index;
+        this.block.push(load);
+
+        var pushed_scope = this.scopes.push(Scope.new());
+        var scope = this.scopes.get(this.scopes.length() - 1);
+        scope.bind(node.name, element);
+
+        this.lower_block(node.body);
+        if (this.block.terminator() == 0) {
+            var to_step = MirInst.init(OP_BR, node);
+            to_step.target_block = step_block.id;
+            this.block.push(to_step);
+            this.function.add_edge(this.block.id, step_block.id);
+        }
+
+        var popped_scope = this.scopes.pop();
+        var popped_loop = this.loops.pop();
+
+        this.block = step_block;
+        var one = this.constant(1, "usize");
+        var increment = MirInst.init(OP_ADD, node);
+        increment.dst = index;
+        increment.a = index;
+        increment.b = one;
+        this.block.push(increment);
+
+        var back = MirInst.init(OP_BR, node);
+        back.target_block = header.id;
+        this.block.push(back);
+        this.function.add_edge(step_block.id, header.id);
+
+        this.block = exit;
+        return;
+    }
+
+    func lower_loop(node) {
+        var header = this.function.new_block();
+        var body = this.function.new_block();
+        var exit = this.function.new_block();
+
+        var to_header = MirInst.init(OP_BR, node);
+        to_header.target_block = header.id;
+        this.block.push(to_header);
+        this.function.add_edge(this.block.id, header.id);
+
+        # An infinite loop is a loop with no condition and no bound. The checker
+        # accepts it only when it is the terminal safe state (NX0202).
+        this.block = header;
+        var context = LoopContext.init(exit.id, header.id);
+        var ignored = this.loops.push(context);
+
+        this.block = body;
+        this.lower_block(node.body);
+        if (this.block.terminator() == 0) {
+            var back = MirInst.init(OP_BR, node);
+            back.target_block = header.id;
+            this.block.push(back);
+            this.function.add_edge(this.block.id, header.id);
+        }
+
+        var popped = this.loops.pop();
+        this.block = exit;
+        return;
+    }
+
+    func lower_return(node) {
+        var value = 0;
+        if (node.init != 0) {
+            value = this.lower_expression(node.init);
+        }
+        var ret = MirInst.init(OP_RET, node);
+        ret.a = value;
+        this.block.push(ret);
+        return;
+    }
+
+    func lower_break(node) {
+        if (this.loops.length() == 0) {
+            this.note("NX0201", node, "'break' outside a loop");
+            return;
+        }
+        var context = this.loops.get(this.loops.length() - 1);
+        var jump = MirInst.init(OP_BR, node);
+        jump.target_block = context.break_block;
+        this.block.push(jump);
+        this.function.add_edge(this.block.id, context.break_block);
+        return;
+    }
+
+    func lower_continue(node) {
+        if (this.loops.length() == 0) {
+            this.note("NX0201", node, "'continue' outside a loop");
+            return;
+        }
+        var context = this.loops.get(this.loops.length() - 1);
+        var jump = MirInst.init(OP_BR, node);
+        jump.target_block = context.continue_block;
+        this.block.push(jump);
+        this.function.add_edge(this.block.id, context.continue_block);
+        return;
+    }
+
+    func lower_unsafe(node) {
+        # An unsafe block lowers to its body. What makes it safe is the assumption
+        # recorded on it, which the checker reads — not anything the backend does.
+        if (node.contracts.length() == 0) {
+            this.note("NX0401", node, "unsafe block has no assumption");
+        }
+        this.lower_block(node.body);
+        return;
+    }
+
+    func lower_fault_block(node) {
+        # `on fault` becomes a chain of comparisons against the fault register and a
+        # call per arm. The terminal safe state is a separate block so a missing
+        # wildcard is a real control-flow hole the checker can see.
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            var arm = node.children.get(i);
+
+            var arm_block = this.function.new_block();
+            var after = this.function.new_block();
+
+            var condition = this.lower_expression(arm.condition);
+            var branch = MirInst.init(OP_BR_COND, arm);
+            branch.a = condition;
+            branch.target_block = arm_block.id;
+            branch.false_block = after.id;
+            this.block.push(branch);
+            this.function.add_edge(this.block.id, arm_block.id);
+            this.function.add_edge(this.block.id, after.id);
+
+            this.block = arm_block;
+            if (arm.body != 0) { this.lower_block(arm.body); }
+            if (this.block.terminator() == 0) {
+                var skip = MirInst.init(OP_BR, arm);
+                skip.target_block = after.id;
+                this.block.push(skip);
+                this.function.add_edge(this.block.id, after.id);
+            }
+
+            this.block = after;
+            i = i + 1;
+        }
+        return;
+    }
+
+    func lower_match(node) {
+        var subject = this.lower_expression(node.condition);
+
+        var exit = this.function.new_block();
+
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            var arm = node.children.get(i);
+            var arm_block = this.function.new_block();
+            var next_arm = this.function.new_block();
+
+            var arm_condition = this.lower_expression(arm.condition);
+            var equal = this.function.new_value("bool");
+            var compare = MirInst.init(OP_CMP, arm);
+            compare.dst = equal;
+            compare.a = subject;
+            compare.b = arm_condition;
+            compare.cmp = CMP_EQ;
+            this.block.push(compare);
+
+            var branch = MirInst.init(OP_BR_COND, arm);
+            branch.a = equal;
+            branch.target_block = arm_block.id;
+            branch.false_block = next_arm.id;
+            this.block.push(branch);
+            this.function.add_edge(this.block.id, arm_block.id);
+            this.function.add_edge(this.block.id, next_arm.id);
+
+            this.block = arm_block;
+            if (arm.body != 0) { this.lower_block(arm.body); }
+            if (this.block.terminator() == 0) {
+                var done = MirInst.init(OP_BR, arm);
+                done.target_block = exit.id;
+                this.block.push(done);
+                this.function.add_edge(this.block.id, exit.id);
+            }
+
+            this.block = next_arm;
+            i = i + 1;
+        }
+
+        this.block = exit;
+        return;
+    }
+
+    # ── expressions ────────────────────────────────────────────────────────
+
+    func lower_expression(node) -> MirValue {
+        if (node == 0) { return 0; }
+
+        if (node.kind == ND_LITERAL) {
+            if (node.text.len > 0 && node.text.byte_at(0) == 34) {
+                return this.string_literal(node);
+            }
+            return this.constant(node.value, "i64");
+        }
+
+        if (node.kind == ND_IDENT) {
+            var scope = this.scopes.get(this.scopes.length() - 1);
+            var value = scope.lookup(node.name);
+            if (value == 0) {
+                # Not a local: it may be a global, a constant or an extern. Emit a
+                # symbolic reference and let the resolver have said so already.
+                var symbolic = this.function.new_value("symbol");
+                var load = MirInst.init(OP_LOAD, node);
+                load.dst = symbolic;
+                load.callee = node.name;
+                this.block.push(load);
+                return symbolic;
+            }
+            return value;
+        }
+
+        if (node.kind == ND_SELF) {
+            var scope_self = this.scopes.get(this.scopes.length() - 1);
+            return scope_self.lookup("self");
+        }
+
+        if (node.kind == ND_GROUP) {
+            return this.lower_expression(node.child(0));
+        }
+
+        if (node.kind == ND_BINARY) {
+            return this.lower_binary(node);
+        }
+
+        if (node.kind == ND_ASSIGN_EXPR) {
+            return this.lower_assignment(node);
+        }
+
+        if (node.kind == ND_UNARY) {
+            return this.lower_unary(node);
+        }
+
+        if (node.kind == ND_CALL) {
+            return this.lower_call(node);
+        }
+
+        if (node.kind == ND_METHOD_CALL) {
+            return this.lower_method_call(node);
+        }
+
+        if (node.kind == ND_INDEX) {
+            var container = this.lower_expression(node.child(0));
+            var index = this.lower_expression(node.child(1));
+            var result = this.function.new_value("element");
+            var load = MirInst.init(OP_INDEX, node);
+            load.dst = result;
+            load.a = container;
+            load.b = index;
+            this.block.push(load);
+            return result;
+        }
+
+        if (node.kind == ND_FIELD) {
+            var base = this.lower_expression(node.child(0));
+            var field = this.function.new_value("field");
+            var load = MirInst.init(OP_FIELD, node);
+            load.dst = field;
+            load.a = base;
+            load.callee = node.name;
+            this.block.push(load);
+            return field;
+        }
+
+        if (node.kind == ND_CAST) {
+            var value = this.lower_expression(node.child(0));
+            var cast = this.function.new_value(type_text(node.type_ref));
+            var instruction = MirInst.init(OP_CAST, node);
+            instruction.dst = cast;
+            instruction.a = value;
+            instruction.type_hint = type_text(node.type_ref);
+            this.block.push(instruction);
+            return cast;
+        }
+
+        if (node.kind == ND_TRY) {
+            # `expr?` becomes: if the result is Err, return it; otherwise take the Ok
+            # value. Two blocks, no exceptions.
+            var result = this.lower_expression(node.child(0));
+            var ok_block = this.function.new_block();
+            var error_block = this.function.new_block();
+
+            var is_ok = this.function.new_value("bool");
+            var check = MirInst.init(OP_IS_OK, node);
+            check.dst = is_ok;
+            check.a = result;
+            this.block.push(check);
+
+            var branch = MirInst.init(OP_BR_COND, node);
+            branch.a = is_ok;
+            branch.target_block = ok_block.id;
+            branch.false_block = error_block.id;
+            this.block.push(branch);
+            this.function.add_edge(this.block.id, ok_block.id);
+            this.function.add_edge(this.block.id, error_block.id);
+
+            this.block = error_block;
+            var propagate = MirInst.init(OP_RET, node);
+            propagate.a = result;
+            this.block.push(propagate);
+
+            this.block = ok_block;
+            var unwrapped = this.function.new_value("value");
+            var take = MirInst.init(OP_UNWRAP_OK, node);
+            take.dst = unwrapped;
+            take.a = result;
+            this.block.push(take);
+            return unwrapped;
+        }
+
+        if (node.kind == ND_TUPLE) {
+            var tuple = this.function.new_value("tuple");
+            var build = MirInst.init(OP_TUPLE, node);
+            build.dst = tuple;
+            build.args = Vec[MirValue].new();
+            var i: usize = 0;
+            while (i < node.children.length()) {
+                var element = this.lower_expression(node.children.get(i));
+                var ignored = build.args.push(element);
+                i = i + 1;
+            }
+            this.block.push(build);
+            return tuple;
+        }
+
+        if (node.kind == ND_STRUCT_LITERAL) {
+            var instance = this.function.new_value(node.name);
+            var construct = MirInst.init(OP_STRUCT, node);
+            construct.dst = instance;
+            construct.callee = node.name;
+            var f: usize = 0;
+            while (f < node.children.length()) {
+                var field_init = node.children.get(f);
+                var value = this.lower_expression(field_init.init);
+                var field_name = this.function.new_value(field_init.name);
+                var ignored = this.block.push(MirInst.init(OP_NOP, field_init));
+                f = f + 1;
+            }
+            this.block.push(construct);
+            return instance;
+        }
+
+        this.note("NX0200", node, "expression kind is not implemented yet");
+        return this.constant(0, "i64");
+    }
+
+    /// The overflow policy of the operator survives lowering. This function is the
+    /// only place that decision is made.
+    func lower_binary(node) -> MirValue {
+        var left = this.lower_expression(node.child(0));
+        var right = this.lower_expression(node.child(1));
+
+        var result = this.function.new_value("i64");
+        var instruction = MirInst.init(OP_ADD, node);
+        instruction.dst = result;
+        instruction.a = left;
+        instruction.b = right;
+
+        var operator = node.text;
+
+        if (str_eq(operator, "+") == true) {
+            # Bare `+` is the checked form: overflow is an error, and in P2/P3 the
+            # checker has already required the author to be explicit about it.
+            instruction.op = OP_ADD_CHECKED;
+            instruction.trap_code = "NX0301";
+        } else if (str_eq(operator, "+%") == true) {
+            instruction.op = OP_ADD_WRAP;
+        } else if (str_eq(operator, "+|") == true) {
+            instruction.op = OP_ADD_SAT;
+        } else if (str_eq(operator, "+?") == true) {
+            instruction.op = OP_ADD_CHECKED;
+        } else if (str_eq(operator, "-") == true) {
+            instruction.op = OP_SUB_CHECKED;
+            instruction.trap_code = "NX0301";
+        } else if (str_eq(operator, "*") == true) {
+            instruction.op = OP_MUL_CHECKED;
+            instruction.trap_code = "NX0301";
+        } else if (str_eq(operator, "/") == true) {
+            instruction.op = OP_DIV;
+            instruction.trap_code = "NX0304";
+        } else if (str_eq(operator, "%") == true) {
+            instruction.op = OP_REM;
+        } else if (str_eq(operator, "&") == true) {
+            instruction.op = OP_AND;
+        } else if (str_eq(operator, "|") == true) {
+            instruction.op = OP_OR;
+        } else if (str_eq(operator, "^") == true) {
+            instruction.op = OP_XOR;
+        } else if (str_eq(operator, "<<") == true) {
+            instruction.op = OP_SHL;
+        } else if (str_eq(operator, ">>") == true) {
+            instruction.op = OP_SHR;
+        } else if (str_eq(operator, "&&") == true || str_eq(operator, "||") == true) {
+            # Short-circuit operators need their own blocks; lowering them as plain
+            # AND/OR would evaluate both sides, which changes behaviour.
+            return this.lower_logical(node, left, right);
+        } else if (is_comparison(operator) == true) {
+            instruction.op = OP_CMP;
+            instruction.cmp = comparison_kind(operator);
+        } else {
+            this.note("NX0202", node, "unsupported operator");
+        }
+
+        this.block.push(instruction);
+        return result;
+    }
+
+    func lower_logical(node, left, right) -> MirValue {
+        var result = this.function.new_value("bool");
+        var right_block = this.function.new_block();
+        var join = this.function.new_block();
+
+        var is_and = str_eq(node.text, "&&");
+
+        # `a && b`: if a is false, short-circuit to false.
+        # `a || b`: if a is true, short-circuit to true.
+        var branch = MirInst.init(OP_BR_COND, node);
+        branch.a = left;
+        branch.target_block = right_block.id;
+        branch.false_block = join.id;
+        if (is_and == false) {
+            branch.target_block = join.id;
+            branch.false_block = right_block.id;
+        }
+        this.block.push(branch);
+        this.function.add_edge(this.block.id, right_block.id);
+        this.function.add_edge(this.block.id, join.id);
+
+        this.block = right_block;
+        var evaluated = this.lower_expression(node.child(1));
+        var move = MirInst.init(OP_MOVE, node);
+        move.dst = result;
+        move.a = evaluated;
+        this.block.push(move);
+        var to_join = MirInst.init(OP_BR, node);
+        to_join.target_block = join.id;
+        this.block.push(to_join);
+        this.function.add_edge(right_block.id, join.id);
+
+        this.block = join;
+        return result;
+    }
+
+    func lower_assignment(node) -> MirValue {
+        var target = this.lower_expression(node.child(0));
+        var value = this.lower_expression(node.child(1));
+
+        var store = MirInst.init(OP_STORE, node);
+        store.a = target;
+        store.b = value;
+        this.block.push(store);
+        return value;
+    }
+
+    func lower_unary(node) -> MirValue {
+        var operand = this.lower_expression(node.child(0));
+        var result = this.function.new_value("i64");
+
+        var instruction = MirInst.init(OP_NEG, node);
+        instruction.dst = result;
+        instruction.a = operand;
+
+        if (str_eq(node.text, "!") == true) { instruction.op = OP_NOT; }
+        if (str_eq(node.text, "*") == true) {
+            # A raw dereference. Only legal inside `unsafe`, which the checker has
+            # already established by the time we get here.
+            instruction.op = OP_LOAD;
+        }
+        if (str_eq(node.text, "&") == true) {
+            # Taking a reference is a no-op in MIR: the value already has an address.
+            instruction.op = OP_MOVE;
+        }
+
+        this.block.push(instruction);
+        return result;
+    }
+
+    func lower_call(node) -> MirValue {
+        var callee = node.child(0);
+        var name = callee.name;
+
+        var call = MirInst.init(OP_CALL, node);
+        call.callee = name;
+        call.args = Vec[MirValue].new();
+
+        var i: usize = 1;
+        while (i < node.children.length()) {
+            var argument = this.lower_expression(node.children.get(i));
+            var ignored = call.args.push(argument);
+            i = i + 1;
+        }
+
+        var result = this.function.new_value("call_result");
+        call.dst = result;
+        this.block.push(call);
+        return result;
+    }
+
+    func lower_method_call(node) -> MirValue {
+        # `value.method(args)` becomes a call with the receiver as argument zero.
+        var receiver = this.lower_expression(node.child(0));
+
+        var call = MirInst.init(OP_CALL, node);
+        call.callee = node.name;
+        call.args = Vec[MirValue].new();
+        var ignored_receiver = call.args.push(receiver);
+
+        var i: usize = 1;
+        while (i < node.children.length()) {
+            var argument = this.lower_expression(node.children.get(i));
+            var ignored = call.args.push(argument);
+            i = i + 1;
+        }
+
+        var result = this.function.new_value("call_result");
+        call.dst = result;
+        this.block.push(call);
+        return result;
+    }
+
+    func constant(value, type_name) -> MirValue {
+        var result = this.function.new_value(type_name);
+        result.is_const = 1;
+        result.const_value = value;
+        return result;
+    }
+
+    func string_literal(node) -> MirValue {
+        var result = this.function.new_value("&str");
+        var load = MirInst.init(OP_CONST, node);
+        load.dst = result;
+        load.callee = node.text;
+        load.imm = node.text.len;
+        this.block.push(load);
+        return result;
+    }
+
+    func note(code, node, message) {
+        var span = new Span();
+        span.init(0, node.start, node.end);
+        var diagnostic = new Diagnostic();
+        diagnostic.init(1, code, message, span);
+        this.diagnostics.emit(diagnostic);
+        return;
     }
 }
 
-class Lowering {
-    var query_engine;
-    var current_func;
-    var block_counter;
+# ─── Helpers ───────────────────────────────────────────────────────────────
 
-    func init(qe) {
-        this.query_engine = qe;
-        this.block_counter = 0;
-    }
+func is_comparison(operator: &str) -> bool {
+    if (str_eq(operator, "==") == true) { return true; }
+    if (str_eq(operator, "!=") == true) { return true; }
+    if (str_eq(operator, "<") == true) { return true; }
+    if (str_eq(operator, "<=") == true) { return true; }
+    if (str_eq(operator, ">") == true) { return true; }
+    if (str_eq(operator, ">=") == true) { return true; }
+    return false;
+}
 
-    func new_block() {
-        var b = new CIRBasicBlock();
-        b.init(this.block_counter);
-        this.block_counter = this.block_counter + 1;
-        this.current_func.blocks.append(b);
-        return b;
-    }
+func comparison_kind(operator: &str) -> u8 {
+    if (str_eq(operator, "==") == true) { return CMP_EQ; }
+    if (str_eq(operator, "!=") == true) { return CMP_NE; }
+    if (str_eq(operator, "<") == true) { return CMP_LT; }
+    if (str_eq(operator, "<=") == true) { return CMP_LE; }
+    if (str_eq(operator, ">") == true) { return CMP_GT; }
+    return CMP_GE;
+}
 
-    func lower_function(tst_node) {
-        this.current_func = new CIRFunction();
-        this.current_func.init(tst_node.def_id);
-        
-        var entry_block = this.new_block();
-        
-        # Traverse TST, emit flat statements into blocks
-        
-        return this.current_func;
-    }
+/// Bytes a local of this type occupies in the frame. Conservative: an unknown type
+/// is assumed to be one machine word, and a struct is assumed to be eight.
+func type_size(type_name: &str) -> usize {
+    if (str_eq(type_name, "u8") == true || str_eq(type_name, "i8") == true) { return 1; }
+    if (str_eq(type_name, "u16") == true || str_eq(type_name, "i16") == true) { return 2; }
+    if (str_eq(type_name, "u32") == true || str_eq(type_name, "i32") == true) { return 4; }
+    if (str_eq(type_name, "f32") == true) { return 4; }
+    if (str_eq(type_name, "bool") == true) { return 1; }
+    return 8;
+}
 
-    func lower_method_call(block, target, receiver_type, method_name, args_list) {
-        # Standard Library Ecosystem Fusing
-        # Intercept high-level method calls and fuse them directly into zero-cost bytecodes
-        
-        if (receiver_type == "std::tensor::Tensor") {
-            if (method_name == "add") {
-                # Map tensor addition directly to a SIMD intrinsic instead of a function call
-                block.add_intrinsic_call(target, "vec_add_4s", args_list);
-                return 1;
-            }
-            if (method_name == "matmul") {
-                # Map matrix multiplication directly to the OpenBLAS C FFI
-                block.add_extern_call(target, "cblas_dgemm", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::process::Cmd") {
-            if (method_name == "run") {
-                # Map process spawning directly to a bare-metal OS syscall
-                block.add_intrinsic_call(target, "syscall_exec", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::interop::python") {
-            if (method_name == "__py_eval") {
-                # Map python evaluation directly to libpython C API
-                block.add_extern_call(target, "PyRun_SimpleString", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::fs::File") {
-            if (method_name == "init") {
-                block.add_intrinsic_call(target, "syscall_open", args_list);
-                return 1;
-            }
-            if (method_name == "read") {
-                block.add_intrinsic_call(target, "syscall_read", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::crypto::hash::Sha256") {
-            if (method_name == "init") {
-                block.add_extern_call(target, "crypto_hash_sha256_init", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::math") {
-            if (method_name == "sin") {
-                block.add_intrinsic_call(target, "fpu_sin", args_list);
-                return 1;
-            }
-            if (method_name == "cos") {
-                block.add_intrinsic_call(target, "fpu_cos", args_list);
-                return 1;
-            }
-            if (method_name == "sqrt") {
-                block.add_intrinsic_call(target, "fpu_sqrt", args_list);
-                return 1;
-            }
-            if (method_name == "pow") {
-                block.add_intrinsic_call(target, "fpu_pow", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::ptr::RawPtr") {
-            if (method_name == "read_volatile") {
-                block.add_intrinsic_call(target, "volatile_read", args_list);
-                return 1;
-            }
-            if (method_name == "write_volatile") {
-                block.add_intrinsic_call(target, "volatile_write", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::arch::io") {
-            if (method_name == "inb") {
-                block.add_intrinsic_call(target, "asm_inb", args_list);
-                return 1;
-            }
-            if (method_name == "outb") {
-                block.add_intrinsic_call(target, "asm_outb", args_list);
-                return 1;
-            }
-        }
-        
-        if (receiver_type == "std::db::sql::SqlConnection") {
-            if (method_name == "init") {
-                # Bind to SQLite open
-                block.add_extern_call(target, "sqlite3_open", args_list);
-                return 1;
-            }
-        }
-        
-        return 0; # Fallback to standard function call lowering
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
     }
+    return true;
+}
+
+/// Entry point used by the pipeline: parse tree in, MIR out.
+func lower_to_mir(ast, engine) -> MirModule {
+    var lowerer = Lowerer.init(engine);
+    return lowerer.lower_module(ast);
 }

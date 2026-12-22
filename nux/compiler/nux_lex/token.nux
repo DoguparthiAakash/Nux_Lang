@@ -1,0 +1,338 @@
+/// nux_lex/token — tokens, source positions, and the map back to the file
+///
+/// Every token carries a byte range into the original source, and the source map
+/// turns that range into a line and column. That is not a nicety: a diagnostic
+/// that says "error at 4123" is useless, and a diagnostic that says
+/// "main.nux:14:9" is a fix in ten seconds.
+///
+/// Tokens hold no text of their own. They point into the source buffer, so
+/// lexing a 2 MB file does not allocate 2 MB of token strings — which matters,
+/// because the compiler lexes every file in the build.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+
+# ─── Token kinds ───────────────────────────────────────────────────────────
+
+# Grouped by purpose, with stable numeric values. The gaps are deliberate: if a
+# kind is added later it goes in its group's gap, and nothing renumbers.
+const TK_EOF: u16            = 0;
+const TK_ERROR: u16          = 1;
+
+# literals
+const TK_INT: u16            = 10;
+const TK_FLOAT: u16          = 11;
+const TK_STRING: u16         = 12;
+const TK_CHAR: u16           = 13;
+const TK_TRUE: u16           = 14;
+const TK_FALSE: u16          = 15;
+
+# names and types
+const TK_IDENT: u16          = 20;
+const TK_TYPE_IDENT: u16     = 21;   # starts with an upper-case letter
+const TK_SELF: u16           = 22;
+
+# keywords — declarations
+const TK_FUNC: u16           = 30;
+const TK_VAR: u16            = 31;
+const TK_CONST: u16          = 32;
+const TK_CLASS: u16          = 33;
+const TK_INTERFACE: u16      = 34;
+const TK_TYPE: u16           = 35;
+const TK_IMPORT: u16         = 36;
+const TK_EXTERN: u16         = 37;
+const TK_PUB: u16            = 38;
+const TK_RETURN: u16         = 39;
+
+# keywords — control flow
+const TK_IF: u16             = 50;
+const TK_ELSE: u16           = 51;
+const TK_WHILE: u16          = 52;
+const TK_FOR: u16            = 53;
+const TK_IN: u16             = 54;
+const TK_LOOP: u16           = 55;
+const TK_BREAK: u16          = 56;
+const TK_CONTINUE: u16       = 57;
+const TK_MATCH: u16          = 58;
+
+# keywords — safety
+const TK_REQUIRES: u16       = 70;
+const TK_ENSURES: u16        = 71;
+const TK_ASSUMES: u16        = 72;
+const TK_INVARIANT: u16      = 73;
+const TK_UNSAFE: u16         = 74;
+const TK_SAFE: u16           = 75;
+const TK_TOTAL: u16          = 76;
+const TK_PURE: u16           = 77;
+const TK_AS: u16             = 78;
+const TK_MUT: u16            = 79;
+
+# keywords — faults
+const TK_ON: u16             = 90;
+const TK_FAULT: u16          = 91;
+const TK_SAFE_STATE: u16     = 92;
+const TK_RECOVER: u16        = 93;
+
+# punctuation
+const TK_LPAREN: u16         = 100;
+const TK_RPAREN: u16         = 101;
+const TK_LBRACE: u16         = 102;
+const TK_RBRACE: u16         = 103;
+const TK_LBRACKET: u16       = 104;
+const TK_RBRACKET: u16       = 105;
+const TK_SEMI: u16           = 106;
+const TK_COMMA: u16          = 107;
+const TK_DOT: u16            = 108;
+const TK_DOTDOT: u16         = 109;
+const TK_COLON: u16          = 110;
+const TK_COLONCOLON: u16     = 111;
+const TK_ARROW: u16          = 112;
+const TK_FAT_ARROW: u16      = 113;
+const TK_AT: u16             = 114;   # @[attribute]
+const TK_HASH: u16           = 115;   # #[total]
+const TK_QUESTION: u16       = 116;   # error propagation
+const TK_PIPE: u16           = 117;
+
+# operators
+const TK_PLUS: u16           = 130;
+const TK_PLUS_WRAP: u16      = 131;   # +%
+const TK_PLUS_SAT: u16       = 132;   # +|
+const TK_PLUS_CHECKED: u16   = 133;   # +?
+const TK_MINUS: u16          = 134;
+const TK_STAR: u16           = 135;
+const TK_SLASH: u16          = 136;
+const TK_PERCENT: u16        = 137;
+const TK_AMP: u16            = 138;   # & (borrow, bitand, and)
+const TK_AMPAMP: u16         = 139;   # &&
+const TK_CARET: u16          = 140;
+const TK_BAR: u16            = 141;
+const TK_BARBAR: u16         = 142;
+const TK_BANG: u16           = 143;
+const TK_EQ: u16             = 144;
+const TK_EQEQ: u16           = 145;
+const TK_BANGEQ: u16         = 146;
+const TK_LT: u16             = 147;
+const TK_LE: u16             = 148;
+const TK_GT: u16             = 149;
+const TK_GE: u16             = 150;
+const TK_SHL: u16            = 151;
+const TK_SHR: u16            = 152;
+const TK_PLUSEQ: u16         = 153;
+const TK_MINUSEQ: u16        = 154;
+const TK_STAREQ: u16         = 155;
+const TK_SLASHEQ: u16        = 156;
+
+/// The name of a token kind, for diagnostics and for the parser's error messages.
+/// A parser that says "expected RBRACE" instead of "expected }" is a parser nobody
+/// wants to read errors from.
+func token_name(kind: u16) -> &str {
+    if (kind == TK_EOF) { return "end of file"; }
+    if (kind == TK_ERROR) { return "invalid token"; }
+    if (kind == TK_INT) { return "integer"; }
+    if (kind == TK_FLOAT) { return "float"; }
+    if (kind == TK_STRING) { return "string"; }
+    if (kind == TK_CHAR) { return "character"; }
+    if (kind == TK_IDENT) { return "identifier"; }
+    if (kind == TK_TYPE_IDENT) { return "type name"; }
+    if (kind == TK_FUNC) { return "'func'"; }
+    if (kind == TK_VAR) { return "'var'"; }
+    if (kind == TK_CONST) { return "'const'"; }
+    if (kind == TK_CLASS) { return "'class'"; }
+    if (kind == TK_TYPE) { return "'type'"; }
+    if (kind == TK_IMPORT) { return "'import'"; }
+    if (kind == TK_EXTERN) { return "'extern'"; }
+    if (kind == TK_RETURN) { return "'return'"; }
+    if (kind == TK_IF) { return "'if'"; }
+    if (kind == TK_ELSE) { return "'else'"; }
+    if (kind == TK_WHILE) { return "'while'"; }
+    if (kind == TK_FOR) { return "'for'"; }
+    if (kind == TK_IN) { return "'in'"; }
+    if (kind == TK_LOOP) { return "'loop'"; }
+    if (kind == TK_MATCH) { return "'match'"; }
+    if (kind == TK_REQUIRES) { return "'requires'"; }
+    if (kind == TK_ENSURES) { return "'ensures'"; }
+    if (kind == TK_ASSUMES) { return "'assumes'"; }
+    if (kind == TK_UNSAFE) { return "'unsafe'"; }
+    if (kind == TK_ON) { return "'on'"; }
+    if (kind == TK_FAULT) { return "'fault'"; }
+    if (kind == TK_SAFE_STATE) { return "'safe_state'"; }
+    if (kind == TK_LPAREN) { return "'('"; }
+    if (kind == TK_RPAREN) { return "')'"; }
+    if (kind == TK_LBRACE) { return "'{'"; }
+    if (kind == TK_RBRACE) { return "'}'"; }
+    if (kind == TK_LBRACKET) { return "'['"; }
+    if (kind == TK_RBRACKET) { return "']'"; }
+    if (kind == TK_SEMI) { return "';'"; }
+    if (kind == TK_COMMA) { return "','"; }
+    if (kind == TK_DOT) { return "'.'"; }
+    if (kind == TK_DOTDOT) { return "'..'"; }
+    if (kind == TK_COLON) { return "':'"; }
+    if (kind == TK_ARROW) { return "'->'"; }
+    if (kind == TK_FAT_ARROW) { return "'=>'"; }
+    if (kind == TK_AT) { return "'@'"; }
+    if (kind == TK_HASH) { return "'#'"; }
+    if (kind == TK_QUESTION) { return "'?'"; }
+    if (kind == TK_PLUS) { return "'+'"; }
+    if (kind == TK_MINUS) { return "'-'"; }
+    if (kind == TK_STAR) { return "'*'"; }
+    if (kind == TK_SLASH) { return "'/'"; }
+    if (kind == TK_PERCENT) { return "'%'"; }
+    if (kind == TK_AMP) { return "'&'"; }
+    if (kind == TK_AMPAMP) { return "'&&'"; }
+    if (kind == TK_BAR) { return "'|'"; }
+    if (kind == TK_BARBAR) { return "'||'"; }
+    if (kind == TK_BANG) { return "'!'"; }
+    if (kind == TK_EQ) { return "'='"; }
+    if (kind == TK_EQEQ) { return "'=='"; }
+    if (kind == TK_BANGEQ) { return "'!='"; }
+    if (kind == TK_LT) { return "'<'"; }
+    if (kind == TK_LE) { return "'<='"; }
+    if (kind == TK_GT) { return "'>'"; }
+    if (kind == TK_GE) { return "'>='"; }
+    if (kind == TK_SHL) { return "'<<'"; }
+    if (kind == TK_SHR) { return "'>>'"; }
+    return "token";
+}
+
+# ─── Token ─────────────────────────────────────────────────────────────────
+
+/// One token. `text` is a view into the source, valid as long as the source is.
+class Token {
+    var kind: u16;
+    var start: usize;      # byte offset of the first character
+    var end: usize;        # byte offset one past the last
+    var line: u32;
+    var column: u32;
+    var text: &str;        # the raw spelling, for identifiers and literals
+    var int_value: i64;    # for TK_INT
+    var float_scaled: i64; # for TK_FLOAT, scaled by 1e6 (no FPU needed to lex)
+
+    func init(k, s, e, ln, col, t) {
+        this.kind = k;
+        this.start = s;
+        this.end = e;
+        this.line = ln;
+        this.column = col;
+        this.text = t;
+        this.int_value = 0;
+        this.float_scaled = 0;
+    }
+
+    func is(&self, kind: u16) -> bool {
+        return this.kind == kind;
+    }
+
+    func is_eof(&self) -> bool {
+        return this.kind == TK_EOF;
+    }
+}
+
+# ─── Source map ────────────────────────────────────────────────────────────
+
+/// Turns a byte offset into a line and column. Built once per file, by scanning
+/// for newlines, so a diagnostic anywhere in the file is O(1) to locate.
+class SourceMap {
+    var line_starts: Vec[usize];
+    var file_name: &str;
+
+    func build(text: &str, name: &str) -> SourceMap {
+        var map = SourceMap { line_starts: Vec[usize].new(), file_name: name };
+        var ignored = map.line_starts.push(0);
+
+        var i: usize = 0;
+        while (i < text.len) {
+            if (text.byte_at(i) == 10) {
+                var pushed = map.line_starts.push(i + 1);
+                if (pushed.is_err()) { break; }
+            }
+            i = i + 1;
+        }
+        return map;
+    }
+
+    /// Line number (1-based) and column (1-based) for a byte offset. A binary
+    /// search would be faster; a linear scan over line starts is fine for the
+    /// number of diagnostics a file produces, and it is obviously correct.
+    func locate(&self, offset: usize) -> (u32, u32) {
+        var line: usize = 0;
+        var i: usize = 0;
+        while (i < this.line_starts.length()) {
+            if (this.line_starts.get(i) > offset) { break; }
+            line = i;
+            i = i + 1;
+        }
+        var start = this.line_starts.get(line);
+        return ((line + 1) as u32, ((offset - start) + 1) as u32);
+    }
+
+    func line_count(&self) -> u32 {
+        return this.line_starts.length() as u32;
+    }
+}
+
+# ─── Token stream ──────────────────────────────────────────────────────────
+
+/// The lexer's output, with the lookahead the parser needs.
+///
+/// `peek(n)` is what makes a recursive-descent parser readable, and a bounded
+/// lookahead (2 tokens) is what keeps it fast and keeps the grammar LL(2) —
+/// a parser that needs unbounded lookahead is a parser that needs a different
+/// grammar, not a bigger buffer.
+class TokenStream {
+    var tokens: Vec[Token];
+    var position: usize;
+
+    func new() -> TokenStream {
+        return TokenStream { tokens: Vec[Token].new(), position: 0 };
+    }
+
+    func push(token) -> bool {
+        var pushed = this.tokens.push(token);
+        return pushed.is_ok();
+    }
+
+    func current(&self) -> Token {
+        return this.at(0);
+    }
+
+    func at(&self, lookahead: usize) -> Token {
+        var index = this.position + lookahead;
+        if (index >= this.tokens.length()) {
+            # Past the end, return the EOF token rather than 0: the parser should
+            # never have to check for a missing token.
+            return this.tokens.get(this.tokens.length() - 1);
+        }
+        return this.tokens.get(index);
+    }
+
+    func advance(&mut self) -> Token {
+        var token = this.current();
+        if (this.position < this.tokens.length() - 1) {
+            this.position = this.position + 1;
+        }
+        return token;
+    }
+
+    func check(&self, kind: u16) -> bool {
+        return this.current().kind == kind;
+    }
+
+    func accept(&mut self, kind: u16) -> bool {
+        if (this.check(kind) == true) {
+            var ignored = this.advance();
+            return true;
+        }
+        return false;
+    }
+
+    func is_at_end(&self) -> bool {
+        return this.current().kind == TK_EOF;
+    }
+
+    func length(&self) -> usize {
+        return this.tokens.length();
+    }
+}

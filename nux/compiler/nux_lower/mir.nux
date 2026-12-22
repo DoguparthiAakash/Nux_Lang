@@ -49,6 +49,16 @@ const OP_ALLOC_STATIC: u8 = 30;   # compile-time sized slot, never a heap call
 const OP_FENCE: u8        = 31;   # memory barrier
 const OP_TRAP: u8         = 32;   # checked failure: overflow, bounds, unreachable
 
+# Added by the lowering pass as the front end grew. Kept at the end of the range so
+# the earlier numbers never shift — a saved MIR dump stays readable across versions.
+const OP_INDEX: u8        = 33;   # dst = a[b]   (bounds check or proven access)
+const OP_FIELD: u8        = 34;   # dst = a.<callee>
+const OP_CAST: u8         = 35;   # dst = a as type_hint
+const OP_IS_OK: u8        = 36;   # dst = (a is Ok/Some)
+const OP_UNWRAP_OK: u8    = 37;   # dst = value inside a
+const OP_TUPLE: u8        = 38;   # dst = (args...)
+const OP_STRUCT: u8       = 39;   # dst = callee { args... }
+
 # Comparison predicates for OP_CMP.
 const CMP_EQ: u8 = 0;
 const CMP_NE: u8 = 1;
@@ -99,6 +109,7 @@ class MirInst {
     var span;            # source location, carried all the way to the diagnostic
     var trap_code;       # NX0xxx to report if this instruction traps
     var volatile;        # 1 for device access — isel must not reorder it
+    var type_hint: &str; # destination type, for casts and comparisons
 
     func init(o, sp) {
         this.op = o;
@@ -114,6 +125,7 @@ class MirInst {
         this.span = sp;
         this.trap_code = 0;
         this.volatile = 0;
+        this.type_hint = "";
     }
 }
 
@@ -161,6 +173,9 @@ class MirFunction {
     var profile;
     var wcet_cycles;     # filled by nux_analysis/wcet, 0 if unknown
     var callers;         # List of names, filled while building the call graph
+    var requires_clauses;  # parsed contract, carried from the front end
+    var ensures_clauses;
+    var assumption;        # unsafe assumption, with its audit id
 
     func init(n) {
         this.name = n;
@@ -177,6 +192,9 @@ class MirFunction {
         this.wcet_cycles = 0;
         this.callers = new List();
         this.callers.init();
+        this.requires_clauses = 0;
+        this.ensures_clauses = 0;
+        this.assumption = 0;
     }
 
     func new_value(t) {
