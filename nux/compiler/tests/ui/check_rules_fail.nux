@@ -1,0 +1,80 @@
+# check_rules_fail.nux — a fixture that MUST fail nux check
+#
+# Every violation below is deliberate, and each carries the diagnostic code it
+# is expected to produce. The test harness runs this file at profile P2 and
+# asserts that the emitted codes are exactly the expected set — so a rule that
+# silently stops firing breaks the test instead of shipping.
+#
+#   nux check nux/compiler/tests/ui/check_rules_fail.nux --profile P2
+#   expected: NX0201, NX0202, NX0301, NX0302, NX0303, NX0401, NX0403, NX0602
+#
+# Do not "fix" this file. It is the proof that the checker works.
+
+@[profile(P2)]
+
+import "std/mem";
+
+# ─── NX0201: heap allocation in a no-heap profile ───────────────────────────
+func grow_without_limit(n: i32) -> i32 {
+    # expect: NX0201
+    var buffer = Vec[i32].new();       # forbidden: dynamic allocation
+    var i = 0;
+    while (i < n) {
+        buffer.push(i);
+        i = i + 1;
+    }
+    return buffer.len;
+}
+
+# ─── NX0202: loop with no provable bound ─────────────────────────────────────
+func spin_until_flag() -> i32 {
+    var count = 0;
+    # expect: NX0202
+    while (some_flag() == true) {       # no variant, no bounded container
+        count = count + 1;
+    }
+    return count;
+}
+
+# ─── NX0301: arithmetic whose overflow behaviour is not stated ──────────────
+func unsafe_sum(a: i32, b: i32) -> i32 {
+    # expect: NX0301
+    return a + b;                       # must be +| , +% or +?
+}
+
+# ─── NX0302: narrowing cast ────────────────────────────────────────────────
+func truncate_temperature(raw: i32) -> i8 {
+    # expect: NX0302
+    return raw as i8;                   # 300 becomes 44
+}
+
+# ─── NX0303: float equality ────────────────────────────────────────────────
+func is_zero(x: f32) -> bool {
+    # expect: NX0303
+    return x == 0.0;                    # must use approx_eq
+}
+
+# ─── NX0401: unsafe block with no assumption ───────────────────────────────
+func poke_register() {
+    # expect: NX0401
+    unsafe {
+        var reg: *u32 = 0x40020000;
+        *reg = 1;                       # no "assumes" — the safety case has a hole
+    }
+}
+
+# ─── NX0403: unaudited foreign call ────────────────────────────────────────
+extern "C" func strcpy_unsafe(dst: *u8, src: *u8) -> *u8;
+# expect: NX0403
+# (no @[trusted]: the C side has not been audited, so P2 refuses to link it)
+
+# ─── NX0602: public function with no contract ──────────────────────────────
+# expect: NX0602
+func public_without_contract(x: i32) -> i32 {
+    return x +| 1;
+}
+
+# ─── supporting definitions ────────────────────────────────────────────────
+
+@[builtin = "flag_read"]
+func some_flag() -> bool;

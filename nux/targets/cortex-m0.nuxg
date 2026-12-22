@@ -1,0 +1,51 @@
+# cortex-m0.nuxg — ARM Cortex-M0, a flight-class microcontroller target
+#
+# This is the class of part that actually flies: small RAM, no MMU, no FPU, an
+# independent watchdog, and an ECC-capable SRAM on the better variants. Profile
+# P1 or P2 is the realistic target here; P0 wastes RAM you do not have.
+#
+#   nux build firmware/main.nux --target nux/targets/cortex-m0.nuxg --emit hex
+
+@hardware("cortex-m0")
+@target(arch = "armv6m", entry = 0x00000000, flash_base = 0x00000000, flash_size = 0x40000,
+        ram_base = 0x20000000, ram_size = 0x8000, stack_top = 0x20008000)
+
+# ─── Vector table (ARMv6-M: word 0 is the initial SP, word 1 is reset) ──────
+vector(0) as stack_top
+vector(1) as reset
+vector(2) as nmi
+vector(3) as hard_fault
+vector(11) as svc
+vector(14) as pendsv
+vector(15) as systick
+vector(16) as irq0
+vector(31) as irq15
+vector(255) as nux_default_fault
+
+# ─── System control block ───────────────────────────────────────────────────
+register(0xE000ED08) as SCB_VTOR      # vector table offset
+register(0xE000ED04) as SCB_ICSR      # interrupt control / state
+register(0xE000ED28) as SCB_CFSR      # configurable fault status — decode on fault
+register(0xE000ED2C) as SCB_HFSR      # hard fault status
+register(0xE000ED34) as SCB_MMFAR     # fault address
+register(0xE000ED38) as SCB_BFAR      # bus fault address
+
+# ─── SysTick ────────────────────────────────────────────────────────────────
+register(0xE000E010) as SYST_CSR
+register(0xE000E014) as SYST_RVR
+register(0xE000E018) as SYST_CVR
+
+# ─── Independent watchdog ───────────────────────────────────────────────────
+register(0x40003000) as IWDG_KR
+register(0x40003004) as IWDG_PR
+register(0x40003008) as IWDG_RLR
+register(0x4000300C) as IWDG_SR
+
+# ─── Safety notes ───────────────────────────────────────────────────────────
+# * Hard fault is a real state, not a hang: `on fault` must decode SCB_CFSR and
+#   log it to the blackbox before entering safe state. A hard fault with no
+#   handler is a board that resets forever with no evidence.
+# * The IWDG runs from its own oscillator, so it still fires when the main clock
+#   or PLL is broken. That is why it is the watchdog to use, not the windowed one.
+# * Enable SRAM ECC and the parity interrupt if the part has them: an uncorrected
+#   upset should reach `on fault` as FAULT_MEMORY_PARITY, not as wrong data.

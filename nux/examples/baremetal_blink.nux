@@ -1,0 +1,106 @@
+# baremetal_blink.nux — the "does it boot" test for Nux on real hardware
+#
+# No engine, no OS, no C library. This is the Nux equivalent of a C `main.c`
+# with a blink loop, except every hardware access states what it assumes and the
+# watchdog is real.
+#
+#   nux build nux/examples/baremetal_blink.nux --target nux/targets/riscv32-virt.nuxg --emit elf
+#   nux check nux/examples/baremetal_blink.nux --profile P1
+#
+# What to look for if you are reviewing this file:
+#   1. the entry point is marked, so the backend knows where the image starts;
+#   2. every MMIO write goes through write_verify, so a dead bus is caught;
+#   3. the watchdog is fed only when the cycle actually completed;
+#   4. there is a safe state, and it is total.
+
+@[profile(P1)]
+@[no_std]
+
+import "std/hw";
+import "std/fault";
+import "std/blackbox";
+
+const LED_PIN: u32 = 1 << 3;
+const CYCLE_MS: u32 = 500;
+const WATCHDOG_MS: u32 = 2000;
+
+# ─── Entry ──────────────────────────────────────────────────────────────────
+
+/// Reset handler. The backend emits the startup stub that calls this: stack
+/// pointer, .bss zeroing and .data copy all happen before we get here.
+@[entry]
+func main() -> never {
+    # 1. Say we are alive, and record why we booted (cold start vs watchdog).
+    var reason = hw::reset_reason();
+    bb_boot(now_tick(), reason);
+
+    # 2. Bring up the one thing we need: the LED's GPIO block.
+    var gpio = Gpio.new(0x10012000);
+    var configured = gpio.configure_output(LED_PIN);
+    if (configured.is_err()) {
+        # The board does not match the descriptor. That is a hardware fault, not
+        # a programming error, so it goes through the fault path.
+        bb_event(now_tick(), EVT_FAULT, 0, FAULT_BUS_TIMEOUT, 0);
+        enter_safe_state(FAULT_BUS_TIMEOUT);
+    }
+
+    # 3. Run the cycle. Bounded, no allocation, no floating point.
+    var watchdog = Watchdog.init(WATCHDOG_MS, 1);   # one supervised task: us
+    var ticks: u32 = 0;
+
+    while (true) {
+        ticks = ticks +| 1;
+
+        var lit = (ticks % 2) == 0;
+        var wrote = gpio.write_pin(LED_PIN, lit);
+
+        if (wrote.is_err()) {
+            # A write that does not read back means the bus is gone. Record it
+            # and let the fault manager decide whether to retry or stop.
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_BUS_TIMEOUT, 0);
+            enter_safe_state(FAULT_BUS_TIMEOUT);
+        }
+
+        # 4. The cycle completed, so the watchdog may be fed. If any step above
+        #    hangs instead, this line never runs and the hardware resets us.
+        watchdog.report(0);
+        var wd = watchdog.service(now_tick());
+        if (wd != FAULT_NONE) {
+            bb_event(now_tick(), EVT_FAULT, 0, wd, 0);
+            enter_safe_state(wd);
+        }
+
+        hw::delay_ms(CYCLE_MS);
+    }
+}
+
+# ─── GPIO driver ────────────────────────────────────────────────────────────
+
+/// A minimal GPIO block. Written against the register map, not a HAL, because
+/// this is exactly the "unknown or legacy hardware" case the CUG idea is for:
+/// three registers, ten minutes, done.
+class Gpio {
+    var base: *u8;
+
+    func new(addr: u32) -> Gpio {
+        return Gpio { base: addr as *u8 };
+    }
+
+    /// Set the pin as an output. The read-back is not paranoia: on a board where
+    /// the bus is marginal, a write that did not land is the first symptom.
+    func configure_output(&self, pin: u32) -> Result[void, &str] {
+        var direction = hw::mmio_read32(this.base + 0x04);
+        direction = direction | pin;
+        return hw::write_verify(this.base + 0x04, direction);
+    }
+
+    func write_pin(&self, pin: u32, high: bool) -> Result[void, &str] {
+        var value = hw::mmio_read32(this.base + 0x08);
+        if (high == true) {
+            value = value | pin;
+        } else {
+            value = value & ~pin;
+        }
+        return hw::write_verify(this.base + 0x08, value);
+    }
+}

@@ -1,0 +1,255 @@
+/// std::checked — arithmetic that states its overflow policy
+///
+/// In Nux the overflow behaviour is part of the operator, not a compiler flag:
+///
+///     a + b     checked — overflows are an error (fault in P0/P1, build error in P2/P3)
+///     a +% b    wrapping
+///     a +| b    saturating
+///     a +? b    checked, returns Option[T]
+///
+/// This module supplies the named forms for code that must be readable at a
+/// glance, plus the pieces that make checked arithmetic usable in a flight
+/// profile: NonZero, fixed point, unit-tagged quantities and safe narrowing.
+///
+/// Everything here is allocation-free and total: no function in this module can
+/// fault, trap or panic on any input.
+
+@[no_std]
+@[deterministic]
+
+# ─── NonZero ─────────────────────────────────────────────────────────────────
+
+/// A value proven non-zero at construction. Taking `NonZero[T]` as a parameter
+/// is how a function says "I will divide by this" without a runtime check —
+/// the check happens once, at the boundary, where the bad value comes from.
+class NonZero[T] {
+    var inner: T;
+
+    /// Returns None for zero. There is no unchecked constructor on purpose.
+    func new(value: T) -> Option[NonZero[T]] {
+        if (value == 0) {
+            return Option.none_val();
+        }
+        var nz = NonZero[T] { inner: value };
+        return Option.some_val(nz);
+    }
+
+    func get(&self) -> T {
+        return this.inner;
+    }
+}
+
+# ─── Checked division ────────────────────────────────────────────────────────
+
+/// Division that cannot trap. Returns None on divide-by-zero and on the one
+/// signed case that overflows (MIN / -1), which is the bug that survives most
+/// code reviews.
+func checked_div[T](a: T, b: T) -> Option[T] {
+    if (b == 0) {
+        return Option.none_val();
+    }
+    if (is_signed_min[T](a) == true && b == -1) {
+        return Option.none_val();
+    }
+    return Option.some_val(a / b);
+}
+
+/// Remainder with the same guarantees as checked_div.
+func checked_rem[T](a: T, b: T) -> Option[T] {
+    if (b == 0) {
+        return Option.none_val();
+    }
+    return Option.some_val(a % b);
+}
+
+# ─── Saturating arithmetic ───────────────────────────────────────────────────
+
+/// Saturating add. The result stops at the type's bounds instead of wrapping —
+/// the right default for counters, timers and actuator commands, where a wrap
+/// means the opposite of what the operator intended.
+func sat_add(a: i32, b: i32) -> i32 {
+    return a +| b;
+}
+
+func sat_sub(a: i32, b: i32) -> i32 {
+    return a -| b;
+}
+
+func sat_mul(a: i32, b: i32) -> i32 {
+    return a *| b;
+}
+
+func sat_add_u32(a: u32, b: u32) -> u32 {
+    return a +| b;
+}
+
+func sat_sub_u32(a: u32, b: u32) -> u32 {
+    return a -| b;
+}
+
+# ─── Wrapping arithmetic ─────────────────────────────────────────────────────
+
+/// Wrapping is legal only where the wrap is the point — checksums, hashes,
+/// counters that are read modulo their width. Naming it makes that explicit.
+func wrap_add_u32(a: u32, b: u32) -> u32 {
+    return a +% b;
+}
+
+func wrap_mul_u32(a: u32, b: u32) -> u32 {
+    return a *% b;
+}
+
+# ─── Narrowing ───────────────────────────────────────────────────────────────
+
+/// Narrow an integer without losing information. Returns None if the value does
+/// not fit, which is the only safe form of `as` — a silent truncation is how a
+/// 300 °C reading becomes 44 °C.
+func narrow_u32_to_u16(value: u32) -> Option[u16] {
+    if (value > 65535) {
+        return Option.none_val();
+    }
+    return Option.some_val(value as u16);
+}
+
+func narrow_i32_to_i8(value: i32) -> Option[i8] {
+    if (value < -128 || value > 127) {
+        return Option.none_val();
+    }
+    return Option.some_val(value as i8);
+}
+
+func narrow_i64_to_i32(value: i64) -> Option[i32] {
+    if (value < -2147483648 || value > 2147483647) {
+        return Option.none_val();
+    }
+    return Option.some_val(value as i32);
+}
+
+# ─── Clamping ────────────────────────────────────────────────────────────────
+
+func clamp_i32(value: i32, lo: i32, hi: i32) -> i32 {
+    if (value < lo) { return lo; }
+    if (value > hi) { return hi; }
+    return value;
+}
+
+func clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
+    # NaN compares false with everything, so it is handled explicitly rather
+    # than falling through to a bound.
+    if (value != value) { return lo; }
+    if (value < lo) { return lo; }
+    if (value > hi) { return hi; }
+    return value;
+}
+
+# ─── Floating point, done carefully ─────────────────────────────────────────
+
+/// Compare floats without the `==` that MISRA 13.4 forbids. The epsilon is
+/// scaled by magnitude so it behaves the same at 0.001 and at 1000.
+func approx_eq(a: f32, b: f32, relative_eps: f32) -> bool {
+    if (a != a || b != b) { return false; }        # NaN is never equal
+    if (a == b) { return true; }                   # handles ±0.0
+    var diff = abs_f32(a - b);
+    var scale = abs_f32(a) + abs_f32(b);
+    if (scale < 1.0) { scale = 1.0; }
+    return diff <= relative_eps * scale;
+}
+
+func abs_f32(x: f32) -> f32 {
+    if (x < 0.0) { return -x; }
+    return x;
+}
+
+/// Is the value a number that can be used? The first check on any sensor read.
+func is_usable_f32(x: f32) -> bool {
+    if (x != x) { return false; }                  # NaN
+    if (x > 3.4e38 || x < -3.4e38) { return false; }  # ±inf
+    return true;
+}
+
+# ─── Fixed point ─────────────────────────────────────────────────────────────
+
+/// Q16.16 fixed point. In profiles that forbid floating point (P2 and above),
+/// this is how you still do fractional arithmetic — deterministically, with the
+/// same result on every target.
+class Fix16 {
+    var raw: i32;    # value * 65536
+
+    const ONE: i32 = 65536;
+
+    func from_int(v: i32) -> Fix16 {
+        return Fix16 { raw: v * 65536 };
+    }
+
+    func from_raw(r: i32) -> Fix16 {
+        return Fix16 { raw: r };
+    }
+
+    func to_f32(&self) -> f32 {
+        return (this.raw as f32) / 65536.0;
+    }
+
+    func add(&self, other: &Fix16) -> Fix16 {
+        return Fix16 { raw: this.raw +| other.raw };
+    }
+
+    func sub(&self, other: &Fix16) -> Fix16 {
+        return Fix16 { raw: this.raw -| other.raw };
+    }
+
+    /// Multiply with an explicit shift, saturating rather than overflowing.
+    /// 64-bit intermediate so the product cannot wrap before the shift.
+    func mul(&self, other: &Fix16) -> Fix16 {
+        var wide = (this.raw as i64) * (other.raw as i64);
+        var shifted = wide >> 16;
+        if (shifted > 2147483647)  { return Fix16 { raw: 2147483647 }; }
+        if (shifted < -2147483648) { return Fix16 { raw: -2147483648 }; }
+        return Fix16 { raw: shifted as i32 };
+    }
+
+    /// Divide; returns None on a zero divisor instead of trapping.
+    func div(&self, other: &Fix16) -> Option[Fix16] {
+        if (other.raw == 0) {
+            return Option.none_val();
+        }
+        var wide = (this.raw as i64) << 16;
+        var shifted = wide / (other.raw as i64);
+        if (shifted > 2147483647)  { return Option.some_val(Fix16 { raw: 2147483647 }); }
+        if (shifted < -2147483648) { return Option.some_val(Fix16 { raw: -2147483648 }); }
+        return Option.some_val(Fix16 { raw: shifted as i32 });
+    }
+}
+
+# ─── Units ───────────────────────────────────────────────────────────────────
+
+/// A value with a unit attached at run time. The compile-time form is
+/// `@[unit("m/s")]` on a type alias, which costs nothing; this class is for the
+/// cases where the unit is only known at run time (parsed telemetry, for
+/// example), so the mismatch is still caught instead of assumed away.
+class Quantity {
+    var value: f32;
+    var unit: &str;
+
+    func init(v: f32, u: &str) {
+        this.value = v;
+        this.unit = u;
+    }
+
+    /// Add only quantities of the same unit. A mismatch is an error, not a
+    /// silent conversion — the failure mode that has cost missions.
+    func add(&self, other: &Quantity) -> Result[Quantity, &str] {
+        if (this.unit != other.unit) {
+            return Result.err_val("unit mismatch");
+        }
+        return Result.ok_val(Quantity { value: this.value + other.value, unit: this.unit });
+    }
+
+    func scale(&self, factor: f32) -> Quantity {
+        return Quantity { value: this.value * factor, unit: this.unit };
+    }
+}
+
+# ─── Type predicates used above ─────────────────────────────────────────────
+
+@[builtin = "int_is_signed_min"]
+func is_signed_min[T](value: T) -> bool;

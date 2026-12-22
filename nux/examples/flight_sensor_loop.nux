@@ -1,0 +1,196 @@
+# flight_sensor_loop.nux — what a real control cycle looks like in Nux
+#
+# This is the file to read to see the whole safety story in one place: a bounded
+# loop, validated input, contracts, redundant state, a fault handler with a safe
+# state, and a blackbox that survives the reset.
+#
+# It is written for profile P2 (MISRA-strict): no heap, no floating point, no
+# recursion, explicit overflow policy, every unsafe block justified.
+
+@[profile(P2)]
+@[no_std]
+@[deterministic]
+
+import "std/checked";
+import "std/validate";
+import "std/bounded";
+import "std/fault";
+import "std/blackbox";
+import "std/contracts";
+import "std/hw";
+
+# ─── Configuration ──────────────────────────────────────────────────────────
+
+const CYCLE_MS: u32 = 20;                 # 50 Hz control loop
+const SENSOR_MIN: i32 = -40000;           # -40.000 °C in milli-degrees
+const SENSOR_MAX: i32 = 125000;           # +125.000 °C
+const MAX_DELTA: i32 = 2000;              # 2 °C between samples is generous
+const STUCK_LIMIT: u32 = 50;              # 1 s at 50 Hz
+const RECOVERY_ATTEMPTS: u16 = 3;
+
+# ─── Controller state ───────────────────────────────────────────────────────
+
+/// Critical state is replicated and voted on read. A single upset in one copy
+/// is outvoted; a disagreement is itself a fault worth logging.
+var mode: Tmr[u8] = Tmr[u8].new(MODE_IDLE);
+var last_temperature: Tmr[i32] = Tmr[i32].new(0);
+
+const MODE_IDLE: u8 = 0;
+const MODE_RUN: u8 = 1;
+const MODE_SAFE: u8 = 2;
+
+# ─── Entry ──────────────────────────────────────────────────────────────────
+
+@[entry]
+func main() -> never {
+    var faults = FaultManager.new(RECOVERY_ATTEMPTS);
+    bb_boot(now_tick(), hw::reset_reason());
+
+    var validator = build_validator();
+    var history = RingBuffer[i32, 64].new();
+    var cycle: u32 = 0;
+
+    while (true) {
+        cycle = cycle +| 1;
+
+        # 1. Read the sensor. Raw, unvalidated — the number is not yet a fact.
+        var raw = read_sensor_milli_celsius();
+
+        # 2. Validate. A plausible wrong value is the dangerous case, so this is
+        #    not a bounds check, it is a believability check.
+        var reading = validator.submit(raw);
+        if (reading.valid == false) {
+            bb_event(now_tick(), EVT_SENSOR_REJECT, reading.reason, 0, 0);
+            var keep_running = faults.handle(FAULT_SENSOR_RANGE + reading.reason, 0, now_tick());
+            if (keep_running == false) {
+                enter_safe_state(FAULT_SENSOR_RANGE);
+            }
+            # Run this cycle on the last good value rather than a bad one.
+        } else {
+            var ignored = history.push(reading.value);
+            last_temperature.write(to_milli(reading.value));
+        }
+
+        # 3. Read replicated state, repairing a disagreement as we go.
+        var (temp, agreed) = last_temperature.read();
+        if (agreed == false) {
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_TMR_MISMATCH, 0);
+            var keep_running = faults.handle(FAULT_TMR_MISMATCH, 0, now_tick());
+            if (keep_running == false) {
+                enter_safe_state(FAULT_TMR_MISMATCH);
+            }
+        }
+
+        # 4. Control law. Contract-checked: the value it consumes is proven in
+        #    range, and the output it produces is checked before it moves
+        #    anything.
+        var command = control_step(temp);
+        if (command.is_err()) {
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_ASSERT, 0);
+            enter_safe_state(FAULT_ASSERT);
+        }
+
+        # 5. Actuate, verifying the write landed.
+        var applied = apply_command(command.unwrap());
+        if (applied.is_err()) {
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_BUS_TIMEOUT, 0);
+            enter_safe_state(FAULT_BUS_TIMEOUT);
+        }
+
+        # 6. Housekeeping once a second: contract health and reject rate go out
+        #    in telemetry, so a degrading sensor shows up before it fails.
+        if ((cycle % 50) == 0) {
+            transmit_housekeeping(cycle);
+        }
+
+        hw::delay_ms(CYCLE_MS);
+    }
+}
+
+# ─── Control law with contracts ─────────────────────────────────────────────
+
+/// Temperature in milli-degrees to a heater command in per-mille.
+///
+/// The contracts are the interesting part:
+///   requires  the input is inside the sensor's physical range;
+///   ensures   the output is inside the actuator's range.
+/// In P2 these are runtime checks; move the module to P3 and the same two lines
+/// become proof obligations, so the binary carries no check at all.
+#[total]
+func control_step(temp_milli_c: i32) -> Result[i32, &str]
+    requires { temp_milli_c >= SENSOR_MIN && temp_milli_c <= SENSOR_MAX }
+    ensures  { result >= 0 && result <= 1000 }
+{
+    if (requires(1, temp_milli_c >= SENSOR_MIN && temp_milli_c <= SENSOR_MAX) == false) {
+        return Result.err_val("temperature outside sensor range");
+    }
+
+    # P2: no floating point, so the law is integer arithmetic with saturating
+    # operations — the result cannot wrap into a negative heater command.
+    var error = 25000 -| temp_milli_c;          # target 25.000 °C
+    var gain = sat_mul(error, 20);              # proportional gain
+    var output = clamp_i32(gain, 0, 1000);
+
+    if (ensures(2, output >= 0 && output <= 1000) == false) {
+        return Result.err_val("control output out of range");
+    }
+    return Result.ok_val(output);
+}
+
+# ─── Fault handling ────────────────────────────────────────────────────────
+
+on fault {
+    FAULT_WATCHDOG      => { bb_fault(now_tick(), FAULT_WATCHDOG, 0); enter_safe_state(FAULT_WATCHDOG); },
+    FAULT_MEMORY_PARITY => { recover_from_tmr(); },
+    FAULT_BROWNOUT      => { bb_safe_state(now_tick(), FAULT_BROWNOUT); persist_and_halt(); },
+    FAULT_SENSOR_STUCK  => { mark_channel_unhealthy(); },
+    _                   => { enter_safe_state(FAULT_ASSERT); }
+}
+
+safe_state {
+    # Runs when nothing else worked. No allocation, no waiting on a bus that may
+    # be dead: zero the outputs, log the last event, transmit if we can, stay.
+    hw_safe_outputs();
+    bb_safe_state(now_tick(), FAULT_ASSERT);
+    transmit_beacon();
+    while (true) {
+        hw_watchdog_kick();
+    }
+}
+
+# ─── Helpers ────────────────────────────────────────────────────────────────
+
+func build_validator() -> ChannelValidator {
+    return ChannelValidator.init(
+        Range.init(to_float(SENSOR_MIN), to_float(SENSOR_MAX)),
+        to_float(MAX_DELTA),
+        STUCK_LIMIT
+    );
+}
+
+@[builtin = "sensor_read_milli_c"]
+func read_sensor_milli_celsius() -> i32;
+
+@[builtin = "actuator_apply"]
+func apply_command(per_mille: i32) -> Result[void, &str];
+
+@[builtin = "to_float"]
+func to_float(milli: i32) -> f32;
+
+@[builtin = "to_milli"]
+func to_milli(value: f32) -> i32;
+
+@[builtin = "telemetry_send"]
+func transmit_housekeeping(cycle: u32);
+
+@[builtin = "telemetry_beacon"]
+func transmit_beacon();
+
+@[builtin = "channel_mark_unhealthy"]
+func mark_channel_unhealthy();
+
+@[builtin = "tmr_recover"]
+func recover_from_tmr();
+
+@[builtin = "persist_and_halt"]
+func persist_and_halt();

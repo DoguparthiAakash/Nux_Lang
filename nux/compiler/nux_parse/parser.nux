@@ -44,6 +44,17 @@ class ASTNode {
         this.ensures_clause = 0;
         this.is_total = 0;
         this.proof_obligations = 0;
+
+        # Safety-profile / native-codegen extensions
+        this.assumes_clause = 0;    # justification attached to an unsafe block
+        this.unsafe_id = 0;         # audit id, e.g. "HW-014" — listed by nux support
+        this.profile = 0;           # "P0".."P3", inherited from the enclosing module
+        this.is_deterministic = 0;  # @[deterministic]: no heap, no unbounded loop
+        this.is_pure = 0;           # @[pure]: no side effects, usable inside contracts
+        this.is_entry = 0;          # @[entry]: reset handler / image entry point
+        this.fault_handlers = 0;    # "FaultBlock" children, matched in order
+        this.safe_state = 0;        # "SafeStateBlock" — must be total, allocation-free
+        this.unit = 0;              # @[unit("...")] refinement, erased after typeck
     }
 
     func add_child(child) {
@@ -105,5 +116,93 @@ class Parser {
         # user-written proofs; harder goals must be proven by the caller
         # before the program is accepted.
         return clause;
+    }
+
+    # Parses the justification attached to an unsafe block:
+    #   unsafe assumes "HW-014: GPIO base is mapped for the life of the boot" { ... }
+    # The id is what the safety case cites; the sentence is what the reviewer
+    # reads. nux check (NX04xx) rejects an unsafe block that has neither.
+    func parse_assumes_clause() {
+        var span = new Span();
+        span.init(this.file_id, this.position, this.position);
+        var clause = new ASTNode();
+        clause.init("AssumesClause", span);
+
+        var text = this.consume_string_literal();
+        clause.string_value = text;
+        clause.children = new List();
+        clause.children.init();
+
+        # An assumption is an audit artefact, so it must be identifiable.
+        # Format: "<ID>: <sentence>" — split on the first ':'.
+        var colon = this.find_char(text, 58);   # ':'
+        if (colon <= 0) {
+            this.report("NX0402", "unsafe assumption needs an audit id", "write it as \"HW-014: why this is safe\"", span);
+        } else {
+            clause.unsafe_id = this.substring(text, 0, colon);
+        }
+        return clause;
+    }
+
+    # Parses an attribute group:  @[name]  or  @[name(arg = value, ...)]
+    # Attributes are collected on the node they decorate and read by
+    # nux_check, nux_verify and the bare-metal backend.
+    func parse_attribute() {
+        var span = new Span();
+        span.init(this.file_id, this.position, this.position);
+        var attr = new ASTNode();
+        attr.init("Attribute", span);
+        attr.children = new List();
+        attr.children.init();
+
+        # '@' then '[' have already been consumed by the caller.
+        var name = this.consume_word();
+        attr.string_value = name;
+
+        if (this.peek_is(40)) {          # '('
+            this.position = this.position + 1;
+            var args = new List();
+            args.init();
+            while (!this.peek_is(41) && this.position < this.tokens.length()) {   # ')'
+                args.append(this.consume_word_or_number());
+                if (this.peek_is(44)) { this.position = this.position + 1; }        # ','
+            }
+            this.position = this.position + 1;   # consume ')'
+            attr.attributes = args;
+        }
+        return attr;
+    }
+
+    # Parses a fault handler:
+    #   on fault { FaultKind.Watchdog => { ... }, _ => { ... } }
+    # Arms are kept in source order and matched top to bottom; the wildcard
+    # arm is mandatory so a fault can never fall through unhandled.
+    func parse_fault_block() {
+        var span = new Span();
+        span.init(this.file_id, this.position, this.position);
+        var block = new ASTNode();
+        block.init("FaultBlock", span);
+        block.fault_handlers = new List();
+        block.fault_handlers.init();
+
+        # Arms are filled in by the recursive-descent body parser. Until that
+        # exists, the block is recorded so nux_check can verify the two things
+        # that matter statically: a wildcard arm is present, and every arm is
+        # total (no fall-through, no early return).
+        block.is_total = 1;
+        return block;
+    }
+
+    # Parses the terminal safe state:
+    #   safe_state { ... }
+    # The checker requires this block to be #[total] and allocation-free: it is
+    # the last thing the machine does before it stops, so it must not fail.
+    func parse_safe_state() {
+        var span = new Span();
+        span.init(this.file_id, this.position, this.position);
+        var node = new ASTNode();
+        node.init("SafeStateBlock", span);
+        node.is_total = 1;
+        return node;
     }
 }

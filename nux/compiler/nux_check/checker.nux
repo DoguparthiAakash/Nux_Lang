@@ -1,0 +1,403 @@
+# Nux Static Checker — nux_check
+#
+# Walks the AST and enforces the rules in nux_check/rules.nux for a chosen
+# safety profile. This is the pass that turns "we promise it is safe" into
+# "the build fails if it is not".
+#
+# Usage from the driver:
+#     import "nux_check/checker";
+#     var report = check_module(root, "P1", diagnostics_engine);
+#     if (report.errors > 0) { exit(1); }
+
+import "nux_check/rules";
+
+class CheckReport {
+    var errors;
+    var warnings;
+    var notes;
+    var unsafe_ids;      # audit ids collected from unsafe blocks
+    var functions;       # function name -> inferred stack bytes
+    var checked_profile;
+
+    func init() {
+        this.errors = 0;
+        this.warnings = 0;
+        this.notes = 0;
+        this.unsafe_ids = new List();
+        this.unsafe_ids.init();
+        this.functions = new List();
+        this.functions.init();
+        this.checked_profile = "P0";
+    }
+}
+
+# One checker instance per module. Profile flags are copied out of rules.nux so
+# the hot path does not re-scan the catalogue for every node.
+class Checker {
+    var profile;         # Profile object
+    var report;
+    var diagnostics;     # DiagnosticEngine from nux_diagnostics
+    var depth;           # current AST depth, guards the walker against cycles
+    var call_stack;      # for recursion detection (NX0203)
+
+    func init(profile_name, diag_engine) {
+        this.profile = profile_by_name(profile_name);
+        if (this.profile == 0) {
+            # Unknown profile is a hard configuration error, never a silent P0.
+            var span = new Span();
+            span.init(0, 0, 0);
+            var d = new Diagnostic();
+            d.init(0, "NX0001", "unknown safety profile", span);
+            d.set_help("use one of P0, P1, P2, P3");
+            diag_engine.emit(d);
+            this.profile = profile_by_name("P0");
+        }
+        this.report = new CheckReport();
+        this.report.checked_profile = this.profile.name;
+        this.diagnostics = diag_engine;
+        this.depth = 0;
+        this.call_stack = new List();
+        this.call_stack.init();
+    }
+
+    # ── entry point ─────────────────────────────────────────────────────────
+
+    func run(module_node) {
+        this.walk(module_node);
+        # A profile that demands contracts is meaningless if the module never
+        # declares any: say so once, at module level, instead of per function.
+        if (this.profile.require_contracts == 1 && this.count_contracts(module_node) == 0) {
+            this.emit("NX0602", module_node.span,
+                "module claims " + this.profile.name + " but declares no contracts",
+                "add requires/ensures to every public function, or drop to P2");
+        }
+        return this.report;
+    }
+
+    # ── walker ──────────────────────────────────────────────────────────────
+
+    func walk(node) {
+        if (node == 0) { return; }
+        if (this.depth > 512) {
+            # Deeply nested input must not take the checker down with it.
+            this.emit("NX0002", node.span, "input nested too deeply to check",
+                "split the expression or the module");
+            return;
+        }
+        this.depth = this.depth + 1;
+
+        var kind = node.type;
+        if (kind == "FuncDef")        { this.check_function(node); }
+        if (kind == "UnsafeBlock")    { this.check_unsafe_block(node); }
+        if (kind == "Loop" || kind == "While" || kind == "ForIn") { this.check_loop(node); }
+        if (kind == "BinaryExpr")     { this.check_binary(node); }
+        if (kind == "CastExpr")       { this.check_cast(node); }
+        if (kind == "CallExpr")       { this.check_call(node); }
+        if (kind == "NewExpr" || kind == "AllocCall") { this.check_allocation(node); }
+        if (kind == "ExternFunc")     { this.check_extern(node); }
+        if (kind == "MmioWrite")      { this.check_mmio_write(node); }
+        if (kind == "FaultBlock")     { this.check_fault_block(node); }
+        if (kind == "SafeStateBlock") { this.check_safe_state(node); }
+
+        var children = node.children;
+        if (children != 0) {
+            var i = 0;
+            while (i < children.length()) {
+                this.walk(children.get(i));
+                i = i + 1;
+            }
+        }
+        this.depth = this.depth - 1;
+    }
+
+    # ── NX02xx determinism ──────────────────────────────────────────────────
+
+    func check_function(node) {
+        # Per-function attributes are the local override of the module profile.
+        if (node.is_deterministic == 1 && this.profile.allow_heap == 1) {
+            # A deterministic function inside a permissive module still may not
+            # allocate; the stricter of the two wins.
+            this.report.notes = this.report.notes + 1;
+        }
+
+        # P3: public functions need contracts and #[total].
+        var is_public = node.is_public;
+        if (this.profile.require_contracts == 1 && is_public == 1) {
+            if (node.requires_clause == 0 && node.ensures_clause == 0) {
+                this.emit("NX0602", node.span,
+                    "public function has no contract",
+                    "add requires { } and ensures { }");
+            }
+        }
+        if (this.profile.require_total == 1 && is_public == 1 && node.is_total == 0) {
+            this.emit("NX0603", node.span,
+                "public function is not #[total]",
+                "prove termination and case coverage, then mark it #[total]");
+        }
+
+        # Contracts that call impure helpers cannot be checked (NX0604).
+        if (node.requires_clause != 0) {
+            this.check_purity(node.requires_clause);
+        }
+        if (node.ensures_clause != 0) {
+            this.check_purity(node.ensures_clause);
+        }
+
+        # Stack accounting is summed along the call chain; a per-function
+        # budget is the author's promise, and the chain total is what matters.
+        if (this.profile.max_stack_bytes > 0) {
+            var frames = node.local_bytes;
+            if (frames > this.profile.max_stack_bytes) {
+                this.emit("NX0701", node.span,
+                    "frame of " + int_to_str(frames) + " bytes exceeds the "
+                    + int_to_str(this.profile.max_stack_bytes) + "-byte budget",
+                    "move large locals into a @[static_pool] arena");
+            }
+        }
+    }
+
+    func check_loop(node) {
+        if (this.profile.allow_heap == 1 && node.is_deterministic == 0) { return; }
+        # A loop is bounded if it iterates a container with a known length, or
+        # carries a variant that strictly decreases. `loop { }` with no variant
+        # is only legal when it is the terminal safe state.
+        if (node.variant == 0 && node.iterator_bound == 0 && node.is_terminal == 0) {
+            this.emit("NX0202", node.span,
+                "loop has no provable bound",
+                "iterate a bounded container, or add a decreasing variant");
+        }
+    }
+
+    func check_allocation(node) {
+        if (this.profile.allow_heap == 1) { return; }
+        this.emit("NX0201", node.span,
+            "heap allocation is forbidden in profile " + this.profile.name,
+            "use std/bounded with a fixed capacity, or a @[static_pool] arena");
+    }
+
+    # ── NX03xx arithmetic ───────────────────────────────────────────────────
+
+    func check_binary(node) {
+        var op = node.string_value;   # "+", "-", "*", "/", "==", "<", ...
+        var is_float = node.type_hint == "f32" || node.type_hint == "f64";
+
+        if (is_float == 1 && this.profile.allow_float == 0) {
+            this.emit("NX0206", node.span,
+                "floating point is not allowed in profile " + this.profile.name,
+                "use Fix16/Fix32 from std/checked");
+            return;
+        }
+
+        if (this.profile.require_checked_arith == 1) {
+            var arithmetic = (op == "+" || op == "-" || op == "*" || op == "<<" || op == "/");
+            if (arithmetic == 1) {
+                this.emit("NX0301", node.span,
+                    "overflow behaviour of '" + op + "' is not stated",
+                    "write " + op + "% (wrapping), " + op + "| (saturating) or " + op + "? (checked)");
+            }
+            if (op == "/" && node.divisor_proven_nonzero == 0) {
+                this.emit("NX0304", node.span,
+                    "divisor is not proven non-zero",
+                    "take a NonZero[T], or use std/checked::checked_div");
+            }
+            if (op == "==" && is_float == 1) {
+                this.emit("NX0303", node.span,
+                    "floating point compared for equality",
+                    "use std/checked::approx_eq");
+            }
+        }
+    }
+
+    func check_cast(node) {
+        if (this.profile.require_checked_arith == 1 && node.is_narrowing == 1) {
+            this.emit("NX0302", node.span,
+                "narrowing cast may truncate",
+                "use std/checked::narrow_checked, which returns Option[T]");
+        }
+    }
+
+    # ── NX04xx unsafe discipline ────────────────────────────────────────────
+
+    func check_unsafe_block(node) {
+        var assumes = node.assumes_clause;
+        if (assumes == 0) {
+            if (this.profile.require_unsafe_id == 1) {
+                this.emit("NX0401", node.span,
+                    "unsafe block carries no assumption",
+                    "write: unsafe assumes \"HW-014: <why this is safe>\" { ... }");
+            }
+            return;
+        }
+        # The assumption must be auditable: an id, then a sentence.
+        var id = assumes.unsafe_id;
+        if (id == 0) {
+            this.emit("NX0402", assumes.span,
+                "assumption has no audit id",
+                "prefix the sentence with an id, e.g. \"HW-014: ...\"");
+            return;
+        }
+        # Duplicate ids are an audit smell: the safety case would cite one id
+        # for two different claims.
+        var seen = 0;
+        var i = 0;
+        while (i < this.report.unsafe_ids.length()) {
+            if (this.report.unsafe_ids.get(i) == id) { seen = 1; }
+            i = i + 1;
+        }
+        if (seen == 1) {
+            this.emit("NX0402", assumes.span,
+                "duplicate unsafe id " + id,
+                "give each unsafe block its own id");
+        } else {
+            this.report.unsafe_ids.append(id);
+        }
+    }
+
+    func check_extern(node) {
+        if (this.profile.require_unsafe_id == 1 && node.is_trusted == 0) {
+            this.emit("NX0403", node.span,
+                "foreign function is not audited",
+                "mark it @[trusted] after review, or wrap it in a checked Nux shim");
+        }
+    }
+
+    # ── NX05xx hardware ─────────────────────────────────────────────────────
+
+    func check_mmio_write(node) {
+        var width = node.bit_width;
+        var alignment = node.align_bytes;
+        if (width > 0 && alignment > 0 && width > alignment) {
+            this.emit("NX0501", node.span,
+                "MMIO access is not naturally aligned",
+                "use the accessor whose width matches the register alignment");
+        }
+        if (this.profile.require_checked_arith == 1 && node.has_readback == 0) {
+            this.emit("NX0502", node.span,
+                "register write is not verified",
+                "use std/hw::write_verify and check the returned Result");
+        }
+    }
+
+    # ── fault handling ──────────────────────────────────────────────────────
+
+    func check_fault_block(node) {
+        # A fault block that can fall through is worse than no fault block:
+        # the machine keeps running in an unknown state.
+        if (node.has_wildcard == 0) {
+            this.emit("NX0601", node.span,
+                "fault block has no wildcard arm",
+                "end with `_ => { enter_safe_state(); }`");
+        }
+        if (node.safe_state == 0) {
+            this.emit("NX0601", node.span,
+                "fault block has no safe_state",
+                "define safe_state { ... } for unrecoverable faults");
+        }
+    }
+
+    func check_safe_state(node) {
+        # The terminal state must not allocate and must not fail.
+        if (node.allocates == 1) {
+            this.emit("NX0201", node.span,
+                "safe_state allocates",
+                "use static buffers only; this code runs when the heap may be gone");
+        }
+        if (node.is_total == 0) {
+            this.emit("NX0601", node.span,
+                "safe_state is not total",
+                "mark it #[total]: it must terminate or loop forever, never fail");
+        }
+    }
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+
+    func check_call(node) {
+        # Recursion detection: a call back into a frame already on the stack.
+        if (this.profile.allow_recursion == 1) { return; }
+        var callee = node.string_value;
+        var i = 0;
+        while (i < this.call_stack.length()) {
+            if (this.call_stack.get(i) == callee) {
+                this.emit("NX0203", node.span,
+                    "recursive call to " + callee,
+                    "rewrite iteratively over a std/bounded container");
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    func check_purity(contract_node) {
+        # A contract may only call #[pure] functions; otherwise the proof would
+        # depend on runtime state and could not be checked statically.
+        var calls = contract_node.children;
+        if (calls == 0) { return; }
+        var i = 0;
+        while (i < calls.length()) {
+            var c = calls.get(i);
+            if (c.type == "CallExpr" && c.is_pure == 0) {
+                this.emit("NX0604", c.span,
+                    "contract calls impure function " + c.string_value,
+                    "mark the helper #[pure], or move the check into the body");
+            }
+            i = i + 1;
+        }
+    }
+
+    func count_contracts(node) {
+        if (node == 0) { return 0; }
+        var n = 0;
+        if (node.requires_clause != 0) { n = n + 1; }
+        if (node.ensures_clause != 0) { n = n + 1; }
+        var children = node.children;
+        if (children != 0) {
+            var i = 0;
+            while (i < children.length()) {
+                n = n + this.count_contracts(children.get(i));
+                i = i + 1;
+            }
+        }
+        return n;
+    }
+
+    func emit(code, span, message, help) {
+        var r = find_rule(code);
+        var sev = 0;
+        if (r != 0) { sev = r.severity; }
+
+        var d = new Diagnostic();
+        d.init(sev, code, message, span);
+        d.set_help(help);
+
+        # Cite the external standard the rule implements, when there is one.
+        if (r != 0 && r.standard != 0) {
+            d.add_label(span, "implements " + r.standard);
+        }
+
+        this.diagnostics.emit(d);
+        if (sev == 0) {
+            this.report.errors = this.report.errors + 1;
+        } else {
+            this.report.warnings = this.report.warnings + 1;
+        }
+    }
+}
+
+# Convenience entry point used by the driver and by tests.
+func check_module(module_node, profile_name, diag_engine) {
+    var checker = new Checker();
+    checker.init(profile_name, diag_engine);
+    return checker.run(module_node);
+}
+
+# Lists every rule the given profile enforces — `nux check --list-rules`.
+func list_rules(profile_name) {
+    var rules = rules_for(profile_name);
+    print("rules enforced by profile ", profile_name, ": ", int_to_str(rules.length()));
+    var i = 0;
+    while (i < rules.length()) {
+        var r = rules.get(i);
+        print("  ", r.code, "  ", r.title, "  [", r.min_profile, "]");
+        i = i + 1;
+    }
+}

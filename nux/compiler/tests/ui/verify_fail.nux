@@ -1,0 +1,62 @@
+# verify_fail.nux — a fixture that MUST fail nux verify
+#
+# The contract here is a true statement that the program cannot prove, because
+# the precondition the callee needs is never established by the caller. That is
+# the interesting failure: not a false contract, but an unproved one. A verifier
+# that passes this file is a verifier that guesses.
+#
+#   nux verify nux/compiler/tests/ui/verify_fail.nux --strict
+#   expected: NX0601 unproved bounds obligation in read_third
+#
+# The obligation is reported by file:line, so the report points at the index
+# expression, not at the function that "feels" responsible.
+
+@[profile(P3)]
+
+# ─── A verified accessor ────────────────────────────────────────────────────
+
+/// Proven access: the caller must establish the index is in range. This
+/// function itself owes nothing at run time, which is the whole point of P3.
+#[total]
+func at(data: &[i32], index: usize) -> i32
+    requires { index < data.len }
+    ensures  { result == data.at(index) }
+{
+    return data.at(index);
+}
+
+# ─── A caller that cannot discharge the precondition ───────────────────────
+
+/// Reads the third element of a slice without checking that it has three.
+/// The obligation `2 < data.len` cannot be discharged from anything the caller
+/// provides, so the build must fail rather than emit a runtime check.
+func read_third(data: &[i32]) -> i32 {
+    # expect: NX0601 (bounds)
+    return at(data, 2);
+}
+
+# ─── A contract that is simply false ──────────────────────────────────────
+
+/// Promises a positive result for any input, which is not true for negative
+/// inputs. This one must be reported as disproved, not merely unproved — the
+/// distinction matters: a false contract is a bug, an unproved one may be a
+/// limitation of the tactic set.
+#[total]
+func absolute_wrong(x: i32) -> i32
+    ensures { result > 0 }
+{
+    # expect: NX0601 (disproved postcondition)
+    return x;
+}
+
+# ─── A total function that is not total ───────────────────────────────────
+
+/// Marked #[total] but recurses with no decreasing variant, so the termination
+/// obligation cannot be closed. The checker must not accept the annotation on
+/// trust: a false `total` is how an unbounded loop gets into a flight binary.
+#[total]
+func not_actually_total(n: i32) -> i32 {
+    # expect: NX0601 (termination)
+    if (n <= 0) { return 0; }
+    return not_actually_total(n + 1);
+}

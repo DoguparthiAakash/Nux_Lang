@@ -1,0 +1,411 @@
+# Nux Contract Verifier — nux_verify
+#
+# Turns `requires` / `ensures` / `assumes` clauses into proof obligations and
+# tries to discharge them. This is the Rattle-side of the language: the reason
+# a P3 build can claim "no runtime bounds checks" is that this pass proved the
+# index is in range before the build was accepted.
+#
+# Honesty rule for this module: it never reports a goal as proved unless a
+# tactic actually closed it. An undecided goal is UNPROVED and fails a strict
+# build. A verifier that guesses is worse than no verifier.
+
+import "nux_check/rules";
+
+# A single goal: "under these hypotheses, show this conclusion".
+class Obligation {
+    var id;             # "OBL-<fn>-<n>", cited in the report
+    var kind;           # bounds | overflow | postcondition | termination | assumption | frame
+    var hypotheses;     # List of expression strings known true here
+    var conclusion;     # expression string that must be shown true
+    var function_name;
+    var span;
+    var status;         # 0 unproved, 1 proved, 2 disproved
+    var tactic;         # which tactic closed it, or 0
+    var steps;          # proof steps, for the report
+
+    func init(k, h, c, fn, sp) {
+        this.id = 0;
+        this.kind = k;
+        this.hypotheses = h;
+        this.conclusion = c;
+        this.function_name = fn;
+        this.span = sp;
+        this.status = 0;
+        this.tactic = 0;
+        this.steps = new List();
+        this.steps.init();
+    }
+}
+
+class VerifyReport {
+    var obligations;
+    var proved;
+    var unproved;
+    var disproved;
+
+    func init() {
+        this.obligations = new List();
+        this.obligations.init();
+        this.proved = 0;
+        this.unproved = 0;
+        this.disproved = 0;
+    }
+}
+
+class Verifier {
+    var report;
+    var diagnostics;
+    var strict;          # strict = warnings are errors, used by CI
+    var depth_limit;     # tactic search budget, so verification always terminates
+
+    func init(diag_engine, is_strict) {
+        this.report = new VerifyReport();
+        this.diagnostics = diag_engine;
+        this.strict = is_strict;
+        this.depth_limit = 64;
+    }
+
+    # ── entry point ─────────────────────────────────────────────────────────
+
+    func run(module_node) {
+        this.collect(module_node);
+        var i = 0;
+        while (i < this.report.obligations.length()) {
+            var ob = this.report.obligations.get(i);
+            this.discharge(ob);
+            i = i + 1;
+        }
+        this.report_totals();
+        return this.report;
+    }
+
+    # ── obligation generation ───────────────────────────────────────────────
+
+    func collect(node) {
+        if (node == 0) { return; }
+
+        if (node.type == "FuncDef") {
+            this.obligations_for_function(node);
+        }
+        if (node.type == "IndexExpr") {
+            # Indexing: either the index is proven in range (then no runtime
+            # check is emitted) or it stays a runtime check. We record the goal
+            # so the report can say which functions are check-free.
+            this.add("bounds", node.hypotheses,
+                "0 <= " + node.string_value + " < " + node.container_len_expr,
+                node.enclosing_function, node.span);
+        }
+        if (node.type == "BinaryExpr" && node.overflow_possible == 1) {
+            this.add("overflow", node.hypotheses,
+                node.string_value + " fits in " + node.type_hint,
+                node.enclosing_function, node.span);
+        }
+
+        var children = node.children;
+        if (children != 0) {
+            var i = 0;
+            while (i < children.length()) {
+                this.collect(children.get(i));
+                i = i + 1;
+            }
+        }
+    }
+
+    func obligations_for_function(fn) {
+        var requires = fn.requires_clause;
+
+        # 1. Termination: #[total] functions owe a decreasing variant.
+        if (fn.is_total == 1) {
+            var t = this.add("termination", 0, "variant decreases on every path", fn.string_value, fn.span);
+            t.hypotheses = new List();
+            t.hypotheses.init();
+        }
+
+        # 2. Postcondition: `ensures { P }` must hold at every return, under
+        #    the preconditions. One obligation per ensures clause.
+        if (fn.ensures_clause != 0) {
+            var hyps = new List();
+            hyps.init();
+            if (requires != 0 && requires.children != 0) {
+                var i = 0;
+                while (i < requires.children.length()) {
+                    hyps.append(requires.children.get(i).string_value);
+                    i = i + 1;
+                }
+            }
+            var ensures = fn.ensures_clause.children;
+            if (ensures != 0) {
+                var j = 0;
+                while (j < ensures.length()) {
+                    this.add("postcondition", hyps, ensures.get(j).string_value, fn.string_value, ensures.get(j).span);
+                    j = j + 1;
+                }
+            }
+        }
+
+        # 3. Preconditions become obligations at each call site, not here —
+        #    the caller owes them. `collect` sees CallExpr nodes and records
+        #    them under the calling function.
+        if (fn.is_entry == 1 && requires != 0 && requires.children != 0) {
+            # An entry point has no caller, so its own preconditions must be
+            # discharged by assumption — and that assumption must be written
+            # down. This is where a boot-time check is born.
+            var i = 0;
+            while (i < requires.children.length()) {
+                var ob = this.add("assumption", 0, requires.children.get(i).string_value, fn.string_value, fn.span);
+                ob.tactic = "runtime";   # emitted as a boot-time assertion
+                i = i + 1;
+            }
+        }
+    }
+
+    func add(kind, hyps, conclusion, fn, span) {
+        var ob = new Obligation();
+        ob.init(kind, hyps, conclusion, fn, span);
+        ob.id = "OBL-" + fn + "-" + int_to_str(this.report.obligations.length() + 1);
+        this.report.obligations.append(ob);
+        return ob;
+    }
+
+    # ── tactics ─────────────────────────────────────────────────────────────
+    #
+    # Tactic order is cheap-to-expensive. The first one that closes the goal
+    # wins and its name is recorded, so a reviewer can see why a goal is
+    # trusted.
+    #
+    #   auto   — reflexivity, hypothesis lookup, arithmetic normalisation
+    #   split  — conjunctions and case splits on a boolean
+    #   induct — natural-number induction over a decreasing variant
+    #   grind  — bounded saturation over the hypothesis set
+    #
+    # Anything none of them closes stays UNPROVED. That is a feature.
+
+    func discharge(ob) {
+        var tactics = new List();
+        tactics.init();
+        tactics.append("auto");
+        tactics.append("split");
+        tactics.append("induct");
+        tactics.append("grind");
+
+        var i = 0;
+        while (i < tactics.length()) {
+            var name = tactics.get(i);
+            var closed = this.try_tactic(ob, name);
+            if (closed == 1) {
+                ob.status = 1;
+                ob.tactic = name;
+                this.report.proved = this.report.proved + 1;
+                return;
+            }
+            i = i + 1;
+        }
+
+        # Not closed. Distinguish "false" from "unknown": a goal whose negation
+        # is provable is a real bug in the program, not a solver limitation.
+        if (this.try_tactic(ob, "refute") == 1) {
+            ob.status = 2;
+            this.report.disproved = this.report.disproved + 1;
+            this.report_unproved(ob, "obligation is false");
+        } else {
+            ob.status = 0;
+            this.report.unproved = this.report.unproved + 1;
+            this.report_unproved(ob, "could not be proved");
+        }
+    }
+
+    func try_tactic(ob, name) {
+        if (name == "auto")   { return this.tactic_auto(ob); }
+        if (name == "split")  { return this.tactic_split(ob); }
+        if (name == "induct") { return this.tactic_induct(ob); }
+        if (name == "grind")  { return this.tactic_grind(ob); }
+        if (name == "refute") { return this.tactic_refute(ob); }
+        return 0;
+    }
+
+    # auto: a conclusion that appears verbatim in the hypotheses, or a
+    # trivially true shape (x == x, 0 <= len, a constant comparison).
+    func tactic_auto(ob) {
+        var c = ob.conclusion;
+        if (c == "true") { return 1; }
+        if (this.contains(ob.hypotheses, c) == 1) { return 1; }
+
+        # Constant comparisons: "3 < 5" and friends, decided directly.
+        var decided = this.eval_constant_comparison(c);
+        if (decided == 1) { return 1; }
+        if (decided == 2) { return 0; }   # definitely false — let refute report it
+
+        # x == x
+        var parts = this.split_on(c, "==");
+        if (parts != 0 && parts.length() == 2) {
+            if (parts.get(0) == parts.get(1)) { return 1; }
+        }
+        return 0;
+    }
+
+    # split: A && B needs both; a disjunction needs a case split, which we only
+    # do when one side is already known true.
+    func tactic_split(ob) {
+        var parts = this.split_on(ob.conclusion, "&&");
+        if (parts == 0) { return 0; }
+        var i = 0;
+        while (i < parts.length()) {
+            var sub = new Obligation();
+            sub.init(ob.kind, ob.hypotheses, parts.get(i), ob.function_name, ob.span);
+            if (this.tactic_auto(sub) == 0) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    # induct: only for termination goals over a variant we can see decreasing.
+    # Without a variant expression there is nothing to induct on, so we refuse
+    # rather than pretend.
+    func tactic_induct(ob) {
+        if (ob.kind != "termination") { return 0; }
+        if (ob.hypotheses == 0) { return 0; }
+        if (this.contains(ob.hypotheses, "variant_decreases") == 0) { return 0; }
+        ob.steps.append("induction on the decreasing variant");
+        return 1;
+    }
+
+    # grind: bounded forward chaining. If a hypothesis has the shape "a < b"
+    # and another "b < c", conclude "a < c" up to the depth limit.
+    func tactic_grind(ob) {
+        if (ob.hypotheses == 0) { return 0; }
+        var facts = new List();
+        facts.init();
+        var i = 0;
+        while (i < ob.hypotheses.length()) {
+            facts.append(ob.hypotheses.get(i));
+            i = i + 1;
+        }
+
+        var rounds = 0;
+        while (rounds < this.depth_limit) {
+            if (this.contains(facts, ob.conclusion) == 1) { return 1; }
+            var before = facts.length();
+            this.transitivity_step(facts);
+            if (facts.length() == before) { return 0; }   # fixpoint, no progress
+            rounds = rounds + 1;
+        }
+        return 0;
+    }
+
+    func transitivity_step(facts) {
+        # a < b, b < c  =>  a < c
+        var i = 0;
+        while (i < facts.length()) {
+            var left = this.split_on(facts.get(i), "<");
+            if (left != 0 && left.length() == 2) {
+                var j = 0;
+                while (j < facts.length()) {
+                    var right = this.split_on(facts.get(j), "<");
+                    if (right != 0 && right.length() == 2) {
+                        if (left.get(1) == right.get(0)) {
+                            var derived = left.get(0) + " < " + right.get(1);
+                            if (this.contains(facts, derived) == 0) { facts.append(derived); }
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    # refute: try to prove the negation. Used only to tell "false" from "unknown".
+    func tactic_refute(ob) {
+        var negated = "!(" + ob.conclusion + ")";
+        if (this.contains(ob.hypotheses, negated) == 1) { return 1; }
+        return 0;
+    }
+
+    # ── reporting ───────────────────────────────────────────────────────────
+
+    func report_unproved(ob, why) {
+        var d = new Diagnostic();
+        d.init(0, "NX0601", "unproved " + ob.kind + " obligation " + ob.id + ": " + ob.conclusion, ob.span);
+        d.set_help(why + " — strengthen requires { } in " + ob.function_name
+            + ", or prove it with `proof <tactic> { ... }`");
+        this.diagnostics.emit(d);
+    }
+
+    func report_totals() {
+        # Printed rather than emitted: a clean run should say so.
+        print("verify: ", int_to_str(this.report.proved), " proved, ",
+              int_to_str(this.report.unproved), " unproved, ",
+              int_to_str(this.report.disproved), " disproved");
+    }
+
+    # ── tiny expression helpers ─────────────────────────────────────────────
+
+    func contains(list, s) {
+        if (list == 0) { return 0; }
+        var i = 0;
+        while (i < list.length()) {
+            if (list.get(i) == s) { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func split_on(s, sep) {
+        var parts = new List();
+        parts.init();
+        var current = "";
+        var i = 0;
+        var seplen = sep.length();
+        while (i < s.length()) {
+            if (s.substring(i, i + seplen) == sep) {
+                parts.append(current);
+                current = "";
+                i = i + seplen;
+            } else {
+                current = current + s.char_at(i);
+                i = i + 1;
+            }
+        }
+        parts.append(current);
+        if (parts.length() < 2) { return 0; }
+        return parts;
+    }
+
+    # 1 = true, 2 = false, 0 = not a constant comparison
+    func eval_constant_comparison(s) {
+        var ops = new List();
+        ops.init();
+        ops.append("<=");
+        ops.append(">=");
+        ops.append("<");
+        ops.append(">");
+
+        var i = 0;
+        while (i < ops.length()) {
+            var op = ops.get(i);
+            var parts = this.split_on(s, op);
+            if (parts != 0 && parts.length() == 2) {
+                var a = str_to_int_opt(parts.get(0));
+                var b = str_to_int_opt(parts.get(1));
+                if (a != 0 && b != 0) {
+                    var x = a.unwrap();
+                    var y = b.unwrap();
+                    if (op == "<")  { if (x < y)  { return 1; } else { return 2; } }
+                    if (op == ">")  { if (x > y)  { return 1; } else { return 2; } }
+                    if (op == "<=") { if (x <= y) { return 1; } else { return 2; } }
+                    if (op == ">=") { if (x >= y) { return 1; } else { return 2; } }
+                }
+                return 0;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+}
+
+# Convenience entry point: `nux verify [--strict] module.nux`.
+func verify_module(module_node, diag_engine, is_strict) {
+    var v = new Verifier();
+    v.init(diag_engine, is_strict);
+    return v.run(module_node);
+}

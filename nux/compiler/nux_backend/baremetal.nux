@@ -1,0 +1,476 @@
+# Nux Bare-Metal Backend — direct-to-metal, no engine
+#
+# This is the module that makes the "runs like C on the metal" claim concrete.
+# It takes typed MIR plus a target descriptor and produces an image the chip
+# boots: vector table, startup stub, .text/.rodata/.data/.bss, entry point.
+#
+# There is no VM, no bytecode, no interpreter and no GC on this path. What the
+# linker sees is exactly what the source said, which is what makes the image
+# reviewable and the build reproducible.
+#
+# Pipeline position:
+#   nux_lower -> typed MIR -> [this module] -> ELF / raw bin / Intel hex
+
+# ─── Target descriptor ───────────────────────────────────────────────────────
+
+# Everything the compiler needs to know about a chip. A new board is a new
+# descriptor, not a compiler change — this is the porting surface.
+class Target {
+    var name;              # "riscv32-virt", "cortex-m0", "avr-atmega328p"
+    var arch;              # "riscv32" | "riscv64" | "armv6m" | "armv7m" | "x86_64" | "avr"
+    var pointer_bits;      # 8, 16, 32, 64
+    var endianness;        # 0 little, 1 big
+    var entry_addr;        # reset vector target
+    var flash_base;
+    var flash_size;
+    var ram_base;
+    var ram_size;
+    var stack_top;         # initial SP; typically ram_base + ram_size
+    var vector_offset;     # 0 on ARM/RISC-V, 0x2000 on AVR
+    var has_mmu;           # 0 for bare metal — no virtual memory to hide behind
+    var atomic_ops;        # 0 means std/sync must degrade to interrupt masking
+    var float_unit;        # 0 means softfloat, which P2 forbids anyway
+
+    func init(n, a) {
+        this.name = n;
+        this.arch = a;
+        this.pointer_bits = 32;
+        this.endianness = 0;
+        this.entry_addr = 0;
+        this.flash_base = 0;
+        this.flash_size = 0;
+        this.ram_base = 0;
+        this.ram_size = 0;
+        this.stack_top = 0;
+        this.vector_offset = 0;
+        this.has_mmu = 0;
+        this.atomic_ops = 0;
+        this.float_unit = 0;
+    }
+
+    func validate() {
+        var problems = new List();
+        problems.init();
+        if (this.entry_addr < this.flash_base) {
+            problems.append("entry point is outside flash");
+        }
+        if (this.entry_addr >= this.flash_base + this.flash_size) {
+            problems.append("entry point is past the end of flash");
+        }
+        if (this.stack_top < this.ram_base || this.stack_top > this.ram_base + this.ram_size) {
+            problems.append("stack top is outside RAM");
+        }
+        if (this.pointer_bits != 8 && this.pointer_bits != 16
+            && this.pointer_bits != 32 && this.pointer_bits != 64) {
+            problems.append("pointer width must be 8, 16, 32 or 64");
+        }
+        return problems;
+    }
+}
+
+# Parses a target from a .nuxg descriptor's @target(...) line.
+# Kept deliberately literal: a wrong number here should fail loudly, not
+# silently produce an image that bricks a board.
+func target_from_descriptor(name, arch, entry, flash_base, flash_size, ram_base, ram_size) {
+    var t = new Target();
+    t.init(name, arch);
+    t.entry_addr = entry;
+    t.flash_base = flash_base;
+    t.flash_size = flash_size;
+    t.ram_base = ram_base;
+    t.ram_size = ram_size;
+    t.stack_top = ram_base + ram_size;
+
+    if (arch == "riscv32" || arch == "armv6m" || arch == "armv7m") {
+        t.pointer_bits = 32;
+        t.endianness = 0;
+        t.vector_offset = 0;
+    } else if (arch == "riscv64" || arch == "x86_64") {
+        t.pointer_bits = 64;
+        t.endianness = 0;
+        t.vector_offset = 0;
+    } else if (arch == "avr") {
+        t.pointer_bits = 16;
+        t.endianness = 0;
+        t.vector_offset = 0x2000;   # AVR jumps are word-addressed
+    }
+    return t;
+}
+
+# ─── Memory layout ───────────────────────────────────────────────────────────
+
+class Section {
+    var name;          # ".text", ".rodata", ".data", ".bss", ".vectors"
+    var base;
+    var size;
+    var is_writable;
+    var is_executable;
+    var is_zero_init;  # .bss: occupies RAM, not flash
+
+    func init(n, b, s, wr, ex, zi) {
+        this.name = n;
+        this.base = b;
+        this.size = s;
+        this.is_writable = wr;
+        this.is_executable = ex;
+        this.is_zero_init = zi;
+    }
+}
+
+class ImageLayout {
+    var target;
+    var sections;
+    var vector_count;
+    var heap_bytes;      # 0 in P1-P3; a static pool, never a growing heap
+    var stack_reserve;   # RAM kept back for the stack
+
+    func init(t) {
+        this.target = t;
+        this.sections = new List();
+        this.sections.init();
+        this.vector_count = 0;
+        this.heap_bytes = 0;
+        this.stack_reserve = 0;
+    }
+
+    func add(section) {
+        this.sections.append(section);
+        return this;
+    }
+
+    # Total RAM the image occupies, so an over-budget build fails here rather
+    # than on the board.
+    func ram_footprint() {
+        var total = 0;
+        var i = 0;
+        while (i < this.sections.length()) {
+            var s = this.sections.get(i);
+            if (s.is_writable == 1 || s.is_zero_init == 1) { total = total + s.size; }
+            i = i + 1;
+        }
+        return total + this.stack_reserve + this.heap_bytes;
+    }
+
+    func flash_footprint() {
+        var total = 0;
+        var i = 0;
+        while (i < this.sections.length()) {
+            var s = this.sections.get(i);
+            if (s.is_zero_init == 0) { total = total + s.size; }
+            i = i + 1;
+        }
+        return total;
+    }
+
+    func check() {
+        var problems = new List();
+        problems.init();
+        if (this.flash_footprint() > this.target.flash_size) {
+            problems.append("image does not fit in flash");
+        }
+        if (this.ram_footprint() > this.target.ram_size) {
+            problems.append("image does not fit in RAM");
+        }
+        return problems;
+    }
+}
+
+# ─── Startup stub ────────────────────────────────────────────────────────────
+
+# The code that runs before main, on every target. This is crt0, written in
+# Nux and emitted by the compiler rather than borrowed from a C toolchain.
+#
+#   1. set the stack pointer to the descriptor's stack_top
+#   2. zero .bss  (a flight build must not trust RAM contents after reset)
+#   3. copy .data from flash to RAM
+#   4. call the @[entry] function
+#   5. if it returns, enter the terminal safe state — never fall into garbage
+func emit_startup(layout) {
+    var out = new List();
+    out.init();
+
+    var t = layout.target;
+    out.append("# startup for " + t.name + " (" + t.arch + ")");
+
+    # 1. stack
+    out.append("  load_sp  0x" + hex(t.stack_top));
+
+    # 2. .bss
+    var bss = find_section(layout, ".bss");
+    if (bss != 0) {
+        out.append("  zero_fill 0x" + hex(bss.base) + ", " + int_to_str(bss.size));
+    }
+
+    # 3. .data — copied from its flash load address to its RAM address
+    var data = find_section(layout, ".data");
+    if (data != 0) {
+        out.append("  copy 0x" + hex(data.base) + ", 0x" + hex(data.base)
+            + ", " + int_to_str(data.size));
+    }
+
+    # 4. entry
+    out.append("  call  entry");
+    # 5. returning from the entry point is a fault, not a normal exit
+    out.append("  call  nux_safe_state");
+
+    return out;
+}
+
+# ─── Vector table ────────────────────────────────────────────────────────────
+
+# Each entry is a handler address. Unhandled vectors point at a default
+# handler that raises a fault into `on fault` rather than halting silently —
+# a silent halt is indistinguishable from a hang in flight.
+func emit_vector_table(layout, handlers) {
+    var out = new List();
+    out.init();
+
+    var t = layout.target;
+    out.append("# vector table, " + int_to_str(layout.vector_count) + " entries, offset 0x"
+        + hex(t.vector_offset));
+
+    # Entry 0 is the reset vector on ARM/RISC-V; the initial stack pointer sits
+    # alongside it in the ARM case, which is why it is emitted explicitly.
+    out.append("  vector 0 = reset");
+    out.append("  vector 1 = nux_default_fault");
+
+    var i = 2;
+    while (i < layout.vector_count) {
+        var h = handler_at(handlers, i);
+        if (h == 0) {
+            out.append("  vector " + int_to_str(i) + " = nux_default_fault");
+        } else {
+            out.append("  vector " + int_to_str(i) + " = " + h);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+func handler_at(handlers, index) {
+    if (handlers == 0) { return 0; }
+    var i = 0;
+    while (i < handlers.length()) {
+        var h = handlers.get(i);
+        if (h.vector_index == index) { return h.name; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ─── Image writer ────────────────────────────────────────────────────────────
+
+# Emits an ELF image for the target. Only the parts a bare-metal loader needs:
+# the header, the program headers and the section contents. Relocations are
+# resolved by the time we get here, so there is nothing to link at the end.
+func write_elf(layout, code_words, rodata_words, data_words) {
+    var t = layout.target;
+    var image = new List();
+    image.init();
+
+    image.append(elf_ident(t));                 # e_ident
+    image.append(elf_header_fields(t, layout)); # e_type, e_machine, e_entry, ...
+
+    # Program headers: one loadable segment for flash, one for RAM.
+    image.append(program_header(t, layout, ".text"));
+    image.append(program_header(t, layout, ".data"));
+
+    image.append(code_words);
+    image.append(rodata_words);
+    image.append(data_words);
+
+    return image;
+}
+
+func elf_ident(t) {
+    var magic = new List();
+    magic.init();
+    magic.append(0x7F);   # DEL
+    magic.append(0x45);   # E
+    magic.append(0x4C);   # L
+    magic.append(0x46);   # F
+    magic.append(1);      # 32-bit (2 for 64-bit)
+    if (t.pointer_bits == 64) { magic.set(4, 2); }
+    magic.append(t.endianness == 0 ? 1 : 2);   # little / big
+    magic.append(1);      # version
+    return magic;
+}
+
+func elf_header_fields(t, layout) {
+    var fields = new List();
+    fields.init();
+    fields.append(machine_id(t.arch));         # e_machine
+    fields.append(t.entry_addr);               # e_entry
+    fields.append(t.flash_base);               # e_phoff follows the header
+    fields.append(layout.sections.length());   # e_phnum
+    return fields;
+}
+
+func machine_id(arch) {
+    # ELF e_machine values for the architectures we target.
+    if (arch == "riscv32" || arch == "riscv64") { return 243; }   # EM_RISCV
+    if (arch == "armv6m" || arch == "armv7m")   { return 40; }    # EM_ARM
+    if (arch == "x86_64")                       { return 62; }    # EM_X86_64
+    if (arch == "avr")                          { return 83; }    # EM_AVR
+    return 0;
+}
+
+func program_header(t, layout, section_name) {
+    var s = find_section(layout, section_name);
+    if (s == 0) { return 0; }
+    var ph = new List();
+    ph.init();
+    ph.append(1);                  # PT_LOAD
+    ph.append(s.base);             # p_vaddr
+    ph.append(s.base);             # p_paddr — no MMU, so they are the same
+    ph.append(s.size);             # p_filesz
+    ph.append(s.size);             # p_memsz
+    ph.append(s.is_executable);    # PF_X
+    ph.append(s.is_writable);      # PF_W
+    return ph;
+}
+
+# Raw binary, for flashing tools that want a flat blob at a load address.
+func write_bin(code_words, rodata_words, data_words) {
+    var out = new List();
+    out.init();
+    append_all(out, code_words);
+    append_all(out, rodata_words);
+    append_all(out, data_words);
+    return out;
+}
+
+# Intel hex, for AVR-class parts and many programmers.
+func write_hex(code_words, base_addr) {
+    var out = new List();
+    out.init();
+    var addr = base_addr;
+    var i = 0;
+    while (i < code_words.length()) {
+        var chunk = 16;
+        if (i + chunk > code_words.length()) { chunk = code_words.length() - i; }
+        out.append(hex_record(addr, code_words, i, chunk));
+        addr = addr + chunk;
+        i = i + chunk;
+    }
+    out.append(":00000001FF");   # EOF record
+    return out;
+}
+
+func hex_record(addr, words, offset, count) {
+    var body = "";
+    var i = 0;
+    var checksum = count + (addr >> 8) + (addr & 0xFF);
+    while (i < count) {
+        var b = words.get(offset + i);
+        body = body + hex_byte(b);
+        checksum = checksum + b;
+        i = i + 1;
+    }
+    checksum = (0x100 - (checksum & 0xFF)) & 0xFF;
+    return ":" + hex_byte(count) + hex_byte(addr >> 8) + hex_byte(addr & 0xFF)
+        + "00" + body + hex_byte(checksum);
+}
+
+# ─── Engine-freedom check ────────────────────────────────────────────────────
+
+# The whole point of this path: prove that no runtime engine got linked in.
+# Called on the finished symbol table; a hit is a build error, because a VM in
+# a flight image is exactly the thing this backend exists to avoid.
+func assert_no_engine(symbols) {
+    var forbidden = new List();
+    forbidden.init();
+    forbidden.append("ovm_");
+    forbidden.append("jit_");
+    forbidden.append("interp_");
+    forbidden.append("bytecode_");
+    forbidden.append("gc_");
+
+    var findings = new List();
+    findings.init();
+    var i = 0;
+    while (i < symbols.length()) {
+        var sym = symbols.get(i);
+        var j = 0;
+        while (j < forbidden.length()) {
+            if (starts_with(sym, forbidden.get(j)) == 1) {
+                findings.append(sym);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return findings;
+}
+
+# ─── helpers ────────────────────────────────────────────────────────────────
+
+func find_section(layout, name) {
+    var i = 0;
+    while (i < layout.sections.length()) {
+        var s = layout.sections.get(i);
+        if (s.name == name) { return s; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func append_all(dst, src) {
+    if (src == 0) { return dst; }
+    var i = 0;
+    while (i < src.length()) {
+        dst.append(src.get(i));
+        i = i + 1;
+    }
+    return dst;
+}
+
+func starts_with(s, prefix) {
+    if (prefix.length() > s.length()) { return 0; }
+    if (s.substring(0, prefix.length()) == prefix) { return 1; }
+    return 0;
+}
+
+func hex(n) {
+    return int_to_hex(n);
+}
+
+func hex_byte(b) {
+    var s = int_to_hex(b);
+    if (s.length() < 2) { return "0" + s; }
+    return s;
+}
+
+# ─── default layout for a target ────────────────────────────────────────────
+
+# Builds the canonical layout: vectors at the flash base, code after them,
+# .data at the start of RAM, .bss after it, stack at the top.
+func default_layout(t, vector_count) {
+    var layout = new ImageLayout();
+    layout.init(t);
+    layout.vector_count = vector_count;
+
+    var vectors_size = vector_count * (t.pointer_bits / 8);
+    var vectors = new Section();
+    vectors.init(".vectors", t.flash_base, vectors_size, 0, 0, 0);
+    layout.add(vectors);
+
+    var text = new Section();
+    text.init(".text", t.flash_base + vectors_size, 0, 0, 1, 0);
+    layout.add(text);
+
+    var rodata = new Section();
+    rodata.init(".rodata", t.flash_base + vectors_size, 0, 0, 0, 0);
+    layout.add(rodata);
+
+    var data = new Section();
+    data.init(".data", t.ram_base, 0, 1, 0, 0);
+    layout.add(data);
+
+    var bss = new Section();
+    bss.init(".bss", t.ram_base, 0, 1, 0, 1);
+    layout.add(bss);
+
+    layout.stack_reserve = 1024;   # raised by @[stack(...)] on the call chain
+    return layout;
+}

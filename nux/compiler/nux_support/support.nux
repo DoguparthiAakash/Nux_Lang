@@ -1,0 +1,258 @@
+# Nux Support System — nux_support
+#
+# "Support" means: when a build fails or a board misbehaves, one command
+# produces one file that a colleague, a reviewer or a future you can replay.
+# No telemetry, no network, nothing leaves the machine unless the user sends it.
+#
+#     nux support bundle -o flight-2026-12-22.nxsb
+#
+# The bundle is the artefact a safety case points at, so it is deliberately
+# boring and complete: what was built, for what chip, under what profile, with
+# what diagnostics, what unsafe assumptions, and what the board logged.
+
+import "nux_check/rules";
+import "nux_backend/baremetal";
+
+class BundleEntry {
+    var key;
+    var value;
+
+    func init(k, v) {
+        this.key = k;
+        this.value = v;
+    }
+}
+
+class SupportBundle {
+    var entries;
+    var created_at;      # monotonic timestamp; wall clock is not trusted in flight
+    var tool_version;
+
+    func init(version) {
+        this.entries = new List();
+        this.entries.init();
+        this.created_at = 0;
+        this.tool_version = version;
+    }
+
+    func put(key, value) {
+        # A bundle with two values for one key is a support nightmare: replace.
+        var i = 0;
+        while (i < this.entries.length()) {
+            var e = this.entries.get(i);
+            if (e.key == key) {
+                e.value = value;
+                return this;
+            }
+            i = i + 1;
+        }
+        var entry = new BundleEntry();
+        entry.init(key, value);
+        this.entries.append(entry);
+        return this;
+    }
+
+    func get(key) {
+        var i = 0;
+        while (i < this.entries.length()) {
+            var e = this.entries.get(i);
+            if (e.key == key) { return e.value; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    # Serialises to the .nxsb text format: one "key = value" per line, with
+    # list values joined by commas. Plain text on purpose — a bundle that needs
+    # a parser to read is useless when the parser is the thing that is broken.
+    func serialize() {
+        var out = new List();
+        out.init();
+        out.append("# nux support bundle");
+        out.append("tool_version = " + this.tool_version);
+        out.append("format = 1");
+
+        var i = 0;
+        while (i < this.entries.length()) {
+            var e = this.entries.get(i);
+            out.append(e.key + " = " + this.render(e.value));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    func render(value) {
+        if (is_list(value) == 1) {
+            var s = "";
+            var i = 0;
+            while (i < value.length()) {
+                if (i > 0) { s = s + ", "; }
+                s = s + value.get(i);
+                i = i + 1;
+            }
+            return s;
+        }
+        return value;
+    }
+}
+
+# ─── collection ─────────────────────────────────────────────────────────────
+
+# Everything the toolchain already knows, gathered in one place. Each section
+# is filled from a pass that has already run; the bundle never re-analyzes.
+class Collector {
+    var bundle;
+    var diagnostics;      # DiagnosticEngine
+    var check_report;     # from nux_check
+    var verify_report;    # from nux_verify
+    var layout;           # from nux_backend::baremetal
+    var target;
+    var blackbox;         # std/blackbox ring, dumped after a reset
+
+    func init(version, diag_engine) {
+        this.bundle = new SupportBundle();
+        this.bundle.init(version);
+        this.diagnostics = diag_engine;
+        this.check_report = 0;
+        this.verify_report = 0;
+        this.layout = 0;
+        this.target = 0;
+        this.blackbox = 0;
+    }
+
+    func build(profile_name) {
+        # 1. What was built and under what rules.
+        this.bundle.put("profile", profile_name);
+        var p = profile_by_name(profile_name);
+        if (p != 0) {
+            this.bundle.put("profile_title", p.title);
+            this.bundle.put("allow_heap", p.allow_heap);
+            this.bundle.put("allow_gc", p.allow_gc);
+            this.bundle.put("max_stack_bytes", p.max_stack_bytes);
+        }
+        this.bundle.put("rules_enforced", rule_codes(rules_for(profile_name)));
+
+        # 2. Diagnostics, verbatim — this is the part people actually read.
+        if (this.diagnostics != 0) {
+            this.bundle.put("diagnostic_count", this.diagnostics.diagnostics.length());
+            this.bundle.put("has_errors", this.diagnostics.has_errors);
+        }
+
+        # 3. Verification outcome.
+        if (this.verify_report != 0) {
+            this.bundle.put("obligations_proved", this.verify_report.proved);
+            this.bundle.put("obligations_unproved", this.verify_report.unproved);
+            this.bundle.put("obligations_disproved", this.verify_report.disproved);
+        }
+
+        # 4. The unsafe inventory. This list is the safety case appendix: every
+        #    assumption the binary depends on, with its audit id.
+        if (this.check_report != 0) {
+            this.bundle.put("unsafe_ids", this.check_report.unsafe_ids);
+            this.bundle.put("check_errors", this.check_report.errors);
+            this.bundle.put("check_warnings", this.check_report.warnings);
+        }
+
+        # 5. Target and image footprint.
+        if (this.target != 0) {
+            this.bundle.put("target", this.target.name);
+            this.bundle.put("arch", this.target.arch);
+            this.bundle.put("pointer_bits", this.target.pointer_bits);
+            this.bundle.put("flash_bytes", this.target.flash_size);
+            this.bundle.put("ram_bytes", this.target.ram_size);
+        }
+        if (this.layout != 0) {
+            this.bundle.put("image_flash_used", this.layout.flash_footprint());
+            this.bundle.put("image_ram_used", this.layout.ram_footprint());
+            var problems = this.layout.check();
+            if (problems.length() > 0) {
+                this.bundle.put("layout_problems", problems);
+            }
+        }
+
+        # 6. What the board said before it reset.
+        if (this.blackbox != 0) {
+            this.bundle.put("blackbox_events", this.blackbox.dump());
+        }
+        return this.bundle;
+    }
+}
+
+func rule_codes(rules) {
+    var codes = new List();
+    codes.init();
+    var i = 0;
+    while (i < rules.length()) {
+        codes.append(rules.get(i).code);
+        i = i + 1;
+    }
+    return codes;
+}
+
+# ─── commands ───────────────────────────────────────────────────────────────
+
+# `nux support explain NX0301` — the answer to "what does this code mean?",
+# available offline, without opening the docs.
+func explain(code) {
+    var r = find_rule(code);
+    if (r == 0) {
+        print("unknown diagnostic code ", code);
+        print("codes run NX01xx ownership, NX02xx determinism, NX03xx arithmetic,");
+        print("NX04xx unsafe, NX05xx hardware, NX06xx contracts, NX07xx resources");
+        return 0;
+    }
+    print(code, "  ", r.title);
+    print("  profile: ", r.min_profile, " and above");
+    if (r.standard != 0) { print("  standard: ", r.standard); }
+    print("  ", r.message);
+    print("  help: ", r.help);
+    return r;
+}
+
+# `nux support check-bundle bundle.nxsb` — validates that a bundle someone
+# sent you is complete enough to act on, before you spend an hour reading it.
+func validate_bundle(lines) {
+    var required = new List();
+    required.init();
+    required.append("tool_version");
+    required.append("profile");
+    required.append("diagnostic_count");
+    required.append("rules_enforced");
+
+    var missing = new List();
+    missing.init();
+    var i = 0;
+    while (i < required.length()) {
+        var key = required.get(i);
+        if (bundle_has_key(lines, key) == 0) { missing.append(key); }
+        i = i + 1;
+    }
+    return missing;
+}
+
+func bundle_has_key(lines, key) {
+    var i = 0;
+    while (i < lines.length()) {
+        var line = lines.get(i);
+        if (line.substring(0, key.length() + 3) == key + " = ") { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# `nux support unsafe-report` — the reviewer's view: every unsafe assumption in
+# the build, one per line, with its id. Nothing else.
+func unsafe_report(check_report) {
+    if (check_report == 0) { return 0; }
+    var ids = check_report.unsafe_ids;
+    print("unsafe assumptions in this build: ", int_to_str(ids.length()));
+    var i = 0;
+    while (i < ids.length()) {
+        print("  ", ids.get(i));
+        i = i + 1;
+    }
+    if (ids.length() == 0) {
+        print("  none — the build contains no unsafe blocks");
+    }
+    return ids.length();
+}

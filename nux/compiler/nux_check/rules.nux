@@ -1,0 +1,290 @@
+# Nux Safety Rule Catalogue
+#
+# Every rule nux_check can enforce lives here, in one table, with its stable
+# diagnostic code. A rule is data, not code, so the catalogue can be printed
+# (`nux check --list-rules`), diffed between releases, and cited in a safety
+# case by id.
+#
+# Codes are stable across releases:
+#   NX01xx  ownership / borrow
+#   NX02xx  determinism
+#   NX03xx  arithmetic
+#   NX04xx  unsafe discipline
+#   NX05xx  hardware
+#   NX06xx  contracts / proof
+#   NX07xx  resources
+#
+# `min_profile` is the lowest safety profile that enforces the rule. A P2 build
+# therefore enforces everything a P1 build does, plus the P2 rules.
+
+# ─── Profiles ────────────────────────────────────────────────────────────────
+
+# A Profile is the complete answer to "what is this binary allowed to do?".
+# Anything not granted here is a build error, not a warning.
+class Profile {
+    var name;                  # "P0".."P3"
+    var title;
+    var allow_heap;            # Vec, String, alloc
+    var allow_gc;
+    var allow_dynamic_dispatch; # interface/trait objects
+    var allow_float;
+    var allow_recursion;
+    var allow_async;
+    var require_contracts;     # every public fn needs requires/ensures
+    var require_unsafe_id;     # every unsafe block needs "ID: reason"
+    var require_checked_arith; # no bare + - * / on integers
+    var require_total;         # every public fn must be #[total]
+    var max_stack_bytes;       # per-call-chain budget, 0 = unbounded
+
+    func init(n, t) {
+        this.name = n;
+        this.title = t;
+        this.allow_heap = 1;
+        this.allow_gc = 1;
+        this.allow_dynamic_dispatch = 1;
+        this.allow_float = 1;
+        this.allow_recursion = 1;
+        this.allow_async = 1;
+        this.require_contracts = 0;
+        this.require_unsafe_id = 0;
+        this.require_checked_arith = 0;
+        this.require_total = 0;
+        this.max_stack_bytes = 0;
+    }
+}
+
+# Returns the four normative profiles. Kept as one function so the ordering
+# P0 < P1 < P2 < P3 is visible in a single place.
+func profiles() {
+    var list = new List();
+    list.init();
+
+    # P0 — pragmatic: the Rust-level bar. Ergonomic, heap allowed, checked.
+    var p0 = new Profile();
+    p0.init("P0", "pragmatic — memory and thread safe, heap allowed");
+
+    # P1 — deterministic flight: no heap, no GC, bounded stack.
+    var p1 = new Profile();
+    p1.init("P1", "deterministic — no heap, no GC, bounded stack and loops");
+    p1.allow_heap = 0;
+    p1.allow_gc = 0;
+    p1.allow_dynamic_dispatch = 0;
+    p1.allow_async = 0;
+    p1.require_unsafe_id = 1;
+    p1.max_stack_bytes = 8192;
+
+    # P2 — MISRA-style strict: arithmetic and casts are explicit.
+    var p2 = new Profile();
+    p2.init("P2", "strict — MISRA-style rule set, explicit arithmetic");
+    p2.allow_heap = 0;
+    p2.allow_gc = 0;
+    p2.allow_dynamic_dispatch = 0;
+    p2.allow_async = 0;
+    p2.allow_float = 0;
+    p2.allow_recursion = 0;
+    p2.require_unsafe_id = 1;
+    p2.require_checked_arith = 1;
+    p2.max_stack_bytes = 4096;
+
+    # P3 — verifiable: contracts mandatory, nothing unproved ships.
+    var p3 = new Profile();
+    p3.init("P3", "verifiable — SPARK-like, contracts and total functions");
+    p3.allow_heap = 0;
+    p3.allow_gc = 0;
+    p3.allow_dynamic_dispatch = 0;
+    p3.allow_async = 0;
+    p3.allow_float = 0;
+    p3.allow_recursion = 0;
+    p3.require_unsafe_id = 1;
+    p3.require_checked_arith = 1;
+    p3.require_contracts = 1;
+    p3.require_total = 1;
+    p3.max_stack_bytes = 4096;
+
+    list.append(p0);
+    list.append(p1);
+    list.append(p2);
+    list.append(p3);
+    return list;
+}
+
+func profile_by_name(name) {
+    var all = profiles();
+    var i = 0;
+    while (i < all.length()) {
+        var p = all.get(i);
+        if (p.name == name) { return p; }
+        i = i + 1;
+    }
+    return 0;   # unknown profile — the driver turns this into a hard error
+}
+
+# ─── Rules ───────────────────────────────────────────────────────────────────
+
+class Rule {
+    var code;          # "NX0301"
+    var title;
+    var min_profile;   # "P0".."P3"
+    var standard;      # e.g. "MISRA-C:2012 12.2", or 0 if Nux-specific
+    var message;       # what is wrong
+    var help;          # what to write instead
+    var severity;      # 0 error, 1 warning
+
+    func init(c, t, mp, std, msg, hlp, sev) {
+        this.code = c;
+        this.title = t;
+        this.min_profile = mp;
+        this.standard = std;
+        this.message = msg;
+        this.help = hlp;
+        this.severity = sev;
+    }
+}
+
+func catalogue() {
+    var rules = new List();
+    rules.init();
+
+    # ── NX01xx ownership / borrow ───────────────────────────────────────────
+    rules.append(rule("NX0101", "use of moved value", "P0", 0,
+        "value used after it was moved",
+        "borrow it (&T) or clone it explicitly"));
+    rules.append(rule("NX0102", "aliasing mutable borrow", "P0", 0,
+        "two mutable borrows of the same value are live at once",
+        "end the first borrow, or take one &mut and pass it down"));
+    rules.append(rule("NX0103", "reference outlives owner", "P0", 0,
+        "borrow escapes the lifetime of the value it points at",
+        "return an owned value, or add a lifetime that ties them together"));
+    rules.append(rule("NX0104", "shared state across threads", "P0", 0,
+        "value shared across threads without Sync",
+        "use std/sync::Mutex or an atomic from std/sync"));
+
+    # ── NX02xx determinism ─────────────────────────────────────────────────
+    rules.append(rule("NX0201", "heap allocation", "P1", 0,
+        "this profile forbids dynamic allocation",
+        "use std/bounded::StaticVec / RingBuffer with a fixed capacity, or @[static_pool]"));
+    rules.append(rule("NX0202", "unbounded loop", "P1", 0,
+        "loop has no provable bound",
+        "add a variant that strictly decreases, or iterate a bounded container"));
+    rules.append(rule("NX0203", "recursion", "P2", 0,
+        "recursion makes the stack bound unprovable",
+        "rewrite iteratively over a std/bounded container"));
+    rules.append(rule("NX0204", "dynamic dispatch", "P1", 0,
+        "interface objects dispatch through a vtable at run time",
+        "use a generic parameter (monomorphised) or an explicit match"));
+    rules.append(rule("NX0205", "async in a flight profile", "P1", 0,
+        "async needs a scheduler and an allocator",
+        "use a fixed-rate loop with @[wcet] and explicit state machines"));
+    rules.append(rule("NX0206", "floating point in a strict profile", "P2", 0,
+        "floating point is not used in this profile",
+        "use fixed-point from std/checked (Fix16/Fix32) or integer units"));
+
+    # ── NX03xx arithmetic ──────────────────────────────────────────────────
+    rules.append(rule("NX0301", "implicit overflow", "P2", "MISRA-C:2012 12.2",
+        "arithmetic whose overflow behaviour is not stated",
+        "write +% (wrapping), +| (saturating) or +? (checked), same for - * <<"));
+    rules.append(rule("NX0302", "narrowing cast", "P2", "MISRA-C:2012 10.3",
+        "cast may truncate the value",
+        "use std/checked::narrow_checked, which returns Option[T]"));
+    rules.append(rule("NX0303", "float equality", "P2", "MISRA-C:2012 13.4",
+        "floating point compared for equality",
+        "compare with an epsilon from std/checked::approx_eq"));
+    rules.append(rule("NX0304", "division without zero proof", "P2", 0,
+        "divisor is not proven non-zero",
+        "take a NonZero[T] parameter, or use checked_div"));
+    rules.append(rule("NX0305", "signed/unsigned mix", "P2", "MISRA-C:2012 10.4",
+        "signed and unsigned operands mixed in one expression",
+        "make both operands the same signedness at the boundary"));
+
+    # ── NX04xx unsafe discipline ───────────────────────────────────────────
+    rules.append(rule("NX0401", "unsafe without assumes", "P1", 0,
+        "unsafe block carries no assumption",
+        "write: unsafe assumes \"HW-014: <why this is safe>\" { ... }"));
+    rules.append(rule("NX0402", "assumption without id", "P1", 0,
+        "unsafe assumption has no audit id",
+        "prefix the sentence with an id, e.g. \"HW-014: ...\""));
+    rules.append(rule("NX0403", "untrusted foreign call", "P2", 0,
+        "extern function is not declared @[trusted]",
+        "audit the C side and mark it @[trusted], or wrap it in a checked Nux shim"));
+    rules.append(rule("NX0404", "raw pointer in safe code", "P0", 0,
+        "raw pointer dereferenced outside an unsafe block",
+        "wrap the dereference in unsafe { } with an assumption"));
+
+    # ── NX05xx hardware ────────────────────────────────────────────────────
+    rules.append(rule("NX0501", "unaligned MMIO access", "P1", 0,
+        "MMIO access is not naturally aligned",
+        "use the accessor whose width matches the register alignment"));
+    rules.append(rule("NX0502", "MMIO write without read-back", "P2", 0,
+        "register write is not verified",
+        "use std/hw::write_verify, which reads the register back and returns Result"));
+    rules.append(rule("NX0503", "volatile access through a plain pointer", "P1", 0,
+        "device register accessed through a non-volatile pointer",
+        "use std/hw MMIO accessors; the compiler may not reorder them"));
+
+    # ── NX06xx contracts / proof ───────────────────────────────────────────
+    rules.append(rule("NX0601", "unproved obligation", "P0", 0,
+        "a proof obligation could not be discharged",
+        "strengthen the callee's requires, or prove the goal with a tactic"));
+    rules.append(rule("NX0602", "missing contract", "P3", 0,
+        "public function has no requires/ensures",
+        "add requires { } for what the caller must guarantee and ensures { } for the result"));
+    rules.append(rule("NX0603", "missing total", "P3", 0,
+        "public function is not marked #[total]",
+        "prove termination and case coverage, then mark it #[total]"));
+    rules.append(rule("NX0604", "impure function in a contract", "P3", 0,
+        "contract expression calls a function with side effects",
+        "mark the helper #[pure]"));
+
+    # ── NX07xx resources ───────────────────────────────────────────────────
+    rules.append(rule("NX0701", "stack budget exceeded", "P1", 0,
+        "call chain exceeds the declared stack budget",
+        "reduce local arrays, or raise @[stack(...)] with a written justification"));
+    rules.append(rule("NX0702", "static pool exhausted", "P1", 0,
+        "static pool is smaller than the peak demand",
+        "raise @[static_pool(...)] or shrink the allocation"));
+    rules.append(rule("NX0703", "WCET budget exceeded", "P1", 0,
+        "function exceeds its declared @[wcet]",
+        "shorten the loop, or raise the budget with a timing justification"));
+
+    return rules;
+}
+
+func rule(code, title, min_profile, standard, message, help) {
+    var r = new Rule();
+    r.init(code, title, min_profile, standard, message, help, 0);
+    return r;
+}
+
+func find_rule(code) {
+    var all = catalogue();
+    var i = 0;
+    while (i < all.length()) {
+        var r = all.get(i);
+        if (r.code == code) { return r; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Rules enforced at or below `profile`. Rule minima are ordered P0 < P1 < P2 < P3.
+func rules_for(profile) {
+    var rank = profile_rank(profile);
+    var all = catalogue();
+    var out = new List();
+    out.init();
+    var i = 0;
+    while (i < all.length()) {
+        var r = all.get(i);
+        if (profile_rank(r.min_profile) <= rank) { out.append(r); }
+        i = i + 1;
+    }
+    return out;
+}
+
+func profile_rank(name) {
+    if (name == "P0") { return 0; }
+    if (name == "P1") { return 1; }
+    if (name == "P2") { return 2; }
+    if (name == "P3") { return 3; }
+    return 0;
+}

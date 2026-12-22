@@ -114,6 +114,33 @@ main();
 nux run main.nux
 ```
 
+## Safety Profiles and Native Builds
+
+Nux can be built either for the hosted runtime (`nux run`) or **directly to metal**
+(`nux build --target ... --emit elf`), with no VM, no bytecode and no GC on the
+native path — the same job a C toolchain does, with the safety checks kept.
+
+Four safety profiles decide what a build is allowed to do:
+
+| Profile | Guarantee |
+|---|---|
+| `P0` | pragmatic: Rust-level memory and thread safety, heap allowed |
+| `P1` | deterministic flight: no heap, no GC, bounded stack and loops |
+| `P2` | strict: MISRA-style rules, explicit arithmetic, no recursion, no float |
+| `P3` | verifiable: contracts mandatory, every public function `#[total]` |
+
+```bash
+nux build firmware/main.nux --target nux/targets/cortex-m0.nuxg --emit hex
+nux check firmware/main.nux --profile P2 --deny warnings
+nux verify firmware/main.nux --strict
+nux support bundle -o build.nxsb
+```
+
+The design and the honest status of each piece are in
+[docs/NUX_NATIVE_SAFETY_ARCHITECTURE.md](docs/NUX_NATIVE_SAFETY_ARCHITECTURE.md).
+Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fault`,
+`std/blackbox`, `std/contracts`) live in `lib/std/`.
+
 ## License
 
 MIT License

@@ -1,0 +1,231 @@
+/// std::blackbox — what the board remembers after it resets
+///
+/// When a flight computer resets, the most valuable data in the world is the
+/// five seconds before it did. This module is a fixed, CRC-protected ring in
+/// memory that survives a reset (no-init section) and is dumped by
+/// `nux support bundle` on the next boot.
+///
+/// Design choices that matter:
+///   * one record per event, fixed size, no allocation, no formatting;
+///   * every record carries a CRC, so a torn write is detected, not read;
+///   * a sequence number, so a gap in the log is visible as a gap;
+///   * no strings in the record — codes and numbers only, decoded on the ground;
+///   * writing is a few stores, so it is safe to call from a fault handler.
+
+@[no_std]
+@[deterministic]
+
+/// Event codes. Stable forever: ground tools decode them, so a code is never
+/// reused for something else.
+const EVT_BOOT: u8            = 1;    # cold start
+const EVT_WARM_RESET: u8      = 2;    # watchdog or fault reset
+const EVT_FAULT: u8           = 3;    # a fault kind was recorded
+const EVT_RECOVERY: u8        = 4;    # a recovery attempt succeeded
+const EVT_SAFE_STATE: u8      = 5;    # safe state entered — last event before silence
+const EVT_MODE_CHANGE: u8     = 6;    # controller mode transition
+const EVT_CMD_ACCEPTED: u8    = 7;
+const EVT_CMD_REJECTED: u8    = 8;
+const EVT_SENSOR_REJECT: u8   = 9;    # a reading failed validation
+const EVT_SCRUB_CORRECT: u8   = 10;   # single-bit upset corrected
+const EVT_BROWNOUT: u8        = 11;   # supply dipped below threshold
+const EVT_BUDGET_EXHAUSTED: u8 = 12;  # recovery budget used up
+
+/// One log record. 16 bytes, aligned, CRC last so a partial write is caught.
+class Event {
+    var seq: u32;        # monotonic; a gap means records were lost
+    var tick: u32;       # monotonic milliseconds since boot
+    var code: u8;        # EVT_*
+    var detail: u8;      # subsystem
+    var arg0: u16;       # code-specific
+    var arg1: u16;       # code-specific
+    var crc: u32;        # CRC-32 over the 12 bytes above
+
+    func init(s: u32, t: u32, c: u8, d: u8, a0: u16, a1: u16) {
+        this.seq = s;
+        this.tick = t;
+        this.code = c;
+        this.detail = d;
+        this.arg0 = a0;
+        this.arg1 = a1;
+        this.crc = compute_crc(s, t, c, d, a0, a1);
+    }
+
+    /// CRC over the record's own fields. Kept as a pure function so the same
+    /// computation can be redone on the ground when a record is suspect.
+    #[pure]
+    func compute_crc(s: u32, t: u32, c: u8, d: u8, a0: u16, a1: u16) -> u32 {
+        var h: u32 = 2166136261;      # FNV-1a offset basis
+        h = fnv_step(h, s);
+        h = fnv_step(h, t);
+        h = fnv_step(h, c as u32);
+        h = fnv_step(h, d as u32);
+        h = fnv_step(h, a0 as u32);
+        h = fnv_step(h, a1 as u32);
+        return h;
+    }
+
+    func is_intact(&self) -> bool {
+        var expect = compute_crc(this.seq, this.tick, this.code, this.detail, this.arg0, this.arg1);
+        return expect == this.crc;
+    }
+}
+
+#[pure]
+func fnv_step(h: u32, value: u32) -> u32 {
+    var hash = h ^ (value & 0xFF);
+    hash = hash *% 16777619;
+    hash = hash ^ ((value >> 8) & 0xFF);
+    hash = hash *% 16777619;
+    hash = hash ^ ((value >> 16) & 0xFF);
+    hash = hash *% 16777619;
+    hash = hash ^ ((value >> 24) & 0xFF);
+    hash = hash *% 16777619;
+    return hash;
+}
+
+/// The log itself. Lives in a no-init RAM region so the contents survive a
+/// reset: the region is deliberately excluded from the .bss zeroing in startup.
+@[no_init]
+class BlackBox[N] {
+    var records: [Event; N];
+    var write_index: u32;
+    var next_seq: u32;
+    var overflowed: bool;
+    var last_boot_reason: u8;
+
+    func new() -> BlackBox[N] {
+        return BlackBox[N] { write_index: 0, next_seq: 1, overflowed: false, last_boot_reason: 0 };
+    }
+
+    /// Call first thing on boot, before anything else writes to the log.
+    /// Records why we are here: cold start, watchdog, or fault reset.
+    func on_boot(&mut self, tick: u32, reset_reason: u8) {
+        this.last_boot_reason = reset_reason;
+        var code = EVT_BOOT;
+        if (reset_reason != 0) { code = EVT_WARM_RESET; }
+        this.log(tick, code, reset_reason, 0, 0);
+    }
+
+    /// Append an event. Overwrites the oldest when full — losing the oldest
+    /// history is better than losing the newest, which is what just happened.
+    func log(&mut self, tick: u32, code: u8, detail: u8, arg0: u16, arg1: u16) {
+        var seq = this.next_seq;
+        this.next_seq = this.next_seq +% 1;
+
+        this.records[this.write_index] = Event {
+            seq: seq,
+            tick: tick,
+            code: code,
+            detail: detail,
+            arg0: arg0,
+            arg1: arg1,
+            crc: Event.compute_crc(seq, tick, code, detail, arg0, arg1)
+        };
+
+        this.write_index = this.write_index + 1;
+        if (this.write_index >= N) {
+            this.write_index = 0;
+            this.overflowed = true;
+        }
+    }
+
+    /// Log the last thing that happens before a reset, with the fewest
+    /// instructions possible: no ordering guarantees, no retries, just write.
+    func last_gasp(&mut self, tick: u32, code: u8, detail: u8) {
+        var slot = this.write_index;
+        var seq = this.next_seq;
+        this.records[slot] = Event {
+            seq: seq,
+            tick: tick,
+            code: code,
+            detail: detail,
+            arg0: 0,
+            arg1: 0,
+            crc: Event.compute_crc(seq, tick, code, detail, 0, 0)
+        };
+    }
+
+    /// Records in chronological order, oldest first, skipping any whose CRC does
+    /// not match. A corrupted record is reported as a gap, never as data.
+    func dump(&self) -> [Event; N] {
+        var out: [Event; N];
+        var count = 0;
+        var i = 0;
+
+        # Oldest record is at write_index when the ring has wrapped.
+        var start = 0;
+        if (this.overflowed == true) { start = this.write_index; }
+
+        var scanned = 0;
+        while (scanned < N) {
+            var idx = (start + scanned) % N;
+            var rec = this.records[idx];
+            if (rec.is_intact() == true) {
+                out[count] = rec;
+                count = count + 1;
+            }
+            scanned = scanned + 1;
+        }
+        return out;
+    }
+
+    /// Human-readable dump for the support bundle: one line per intact record.
+    func dump_text(&self) -> [BoundedStr[96]; N] {
+        var lines: [BoundedStr[96]; N];
+        var events = this.dump();
+        var i = 0;
+        while (i < N) {
+            var e = events[i];
+            var line = BoundedStr[96].new();
+            line.push_str("t=");
+            line.push_str(u32_to_str(e.tick));
+            line.push_str(" evt=");
+            line.push_str(u8_to_str(e.code));
+            line.push_str(" detail=");
+            line.push_str(u8_to_str(e.detail));
+            line.push_str(" arg=");
+            line.push_str(u16_to_str(e.arg0));
+            line.push_str("/");
+            line.push_str(u16_to_str(e.arg1));
+            lines[i] = line;
+            i = i + 1;
+        }
+        return lines;
+    }
+
+    func count(&self) -> u32 {
+        if (this.overflowed == true) { return N; }
+        return this.write_index;
+    }
+}
+
+/// The conventional single instance. A program has one blackbox, not several:
+/// a post-mortem with two timelines is a post-mortem you cannot read.
+var BLACKBOX: BlackBox[256] = BlackBox[256].new();
+
+/// Convenience wrappers so call sites stay one line and the sequence/tick
+/// bookkeeping cannot be got wrong in twenty different places.
+func bb_boot(tick: u32, reset_reason: u8) {
+    BLACKBOX.on_boot(tick, reset_reason);
+}
+
+func bb_event(tick: u32, code: u8, detail: u8, arg0: u16, arg1: u16) {
+    BLACKBOX.log(tick, code, detail, arg0, arg1);
+}
+
+func bb_fault(tick: u32, kind: u8, code: u16) {
+    BLACKBOX.log(tick, EVT_FAULT, kind, code, 0);
+}
+
+func bb_safe_state(tick: u32, kind: u8) {
+    BLACKBOX.last_gasp(tick, EVT_SAFE_STATE, kind);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(v: u32) -> &str;
+
+@[builtin = "u16_to_str"]
+func u16_to_str(v: u16) -> &str;
+
+@[builtin = "u8_to_str"]
+func u8_to_str(v: u8) -> &str;

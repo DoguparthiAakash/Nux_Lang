@@ -1,0 +1,359 @@
+/// std::bounded — containers with their size in the type
+///
+/// In profiles P1 and above there is no heap. That is not a restriction to work
+/// around: it is what makes the stack and timing provable. Every container here
+/// carries its capacity `N` as a type parameter, so:
+///
+///   * `nux check` can bound every loop that iterates it (NX0202);
+///   * the memory is in .bss, known at link time, reported in the support bundle;
+///   * nothing in this module can fail to allocate.
+///
+/// The trade is explicit: you choose the capacity, and `push` tells you when it
+/// is full instead of growing or dropping the value silently.
+
+@[no_std]
+@[deterministic]
+
+# ─── StaticVec ──────────────────────────────────────────────────────────────
+
+/// A growable-to-N vector in place. Push beyond capacity returns Err, it does
+/// not truncate — a silently dropped sample is a bug that shows up months later.
+class StaticVec[T, N] {
+    var data: [T; N];
+    var len: usize;
+
+    func new() -> StaticVec[T, N] {
+        return StaticVec[T, N] { len: 0 };
+    }
+
+    func capacity(&self) -> usize {
+        return N;
+    }
+
+    func length(&self) -> usize {
+        return this.len;
+    }
+
+    func is_empty(&self) -> bool {
+        return this.len == 0;
+    }
+
+    func is_full(&self) -> bool {
+        return this.len >= N;
+    }
+
+    func push(&mut self, value: T) -> Result[void, &str] {
+        if (this.len >= N) {
+            return Result.err_val("capacity exceeded");
+        }
+        this.data[this.len] = value;
+        this.len = this.len + 1;
+        return Result.ok_val(void);
+    }
+
+    /// Pop from the end. Option, because empty is a normal state, not an error.
+    func pop(&mut self) -> Option[T] {
+        if (this.len == 0) {
+            return Option.none_val();
+        }
+        this.len = this.len - 1;
+        return Option.some_val(this.data[this.len]);
+    }
+
+    /// Bounds-checked read. In P2/P3 this becomes a proof obligation rather
+    /// than a runtime branch, so verified code pays nothing for it.
+    func get(&self, index: usize) -> Option[T] {
+        if (index >= this.len) {
+            return Option.none_val();
+        }
+        return Option.some_val(this.data[index]);
+    }
+
+    /// Proven access: the caller has discharged `index < len`. If it has not,
+    /// `nux verify` rejects the build instead of this trapping at run time.
+    func at(&self, index: usize) -> T
+        requires { index < self.len }
+    {
+        return this.data[index];
+    }
+
+    func set(&mut self, index: usize, value: T) -> Result[void, &str] {
+        if (index >= this.len) {
+            return Result.err_val("index out of bounds");
+        }
+        this.data[index] = value;
+        return Result.ok_val(void);
+    }
+
+    /// Insert keeping order, shifting the tail. Bounded by N, so the loop is
+    /// provably finite.
+    func insert(&mut self, index: usize, value: T) -> Result[void, &str] {
+        if (index > this.len || this.len >= N) {
+            return Result.err_val("insert out of bounds");
+        }
+        var i = this.len;
+        while (i > index) {
+            this.data[i] = this.data[i - 1];
+            i = i - 1;
+        }
+        this.data[index] = value;
+        this.len = this.len + 1;
+        return Result.ok_val(void);
+    }
+
+    func remove(&mut self, index: usize) -> Option[T] {
+        if (index >= this.len) {
+            return Option.none_val();
+        }
+        var removed = this.data[index];
+        var i = index;
+        while (i + 1 < this.len) {
+            this.data[i] = this.data[i + 1];
+            i = i + 1;
+        }
+        this.len = this.len - 1;
+        return Option.some_val(removed);
+    }
+
+    func clear(&mut self) {
+        this.len = 0;
+    }
+
+    /// Iterate every element. The bound is the field, not a sentinel, so the
+    /// checker can prove termination.
+    func each(&self, f: func(T)) {
+        var i = 0;
+        while (i < this.len) {
+            f(this.data[i]);
+            i = i + 1;
+        }
+    }
+}
+
+# ─── RingBuffer ─────────────────────────────────────────────────────────────
+
+/// Fixed-size FIFO. Overwrite-oldest on push, which is the right policy for
+/// telemetry and the wrong policy for commands — so `push_or_fail` exists for
+/// the second case, and the caller has to pick.
+class RingBuffer[T, N] {
+    var data: [T; N];
+    var head: usize;      # next write
+    var tail: usize;      # next read
+    var count: usize;
+
+    func new() -> RingBuffer[T, N] {
+        return RingBuffer[T, N] { head: 0, tail: 0, count: 0 };
+    }
+
+    func capacity(&self) -> usize {
+        return N;
+    }
+
+    func length(&self) -> usize {
+        return this.count;
+    }
+
+    func is_empty(&self) -> bool {
+        return this.count == 0;
+    }
+
+    func is_full(&self) -> bool {
+        return this.count >= N;
+    }
+
+    /// Overwrite the oldest element when full. Returns true if something was
+    /// dropped, so the caller can count it in telemetry.
+    func push(&mut self, value: T) -> bool {
+        var dropped = false;
+        if (this.count >= N) {
+            this.tail = (this.tail + 1) % N;
+            this.count = this.count - 1;
+            dropped = true;
+        }
+        this.data[this.head] = value;
+        this.head = (this.head + 1) % N;
+        this.count = this.count + 1;
+        return dropped;
+    }
+
+    /// Never drop: fail instead. Used where losing an item is worse than
+    /// refusing a new one (commands, config updates).
+    func push_or_fail(&mut self, value: T) -> Result[void, &str] {
+        if (this.count >= N) {
+            return Result.err_val("ring full");
+        }
+        this.data[this.head] = value;
+        this.head = (this.head + 1) % N;
+        this.count = this.count + 1;
+        return Result.ok_val(void);
+    }
+
+    func pop(&mut self) -> Option[T] {
+        if (this.count == 0) {
+            return Option.none_val();
+        }
+        var value = this.data[this.tail];
+        this.tail = (this.tail + 1) % N;
+        this.count = this.count - 1;
+        return Option.some_val(value);
+    }
+
+    func peek(&self) -> Option[T] {
+        if (this.count == 0) {
+            return Option.none_val();
+        }
+        return Option.some_val(this.data[this.tail]);
+    }
+
+    func clear(&mut self) {
+        this.head = 0;
+        this.tail = 0;
+        this.count = 0;
+    }
+}
+
+# ─── FixedMap ───────────────────────────────────────────────────────────────
+
+/// Open-addressed map with a fixed table. Lookup is bounded by N probes, so it
+/// has a worst case a timing analysis can use — a hash map that rehashes has no
+/// such bound, which is why it cannot appear in a flight profile.
+class FixedMap[K, V, N] {
+    var keys: [K; N];
+    var values: [V; N];
+    var used: [bool; N];
+    var count: usize;
+
+    func new() -> FixedMap[K, V, N] {
+        return FixedMap[K, V, N] { count: 0 };
+    }
+
+    func length(&self) -> usize {
+        return this.count;
+    }
+
+    func insert(&mut self, key: K, value: V) -> Result[void, &str] {
+        var slot = hash_bounded(key) % N;
+        var probes = 0;
+        while (probes < N) {
+            if (this.used[slot] == false) {
+                this.keys[slot] = key;
+                this.values[slot] = value;
+                this.used[slot] = true;
+                this.count = this.count + 1;
+                return Result.ok_val(void);
+            }
+            if (this.keys[slot] == key) {
+                this.values[slot] = value;    # update in place
+                return Result.ok_val(void);
+            }
+            slot = (slot + 1) % N;
+            probes = probes + 1;
+        }
+        return Result.err_val("map full");
+    }
+
+    func get(&self, key: K) -> Option[V] {
+        var slot = hash_bounded(key) % N;
+        var probes = 0;
+        while (probes < N) {
+            if (this.used[slot] == false) {
+                return Option.none_val();      # empty slot ends the probe chain
+            }
+            if (this.keys[slot] == key) {
+                return Option.some_val(this.values[slot]);
+            }
+            slot = (slot + 1) % N;
+            probes = probes + 1;
+        }
+        return Option.none_val();
+    }
+
+    func remove(&mut self, key: K) -> Option[V] {
+        var slot = hash_bounded(key) % N;
+        var probes = 0;
+        while (probes < N) {
+            if (this.used[slot] == false) {
+                return Option.none_val();
+            }
+            if (this.keys[slot] == key) {
+                var value = this.values[slot];
+                this.used[slot] = false;
+                this.count = this.count - 1;
+                # Re-insert the rest of the probe chain so lookups stay correct.
+                this.rehash_cluster(slot);
+                return Option.some_val(value);
+            }
+            slot = (slot + 1) % N;
+            probes = probes + 1;
+        }
+        return Option.none_val();
+    }
+
+    func rehash_cluster(start: usize) {
+        var slot = (start + 1) % N;
+        var probes = 0;
+        while (probes < N) {
+            if (this.used[slot] == false) { return; }
+            var k = this.keys[slot];
+            var v = this.values[slot];
+            this.used[slot] = false;
+            this.count = this.count - 1;
+            var ignored = this.insert(k, v);
+            slot = (slot + 1) % N;
+            probes = probes + 1;
+        }
+    }
+}
+
+# ─── BoundedStr ─────────────────────────────────────────────────────────────
+
+/// A string with a fixed buffer. Same idea as StaticVec: the size is in the
+/// type, so formatting into it cannot allocate and cannot fail at run time.
+class BoundedStr[N] {
+    var bytes: [u8; N];
+    var len: usize;
+
+    func new() -> BoundedStr[N] {
+        return BoundedStr[N] { len: 0 };
+    }
+
+    func length(&self) -> usize {
+        return this.len;
+    }
+
+    /// Append; returns Err when the buffer is full rather than truncating, so a
+    /// half-written telemetry record is never sent.
+    func push_str(&mut self, s: &str) -> Result[void, &str] {
+        if (this.len + s.len > N) {
+            return Result.err_val("string buffer full");
+        }
+        var i = 0;
+        while (i < s.len) {
+            this.bytes[this.len + i] = s.byte_at(i);
+            i = i + 1;
+        }
+        this.len = this.len + s.len;
+        return Result.ok_val(void);
+    }
+
+    func push_byte(&mut self, b: u8) -> Result[void, &str] {
+        if (this.len >= N) {
+            return Result.err_val("string buffer full");
+        }
+        this.bytes[this.len] = b;
+        this.len = this.len + 1;
+        return Result.ok_val(void);
+    }
+
+    func as_str(&self) -> &str {
+        return str_from_bytes(&this.bytes, this.len);
+    }
+}
+
+# ─── helpers ────────────────────────────────────────────────────────────────
+
+@[builtin = "hash_bounded"]
+func hash_bounded[T](key: T) -> usize;
+
+@[builtin = "str_from_bytes"]
+func str_from_bytes(bytes: *u8, len: usize) -> &str;
