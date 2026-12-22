@@ -61,6 +61,7 @@ core/json.nux      JSON parser with a caller-supplied node array, and a writer
 core/encoding.nux  hex, base64 and percent, both directions, into caller buffers
 core/net.nux       TCP with deadlines, numeric IPv4 only, hosted only
 core/ptr.nux       alignment, region checks, overlap-safe copy, checked size arithmetic
+core/map.nux       open-addressed map over caller storage, tombstones, probe statistics
 ```
 
 ## Dependency order

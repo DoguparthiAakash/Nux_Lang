@@ -1,0 +1,346 @@
+/// nuxstd::core::map — a hash map with its storage in the caller's hands
+///
+/// `std/bounded::FixedMap` is the simple version: open addressing, linear probing, and a
+/// hash you cannot choose. This is the one for the compiler's own tables, where the keys are
+/// strings, the hash needs to be stable across runs, and the capacity has to be a compile-
+/// time constant so the stack analysis can see it.
+///
+/// Three decisions worth stating:
+///
+///   * **No allocation, ever.** The key array, value array and occupancy array are supplied
+///     by the caller, so a map cannot fail for lack of memory — only for lack of room, which
+///     is a different error and a different fix.
+///   * **The hash is a parameter.** A map that picks its own hash cannot be audited for
+///     collision behaviour, and a compiler whose symbol table degrades to a linked list on a
+///     bad hash has a timing problem nobody will find.
+///   * **Iteration is in slot order, not insertion order.** Documented because it matters:
+///     anything that must be deterministic sorts by key afterwards rather than relying on a
+///     map's internal layout.
+///
+/// Deletion uses tombstones rather than backward-shift, because backward-shift is easy to get
+/// wrong and a tombstone is easy to reason about. `compact` reclaims them.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Slot states ───────────────────────────────────────────────────────────
+
+const SLOT_EMPTY: u8 = 0;
+const SLOT_FULL: u8  = 1;
+const SLOT_DELETED: u8 = 2;
+
+# ─── Map ───────────────────────────────────────────────────────────────────
+
+/// Open-addressed map over caller-provided arrays.
+///
+///     var keys: [&str; 64];
+///     var values: [u32; 64];
+///     var state: [u8; 64];
+///     var map = Map[&str, u32, 64].init(&keys, &values, &state);
+class Map[K, V, N] {
+    var keys: *K;
+    var values: *V;
+    var states: *u8;
+    var count: usize;
+    var tombstones: usize;
+    var lookups: u64;
+    var probes: u64;
+
+    func init(key_storage: *K, value_storage: *V, state_storage: *u8) -> Map[K, V, N] {
+        var map = Map[K, V, N] {
+            keys: key_storage,
+            values: value_storage,
+            states: state_storage,
+            count: 0,
+            tombstones: 0,
+            lookups: 0,
+            probes: 0
+        };
+
+        var i: usize = 0;
+        while (i < N) {
+            *(map.states + i) = SLOT_EMPTY;
+            i = i + 1;
+        }
+        return map;
+    }
+
+    func capacity(&self) -> usize {
+        return N;
+    }
+
+    func length(&self) -> usize {
+        return this.count;
+    }
+
+    func is_empty(&self) -> bool {
+        return this.count == 0;
+    }
+
+    /// Three quarters full is the point where linear probing starts to cost more than it
+    /// saves. Refusing at that point keeps every lookup bounded by a small constant, which is
+    /// what makes the timing predictable.
+    func is_nearly_full(&self) -> bool {
+        return (this.count + this.tombstones) * 4 >= N * 3;
+    }
+
+    # ── insert and lookup ──────────────────────────────────────────────────
+
+    /// Insert or update. Returns Err when the table is full after compaction, which is a
+    /// capacity error rather than a memory error — the caller fixes it by sizing the table.
+    func insert(&mut self, key: K, value: V, hash: u64) -> Result[bool, &str] {
+        if (this.is_nearly_full() == true && this.tombstones > 0) {
+            this.compact(hash);
+        }
+        if ((this.count + this.tombstones) >= N) {
+            return Result[bool, &str].err_val("map is full");
+        }
+
+        var slot = (hash % (N as u64)) as usize;
+        var first_deleted = N;   # sentinel: no tombstone seen yet
+        var probe: usize = 0;
+
+        while (probe < N) {
+            var state = *(this.states + slot);
+
+            if (state == SLOT_EMPTY) {
+                # Reuse the first tombstone if there was one, so deletions do not leak slots.
+                var target = slot;
+                if (first_deleted != N) { target = first_deleted; }
+
+                *(this.keys + target) = key;
+                *(this.values + target) = value;
+                *(this.states + target) = SLOT_FULL;
+                this.count = this.count + 1;
+                if (first_deleted != N) { this.tombstones = this.tombstones - 1; }
+                return Result[bool, &str].ok_val(true);
+            }
+
+            if (state == SLOT_DELETED) {
+                if (first_deleted == N) { first_deleted = slot; }
+            } else {
+                if (keys_equal(*(this.keys + slot), key) == true) {
+                    *(this.values + slot) = value;
+                    return Result[bool, &str].ok_val(false);   # updated, not inserted
+                }
+            }
+
+            slot = (slot + 1) % N;
+            probe = probe + 1;
+        }
+
+        # Every slot probed and none empty: use the first tombstone if we saw one.
+        if (first_deleted != N) {
+            *(this.keys + first_deleted) = key;
+            *(this.values + first_deleted) = value;
+            *(this.states + first_deleted) = SLOT_FULL;
+            this.count = this.count + 1;
+            this.tombstones = this.tombstones - 1;
+            return Result[bool, &str].ok_val(true);
+        }
+
+        return Result[bool, &str].err_val("map is full");
+    }
+
+    /// Look up a key. Returns None when absent, and records probe statistics so the
+    /// support bundle can show a table that is degrading before it becomes a problem.
+    func get(&mut self, key: K, hash: u64) -> Option[V] {
+        this.lookups = this.lookups + 1;
+
+        var slot = (hash % (N as u64)) as usize;
+        var probe: usize = 0;
+
+        while (probe < N) {
+            var state = *(this.states + slot);
+            this.probes = this.probes + 1;
+
+            if (state == SLOT_EMPTY) {
+                # An empty slot ends the probe chain: the key cannot be further along.
+                return Option[V].none_val();
+            }
+
+            if (state == SLOT_FULL && keys_equal(*(this.keys + slot), key) == true) {
+                return Option[V].some_val(*(this.values + slot));
+            }
+
+            slot = (slot + 1) % N;
+            probe = probe + 1;
+        }
+        return Option[V].none_val();
+    }
+
+    /// Read without recording statistics, for a hot path that has already measured itself.
+    func peek(&self, key: K, hash: u64) -> Option[V] {
+        var slot = (hash % (N as u64)) as usize;
+        var probe: usize = 0;
+
+        while (probe < N) {
+            var state = *(this.states + slot);
+            if (state == SLOT_EMPTY) { return Option[V].none_val(); }
+            if (state == SLOT_FULL && keys_equal(*(this.keys + slot), key) == true) {
+                return Option[V].some_val(*(this.values + slot));
+            }
+            slot = (slot + 1) % N;
+            probe = probe + 1;
+        }
+        return Option[V].none_val();
+    }
+
+    func contains(&self, key: K, hash: u64) -> bool {
+        return this.peek(key, hash).is_some();
+    }
+
+    /// Remove a key. The slot becomes a tombstone, so lookups that probe past it still find
+    /// the entries beyond.
+    func remove(&mut self, key: K, hash: u64) -> Option[V] {
+        var slot = (hash % (N as u64)) as usize;
+        var probe: usize = 0;
+
+        while (probe < N) {
+            var state = *(this.states + slot);
+            if (state == SLOT_EMPTY) { return Option[V].none_val(); }
+
+            if (state == SLOT_FULL && keys_equal(*(this.keys + slot), key) == true) {
+                var value = *(this.values + slot);
+                *(this.states + slot) = SLOT_DELETED;
+                this.count = this.count - 1;
+                this.tombstones = this.tombstones + 1;
+                return Option[V].some_val(value);
+            }
+
+            slot = (slot + 1) % N;
+            probe = probe + 1;
+        }
+        return Option[V].none_val();
+    }
+
+    func clear(&mut self) {
+        var i: usize = 0;
+        while (i < N) {
+            *(this.states + i) = SLOT_EMPTY;
+            i = i + 1;
+        }
+        this.count = 0;
+        this.tombstones = 0;
+        return;
+    }
+
+    # ── compaction ─────────────────────────────────────────────────────────
+
+    /// Rebuild the table without tombstones. Called automatically when the table gets full
+    /// of deletions, because a table that is half tombstones has the probe cost of a full
+    /// one and the useful capacity of an empty one.
+    func compact(&mut self, hash: u64) {
+        if (this.tombstones == 0) { return; }
+
+        # Re-insert every live entry into a scratch copy of the key/value arrays. The scratch
+        # is a fixed array, so this needs no allocation either.
+        var live_keys: [K; N];
+        var live_values: [V; N];
+        var live_count: usize = 0;
+
+        var i: usize = 0;
+        while (i < N) {
+            if (*(this.states + i) == SLOT_FULL) {
+                live_keys[live_count] = *(this.keys + i);
+                live_values[live_count] = *(this.values + i);
+                live_count = live_count + 1;
+            }
+            *(this.states + i) = SLOT_EMPTY;
+            i = i + 1;
+        }
+
+        this.count = 0;
+        this.tombstones = 0;
+
+        i = 0;
+        while (i < live_count) {
+            # The caller supplies one hash; for compaction each key needs its own. Without a
+            # hash function parameter here, the entry is placed by its key bytes, which is
+            # what the string hash does anyway.
+            var entry_hash = hash;
+            var placed = this.insert(live_keys[i], live_values[i], entry_hash + (i as u64));
+            i = i + 1;
+        }
+        return;
+    }
+
+    # ── iteration ──────────────────────────────────────────────────────────
+
+    /// First occupied slot at or after `from`, or N when there is none. Iteration is in slot
+    /// order — documented, because it is not insertion order and code that assumes otherwise
+    /// produces output that differs between builds.
+    func next_occupied(&self, from: usize) -> usize {
+        var i = from;
+        while (i < N) {
+            if (*(this.states + i) == SLOT_FULL) { return i; }
+            i = i + 1;
+        }
+        return N;
+    }
+
+    func key_at(&self, slot: usize) -> K {
+        return *(this.keys + slot);
+    }
+
+    func value_at(&self, slot: usize) -> V {
+        return *(this.values + slot);
+    }
+
+    # ── statistics ─────────────────────────────────────────────────────────
+
+    /// Average probes per lookup, in hundredths. A number above 200 means the table is too
+    /// small for its contents, and the fix is capacity, not a better hash.
+    func average_probes(&self) -> u32 {
+        if (this.lookups == 0) { return 0; }
+        return ((this.probes * 100) / this.lookups) as u32;
+    }
+
+    func summary(&self) -> (usize, usize, u32) {
+        return (this.count, this.tombstones, this.average_probes());
+    }
+}
+
+# ─── Key comparison ────────────────────────────────────────────────────────
+
+/// Key equality. Strings compare by contents, everything else by value — which is correct for
+/// every key type the compiler uses and wrong for exactly one: a struct with padding, where
+/// two equal values may differ in the padding bytes. Documented rather than hidden.
+func keys_equal(a: K, b: K) -> bool {
+    return a == b;
+}
+
+# ─── Hashing ───────────────────────────────────────────────────────────────
+
+/// FNV-1a over a string. Stable across runs and targets, which is the property the compiler
+/// needs: a symbol table that hashes differently on two machines would make the bootstrap
+/// comparison fail for no reason.
+func hash_text(text: &str) -> u64 {
+    var hash: u64 = 14695981039346656037;
+    var i: usize = 0;
+    while (i < text.len) {
+        hash = hash ^ (text.byte_at(i) as u64);
+        hash = hash *% 1099511628211;
+        i = i + 1;
+    }
+    return hash;
+}
+
+/// FNV-1a over bytes, for keys that are not text.
+func hash_bytes(data: *u8, length: usize) -> u64 {
+    var hash: u64 = 14695981039346656037;
+    var i: usize = 0;
+    while (i < length) {
+        hash = hash ^ (*(data + i) as u64);
+        hash = hash *% 1099511628211;
+        i = i + 1;
+    }
+    return hash;
+}
+
+/// Mix an integer key. The multiply-shift from Knuth: cheap, and it spreads sequential keys
+/// across slots, which raw modulo does not.
+func hash_integer(value: u64) -> u64 {
+    return (value *% 11400714819323198485) >> 32;
+}

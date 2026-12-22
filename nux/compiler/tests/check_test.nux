@@ -1,0 +1,266 @@
+# check_test.nux — does each safety rule actually fire?
+#
+# This test exists because of a real bug: the checker used to dispatch on node-type strings
+# the parser never produced, so it matched nothing and reported nothing — while the project
+# claimed every build was checked. A test that asserts "each rule fires on source that should
+# trigger it" is the only thing that would have caught it.
+#
+#   nux run nux/compiler/tests/check_test.nux
+#
+# Every case is a program that must produce one specific diagnostic code, plus cases that
+# must produce none, because a checker that fires on correct code is as bad as one that
+# misses bugs.
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/parser";
+import "nux_parse/ast";
+import "nux_check/checker";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+/// Parse and check a snippet, returning the diagnostics engine so the caller can look for
+/// codes. Returns 0 when the source did not parse, which is itself a failure the caller
+/// reports.
+func check_source(source: &str, profile_name: &str) {
+    var engine = DiagnosticEngine.init();
+    var ast = parse_source(source, "check.nux", engine);
+
+    if (engine.has_errors == 1) {
+        print("  (source did not parse)\n");
+        return 0;
+    }
+
+    var report = check_module(ast, profile_name, engine);
+    return engine;
+}
+
+/// Did the check emit this code?
+func has_code(engine, code: &str) -> bool {
+    if (engine == 0) { return false; }
+    var i: usize = 0;
+    while (i < engine.diagnostics.length()) {
+        if (equals(engine.diagnostics.get(i).code, code) == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func count_codes(engine) -> u32 {
+    if (engine == 0) { return 0; }
+    return engine.diagnostics.length() as u32;
+}
+
+func main() -> i32 {
+    print("safety checker suite\n");
+
+    test_bare_arithmetic();
+    test_narrowing_cast();
+    test_unproven_divisor();
+    test_unsafe_without_assumption();
+    test_unsafe_with_assumption();
+    test_infinite_loop();
+    test_recursion();
+    test_allocation_in_flight_profile();
+    test_extern_not_trusted();
+    test_fault_block_without_wildcard();
+    test_clean_code_is_clean();
+    test_p0_allows_what_p2_forbids();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. a bare operator has no stated overflow policy ──────────────────────
+func test_bare_arithmetic() {
+    var engine = check_source("func f(a: i32, b: i32) -> i32 { return a + b; }", "P2");
+    check(has_code(engine, "NX0301") == true, "bare '+' is NX0301 at P2");
+
+    var explicit = check_source("func f(a: i32, b: i32) -> i32 { return a +| b; }", "P2");
+    check(has_code(explicit, "NX0301") == false, "saturating '+' is accepted at P2");
+}
+
+# ── 2. a narrowing cast may truncate ──────────────────────────────────────
+func test_narrowing_cast() {
+    var engine = check_source("func f(x: i32) -> u8 { return x as u8; }", "P2");
+    check(has_code(engine, "NX0302") == true, "cast to u8 is NX0302 at P2");
+
+    var wide = check_source("func f(x: i32) -> i64 { return x as i64; }", "P2");
+    check(has_code(wide, "NX0302") == false, "widening cast is accepted");
+}
+
+# ── 3. a divisor that is not proven non-zero ──────────────────────────────
+func test_unproven_divisor() {
+    var engine = check_source("func f(a: i32, b: i32) -> i32 { return a / b; }", "P2");
+    check(has_code(engine, "NX0304") == true, "division by a variable is NX0304 at P2");
+
+    var literal = check_source("func f(a: i32) -> i32 { return a / 2; }", "P2");
+    check(has_code(literal, "NX0304") == false, "division by a non-zero literal is accepted");
+}
+
+# ── 4. unsafe without an assumption ───────────────────────────────────────
+func test_unsafe_without_assumption() {
+    var engine = check_source("func f() { unsafe { var x = 1; } }", "P1");
+    check(has_code(engine, "NX0401") == true, "unsafe without assumes is NX0401 at P1");
+}
+
+# ── 5. unsafe with a proper assumption passes, and is recorded ────────────
+func test_unsafe_with_assumption() {
+    var source = "func f() { unsafe assumes \"HW-014: register is mapped\" { var x = 1; } }";
+    var engine = check_source(source, "P1");
+
+    check(has_code(engine, "NX0401") == false, "a justified unsafe block is accepted");
+    check(has_code(engine, "NX0402") == false, "an id-prefixed assumption is accepted");
+
+    # The id is recorded, because the support bundle lists it.
+    var ast = parse_source(source, "check.nux", DiagnosticEngine.init());
+    var fresh = DiagnosticEngine.init();
+    var report = check_module(ast, "P1", fresh);
+    check(report.unsafe_ids.length() == 1, "the audit id is collected for the report");
+    if (report.unsafe_ids.length() == 1) {
+        check(equals(report.unsafe_ids.get(0), "HW-014") == true, "the id is exactly HW-014");
+    }
+}
+
+# ── 6. an infinite loop with no exit ──────────────────────────────────────
+func test_infinite_loop() {
+    var engine = check_source("func f() { loop { var x = 1; } }", "P1");
+    check(has_code(engine, "NX0202") == true, "loop with no break is NX0202");
+
+    var with_break = check_source("func f() { loop { break; } }", "P1");
+    check(has_code(with_break, "NX0202") == false, "loop with a break is accepted");
+}
+
+# ── 7. recursion makes the stack unbounded ────────────────────────────────
+func test_recursion() {
+    var engine = check_source("func down(n: i32) -> i32 { return down(n - 1); }", "P2");
+    check(has_code(engine, "NX0203") == true, "self-recursion is NX0203 at P2");
+
+    var p1 = check_source("func down(n: i32) -> i32 { return down(n - 1); }", "P1");
+    check(has_code(p1, "NX0203") == false, "recursion is allowed at P1");
+}
+
+# ── 8. allocation in a profile that forbids it ────────────────────────────
+func test_allocation_in_flight_profile() {
+    var engine = check_source("func f() { var p = alloc(64); }", "P1");
+    check(has_code(engine, "NX0201") == true, "alloc() is NX0201 at P1");
+
+    var p0 = check_source("func f() { var p = alloc(64); }", "P0");
+    check(has_code(p0, "NX0201") == false, "alloc() is allowed at P0");
+}
+
+# ── 9. an unaudited foreign call ──────────────────────────────────────────
+func test_extern_not_trusted() {
+    var engine = check_source("extern func strcpy_unsafe(d: *u8, s: *u8) -> *u8;", "P2");
+    check(has_code(engine, "NX0403") == true, "extern without @[trusted] is NX0403 at P2");
+
+    var trusted = check_source("@[trusted] extern func safe_copy(d: *u8, s: *u8) -> *u8;", "P2");
+    check(has_code(trusted, "NX0403") == false, "a trusted extern is accepted");
+}
+
+# ── 10. a fault block with no wildcard can fall through ───────────────────
+func test_fault_block_without_wildcard() {
+    var engine = check_source("func f() { on fault { FaultKind.Watchdog => { var x = 1; } } }", "P1");
+    check(has_code(engine, "NX0601") == true, "fault block without a wildcard is NX0601");
+
+    var with_wildcard = check_source(
+        "func f() { on fault { FaultKind.Watchdog => { var x = 1; }, _ => { var y = 2; } } }", "P1");
+    check(has_code(with_wildcard, "NX0601") == false, "a wildcard arm satisfies the rule");
+}
+
+# ── 11. correct code produces no diagnostics at all ───────────────────────
+func test_clean_code_is_clean() {
+    var source = "func add(a: i32, b: i32) -> i32 { return a +| b; }\n"
+        + "func main() -> i32 { return add(1, 2); }";
+
+    var engine = check_source(source, "P1");
+    check(count_codes(engine) == 0, "clean code produces zero diagnostics at P1");
+}
+
+# ── 12. P0 is permissive on purpose ───────────────────────────────────────
+func test_p0_allows_what_p2_forbids() {
+    var source = "func f(a: i32, b: i32) -> i32 { return a + b; }";
+
+    var p0 = check_source(source, "P0");
+    check(has_code(p0, "NX0301") == false, "P0 accepts bare arithmetic");
+
+    var p2 = check_source(source, "P2");
+    check(has_code(p2, "NX0301") == true, "P2 rejects the same code");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

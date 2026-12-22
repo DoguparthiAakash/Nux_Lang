@@ -26,6 +26,7 @@ import "core/fs";
 import "core/hash";
 import "nux_diagnostics/diagnostics";
 import "nux_resolve/modules";
+import "nux_pkg/manifest";
 
 # ─── Result ────────────────────────────────────────────────────────────────
 
@@ -133,6 +134,7 @@ class Doctor {
         this.check_compiler_files_exist();
         this.check_imports_resolve();
         this.check_no_cycles();
+        this.check_manifest();
         this.check_seed_pinned();
         this.check_entry_point();
         return this.report;
@@ -168,6 +170,7 @@ class Doctor {
         ignored = library.push("lib/nuxstd/core/encoding.nux");
         ignored = library.push("lib/nuxstd/core/net.nux");
         ignored = library.push("lib/nuxstd/core/ptr.nux");
+        ignored = library.push("lib/nuxstd/core/map.nux");
         this.library_files = library;
 
         var compiler = Vec[&str].new();
@@ -196,6 +199,7 @@ class Doctor {
         ignored = compiler.push("nux/compiler/nux_analysis/stack.nux");
         ignored = compiler.push("nux/compiler/nux_analysis/wcet.nux");
         ignored = compiler.push("nux/compiler/nux_support/support.nux");
+        ignored = compiler.push("nux/compiler/nux_pkg/manifest.nux");
         ignored = compiler.push("nux/compiler/nux_compat/editions.nux");
         ignored = compiler.push("nux/compiler/nux_compat/abi.nux");
         ignored = compiler.push("nux/compiler/nux_compat/loader.nux");
@@ -294,7 +298,43 @@ class Doctor {
         return;
     }
 
-    # ── 3. the seed ────────────────────────────────────────────────────────
+    # ── 3. the project manifest ───────────────────────────────────────────
+
+    /// If the project has a `nux.toml`, it must parse and it must make sense. A manifest
+    /// naming an edition that does not exist would otherwise compile the project under
+    /// different rules than the ones written down.
+    func check_manifest() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        if (fs.exists("nux.toml") == false) {
+            # No manifest is a valid state: a single-file project has none.
+            return;
+        }
+
+        var manifest = load("nux.toml");
+        if (manifest == 0) {
+            this.report.error("manifest", "nux.toml exists but could not be read",
+                "check the file's permissions and contents");
+            return;
+        }
+
+        var i: usize = 0;
+        while (i < manifest.parse_errors.length()) {
+            this.report.error("manifest", "nux.toml: " + manifest.parse_errors.get(i),
+                "fix the manifest syntax: sections, key = value, strings in quotes");
+            i = i + 1;
+        }
+
+        var v: usize = 0;
+        while (v < manifest.validation_errors.length()) {
+            this.report.error("manifest", "nux.toml: " + manifest.validation_errors.get(v),
+                "see docs/COMPATIBILITY.md for the editions and profiles a project may name");
+            v = v + 1;
+        }
+        return;
+    }
+
+    # ── 4. the seed ────────────────────────────────────────────────────────
 
     /// Is the bootstrap seed pinned, present and unchanged? Three separate questions,
     /// and the third is the one that matters: a seed that is present but different from

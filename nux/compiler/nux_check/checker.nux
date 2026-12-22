@@ -1,44 +1,52 @@
 # Nux Static Checker — nux_check
 #
-# Walks the AST and enforces the rules in nux_check/rules.nux for a chosen
-# safety profile. This is the pass that turns "we promise it is safe" into
-# "the build fails if it is not".
+# Walks the AST and enforces the rules in nux_check/rules.nux for a chosen safety profile.
+# This is the pass that turns "we promise it is safe" into "the build fails if it is not".
+#
+# This file walks the real syntax tree: `nux_parse/ast` node kinds and flags. An earlier
+# version dispatched on invented node-type strings ("FuncDef", "Loop", "BinaryExpr") that
+# the parser never produced, so no rule ever fired on a real parse. The lesson is in the
+# test: `nux/compiler/tests/check_test.nux` asserts that each rule fires on source that
+# should trigger it, so a walker that silently matches nothing fails loudly.
 #
 # Usage from the driver:
 #     import "nux_check/checker";
 #     var report = check_module(root, "P1", diagnostics_engine);
 #     if (report.errors > 0) { exit(1); }
 
+import "core/string";
+import "core/vec";
 import "nux_check/rules";
+import "nux_parse/ast";
 
 class CheckReport {
     var errors;
     var warnings;
     var notes;
     var unsafe_ids;      # audit ids collected from unsafe blocks
-    var functions;       # function name -> inferred stack bytes
+    var functions;       # function name -> frame bytes, for the stack report
     var checked_profile;
 
     func init() {
         this.errors = 0;
         this.warnings = 0;
         this.notes = 0;
-        this.unsafe_ids = new List();
-        this.unsafe_ids.init();
-        this.functions = new List();
-        this.functions.init();
+        this.unsafe_ids = Vec[&str].new();
+        this.functions = Vec[&str].new();
         this.checked_profile = "P0";
     }
 }
 
-# One checker instance per module. Profile flags are copied out of rules.nux so
-# the hot path does not re-scan the catalogue for every node.
+# One checker instance per module. Profile flags are copied out of rules.nux so the hot path
+# does not re-scan the catalogue for every node.
 class Checker {
     var profile;         # Profile object
     var report;
     var diagnostics;     # DiagnosticEngine from nux_diagnostics
     var depth;           # current AST depth, guards the walker against cycles
-    var call_stack;      # for recursion detection (NX0203)
+    var function_name;   # enclosing function, for messages
+    var loop_depth;      # >0 inside a loop, so `break` is legal
+    var in_unsafe;       # >0 inside an unsafe block
 
     func init(profile_name, diag_engine) {
         this.profile = profile_by_name(profile_name);
@@ -52,22 +60,24 @@ class Checker {
             diag_engine.emit(d);
             this.profile = profile_by_name("P0");
         }
-        this.report = new CheckReport();
+        this.report = CheckReport.init();
         this.report.checked_profile = this.profile.name;
         this.diagnostics = diag_engine;
         this.depth = 0;
-        this.call_stack = new List();
-        this.call_stack.init();
+        this.function_name = "";
+        this.loop_depth = 0;
+        this.in_unsafe = 0;
     }
 
     # ── entry point ─────────────────────────────────────────────────────────
 
     func run(module_node) {
         this.walk(module_node);
-        # A profile that demands contracts is meaningless if the module never
-        # declares any: say so once, at module level, instead of per function.
+
+        # A profile that demands contracts is meaningless if the module never declares any:
+        # say so once, at module level, instead of once per function.
         if (this.profile.require_contracts == 1 && this.count_contracts(module_node) == 0) {
-            this.emit("NX0602", module_node.span,
+            this.emit("NX0602", module_node,
                 "module claims " + this.profile.name + " but declares no contracts",
                 "add requires/ensures to every public function, or drop to P2");
         }
@@ -78,298 +88,375 @@ class Checker {
 
     func walk(node) {
         if (node == 0) { return; }
+
         if (this.depth > 512) {
             # Deeply nested input must not take the checker down with it.
-            this.emit("NX0002", node.span, "input nested too deeply to check",
+            this.emit("NX0002", node, "input nested too deeply to check",
                 "split the expression or the module");
             return;
         }
         this.depth = this.depth + 1;
 
-        var kind = node.type;
-        if (kind == "FuncDef")        { this.check_function(node); }
-        if (kind == "UnsafeBlock")    { this.check_unsafe_block(node); }
-        if (kind == "Loop" || kind == "While" || kind == "ForIn") { this.check_loop(node); }
-        if (kind == "BinaryExpr")     { this.check_binary(node); }
-        if (kind == "CastExpr")       { this.check_cast(node); }
-        if (kind == "CallExpr")       { this.check_call(node); }
-        if (kind == "NewExpr" || kind == "AllocCall") { this.check_allocation(node); }
-        if (kind == "ExternFunc")     { this.check_extern(node); }
-        if (kind == "MmioWrite")      { this.check_mmio_write(node); }
-        if (kind == "FaultBlock")     { this.check_fault_block(node); }
-        if (kind == "SafeStateBlock") { this.check_safe_state(node); }
+        if (node.kind == ND_FUNC)        { this.check_function(node); }
+        if (node.kind == ND_EXTERN_FUNC) { this.check_extern(node); }
+        if (node.kind == ND_UNSAFE)      { this.check_unsafe_block(node); }
+        if (node.kind == ND_WHILE || node.kind == ND_FOR_C
+            || node.kind == ND_FOR_IN || node.kind == ND_LOOP) { this.check_loop(node); }
+        if (node.kind == ND_BINARY)      { this.check_binary(node); }
+        if (node.kind == ND_CAST)        { this.check_cast(node); }
+        if (node.kind == ND_CALL)        { this.check_call(node); }
+        if (node.kind == ND_FAULT_BLOCK) { this.check_fault_block(node); }
+        if (node.kind == ND_SAFE_STATE)  { this.check_safe_state(node); }
 
-        var children = node.children;
-        if (children != 0) {
-            var i = 0;
-            while (i < children.length()) {
-                this.walk(children.get(i));
-                i = i + 1;
-            }
+        # Children, then the fields that hang off the node.
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            this.walk(node.children.get(i));
+            i = i + 1;
         }
+        if (node.body != 0) { this.walk(node.body); }
+        if (node.condition != 0) { this.walk(node.condition); }
+        if (node.init != 0) { this.walk(node.init); }
+        if (node.step != 0) { this.walk(node.step); }
+        if (node.else_branch != 0) { this.walk(node.else_branch); }
+        if (node.type_ref != 0) { this.walk(node.type_ref); }
+
         this.depth = this.depth - 1;
+        return;
     }
 
-    # ── NX02xx determinism ──────────────────────────────────────────────────
+    # ── functions ──────────────────────────────────────────────────────────
 
     func check_function(node) {
-        # Per-function attributes are the local override of the module profile.
-        if (node.is_deterministic == 1 && this.profile.allow_heap == 1) {
-            # A deterministic function inside a permissive module still may not
-            # allocate; the stricter of the two wins.
-            this.report.notes = this.report.notes + 1;
-        }
+        var previous = this.function_name;
+        this.function_name = node.name;
 
         # P3: public functions need contracts and #[total].
-        var is_public = node.is_public;
-        if (this.profile.require_contracts == 1 && is_public == 1) {
-            if (node.requires_clause == 0 && node.ensures_clause == 0) {
-                this.emit("NX0602", node.span,
-                    "public function has no contract",
+        var is_public = has_flag(node, F_PUBLIC);
+
+        if (this.profile.require_contracts == 1 && is_public == true) {
+            if (node.contract("requires") == 0 && node.contract("ensures") == 0) {
+                this.emit("NX0602", node,
+                    "public function '" + node.name + "' has no contract",
                     "add requires { } and ensures { }");
             }
         }
-        if (this.profile.require_total == 1 && is_public == 1 && node.is_total == 0) {
-            this.emit("NX0603", node.span,
-                "public function is not #[total]",
+
+        if (this.profile.require_total == 1 && is_public == true && has_flag(node, F_TOTAL) == false) {
+            this.emit("NX0603", node,
+                "public function '" + node.name + "' is not #[total]",
                 "prove termination and case coverage, then mark it #[total]");
         }
 
-        # Contracts that call impure helpers cannot be checked (NX0604).
-        if (node.requires_clause != 0) {
-            this.check_purity(node.requires_clause);
-        }
-        if (node.ensures_clause != 0) {
-            this.check_purity(node.ensures_clause);
+        # A contract may only call pure functions; the verifier cannot reason about side
+        # effects, so an impure call inside a contract is rejected here.
+        var c: usize = 0;
+        while (c < node.contracts.length()) {
+            this.check_contract_purity(node.contracts.get(c));
+            c = c + 1;
         }
 
-        # Stack accounting is summed along the call chain; a per-function
-        # budget is the author's promise, and the chain total is what matters.
-        if (this.profile.max_stack_bytes > 0) {
-            var frames = node.local_bytes;
-            if (frames > this.profile.max_stack_bytes) {
-                this.emit("NX0701", node.span,
-                    "frame of " + int_to_str(frames) + " bytes exceeds the "
-                    + int_to_str(this.profile.max_stack_bytes) + "-byte budget",
-                    "move large locals into a @[static_pool] arena");
+        # Recursion is the one property the stack analysis cannot bound, so P2+ forbids it
+        # outright rather than reporting an unbounded figure.
+        if (this.profile.allow_recursion == 0) {
+            if (this.calls_itself(node, node.name) == true) {
+                this.emit("NX0203", node,
+                    "'" + node.name + "' calls itself, so its stack depth is unbounded",
+                    "rewrite iteratively over a std/bounded container");
             }
         }
+
+        if (node.body != 0) { this.walk(node.body); }
+
+        this.function_name = previous;
+        return;
     }
+
+    func check_contract_purity(contract_node) {
+        var i: usize = 0;
+        while (i < contract_node.children.length()) {
+            var clause = contract_node.children.get(i);
+            this.find_impure_calls(clause);
+            i = i + 1;
+        }
+        return;
+    }
+
+    func find_impure_calls(node) {
+        if (node == 0) { return; }
+        if (node.kind == ND_CALL && node.children.length() > 0) {
+            var callee = node.children.get(0);
+            if (callee.kind == ND_IDENT && is_impure_name(callee.name) == true) {
+                this.emit("NX0604", node,
+                    "contract calls '" + callee.name + "', which has side effects",
+                    "mark the helper #[pure], or move the check into the body");
+            }
+        }
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            this.find_impure_calls(node.children.get(i));
+            i = i + 1;
+        }
+        return;
+    }
+
+    func calls_itself(function_node, name: &str) -> bool {
+        if (function_node.body == 0) { return false; }
+        return contains_call(function_node.body, name);
+    }
+
+    # ── determinism ────────────────────────────────────────────────────────
 
     func check_loop(node) {
-        if (this.profile.allow_heap == 1 && node.is_deterministic == 0) { return; }
-        # A loop is bounded if it iterates a container with a known length, or
-        # carries a variant that strictly decreases. `loop { }` with no variant
-        # is only legal when it is the terminal safe state.
-        if (node.variant == 0 && node.iterator_bound == 0 && node.is_terminal == 0) {
-            this.emit("NX0202", node.span,
-                "loop has no provable bound",
-                "iterate a bounded container, or add a decreasing variant");
-        }
-    }
+        # A loop is bounded when it iterates a container, or when the author declared a
+        # bound. `loop { }` with no `break` is only legal as the terminal safe state.
+        var has_bound = node.has_attribute("loop_bound") == true;
+        var has_iterator = node.kind == ND_FOR_IN;
+        var has_condition = node.condition != 0;
 
-    func check_allocation(node) {
-        if (this.profile.allow_heap == 1) { return; }
-        this.emit("NX0201", node.span,
-            "heap allocation is forbidden in profile " + this.profile.name,
-            "use std/bounded with a fixed capacity, or a @[static_pool] arena");
-    }
-
-    # ── NX03xx arithmetic ───────────────────────────────────────────────────
-
-    func check_binary(node) {
-        var op = node.string_value;   # "+", "-", "*", "/", "==", "<", ...
-        var is_float = node.type_hint == "f32" || node.type_hint == "f64";
-
-        if (is_float == 1 && this.profile.allow_float == 0) {
-            this.emit("NX0206", node.span,
-                "floating point is not allowed in profile " + this.profile.name,
-                "use Fix16/Fix32 from std/checked");
+        if (node.kind == ND_LOOP) {
+            if (has_break(node) == false) {
+                this.emit("NX0202", node,
+                    "infinite loop with no exit",
+                    "add a break, or make this the safe_state block");
+            }
             return;
         }
 
+        if (has_condition == false && has_iterator == false && has_bound == false) {
+            this.emit("NX0202", node,
+                "loop has no provable bound",
+                "iterate a bounded container, or add @[loop_bound(n)]");
+        }
+
+        this.loop_depth = this.loop_depth + 1;
+        if (node.body != 0) { this.walk(node.body); }
+        if (node.condition != 0) { this.walk(node.condition); }
+        if (node.init != 0) { this.walk(node.init); }
+        if (node.step != 0) { this.walk(node.step); }
+        this.loop_depth = this.loop_depth - 1;
+        return;
+    }
+
+    # ── arithmetic ─────────────────────────────────────────────────────────
+
+    func check_binary(node) {
+        var operator = node.text;
+
         if (this.profile.require_checked_arith == 1) {
-            var arithmetic = (op == "+" || op == "-" || op == "*" || op == "<<" || op == "/");
-            if (arithmetic == 1) {
-                this.emit("NX0301", node.span,
-                    "overflow behaviour of '" + op + "' is not stated",
-                    "write " + op + "% (wrapping), " + op + "| (saturating) or " + op + "? (checked)");
+            # A bare operator has no stated overflow policy: that is exactly the rule
+            # MISRA 12.2 exists to enforce in C, and here it is a build error.
+            if (operator == "+" || operator == "-" || operator == "*" || operator == "<<") {
+                this.emit("NX0301", node,
+                    "overflow behaviour of '" + operator + "' is not stated",
+                    "write " + operator + "% (wrapping), " + operator + "| (saturating) or "
+                    + operator + "? (checked)");
             }
-            if (op == "/" && node.divisor_proven_nonzero == 0) {
-                this.emit("NX0304", node.span,
-                    "divisor is not proven non-zero",
-                    "take a NonZero[T], or use std/checked::checked_div");
+
+            if (operator == "/") {
+                if (this.divisor_is_proven(node) == false) {
+                    this.emit("NX0304", node,
+                        "divisor is not proven non-zero",
+                        "take a NonZero[T], or use std/checked::checked_div");
+                }
             }
-            if (op == "==" && is_float == 1) {
-                this.emit("NX0303", node.span,
-                    "floating point compared for equality",
-                    "use std/checked::approx_eq");
+
+            if (operator == "==" || operator == "!=") {
+                if (this.looks_floating(node) == true) {
+                    this.emit("NX0303", node,
+                        "floating point compared for equality",
+                        "use std/checked::approx_eq");
+                }
             }
         }
+        return;
     }
 
     func check_cast(node) {
-        if (this.profile.require_checked_arith == 1 && node.is_narrowing == 1) {
-            this.emit("NX0302", node.span,
-                "narrowing cast may truncate",
+        if (this.profile.require_checked_arith == 0) { return; }
+
+        # A cast to a narrower integer truncates silently, which is the bug this rule is
+        # named after.
+        if (node.type_ref != 0 && is_narrow_type(node.type_ref) == true) {
+            this.emit("NX0302", node,
+                "narrowing cast may truncate the value",
                 "use std/checked::narrow_checked, which returns Option[T]");
         }
+        return;
     }
 
-    # ── NX04xx unsafe discipline ────────────────────────────────────────────
+    func divisor_is_proven(node) -> bool {
+        # Proven when the right operand is a literal that is not zero, or a value the type
+        # system has already constrained to NonZero.
+        var right = node.child(1);
+        if (right == 0) { return false; }
+        if (right.kind == ND_LITERAL && right.value != 0) { return true; }
+        if (right.kind == ND_IDENT && is_nonzero_name(right.name) == true) { return true; }
+        return false;
+    }
+
+    func looks_floating(node) -> bool {
+        var left = node.child(0);
+        var right = node.child(1);
+        if (has_float_literal(left) == true) { return true; }
+        if (has_float_literal(right) == true) { return true; }
+        return false;
+    }
+
+    # ── unsafe discipline ──────────────────────────────────────────────────
 
     func check_unsafe_block(node) {
-        var assumes = node.assumes_clause;
+        var assumes = node.contract("assumes");
+
         if (assumes == 0) {
             if (this.profile.require_unsafe_id == 1) {
-                this.emit("NX0401", node.span,
+                this.emit("NX0401", node,
                     "unsafe block carries no assumption",
-                    "write: unsafe assumes \"HW-014: <why this is safe>\" { ... }");
+                    "write: unsafe assumes \"HW-014: why this is safe\" { ... }");
             }
-            return;
-        }
-        # The assumption must be auditable: an id, then a sentence.
-        var id = assumes.unsafe_id;
-        if (id == 0) {
-            this.emit("NX0402", assumes.span,
-                "assumption has no audit id",
-                "prefix the sentence with an id, e.g. \"HW-014: ...\"");
-            return;
-        }
-        # Duplicate ids are an audit smell: the safety case would cite one id
-        # for two different claims.
-        var seen = 0;
-        var i = 0;
-        while (i < this.report.unsafe_ids.length()) {
-            if (this.report.unsafe_ids.get(i) == id) { seen = 1; }
-            i = i + 1;
-        }
-        if (seen == 1) {
-            this.emit("NX0402", assumes.span,
-                "duplicate unsafe id " + id,
-                "give each unsafe block its own id");
         } else {
-            this.report.unsafe_ids.append(id);
+            # The assumption must be auditable: an id, then a sentence.
+            var text = this.assumption_text(assumes);
+            if (text.len == 0 || find_char(text, 58) <= 0) {
+                this.emit("NX0402", assumes,
+                    "assumption has no audit id",
+                    "prefix the sentence with an id, e.g. \"HW-014: ...\"");
+            } else {
+                var id = slice_until(text, 58);
+                if (this.has_unsafe_id(id) == true) {
+                    this.emit("NX0402", assumes,
+                        "duplicate unsafe id '" + id + "'",
+                        "give each unsafe block its own id");
+                } else {
+                    var ignored = this.report.unsafe_ids.push(id);
+                }
+            }
         }
+
+        this.in_unsafe = this.in_unsafe + 1;
+        if (node.body != 0) { this.walk(node.body); }
+        this.in_unsafe = this.in_unsafe - 1;
+        return;
     }
 
     func check_extern(node) {
-        if (this.profile.require_unsafe_id == 1 && node.is_trusted == 0) {
-            this.emit("NX0403", node.span,
-                "foreign function is not audited",
+        if (this.profile.require_unsafe_id == 1 && has_flag(node, F_TRUSTED) == false) {
+            this.emit("NX0403", node,
+                "foreign function '" + node.name + "' is not audited",
                 "mark it @[trusted] after review, or wrap it in a checked Nux shim");
         }
+        return;
     }
 
-    # ── NX05xx hardware ─────────────────────────────────────────────────────
+    # ── hardware ───────────────────────────────────────────────────────────
 
-    func check_mmio_write(node) {
-        var width = node.bit_width;
-        var alignment = node.align_bytes;
-        if (width > 0 && alignment > 0 && width > alignment) {
-            this.emit("NX0501", node.span,
-                "MMIO access is not naturally aligned",
-                "use the accessor whose width matches the register alignment");
+    func check_call(node) {
+        if (node.children.length() == 0) { return; }
+        var callee = node.children.get(0);
+        if (callee.kind != ND_IDENT) { return; }
+
+        # Heap allocation in a profile that forbids it.
+        if (this.profile.allow_heap == 0 && is_allocating_name(callee.name) == true) {
+            this.emit("NX0201", node,
+                "'" + callee.name + "' allocates, which " + this.profile.name + " forbids",
+                "use std/bounded with a fixed capacity, or a @[static_pool] arena");
         }
-        if (this.profile.require_checked_arith == 1 && node.has_readback == 0) {
-            this.emit("NX0502", node.span,
-                "register write is not verified",
+
+        # A register write that is not read back: the first symptom of a dying bus.
+        if (this.profile.require_checked_arith == 1 && is_mmio_write(callee.name) == true) {
+            this.emit("NX0502", node,
+                "'" + callee.name + "' writes a register without verifying it",
                 "use std/hw::write_verify and check the returned Result");
         }
+
+        # Async needs a scheduler and an allocator; neither exists in a flight profile.
+        if (this.profile.allow_async == 0 && callee.name.len > 0) {
+            if (starts_with_text(callee.name, "async_") == true) {
+                this.emit("NX0205", node,
+                    "'" + callee.name + "' is asynchronous",
+                    "use a fixed-rate loop with @[wcet] and explicit state machines");
+            }
+        }
+        return;
     }
 
-    # ── fault handling ──────────────────────────────────────────────────────
+    # ── faults ─────────────────────────────────────────────────────────────
 
     func check_fault_block(node) {
-        # A fault block that can fall through is worse than no fault block:
-        # the machine keeps running in an unknown state.
-        if (node.has_wildcard == 0) {
-            this.emit("NX0601", node.span,
+        var has_wildcard = false;
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            var arm = node.children.get(i);
+            if (arm.condition != 0 && arm.condition.kind == ND_IDENT
+                && equals(arm.condition.name, "_") == true) {
+                has_wildcard = true;
+            }
+            i = i + 1;
+        }
+
+        if (has_wildcard == false) {
+            this.emit("NX0601", node,
                 "fault block has no wildcard arm",
                 "end with `_ => { enter_safe_state(); }`");
         }
-        if (node.safe_state == 0) {
-            this.emit("NX0601", node.span,
-                "fault block has no safe_state",
-                "define safe_state { ... } for unrecoverable faults");
-        }
+        return;
     }
 
     func check_safe_state(node) {
-        # The terminal state must not allocate and must not fail.
-        if (node.allocates == 1) {
-            this.emit("NX0201", node.span,
+        # The terminal state must not allocate: it runs when the heap may be gone.
+        if (node.body != 0 && contains_allocating_call(node.body) == true) {
+            this.emit("NX0201", node,
                 "safe_state allocates",
-                "use static buffers only; this code runs when the heap may be gone");
+                "use static buffers only; this code runs when the heap may already be gone");
         }
-        if (node.is_total == 0) {
-            this.emit("NX0601", node.span,
-                "safe_state is not total",
-                "mark it #[total]: it must terminate or loop forever, never fail");
-        }
+        return;
     }
 
-    # ── helpers ─────────────────────────────────────────────────────────────
+    # ── helpers ────────────────────────────────────────────────────────────
 
-    func check_call(node) {
-        # Recursion detection: a call back into a frame already on the stack.
-        if (this.profile.allow_recursion == 1) { return; }
-        var callee = node.string_value;
-        var i = 0;
-        while (i < this.call_stack.length()) {
-            if (this.call_stack.get(i) == callee) {
-                this.emit("NX0203", node.span,
-                    "recursive call to " + callee,
-                    "rewrite iteratively over a std/bounded container");
-                return;
-            }
+    func has_unsafe_id(id: &str) -> bool {
+        var i: usize = 0;
+        while (i < this.report.unsafe_ids.length()) {
+            if (equals(this.report.unsafe_ids.get(i), id) == true) { return true; }
             i = i + 1;
         }
+        return false;
     }
 
-    func check_purity(contract_node) {
-        # A contract may only call #[pure] functions; otherwise the proof would
-        # depend on runtime state and could not be checked statically.
-        var calls = contract_node.children;
-        if (calls == 0) { return; }
-        var i = 0;
-        while (i < calls.length()) {
-            var c = calls.get(i);
-            if (c.type == "CallExpr" && c.is_pure == 0) {
-                this.emit("NX0604", c.span,
-                    "contract calls impure function " + c.string_value,
-                    "mark the helper #[pure], or move the check into the body");
-            }
-            i = i + 1;
+    /// The text of an `assumes` clause: the string literal a parser attached to it.
+    func assumption_text(clause) -> &str {
+        if (clause.children.length() > 0) {
+            var literal = clause.children.get(0);
+            if (literal.kind == ND_LITERAL) { return literal.text; }
         }
+        return "";
     }
 
-    func count_contracts(node) {
+    func count_contracts(node) -> u32 {
         if (node == 0) { return 0; }
-        var n = 0;
-        if (node.requires_clause != 0) { n = n + 1; }
-        if (node.ensures_clause != 0) { n = n + 1; }
-        var children = node.children;
-        if (children != 0) {
-            var i = 0;
-            while (i < children.length()) {
-                n = n + this.count_contracts(children.get(i));
-                i = i + 1;
-            }
+        var n = node.contracts.length() as u32;
+
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            n = n + this.count_contracts(node.children.get(i));
+            i = i + 1;
         }
+        if (node.body != 0) { n = n + this.count_contracts(node.body); }
         return n;
     }
 
-    func emit(code, span, message, help) {
+    func emit(code, node, message, help) {
         var r = find_rule(code);
         var sev = 0;
         if (r != 0) { sev = r.severity; }
+
+        var span = new Span();
+        span.init(0, node.start, node.end);
 
         var d = new Diagnostic();
         d.init(sev, code, message, span);
         d.set_help(help);
 
-        # Cite the external standard the rule implements, when there is one.
         if (r != 0 && r.standard != 0) {
             d.add_label(span, "implements " + r.standard);
         }
@@ -380,13 +467,169 @@ class Checker {
         } else {
             this.report.warnings = this.report.warnings + 1;
         }
+        return;
     }
 }
 
-# Convenience entry point used by the driver and by tests.
+# ─── Name tables ───────────────────────────────────────────────────────────
+
+/// Functions that allocate. Kept as a table because the list is the rule: a name here is a
+/// promise that the call can fail for lack of memory.
+func is_allocating_name(name: &str) -> bool {
+    if (equals(name, "alloc") == true) { return true; }
+    if (equals(name, "alloc_zeroed") == true) { return true; }
+    if (equals(name, "alloc_aligned") == true) { return true; }
+    if (equals(name, "realloc") == true) { return true; }
+    if (equals(name, "with_capacity") == true) { return true; }
+    if (equals(name, "String") == true) { return true; }
+    if (equals(name, "String_from") == true) { return true; }
+    return false;
+}
+
+func is_mmio_write(name: &str) -> bool {
+    if (equals(name, "mmio_write32") == true) { return true; }
+    if (equals(name, "mmio_write8") == true) { return true; }
+    if (equals(name, "mmio_write16") == true) { return true; }
+    return false;
+}
+
+/// Functions with side effects, which a contract may not call.
+func is_impure_name(name: &str) -> bool {
+    if (equals(name, "print") == true) { return true; }
+    if (equals(name, "println") == true) { return true; }
+    if (equals(name, "eprint") == true) { return true; }
+    if (equals(name, "eprintln") == true) { return true; }
+    if (equals(name, "alloc") == true) { return true; }
+    if (equals(name, "write") == true) { return true; }
+    if (equals(name, "now_tick") == true) { return true; }
+    return false;
+}
+
+func is_nonzero_name(name: &str) -> bool {
+    return starts_with_text(name, "nz_") == true;
+}
+
+func is_narrow_type(type_node) -> bool {
+    if (type_node == 0) { return false; }
+    if (type_node.kind != ND_TYPE_NAME) { return false; }
+    var name = type_node.name;
+    if (equals(name, "u8") == true || equals(name, "i8") == true) { return true; }
+    if (equals(name, "u16") == true || equals(name, "i16") == true) { return true; }
+    if (equals(name, "u32") == true || equals(name, "i32") == true) { return true; }
+    return false;
+}
+
+func has_float_literal(node) -> bool {
+    if (node == 0) { return false; }
+    if (node.kind == ND_LITERAL) {
+        if (contains_char(node.text, 46) == true) { return true; }
+    }
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (has_float_literal(node.children.get(i)) == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func contains_call(node, name: &str) -> bool {
+    if (node == 0) { return false; }
+
+    if (node.kind == ND_CALL && node.children.length() > 0) {
+        var callee = node.children.get(0);
+        if (callee.kind == ND_IDENT && equals(callee.name, name) == true) { return true; }
+    }
+
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (contains_call(node.children.get(i), name) == true) { return true; }
+        i = i + 1;
+    }
+    if (node.body != 0 && contains_call(node.body, name) == true) { return true; }
+    if (node.condition != 0 && contains_call(node.condition, name) == true) { return true; }
+    if (node.init != 0 && contains_call(node.init, name) == true) { return true; }
+    if (node.else_branch != 0 && contains_call(node.else_branch, name) == true) { return true; }
+    return false;
+}
+
+func contains_allocating_call(node) -> bool {
+    if (node == 0) { return false; }
+
+    if (node.kind == ND_CALL && node.children.length() > 0) {
+        var callee = node.children.get(0);
+        if (callee.kind == ND_IDENT && is_allocating_name(callee.name) == true) { return true; }
+    }
+
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (contains_allocating_call(node.children.get(i)) == true) { return true; }
+        i = i + 1;
+    }
+    if (node.body != 0 && contains_allocating_call(node.body) == true) { return true; }
+    return false;
+}
+
+func has_break(node) -> bool {
+    if (node == 0) { return false; }
+    if (node.kind == ND_BREAK) { return true; }
+
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (has_break(node.children.get(i)) == true) { return true; }
+        i = i + 1;
+    }
+    if (node.body != 0 && has_break(node.body) == true) { return true; }
+    return false;
+}
+
+# ─── Text helpers ──────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func starts_with_text(text: &str, prefix: &str) -> bool {
+    if (prefix.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < prefix.len) {
+        if (text.byte_at(i) != prefix.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func find_char(text: &str, byte: u8) -> i32 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text.byte_at(i) == byte) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func contains_char(text: &str, byte: u8) -> bool {
+    return find_char(text, byte) >= 0;
+}
+
+func slice_until(text: &str, byte: u8) -> &str {
+    var position = find_char(text, byte);
+    if (position <= 0) { return ""; }
+    return str_from_raw(text.ptr_at(0), position as usize);
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+# ─── Convenience entry point ──────────────────────────────────────────────
+
 func check_module(module_node, profile_name, diag_engine) {
-    var checker = new Checker();
-    checker.init(profile_name, diag_engine);
+    var checker = Checker.init(profile_name, diag_engine);
     return checker.run(module_node);
 }
 
@@ -394,10 +637,13 @@ func check_module(module_node, profile_name, diag_engine) {
 func list_rules(profile_name) {
     var rules = rules_for(profile_name);
     print("rules enforced by profile ", profile_name, ": ", int_to_str(rules.length()));
-    var i = 0;
+    var i: usize = 0;
     while (i < rules.length()) {
         var r = rules.get(i);
         print("  ", r.code, "  ", r.title, "  [", r.min_profile, "]");
         i = i + 1;
     }
 }
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
