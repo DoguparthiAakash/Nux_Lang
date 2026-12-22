@@ -1,0 +1,441 @@
+/// nuxml::dataframe — a table you can filter, sort and group
+///
+/// The pandas of this stack, minus the parts that need an allocator. A table is a fixed set of
+/// columns over caller storage; a filter produces row indices rather than a copy; a group-by
+/// produces counts and aggregates into buffers you own.
+///
+/// The design choice that matters: **row selection is always an index array, never a copy.** That
+/// means filtering twice costs two index arrays and no data movement, and the original table
+/// survives every operation — which is the opposite of the chained-immutable model, and the right
+/// call for a system where the data may be a live sensor buffer.
+///
+/// Values are `i64` in every column, with a kind tag that says how to interpret them: an integer,
+/// a Q16.16 fixed-point number, a boolean, or a category id. One representation means one
+/// comparison function, one sort, one aggregate — and no per-type code paths to keep in step.
+
+@[no_std]
+
+import "core/result";
+import "nuxml/tensor";
+import "nuxml/stats";
+
+const COL_INT: u8 = 0;        # a count, an id, a raw reading
+const COL_FIX: u8 = 1;        # Q16.16
+const COL_BOOL: u8 = 2;       # 0 or FIX_ONE
+const COL_CATEGORY: u8 = 3;   # a small integer naming a category
+
+const MAX_COLUMNS: usize = 12;
+
+class Column {
+    var name: &str;
+    var kind: u8;
+    var values: *i64;
+    var count: usize;
+
+    func init(n: &str, k: u8, storage: *i64, rows: usize) -> Column {
+        return Column { name: n, kind: k, values: storage, count: rows };
+    }
+
+    func at(&self, row: usize) -> i64 {
+        if (row >= this.count) { return 0; }
+        return *(this.values + row);
+    }
+
+    func set(&mut self, row: usize, value: i64) -> bool {
+        if (row >= this.count) { return false; }
+        *(this.values + row) = value;
+        return true;
+    }
+
+    /// Is this value missing? A column has no null bitmap: a missing value is a sentinel that the
+    /// caller chose, and `missing_count` counts the sentinel it is given. An explicit sentinel is
+    /// honest; a null bitmap that half the operations ignore is not.
+    func missing_count(&self, sentinel: i64) -> usize {
+        var missing: usize = 0;
+        var i: usize = 0;
+        while (i < this.count) {
+            if (*(this.values + i) == sentinel) { missing = missing + 1; }
+            i = i + 1;
+        }
+        return missing;
+    }
+}
+
+class Table {
+    var columns: Vec[Column];
+    var rows: usize;
+
+    func init(row_count: usize) -> Table {
+        return Table { columns: Vec[Column].new(), rows: row_count };
+    }
+
+    func add_column(name: &str, kind: u8, storage: *i64) -> Result[usize, &str> {
+        if (this.columns.length() >= MAX_COLUMNS) {
+            return Result[usize, &str].err_val("too many columns");
+        }
+
+        var column = Column.init(name, kind, storage, this.rows);
+        var ignored = this.columns.push(column);
+        return Result[usize, &str].ok_val(this.columns.length() - 1);
+    }
+
+    func column_count(&self) -> usize {
+        return this.columns.length();
+    }
+
+    func column(&self, index: usize) -> Column {
+        if (index >= this.columns.length()) { return 0; }
+        return this.columns.get(index);
+    }
+
+    func find(&self, name: &str) -> i32 {
+        var i: usize = 0;
+        while (i < this.columns.length()) {
+            if (equals(this.columns.get(i).name, name) == true) { return i as i32; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    func at(&self, row: usize, column_index: usize) -> i64 {
+        var column = this.column(column_index);
+        if (column == 0) { return 0; }
+        return column.at(row);
+    }
+
+    func set(&mut self, row: usize, column_index: usize, value: i64) -> bool {
+        var column = this.column(column_index);
+        if (column == 0) { return false; }
+        return column.set(row, value);
+    }
+}
+
+# ─── Selection ─────────────────────────────────────────────────────────────
+
+const OP_EQ: u8 = 0;
+const OP_NE: u8 = 1;
+const OP_LT: u8 = 2;
+const OP_LE: u8 = 3;
+const OP_GT: u8 = 4;
+const OP_GE: u8 = 5;
+
+/// Filter rows into an index array. Returns how many matched. The table is untouched: the result
+/// is the list of rows that passed, and every later operation takes that list.
+func filter_into(table, column_index: usize, op: u8, value: i64, out) -> Result[usize, &str> {
+    var column = table.column(column_index);
+    if (column == 0) { return Result[usize, &str].err_val("no such column"); }
+
+    var matched: usize = 0;
+    var row: usize = 0;
+    while (row < table.rows) {
+        var candidate = *(column.values + row);
+        var keep = false;
+
+        if (op == OP_EQ) { keep = candidate == value; }
+        else if (op == OP_NE) { keep = candidate != value; }
+        else if (op == OP_LT) { keep = candidate < value; }
+        else if (op == OP_LE) { keep = candidate <= value; }
+        else if (op == OP_GT) { keep = candidate > value; }
+        else if (op == OP_GE) { keep = candidate >= value; }
+
+        if (keep == true) {
+            *(out + matched) = (row as i64);
+            matched = matched + 1;
+        }
+        row = row + 1;
+    }
+    return Result[usize, &str].ok_val(matched);
+}
+
+/// Sort row indices by a column. Insertion sort, stable, over indices — so equal keys keep their
+/// original order, which matters when the table is a time series and the order is the signal.
+func sort_indices_into(table, column_index: usize, ascending: bool, indices, count: usize) -> Result[void, &str> {
+    var column = table.column(column_index);
+    if (column == 0) { return Result[void, &str].err_val("no such column"); }
+
+    var i: usize = 1;
+    while (i < count) {
+        var key = *(indices + i);
+        var j = i;
+
+        while (j > 0) {
+            var previous = *(indices + (j - 1));
+            var previous_value = *(column.values + (previous as usize));
+            var key_value = *(column.values + (key as usize));
+
+            var move_previous = false;
+            if (ascending == true) {
+                if (previous_value > key_value) { move_previous = true; }
+            } else {
+                if (previous_value < key_value) { move_previous = true; }
+            }
+
+            if (move_previous == false) { break; }
+            *(indices + j) = previous;
+            j = j - 1;
+        }
+        *(indices + j) = key;
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+# ─── Grouping ──────────────────────────────────────────────────────────────
+
+/// Count rows per distinct value of a column. `counts` must hold `category_limit` entries; values
+/// at or above the limit are counted in the last slot rather than dropped, and the caller is told
+/// how many were folded in.
+func group_counts(table, column_index: usize, counts, category_limit: usize) -> Result[u32, &str> {
+    var column = table.column(column_index);
+    if (column == 0) { return Result[u32, &str].err_val("no such column"); }
+    if (category_limit == 0) { return Result[u32, &str].err_val("no category slots"); }
+
+    var i: usize = 0;
+    while (i < category_limit) {
+        *(counts + i) = 0;
+        i = i + 1;
+    }
+
+    var folded: u32 = 0;
+    var row: usize = 0;
+    while (row < table.rows) {
+        var value = *(column.values + row);
+        if (value < 0) {
+            folded = folded + 1;
+        } else if ((value as usize) < category_limit) {
+            *(counts + (value as usize)) = *(counts + (value as usize)) + 1;
+        } else {
+            folded = folded + 1;
+        }
+        row = row + 1;
+    }
+    return Result[u32, &str].ok_val(folded);
+}
+
+/// Sum a value column per group of a key column. This is the group-by that a data-mining pass
+/// actually uses: "total faults per mode", "mean temperature per phase".
+func group_sum(table, key_column: usize, value_column: usize, sums, counts, category_limit: usize) -> Result[void, &str> {
+    var keys = table.column(key_column);
+    var values = table.column(value_column);
+    if (keys == 0 || values == 0) { return Result[void, &str].err_val("no such column"); }
+
+    var i: usize = 0;
+    while (i < category_limit) {
+        *(sums + i) = 0;
+        *(counts + i) = 0;
+        i = i + 1;
+    }
+
+    var row: usize = 0;
+    while (row < table.rows) {
+        var key = *(keys.values + row);
+        if (key >= 0 && (key as usize) < category_limit) {
+            var slot = key as usize;
+            *(sums + slot) = fix_clamp(*(sums + slot) + *(values.values + row));
+            *(counts + slot) = *(counts + slot) + 1;
+        }
+        row = row + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+/// Mean of a value column per group, computed from the sums and counts above. Kept separate so a
+/// caller that wants both does not sum twice.
+func group_mean(sums, counts, means, category_limit: usize) {
+    var i: usize = 0;
+    while (i < category_limit) {
+        if (*(counts + i) > 0) {
+            *(means + i) = *(sums + i) / *(counts + i);
+        } else {
+            *(means + i) = 0;
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Column statistics ─────────────────────────────────────────────────────
+
+class ColumnSummary {
+    var name: &str;
+    var count: usize;
+    var missing: usize;
+    var minimum: i64;
+    var maximum: i64;
+    var mean: i64;
+
+    func init() -> ColumnSummary {
+        return ColumnSummary {
+            name: "",
+            count: 0,
+            missing: 0,
+            minimum: 0,
+            maximum: 0,
+            mean: 0
+        };
+    }
+}
+
+/// The first thing anyone does with an unfamiliar table: describe it. One line per column, which is
+/// enough to spot a constant column, a missing-value problem, or a range that is wrong by a factor
+/// of ten.
+func summarize(table, column_index: usize, missing_sentinel: i64) -> ColumnSummary {
+    var summary = ColumnSummary.init();
+    var column = table.column(column_index);
+    if (column == 0) { return summary; }
+
+    summary.name = column.name;
+    summary.count = column.count;
+    summary.missing = column.missing_count(missing_sentinel);
+    summary.minimum = min_of(column.values, column.count);
+    summary.maximum = max_of(column.values, column.count);
+    summary.mean = mean_of(column.values, column.count);
+    return summary;
+}
+
+/// Does this column carry any information? A constant column cannot help a model, and finding that
+/// out from a training run that refuses to converge is the expensive way.
+func is_constant(table, column_index: usize) -> bool {
+    var column = table.column(column_index);
+    if (column == 0) { return true; }
+    if (column.count < 2) { return true; }
+
+    var first = *(column.values);
+    var i: usize = 1;
+    while (i < column.count) {
+        if (*(column.values + i) != first) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# ─── CSV ───────────────────────────────────────────────────────────────────
+
+/// Parse a CSV of integers into a table whose columns are already allocated.
+///
+/// The subset is deliberate: comma-separated integers, a header row, `\n` or `\r\n` line endings,
+/// and no quoting. That covers the exports this stack reads — telemetry dumps, sensor logs, feature
+/// tables — and refusing the rest is better than a parser that mis-handles a quoted comma and
+/// silently shifts every column.
+func parse_csv(text: &str, table) -> Result[usize, &str> {
+    var rows_parsed: usize = 0;
+    var position: usize = 0;
+    var line: usize = 0;
+
+    while (position < text.len) {
+        var line_end = position;
+        while (line_end < text.len && text.byte_at(line_end) != 10) { line_end = line_end + 1; }
+
+        var line_text = slice(text, position, line_end);
+        position = line_end + 1;
+
+        if (line_text.len == 0) { continue; }
+
+        # The first non-empty line is the header.
+        if (line == 0) {
+            line = 1;
+            continue;
+        }
+
+        if (rows_parsed >= table.rows) {
+            return Result[usize, &str].err_val("more rows in the CSV than the table holds");
+        }
+
+        var column_index: usize = 0;
+        var field_start: usize = 0;
+        var cursor: usize = 0;
+
+        while (cursor <= line_text.len) {
+            var at_end = cursor == line_text.len;
+            var is_comma = false;
+            if (at_end == false) { is_comma = line_text.byte_at(cursor) == 44; }
+
+            if (at_end == true || is_comma == true) {
+                if (column_index >= table.column_count()) {
+                    return Result[usize, &str].err_val("more columns in the CSV than the table has");
+                }
+
+                var field = slice(line_text, field_start, cursor);
+                var parsed = parse_int(field);
+                if (parsed.is_err()) {
+                    return Result[usize, &str].err_val("a CSV field is not an integer");
+                }
+
+                table.set(rows_parsed, column_index, parsed.unwrap());
+                column_index = column_index + 1;
+                field_start = cursor + 1;
+            }
+            cursor = cursor + 1;
+        }
+
+        rows_parsed = rows_parsed + 1;
+    }
+
+    return Result[usize, &str].ok_val(rows_parsed);
+}
+
+func parse_int(text: &str) -> Result[i64, &str] {
+    var trimmed = trim_text(text);
+    if (trimmed.len == 0) { return Result[i64, &str].err_val("empty field"); }
+
+    var negative = false;
+    var i: usize = 0;
+    if (trimmed.byte_at(0) == 45) {
+        negative = true;
+        i = 1;
+    }
+
+    var value: i64 = 0;
+    while (i < trimmed.len) {
+        var byte = trimmed.byte_at(i);
+        if (byte < 48 || byte > 57) {
+            return Result[i64, &str].err_val("not an integer");
+        }
+        value = (value * 10) + ((byte - 48) as i64);
+        i = i + 1;
+    }
+
+    if (negative == true) { return Result[i64, &str].ok_val(0 - value); }
+    return Result[i64, &str].ok_val(value);
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func trim_text(text: &str) -> &str {
+    var start: usize = 0;
+    var end = text.len;
+
+    while (start < end) {
+        var byte = text.byte_at(start);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        start = start + 1;
+    }
+    while (end > start) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        end = end - 1;
+    }
+    if (end <= start) { return ""; }
+    return slice(text, start, end);
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

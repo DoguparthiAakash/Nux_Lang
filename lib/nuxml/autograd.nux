@@ -1,0 +1,416 @@
+/// nuxml::autograd — gradients on an explicit tape
+///
+/// The torch of this stack, with the machinery visible instead of hidden. There is no graph of
+/// Python objects and no closure capture: a tape is a flat array of nodes, each naming its
+/// operation and its two inputs, and `backward` walks it in reverse applying the chain rule.
+///
+/// Why explicit rather than traced automatically:
+///
+///   * **The cost is bounded and countable.** A tape has a fixed capacity chosen by the caller, so
+///     a training step allocates nothing and its WCET is a number, not a hope.
+///   * **It can be inspected.** `tape_summary` prints the graph. When a gradient is wrong, the
+///     first useful question is "what did you think the graph was", and here that is answerable.
+///   * **It survives without a garbage collector.** Nodes are indices into an array; nothing owns
+///     anything.
+///
+/// Everything is Q16.16 fixed point, so a gradient computed on a workstation is bit-identical to
+/// the same gradient computed on the target. That is the property that makes a trained model
+/// transferable: the training run can be reproduced exactly.
+
+@[no_std]
+
+import "core/result";
+import "nuxml/tensor";
+
+# ─── Tape ──────────────────────────────────────────────────────────────────
+
+const NODE_LEAF: u8  = 0;
+const NODE_ADD: u8   = 1;
+const NODE_SUB: u8   = 2;
+const NODE_MUL: u8   = 3;
+const NODE_DIV: u8   = 4;
+const NODE_RELU: u8  = 5;
+const NODE_SCALE: u8 = 6;    # multiply by a constant
+const NODE_SQUARE: u8 = 7;   # x * x, with the derivative written out
+const NODE_MSE: u8   = 8;    # mean squared error against a target
+
+class Tape {
+    var values: *i64;
+    var grads: *i64;
+    var ops: *u8;
+    var left: *i64;
+    var right: *i64;
+    var capacity: usize;
+    var count: usize;
+
+    /// `storage` must provide five arrays of `capacity` elements each: values, grads, ops, left,
+    /// right. Bundling them keeps the tape a single object to pass around, and the caller keeps
+    /// control of where the memory lives.
+    func init(value_storage: *i64, grad_storage: *i64, op_storage: *u8,
+              left_storage: *i64, right_storage: *i64, nodes: usize) -> Tape {
+        return Tape {
+            values: value_storage,
+            grads: grad_storage,
+            ops: op_storage,
+            left: left_storage,
+            right: right_storage,
+            capacity: nodes,
+            count: 0
+        };
+    }
+
+    func reset(&mut self) {
+        this.count = 0;
+        return;
+    }
+
+    func is_full(&self) -> bool {
+        return this.count >= this.capacity;
+    }
+
+    func push(&mut self, op: u8, value: i64, a: i64, b: i64) -> Result[i64, &str> {
+        if (this.count >= this.capacity) {
+            return Result[i64, &str].err_val("tape is full: raise the capacity");
+        }
+
+        var index = this.count;
+        *(this.values + index) = value;
+        *(this.grads + index) = 0;
+        *(this.ops + index) = op;
+        *(this.left + index) = a;
+        *(this.right + index) = b;
+        this.count = this.count + 1;
+        return Result[i64, &str].ok_val(index as i64);
+    }
+
+    func value_of(&self, index: i64) -> i64 {
+        if (index < 0 || (index as usize) >= this.count) { return 0; }
+        return *(this.values + (index as usize));
+    }
+
+    func grad_of(&self, index: i64) -> i64 {
+        if (index < 0 || (index as usize) >= this.count) { return 0; }
+        return *(this.grads + (index as usize));
+    }
+
+    func accumulate_grad(&mut self, index: i64, amount: i64) {
+        if (index < 0 || (index as usize) >= this.count) { return; }
+        *(this.grads + (index as usize)) = fix_clamp(*(this.grads + (index as usize)) + amount);
+        return;
+    }
+}
+
+# ─── Forward operations ────────────────────────────────────────────────────
+
+func leaf(tape, value: i64) -> Result[i64, &str> {
+    return tape.push(NODE_LEAF, value, -1, -1);
+}
+
+func add_node(tape, a: i64, b: i64) -> Result[i64, &str> {
+    var value = fix_clamp(tape.value_of(a) + tape.value_of(b));
+    return tape.push(NODE_ADD, value, a, b);
+}
+
+func sub_node(tape, a: i64, b: i64) -> Result[i64, &str> {
+    var value = fix_clamp(tape.value_of(a) - tape.value_of(b));
+    return tape.push(NODE_SUB, value, a, b);
+}
+
+func mul_node(tape, a: i64, b: i64) -> Result[i64, &str> {
+    var value = fix_mul(tape.value_of(a), tape.value_of(b));
+    return tape.push(NODE_MUL, value, a, b);
+}
+
+func div_node(tape, a: i64, b: i64) -> Result[i64, &str> {
+    var value = fix_div(tape.value_of(a), tape.value_of(b));
+    return tape.push(NODE_DIV, value, a, b);
+}
+
+func scale_node(tape, a: i64, factor: i64) -> Result[i64, &str> {
+    # The factor is stored as a leaf so the tape stays binary and every node has the same shape.
+    var factor_node = leaf(tape, factor);
+    if (factor_node.is_err()) { return factor_node; }
+
+    var value = fix_mul(tape.value_of(a), factor);
+    return tape.push(NODE_SCALE, value, a, factor_node.unwrap());
+}
+
+func relu_node(tape, a: i64) -> Result[i64, &str> {
+    var input = tape.value_of(a);
+    var value = input;
+    if (value < 0) { value = 0; }
+    return tape.push(NODE_RELU, value, a, -1);
+}
+
+func square_node(tape, a: i64) -> Result[i64, &str> {
+    var input = tape.value_of(a);
+    var value = fix_mul(input, input);
+    return tape.push(NODE_SQUARE, value, a, -1);
+}
+
+/// Mean squared error against a constant target. Written as one node because it is one node in
+/// every training loop, and expanding it into three would triple the tape for no benefit.
+func mse_node(tape, prediction: i64, target: i64) -> Result[i64, &str> {
+    var error = tape.value_of(prediction) - target;
+    var value = fix_mul(error, error);
+    var target_node = leaf(tape, target);
+    if (target_node.is_err()) { return target_node; }
+    return tape.push(NODE_MSE, value, prediction, target_node.unwrap());
+}
+
+# ─── Backward ──────────────────────────────────────────────────────────────
+
+/// Reverse-mode differentiation from `root`. Every gradient starts at zero and is accumulated, so
+/// a node used twice receives the sum of both contributions — which is the whole reason reverse mode
+/// is cheap for a graph with many inputs and one output.
+///
+/// The root's own gradient is one: d(root)/d(root) = 1.
+func backward(tape, root: i64) -> Result[void, &str> {
+    if (root < 0 || (root as usize) >= tape.count) {
+        return Result[void, &str].err_val("root is not on the tape");
+    }
+
+    # Zero the gradients: a second backward pass on the same tape would otherwise add to the first.
+    var i: usize = 0;
+    while (i < tape.count) {
+        *(tape.grads + i) = 0;
+        i = i + 1;
+    }
+    *(tape.grads + (root as usize)) = FIX_ONE;
+
+    # Walk backwards. Because every node's inputs are created before it, a reverse sweep sees each
+    # node's output gradient fully accumulated before it uses it.
+    var index = tape.count;
+    while (index > 0) {
+        index = index - 1;
+        if ((index as i64) > root) { continue; }
+
+        var op = *(tape.ops + index);
+        var gradient = *(tape.grads + index);
+        if (gradient == 0) { continue; }
+
+        var a = *(tape.left + index);
+        var b = *(tape.right + index);
+
+        if (op == NODE_LEAF) { continue; }
+
+        if (op == NODE_ADD) {
+            tape.accumulate_grad(a, gradient);
+            tape.accumulate_grad(b, gradient);
+        } else if (op == NODE_SUB) {
+            tape.accumulate_grad(a, gradient);
+            tape.accumulate_grad(b, 0 - gradient);
+        } else if (op == NODE_MUL) {
+            # d(a*b)/da = b, d(a*b)/db = a
+            tape.accumulate_grad(a, fix_mul(gradient, tape.value_of(b)));
+            tape.accumulate_grad(b, fix_mul(gradient, tape.value_of(a)));
+        } else if (op == NODE_DIV) {
+            # d(a/b)/da = 1/b, d(a/b)/db = -a/b^2
+            var denominator = tape.value_of(b);
+            tape.accumulate_grad(a, fix_div(gradient, denominator));
+            var quotient = fix_div(tape.value_of(a), denominator);
+            tape.accumulate_grad(b, 0 - fix_mul(gradient, fix_div(quotient, denominator)));
+        } else if (op == NODE_SCALE) {
+            tape.accumulate_grad(a, fix_mul(gradient, tape.value_of(b)));
+            tape.accumulate_grad(b, fix_mul(gradient, tape.value_of(a)));
+        } else if (op == NODE_RELU) {
+            # The gradient is a comparison: zero where the input was negative, which is what makes
+            # ReLU cheap and what makes a dead unit possible.
+            if (tape.value_of(a) > 0) {
+                tape.accumulate_grad(a, gradient);
+            }
+        } else if (op == NODE_SQUARE) {
+            # d(x^2)/dx = 2x
+            tape.accumulate_grad(a, fix_mul(gradient, 2 * tape.value_of(a)));
+        } else if (op == NODE_MSE) {
+            # d((p - t)^2)/dp = 2(p - t)
+            var error = tape.value_of(a) - tape.value_of(b);
+            tape.accumulate_grad(a, fix_mul(gradient, 2 * error));
+            tape.accumulate_grad(b, 0 - fix_mul(gradient, 2 * error));
+        }
+
+        index = index - 1;
+    }
+
+    return Result[void, &str].ok_val(void);
+}
+
+/// Print the graph, one node per line. The debugging aid this design exists to make possible.
+func tape_summary(tape) {
+    print("tape: ", u32_text(tape.count as u32), " nodes\n");
+
+    var i: usize = 0;
+    while (i < tape.count) {
+        print("  [", u32_text(i as u32), "] op ", u32_text(*(tape.ops + i) as u32));
+        print(" value ", i64_text(*(tape.values + i)));
+        print(" grad ", i64_text(*(tape.grads + i)));
+        print("\n");
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Layers ────────────────────────────────────────────────────────────────
+
+/// A fully connected layer: y = W x + b, with W of shape outputs x inputs.
+///
+/// Forward and backward are written separately rather than derived from the tape, because a matrix
+/// layer on the tape would need one node per element and the tape would be dominated by bookkeeping.
+/// The gradient arithmetic is the same chain rule, written where it can be read.
+class Linear {
+    var weights;         # Tensor, outputs x inputs
+    var biases;          # Tensor, outputs
+    var weight_grads;    # Tensor, same shape as weights
+    var bias_grads;      # Tensor, same shape as biases
+    var outputs: usize;
+    var inputs: usize;
+
+    func init(w, b, wg, bg, out_count: usize, in_count: usize) -> Linear {
+        return Linear {
+            weights: w,
+            biases: b,
+            weight_grads: wg,
+            bias_grads: bg,
+            outputs: out_count,
+            inputs: in_count
+        };
+    }
+
+    /// y = W x + b. `x` is a 1-D tensor of length `inputs`, `y` receives `outputs` values.
+    func forward(&self, x, y) -> Result[void, &str> {
+        if (x.length < this.inputs || y.length < this.outputs) {
+            return Result[void, &str].err_val("forward: tensor too small");
+        }
+
+        var i: usize = 0;
+        while (i < this.outputs) {
+            var total = *(this.biases.data + i);
+            var j: usize = 0;
+            while (j < this.inputs) {
+                total = fix_clamp(total + fix_mul(this.weights.at2(i, j), *(x.data + j)));
+                j = j + 1;
+            }
+            *(y.data + i) = total;
+            i = i + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    /// Accumulate dL/dW, dL/db and dL/dx from dL/dy. The gradients are *accumulated*, not assigned:
+    /// a mini-batch calls this once per sample and the caller steps once per batch.
+    func backward(&mut self, x, dy, dx) -> Result[void, &str> {
+        var i: usize = 0;
+        while (i < this.outputs) {
+            var gradient = *(dy.data + i);
+
+            *(this.bias_grads.data + i) = fix_clamp(*(this.bias_grads.data + i) + gradient);
+
+            var j: usize = 0;
+            while (j < this.inputs) {
+                var weight_gradient = fix_mul(gradient, *(x.data + j));
+                *(this.weight_grads.data + (i * this.inputs + j)) =
+                    fix_clamp(*(this.weight_grads.data + (i * this.inputs + j)) + weight_gradient);
+
+                if (dx != 0) {
+                    *(dx.data + j) = fix_clamp(*(dx.data + j)
+                        + fix_mul(this.weights.at2(i, j), gradient));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    func zero_grads(&mut self) {
+        this.weight_grads.fill_zeros();
+        this.bias_grads.fill_zeros();
+        return;
+    }
+}
+
+# ─── Optimisers ────────────────────────────────────────────────────────────
+
+/// Stochastic gradient descent: p = p - learning_rate * grad. Written as a subtraction rather than
+/// an addition of a negated value because that is the operation, and a sign error here is the most
+/// common bug in a training loop.
+func sgd_step(parameters, gradients, learning_rate: i64) {
+    var count = parameters.length;
+    if (gradients.length < count) { count = gradients.length; }
+
+    var i: usize = 0;
+    while (i < count) {
+        var update = fix_mul(*(gradients.data + i), learning_rate);
+        *(parameters.data + i) = fix_clamp(*(parameters.data + i) - update);
+        i = i + 1;
+    }
+    return;
+}
+
+/// Adam, in fixed point: momentum plus a second-moment estimate, both bias-corrected.
+///
+/// `beta1` and `beta2` are fixed point (0.9 and 0.999), `step` is the 1-based iteration count. The
+/// bias correction is what makes Adam work in the first few steps, and omitting it is a bug that
+/// only shows up as a slow first epoch.
+func adam_step(parameters, gradients, first_moment, second_moment,
+               beta1: i64, beta2: i64, learning_rate: i64, step: u32) {
+    var count = parameters.length;
+    if (gradients.length < count) { count = gradients.length; }
+
+    var one_minus_beta1 = FIX_ONE - beta1;
+    var one_minus_beta2 = FIX_ONE - beta2;
+
+    var i: usize = 0;
+    while (i < count) {
+        var gradient = *(gradients.data + i);
+
+        # m = beta1 * m + (1 - beta1) * g
+        var m = fix_clamp(fix_mul(beta1, *(first_moment.data + i))
+            + fix_mul(one_minus_beta1, gradient));
+        *(first_moment.data + i) = m;
+
+        # v = beta2 * v + (1 - beta2) * g^2
+        var v = fix_clamp(fix_mul(beta2, *(second_moment.data + i))
+            + fix_mul(one_minus_beta2, fix_mul(gradient, gradient)));
+        *(second_moment.data + i) = v;
+
+        # Bias-corrected estimates. The correction factors are computed as (1 - beta^t) in fixed
+        # point by repeated multiplication, which is exact enough and needs no pow().
+        var correction1: i64 = FIX_ONE;
+        var correction2: i64 = FIX_ONE;
+        var k: u32 = 0;
+        while (k < step) {
+            correction1 = fix_mul(correction1, beta1);
+            correction2 = fix_mul(correction2, beta2);
+            k = k + 1;
+        }
+        correction1 = FIX_ONE - correction1;
+        correction2 = FIX_ONE - correction2;
+
+        var m_hat = fix_div(m, correction1);
+        var v_hat = fix_div(v, correction2);
+
+        var denominator = fix_sqrt(v_hat) + 1;   # the epsilon, in fixed point
+        var update = fix_div(fix_mul(learning_rate, m_hat), denominator);
+
+        *(parameters.data + i) = fix_clamp(*(parameters.data + i) - update);
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func i64_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;

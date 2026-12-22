@@ -1,0 +1,575 @@
+# nuxml_test.nux — the data stack, against answers that can be checked by hand
+#
+# Every assertion here is a number a reader can verify on paper: a 2x3 times 3x2 matmul, a softmax
+# that sums to exactly one, the gradient of x*x being 2x, a line fit recovering the slope it was
+# generated from, a 2x2 system solved exactly.
+#
+# That is deliberate. A numerical library tested against its own output tests nothing, and fixed
+# point makes the expected values exact rather than approximate — which is one of the reasons the
+# whole stack avoids floating point.
+#
+#   nux run nux/compiler/tests/nuxml_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nuxml/tensor";
+import "nuxml/stats";
+import "nuxml/linalg";
+import "nuxml/dataframe";
+import "nuxml/autograd";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_fix(actual: i64, expected: i64, name: &str) {
+    # Fixed point is exact, so an equality check is meaningful. A tolerance would hide exactly the
+    # rounding bugs this stack is meant not to have.
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_fix(expected);
+    print(", got ");
+    print_fix(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("nuxml suite\n");
+
+    test_fixed_point_basics();
+    test_matmul();
+    test_transpose_and_dot();
+    test_softmax();
+    test_relu();
+    test_stats();
+    test_percentiles();
+    test_line_fit();
+    test_correlation();
+    test_linear_solve();
+    test_inverse();
+    test_dataframe();
+    test_group_by();
+    test_gradients();
+    test_sgd();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the fixed-point primitives ─────────────────────────────────────────
+func test_fixed_point_basics() {
+    check_fix(fix_from_int(3), 3 * FIX_ONE, "3 becomes 3.0");
+    check_fix(fix_mul(FIX_HALF, FIX_HALF), FIX_ONE / 4, "0.5 * 0.5 = 0.25");
+    check_fix(fix_div(FIX_ONE, fix_from_int(4)), FIX_ONE / 4, "1 / 4 = 0.25");
+    check_fix(fix_sqrt(fix_from_int(16)), 4 * FIX_ONE, "sqrt(16) = 4");
+    check_fix(fix_sqrt(fix_from_int(9)), 3 * FIX_ONE, "sqrt(9) = 3");
+    check_int(fix_to_int(fix_from_int(7)), 7, "round trip through the integer domain");
+}
+
+# ── 2. matmul against a worked example ────────────────────────────────────
+func test_matmul() {
+    # A = [[1, 2, 3], [4, 5, 6]]   B = [[7, 8], [9, 10], [11, 12]]
+    # A @ B = [[58, 64], [139, 154]]
+    var a_storage: [i64; 16];
+    var a = Tensor.init(&a_storage, 16, 2, 3, 1, 1);
+    a.set2(0, 0, fix_from_int(1)); a.set2(0, 1, fix_from_int(2)); a.set2(0, 2, fix_from_int(3));
+    a.set2(1, 0, fix_from_int(4)); a.set2(1, 1, fix_from_int(5)); a.set2(1, 2, fix_from_int(6));
+
+    var b_storage: [i64; 16];
+    var b = Tensor.init(&b_storage, 16, 3, 2, 1, 1);
+    b.set2(0, 0, fix_from_int(7));  b.set2(0, 1, fix_from_int(8));
+    b.set2(1, 0, fix_from_int(9));  b.set2(1, 1, fix_from_int(10));
+    b.set2(2, 0, fix_from_int(11)); b.set2(2, 1, fix_from_int(12));
+
+    var out_storage: [i64; 16];
+    var out = Tensor.init(&out_storage, 16, 2, 2, 1, 1);
+
+    var result = matmul(a, b, out);
+    check(result.is_ok() == true, "matmul of compatible shapes succeeds");
+    check_fix(out.at2(0, 0), fix_from_int(58), "element (0,0) = 58");
+    check_fix(out.at2(0, 1), fix_from_int(64), "element (0,1) = 64");
+    check_fix(out.at2(1, 0), fix_from_int(139), "element (1,0) = 139");
+    check_fix(out.at2(1, 1), fix_from_int(154), "element (1,1) = 154");
+
+    # An incompatible shape must be refused, not silently truncated.
+    var wrong_storage: [i64; 16];
+    var wrong = Tensor.init(&wrong_storage, 16, 2, 3, 1, 1);
+    check(matmul(a, wrong, out).is_err() == true, "incompatible shapes are refused");
+}
+
+# ── 3. transpose and dot ──────────────────────────────────────────────────
+func test_transpose_and_dot() {
+    var a_storage: [i64; 16];
+    var a = Tensor.init(&a_storage, 16, 2, 3, 1, 1);
+    a.set2(0, 0, fix_from_int(1)); a.set2(0, 1, fix_from_int(2)); a.set2(0, 2, fix_from_int(3));
+    a.set2(1, 0, fix_from_int(4)); a.set2(1, 1, fix_from_int(5)); a.set2(1, 2, fix_from_int(6));
+
+    var t_storage: [i64; 16];
+    var t = Tensor.init(&t_storage, 16, 3, 2, 1, 1);
+    check(transpose(a, t).is_ok() == true, "transpose succeeds");
+    check_fix(t.at2(0, 1), fix_from_int(4), "transposed element (0,1) is the original (1,0)");
+
+    var u_storage: [i64; 8];
+    var u = Tensor.init(&u_storage, 8, 3, 1, 1, 1);
+    u.set(0, fix_from_int(1)); u.set(1, fix_from_int(2)); u.set(2, fix_from_int(3));
+
+    var v_storage: [i64; 8];
+    var v = Tensor.init(&v_storage, 8, 3, 1, 1, 1);
+    v.set(0, fix_from_int(4)); v.set(1, fix_from_int(5)); v.set(2, fix_from_int(6));
+
+    check_fix(u.dot(v), fix_from_int(32), "[1,2,3] . [4,5,6] = 32");
+}
+
+# ── 4. softmax sums to exactly one ────────────────────────────────────────
+func test_softmax() {
+    var input_storage: [i64; 8];
+    var input = Tensor.init(&input_storage, 8, 1, 3, 1, 1);
+    input.set2(0, 0, fix_from_int(1));
+    input.set2(0, 1, fix_from_int(2));
+    input.set2(0, 2, fix_from_int(3));
+
+    var out_storage: [i64; 8];
+    var out = Tensor.init(&out_storage, 8, 1, 3, 1, 1);
+
+    check(softmax_row(input, 0, out).is_ok() == true, "softmax succeeds");
+
+    var total = out.row_sum(0);
+    # The sum is one to within the last bit of fixed point, so the check allows one unit.
+    var difference = total - FIX_ONE;
+    if (difference < 0) { difference = 0 - difference; }
+    check(difference <= 2, "the row sums to one");
+
+    # And the largest input gets the largest probability.
+    check(out.at2(0, 2) > out.at2(0, 0), "the largest logit has the largest probability");
+    check(out.at2(0, 2) > out.at2(0, 1), "ordering is preserved");
+}
+
+# ── 5. relu ───────────────────────────────────────────────────────────────
+func test_relu() {
+    var storage: [i64; 4];
+    var t = Tensor.init(&storage, 4, 4, 1, 1, 1);
+    t.set(0, fix_from_int(-3));
+    t.set(1, fix_from_int(0));
+    t.set(2, fix_from_int(2));
+    t.set(3, fix_from_int(-1));
+
+    relu_in_place(t);
+    check_fix(t.at(0), 0, "-3 becomes 0");
+    check_fix(t.at(1), 0, "0 stays 0");
+    check_fix(t.at(2), fix_from_int(2), "2 stays 2");
+    check_fix(t.at(3), 0, "-1 becomes 0");
+}
+
+# ── 6. descriptive statistics ─────────────────────────────────────────────
+func test_stats() {
+    var values: [i64; 5];
+    values[0] = fix_from_int(2);
+    values[1] = fix_from_int(4);
+    values[2] = fix_from_int(4);
+    values[3] = fix_from_int(4);
+    values[4] = fix_from_int(6);
+
+    check_fix(mean_of(&values, 5), fix_from_int(4), "mean of [2,4,4,4,6] is 4");
+    # Population variance: ((4+0+0+0+4)/5) = 1.6
+    check_fix(variance_of(&values, 5), fix_div(fix_from_int(8), fix_from_int(5)),
+        "population variance is 1.6");
+    check_fix(stddev_of(&values, 5), fix_sqrt(fix_div(fix_from_int(8), fix_from_int(5))),
+        "standard deviation is sqrt(1.6)");
+    check_fix(min_of(&values, 5), fix_from_int(2), "minimum is 2");
+    check_fix(max_of(&values, 5), fix_from_int(6), "maximum is 6");
+    check_fix(range_of(&values, 5), fix_from_int(4), "range is 4");
+}
+
+# ── 7. median and percentiles ─────────────────────────────────────────────
+func test_percentiles() {
+    var values: [i64; 5];
+    values[0] = fix_from_int(10);
+    values[1] = fix_from_int(20);
+    values[2] = fix_from_int(30);
+    values[3] = fix_from_int(40);
+    values[4] = fix_from_int(50);
+
+    var indices: [i64; 5];
+    check_fix(median_of(&values, 5, &indices), fix_from_int(30), "median of five is the middle");
+    check_fix(percentile_of(&values, 5, &indices, 0), fix_from_int(10), "0th percentile is the min");
+    check_fix(percentile_of(&values, 5, &indices, 100), fix_from_int(50), "100th percentile is the max");
+    check_fix(percentile_of(&values, 5, &indices, 50), fix_from_int(30), "50th percentile is the median");
+
+    # Even count: the median averages the two middle values.
+    var even_values: [i64; 4];
+    even_values[0] = fix_from_int(10);
+    even_values[1] = fix_from_int(20);
+    even_values[2] = fix_from_int(30);
+    even_values[3] = fix_from_int(40);
+
+    var even_indices: [i64; 4];
+    check_fix(median_of(&even_values, 4, &even_indices), fix_from_int(25),
+        "median of an even count averages the middle two");
+
+    # The original order must survive: the index array is a scratch buffer, not a sort of the data.
+    check_fix(values[0], fix_from_int(10), "the input order is unchanged after sorting indices");
+}
+
+# ── 8. a line through data generated from a line ──────────────────────────
+func test_line_fit() {
+    # y = 2x + 1, exactly representable, so the fit must be exact.
+    var xs: [i64; 4];
+    var ys: [i64; 4];
+    xs[0] = fix_from_int(0); ys[0] = fix_from_int(1);
+    xs[1] = fix_from_int(1); ys[1] = fix_from_int(3);
+    xs[2] = fix_from_int(2); ys[2] = fix_from_int(5);
+    xs[3] = fix_from_int(3); ys[3] = fix_from_int(7);
+
+    var fitted = fit_line(&xs, &ys, 4);
+    check(fitted.is_ok() == true, "the line fits");
+
+    if (fitted.is_ok() == true) {
+        var line = fitted.unwrap();
+        check_fix(line.slope, fix_from_int(2), "slope is recovered exactly");
+        check_fix(line.intercept, fix_from_int(1), "intercept is recovered exactly");
+        check_fix(line.r_squared, FIX_ONE, "R squared is one for an exact line");
+        check_fix(line.predict(fix_from_int(10)), fix_from_int(21), "the model predicts 21 at x = 10");
+    }
+
+    # A constant x has no slope, and the fit must say so rather than return a large number.
+    var flat_x: [i64; 3];
+    var flat_y: [i64; 3];
+    flat_x[0] = fix_from_int(5); flat_x[1] = fix_from_int(5); flat_x[2] = fix_from_int(5);
+    flat_y[0] = fix_from_int(1); flat_y[1] = fix_from_int(2); flat_y[2] = fix_from_int(3);
+    check(fit_line(&flat_x, &flat_y, 3).is_err() == true, "constant x is refused");
+}
+
+# ── 9. correlation ────────────────────────────────────────────────────────
+func test_correlation() {
+    var xs: [i64; 4];
+    var ys: [i64; 4];
+    xs[0] = fix_from_int(1); ys[0] = fix_from_int(2);
+    xs[1] = fix_from_int(2); ys[1] = fix_from_int(4);
+    xs[2] = fix_from_int(3); ys[2] = fix_from_int(6);
+    xs[3] = fix_from_int(4); ys[3] = fix_from_int(8);
+
+    var correlation = correlation_of(&xs, &ys, 4);
+    check(correlation.is_ok() == true, "correlation of a perfect line is computable");
+    if (correlation.is_ok() == true) {
+        check_fix(correlation.unwrap(), FIX_ONE, "correlation of a perfect positive line is 1");
+    }
+
+    var constant: [i64; 4];
+    constant[0] = fix_from_int(1); constant[1] = fix_from_int(1);
+    constant[2] = fix_from_int(1); constant[3] = fix_from_int(1);
+    check(correlation_of(&xs, &constant, 4).is_err() == true,
+        "a constant column has no correlation");
+}
+
+# ── 10. solve a 2x2 system exactly ────────────────────────────────────────
+func test_linear_solve() {
+    # 2x + y = 5 ;  x + 3y = 10  ->  x = 1, y = 3
+    var a_storage: [i64; 4];
+    var a = Tensor.init(&a_storage, 4, 2, 2, 1, 1);
+    a.set2(0, 0, fix_from_int(2)); a.set2(0, 1, fix_from_int(1));
+    a.set2(1, 0, fix_from_int(1)); a.set2(1, 1, fix_from_int(3));
+
+    var b_storage: [i64; 2];
+    var b = Tensor.init(&b_storage, 2, 2, 1, 1, 1);
+    b.set(0, fix_from_int(5));
+    b.set(1, fix_from_int(10));
+
+    var x_storage: [i64; 2];
+    var x = Tensor.init(&x_storage, 2, 2, 1, 1, 1);
+
+    var lu_storage: [i64; 4];
+    var lu = Tensor.init(&lu_storage, 4, 2, 2, 1, 1);
+    var permutation: [i64; 2];
+
+    var solved = solve(a, 2, b, x, lu, &permutation);
+    check(solved.is_ok() == true, "the system solves");
+    if (solved.is_ok() == true) {
+        check_fix(x.at(0), fix_from_int(1), "x = 1");
+        check_fix(x.at(1), fix_from_int(3), "y = 3");
+    }
+
+    # A singular matrix must be refused.
+    var singular_storage: [i64; 4];
+    var singular = Tensor.init(&singular_storage, 4, 2, 2, 1, 1);
+    singular.set2(0, 0, fix_from_int(1)); singular.set2(0, 1, fix_from_int(2));
+    singular.set2(1, 0, fix_from_int(2)); singular.set2(1, 1, fix_from_int(4));
+
+    var singular_lu_storage: [i64; 4];
+    var singular_lu = Tensor.init(&singular_lu_storage, 4, 2, 2, 1, 1);
+    var singular_perm: [i64; 2];
+    check(solve(singular, 2, b, x, singular_lu, &singular_perm).is_err() == true,
+        "a singular matrix is refused");
+}
+
+# ── 11. inverse ───────────────────────────────────────────────────────────
+func test_inverse() {
+    # [[4, 7], [2, 6]] has determinant 10, so the inverse is [[0.6, -0.7], [-0.2, 0.4]]
+    var a_storage: [i64; 4];
+    var a = Tensor.init(&a_storage, 4, 2, 2, 1, 1);
+    a.set2(0, 0, fix_from_int(4)); a.set2(0, 1, fix_from_int(7));
+    a.set2(1, 0, fix_from_int(2)); a.set2(1, 1, fix_from_int(6));
+
+    var out_storage: [i64; 4];
+    var out = Tensor.init(&out_storage, 4, 2, 2, 1, 1);
+
+    var augmented_storage: [i64; 16];
+    var augmented = Tensor.init(&augmented_storage, 16, 2, 4, 1, 1);
+
+    var inverted = inverse(a, 2, out, augmented);
+    check(inverted.is_ok() == true, "the matrix inverts");
+
+    if (inverted.is_ok() == true) {
+        check_fix(out.at2(0, 0), fix_div(fix_from_int(6), fix_from_int(10)), "inverse (0,0) = 0.6");
+        check_fix(out.at2(0, 1), fix_div(fix_from_int(-7), fix_from_int(10)), "inverse (0,1) = -0.7");
+        check_fix(out.at2(1, 0), fix_div(fix_from_int(-2), fix_from_int(10)), "inverse (1,0) = -0.2");
+        check_fix(out.at2(1, 1), fix_div(fix_from_int(4), fix_from_int(10)), "inverse (1,1) = 0.4");
+    }
+}
+
+# ── 12. a table: filter and sort ──────────────────────────────────────────
+func test_dataframe() {
+    var mode_storage: [i64; 5];
+    var temp_storage: [i64; 5];
+
+    mode_storage[0] = 0; temp_storage[0] = fix_from_int(20);
+    mode_storage[1] = 1; temp_storage[1] = fix_from_int(35);
+    mode_storage[2] = 0; temp_storage[2] = fix_from_int(22);
+    mode_storage[3] = 2; temp_storage[3] = fix_from_int(40);
+    mode_storage[4] = 0; temp_storage[4] = fix_from_int(24);
+
+    var table = Table.init(5);
+    var mode_column = table.add_column("mode", COL_INT, &mode_storage);
+    var temp_column = table.add_column("temp", COL_FIX, &temp_storage);
+
+    check(mode_column.is_ok() == true, "a column is added");
+    check_int(table.column_count() as i64, 2, "the table has two columns");
+    check_int(table.find("temp") as i64, 1, "a column is found by name");
+
+    # Filter: mode == 0 gives rows 0, 2, 4.
+    var selected: [i64; 5];
+    var matched = filter_into(table, 0, OP_EQ, 0, &selected);
+    check(matched.is_ok() == true, "the filter runs");
+    check_int(matched.unwrap() as i64, 3, "three rows have mode 0");
+    check_int(selected[0], 0, "the first match is row 0");
+    check_int(selected[2], 4, "the third match is row 4");
+
+    # Sort all rows by temperature, descending: 40, 35, 24, 22, 20.
+    var indices: [i64; 5];
+    var i: usize = 0;
+    while (i < 5) {
+        indices[i] = (i as i64);
+        i = i + 1;
+    }
+    check(sort_indices_into(table, 1, false, &indices, 5).is_ok() == true, "the sort runs");
+    check_int(indices[0], 3, "the hottest row comes first");
+    check_int(indices[4], 0, "the coldest row comes last");
+
+    # A constant column carries no information.
+    var flat_storage: [i64; 5];
+    var flat_column = table.add_column("flat", COL_INT, &flat_storage);
+    check(is_constant(table, 2) == true, "a constant column is detected");
+    check(is_constant(table, 0) == false, "a varying column is not constant");
+}
+
+# ── 13. group by ──────────────────────────────────────────────────────────
+func test_group_by() {
+    var key_storage: [i64; 6];
+    var value_storage: [i64; 6];
+
+    key_storage[0] = 0; value_storage[0] = fix_from_int(10);
+    key_storage[1] = 1; value_storage[1] = fix_from_int(20);
+    key_storage[2] = 0; value_storage[2] = fix_from_int(30);
+    key_storage[3] = 1; value_storage[3] = fix_from_int(40);
+    key_storage[4] = 0; value_storage[4] = fix_from_int(50);
+    key_storage[5] = 1; value_storage[5] = fix_from_int(60);
+
+    var table = Table.init(6);
+    var key_column = table.add_column("group", COL_CATEGORY, &key_storage);
+    var value_column = table.add_column("value", COL_FIX, &value_storage);
+
+    var counts: [i64; 4];
+    var sums: [i64; 4];
+    var means: [i64; 4];
+
+    check(group_sum(table, 0, 1, &sums, &counts, 4).is_ok() == true, "group_sum runs");
+    check_int(counts[0], 3, "group 0 has three rows");
+    check_int(counts[1], 3, "group 1 has three rows");
+    check_fix(sums[0], fix_from_int(90), "group 0 sums to 90");
+    check_fix(sums[1], fix_from_int(120), "group 1 sums to 120");
+
+    group_mean(&sums, &counts, &means, 4);
+    check_fix(means[0], fix_from_int(30), "group 0 mean is 30");
+    check_fix(means[1], fix_from_int(40), "group 1 mean is 40");
+    check_fix(means[2], 0, "an empty group has mean zero");
+}
+
+# ── 14. gradients ─────────────────────────────────────────────────────────
+func test_gradients() {
+    var values: [i64; 32];
+    var grads: [i64; 32];
+    var ops: [u8; 32];
+    var lefts: [i64; 32];
+    var rights: [i64; 32];
+
+    var tape = Tape.init(&values, &grads, &ops, &lefts, &rights, 32);
+
+    # y = x * x, so dy/dx = 2x. At x = 3, the gradient must be 6.
+    var x = leaf(tape, fix_from_int(3));
+    check(x.is_ok() == true, "a leaf is pushed");
+
+    var y = square_node(tape, x.unwrap());
+    check(y.is_ok() == true, "the square is pushed");
+
+    var backward_ok = backward(tape, y.unwrap());
+    check(backward_ok.is_ok() == true, "backward runs");
+    check_fix(tape.grad_of(x.unwrap()), fix_from_int(6), "d(x^2)/dx at x = 3 is 6");
+
+    # y = a + b where a = 2, b = 5: both gradients are 1.
+    tape.reset();
+    var a = leaf(tape, fix_from_int(2));
+    var b = leaf(tape, fix_from_int(5));
+    var sum = add_node(tape, a.unwrap(), b.unwrap());
+    var ignored = backward(tape, sum.unwrap());
+    check_fix(tape.grad_of(a.unwrap()), FIX_ONE, "d(a+b)/da = 1");
+    check_fix(tape.grad_of(b.unwrap()), FIX_ONE, "d(a+b)/db = 1");
+
+    # y = a * b where a = 3, b = 4: da = 4, db = 3.
+    tape.reset();
+    var p = leaf(tape, fix_from_int(3));
+    var q = leaf(tape, fix_from_int(4));
+    var product = mul_node(tape, p.unwrap(), q.unwrap());
+    var ignored_mul = backward(tape, product.unwrap());
+    check_fix(tape.grad_of(p.unwrap()), fix_from_int(4), "d(a*b)/da = b = 4");
+    check_fix(tape.grad_of(q.unwrap()), fix_from_int(3), "d(a*b)/db = a = 3");
+}
+
+# ── 15. one SGD step moves a parameter the right way ──────────────────────
+func test_sgd() {
+    var parameters_storage: [i64; 2];
+    var gradients_storage: [i64; 2];
+
+    parameters_storage[0] = fix_from_int(10);
+    parameters_storage[1] = fix_from_int(20);
+    gradients_storage[0] = fix_from_int(2);
+    gradients_storage[1] = fix_from_int(-4);
+
+    var parameters = Tensor.init(&parameters_storage, 2, 2, 1, 1, 1);
+    var gradients = Tensor.init(&gradients_storage, 2, 2, 1, 1, 1);
+
+    # learning rate 0.5: p -= 0.5 * g  ->  10 - 1 = 9, 20 + 2 = 22
+    sgd_step(parameters, gradients, FIX_HALF);
+
+    check_fix(parameters.at(0), fix_from_int(9), "a positive gradient decreases the parameter");
+    check_fix(parameters.at(1), fix_from_int(22), "a negative gradient increases the parameter");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_fix(value: i64) {
+    var whole = fix_to_int(value);
+    var remainder = value - (whole * FIX_ONE);
+    var negative = remainder < 0;
+    if (negative == true) { remainder = 0 - remainder; }
+
+    # Four decimal places, rounded.
+    var fraction = ((remainder * 10000) / FIX_ONE);
+
+    print_int(whole);
+    if (whole == 0 && negative == true) { print("-"); }
+    print(".");
+
+    if (fraction < 10) { print("000"); }
+    else if (fraction < 100) { print("00"); }
+    else if (fraction < 1000) { print("0"); }
+    print_int(fraction);
+    return;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

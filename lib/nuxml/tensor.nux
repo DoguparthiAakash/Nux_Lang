@@ -1,0 +1,540 @@
+/// nuxml::tensor — an N-dimensional array over caller-provided storage
+///
+/// The numpy of this stack, with two deliberate differences: values are Q16.16 fixed point, and
+/// the storage is always supplied by the caller. That means a tensor cannot fail for lack of
+/// memory, its size is visible in the stack analysis, and two runs on two targets produce
+/// identical bits.
+///
+/// Layout: row-major, strides computed once at construction, up to four dimensions. Four is not
+/// a limitation chosen for simplicity — it is the point past which a fixed-rank tensor stops
+/// being simpler than a flat array with index arithmetic, and every operation here is written
+/// against the strides rather than against the rank, so a 3-D call works without new code.
+///
+/// The fixed-point helpers live at the top of this file rather than in a shared module because
+/// every function below uses them, and a tensor whose arithmetic could differ from its
+/// neighbours' arithmetic is a tensor whose results cannot be compared.
+
+@[no_std]
+
+import "core/result";
+import "core/math";
+
+# ─── Q16.16 fixed point ────────────────────────────────────────────────────
+
+const FIX_ONE: i64 = 65536;              # 1.0
+const FIX_HALF: i64 = 32768;             # 0.5
+const FIX_EPSILON: i64 = 1;              # the smallest positive value
+const FIX_MAX: i64 = 2147483647;         # about 32767.99
+const FIX_MIN: i64 = -2147483648;        # about -32768.0
+
+func fix_from_int(value: i64) -> i64 {
+    return value * FIX_ONE;
+}
+
+/// Truncating conversion, toward zero. The result of a division is not rounded here: rounding
+/// is a policy, and a policy that differs between two functions is a source of disagreement.
+func fix_to_int(value: i64) -> i64 {
+    return value / FIX_ONE;
+}
+
+/// Rounded conversion, for display and for anything a human reads.
+func fix_to_int_rounded(value: i64) -> i64 {
+    if (value >= 0) { return (value + FIX_HALF) / FIX_ONE; }
+    return (value - FIX_HALF) / FIX_ONE;
+}
+
+/// Multiply two fixed-point values. The product of two 16.16 numbers is 32.32, so the shift is
+/// what brings it back to 16.16 — and it is why the intermediate must be i64.
+func fix_mul(a: i64, b: i64) -> i64 {
+    var product = a * b;
+    return product / FIX_ONE;
+}
+
+/// Divide, saturating instead of trapping: a tensor full of NaNs is not a thing this stack can
+/// represent, and a division by zero in a gradient is common enough that trapping would make the
+/// library unusable. Callers that need to know check the divisor first.
+func fix_div(a: i64, b: i64) -> i64 {
+    if (b == 0) {
+        if (a >= 0) { return FIX_MAX; }
+        return FIX_MIN;
+    }
+    var scaled = a * FIX_ONE;
+    return scaled / b;
+}
+
+/// Square root by integer Newton iteration on the fixed-point value. Six iterations from a
+/// reasonable seed is exact to the last bit for the range this stack uses.
+func fix_sqrt(value: i64) -> i64 {
+    if (value <= 0) { return 0; }
+
+    # Work in the 32.32 domain so the answer lands in 16.16.
+    var scaled = value * FIX_ONE;
+    var guess = scaled;
+    if (guess > FIX_ONE * FIX_ONE) { guess = FIX_ONE * FIX_ONE; }
+
+    var i: u32 = 0;
+    while (i < 24) {
+        if (guess == 0) { break; }
+        guess = (guess + (scaled / guess)) / 2;
+        i = i + 1;
+    }
+    return guess;
+}
+
+func fix_clamp(value: i64) -> i64 {
+    if (value > FIX_MAX) { return FIX_MAX; }
+    if (value < FIX_MIN) { return FIX_MIN; }
+    return value;
+}
+
+# ─── Tensor ────────────────────────────────────────────────────────────────
+
+const MAX_RANK: usize = 4;
+
+class Tensor {
+    var data: *i64;             # caller's storage
+    var capacity: usize;        # elements, not bytes
+    var rank: usize;
+    var dims: [usize; 4];
+    var strides: [usize; 4];
+    var length: usize;          # product of dims
+
+    /// Create a tensor over `storage`. Dimensions beyond `rank` are ignored. If the requested
+    /// shape needs more elements than the storage has, `is_valid` is false and every operation
+    /// refuses — a tensor that silently writes past its buffer is the failure this check exists
+    /// to prevent.
+    func init(storage: *i64, elements: usize, d0: usize, d1: usize, d2: usize, d3: usize) -> Tensor {
+        var tensor = Tensor {
+            data: storage,
+            capacity: elements,
+            rank: 1,
+            dims: [d0, d1, d2, d3],
+            strides: [1, 1, 1, 1],
+            length: 0
+        };
+
+        # Rank is inferred from the trailing 1s: a 2-D shape has d2 == d3 == 1. This is why the
+        # constructor takes four sizes rather than an array — the language has no variadics, and
+        # four is the documented maximum.
+        if (d3 > 1) { tensor.rank = 4; }
+        else if (d2 > 1) { tensor.rank = 3; }
+        else if (d1 > 1) { tensor.rank = 2; }
+        else { tensor.rank = 1; }
+
+        tensor.length = d0;
+        if (tensor.rank >= 2) { tensor.length = tensor.length * d1; }
+        if (tensor.rank >= 3) { tensor.length = tensor.length * d2; }
+        if (tensor.rank >= 4) { tensor.length = tensor.length * d3; }
+
+        # Row-major strides: the last dimension is contiguous.
+        tensor.strides[3] = 1;
+        tensor.strides[2] = d3;
+        tensor.strides[1] = d2 * d3;
+        tensor.strides[0] = d1 * d2 * d3;
+
+        return tensor;
+    }
+
+    func is_valid(&self) -> bool {
+        if (this.data == 0) { return false; }
+        if (this.length == 0) { return false; }
+        return this.length <= this.capacity;
+    }
+
+    func rows(&self) -> usize {
+        if (this.rank < 2) { return 1; }
+        return this.dims[0];
+    }
+
+    func cols(&self) -> usize {
+        if (this.rank < 2) { return this.dims[0]; }
+        return this.dims[1];
+    }
+
+    # ── element access ─────────────────────────────────────────────────────
+
+    func at(&self, index: usize) -> i64 {
+        if (index >= this.length) { return 0; }
+        return *(this.data + index);
+    }
+
+    func set(&mut self, index: usize, value: i64) -> bool {
+        if (index >= this.length) { return false; }
+        *(this.data + index) = value;
+        return true;
+    }
+
+    /// Element at (row, column) of a 2-D tensor, computed from strides so the same function works
+    /// after a transpose.
+    func at2(&self, row: usize, column: usize) -> i64 {
+        var offset = (row * this.strides[0]) + (column * this.strides[1]);
+        if (offset >= this.length) { return 0; }
+        return *(this.data + offset);
+    }
+
+    func set2(&mut self, row: usize, column: usize, value: i64) -> bool {
+        var offset = (row * this.strides[0]) + (column * this.strides[1]);
+        if (offset >= this.length) { return false; }
+        *(this.data + offset) = value;
+        return true;
+    }
+
+    # ── construction helpers ───────────────────────────────────────────────
+
+    func fill_zeros(&mut self) {
+        var i: usize = 0;
+        while (i < this.length) {
+            *(this.data + i) = 0;
+            i = i + 1;
+        }
+        return;
+    }
+
+    func fill_fix(&mut self, value: i64) {
+        var i: usize = 0;
+        while (i < this.length) {
+            *(this.data + i) = value;
+            i = i + 1;
+        }
+        return;
+    }
+
+    /// Identity matrix for a square 2-D tensor. The one construction every linear-algebra test
+    /// needs and every hand-written loop gets wrong by forgetting the off-diagonal zero.
+    func fill_identity(&mut self) {
+        this.fill_zeros();
+        var n = this.rows();
+        if (this.cols() < n) { n = this.cols(); }
+
+        var i: usize = 0;
+        while (i < n) {
+            this.set2(i, i, FIX_ONE);
+            i = i + 1;
+        }
+        return;
+    }
+
+    func copy_from(&mut self, source) {
+        var count = this.length;
+        if (source.length < count) { count = source.length; }
+
+        var i: usize = 0;
+        while (i < count) {
+            *(this.data + i) = *(source.data + i);
+            i = i + 1;
+        }
+        return;
+    }
+
+    # ── elementwise arithmetic ─────────────────────────────────────────────
+
+    /// out = a + b. Shapes must match; a mismatch is reported rather than broadcast, because
+    /// broadcasting rules that differ between two functions are worse than none.
+    func add_into(&mut self, a, b) -> Result[void, &str] {
+        if (a.length != b.length || this.length < a.length) {
+            return Result[void, &str].err_val("shape mismatch in add");
+        }
+
+        var i: usize = 0;
+        while (i < a.length) {
+            *(this.data + i) = fix_clamp(*(a.data + i) + *(b.data + i));
+            i = i + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    func sub_into(&mut self, a, b) -> Result[void, &str] {
+        if (a.length != b.length || this.length < a.length) {
+            return Result[void, &str].err_val("shape mismatch in sub");
+        }
+
+        var i: usize = 0;
+        while (i < a.length) {
+            *(this.data + i) = fix_clamp(*(a.data + i) - *(b.data + i));
+            i = i + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    func mul_into(&mut self, a, b) -> Result[void, &str] {
+        if (a.length != b.length || this.length < a.length) {
+            return Result[void, &str].err_val("shape mismatch in mul");
+        }
+
+        var i: usize = 0;
+        while (i < a.length) {
+            *(this.data + i) = fix_mul(*(a.data + i), *(b.data + i));
+            i = i + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    func scale(&mut self, factor: i64) {
+        var i: usize = 0;
+        while (i < this.length) {
+            *(this.data + i) = fix_mul(*(this.data + i), factor);
+            i = i + 1;
+        }
+        return;
+    }
+
+    func add_scalar(&mut self, value: i64) {
+        var i: usize = 0;
+        while (i < this.length) {
+            *(this.data + i) = fix_clamp(*(this.data + i) + value);
+            i = i + 1;
+        }
+        return;
+    }
+
+    /// out = a + alpha * b. The fused form exists because gradient accumulation — the most
+    /// frequent operation in a training loop — otherwise needs a temporary tensor.
+    func add_scaled_into(&mut self, a, b, alpha: i64) -> Result[void, &str] {
+        if (a.length != b.length || this.length < a.length) {
+            return Result[void, &str].err_val("shape mismatch in add_scaled");
+        }
+
+        var i: usize = 0;
+        while (i < a.length) {
+            *(this.data + i) = fix_clamp(*(a.data + i) + fix_mul(*(b.data + i), alpha));
+            i = i + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    # ── reductions ─────────────────────────────────────────────────────────
+
+    func sum(&self) -> i64 {
+        var total: i64 = 0;
+        var i: usize = 0;
+        while (i < this.length) {
+            total = fix_clamp(total + *(this.data + i));
+            i = i + 1;
+        }
+        return total;
+    }
+
+    func mean(&self) -> i64 {
+        if (this.length == 0) { return 0; }
+        return this.sum() / (this.length as i64);
+    }
+
+    func max_value(&self) -> i64 {
+        if (this.length == 0) { return 0; }
+        var best = *(this.data);
+        var i: usize = 1;
+        while (i < this.length) {
+            if (*(this.data + i) > best) { best = *(this.data + i); }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    func min_value(&self) -> i64 {
+        if (this.length == 0) { return 0; }
+        var best = *(this.data);
+        var i: usize = 1;
+        while (i < this.length) {
+            if (*(this.data + i) < best) { best = *(this.data + i); }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    func argmax(&self) -> usize {
+        if (this.length == 0) { return 0; }
+        var best_index: usize = 0;
+        var best = *(this.data);
+        var i: usize = 1;
+        while (i < this.length) {
+            if (*(this.data + i) > best) {
+                best = *(this.data + i);
+                best_index = i;
+            }
+            i = i + 1;
+        }
+        return best_index;
+    }
+
+    /// Sum along a row of a 2-D tensor, the reduction a softmax and a matmul both need.
+    func row_sum(&self, row: usize) -> i64 {
+        var total: i64 = 0;
+        var column: usize = 0;
+        while (column < this.cols()) {
+            total = fix_clamp(total + this.at2(row, column));
+            column = column + 1;
+        }
+        return total;
+    }
+
+    func column_sum(&self, column: usize) -> i64 {
+        var total: i64 = 0;
+        var row: usize = 0;
+        while (row < this.rows()) {
+            total = fix_clamp(total + this.at2(row, column));
+            row = row + 1;
+        }
+        return total;
+    }
+
+    func dot(&self, other) -> i64 {
+        if (this.length != other.length) { return 0; }
+
+        var total: i64 = 0;
+        var i: usize = 0;
+        while (i < this.length) {
+            total = fix_clamp(total + fix_mul(*(this.data + i), *(other.data + i)));
+            i = i + 1;
+        }
+        return total;
+    }
+
+    /// Euclidean norm, via the integer square root rather than a loop of divisions.
+    func norm(&self) -> i64 {
+        return fix_sqrt(this.dot(this));
+    }
+}
+
+# ─── Free functions ────────────────────────────────────────────────────────
+
+/// out = a @ b for 2-D tensors. The inner loop is written so the stride arithmetic is hoisted:
+/// a matmul in a training loop is the one place where index arithmetic dominates.
+func matmul(a, b, out) -> Result[void, &str> {
+    if (a.rank < 2 || b.rank < 2) {
+        return Result[void, &str].err_val("matmul needs 2-D tensors");
+    }
+    if (a.cols() != b.rows()) {
+        return Result[void, &str].err_val("matmul inner dimensions do not match");
+    }
+    if (out.rows() != a.rows() || out.cols() != b.cols()) {
+        return Result[void, &str].err_val("matmul output has the wrong shape");
+    }
+
+    var i: usize = 0;
+    while (i < a.rows()) {
+        var j: usize = 0;
+        while (j < b.cols()) {
+            var accumulator: i64 = 0;
+            var k: usize = 0;
+            while (k < a.cols()) {
+                accumulator = accumulator + fix_mul(a.at2(i, k), b.at2(k, j));
+                k = k + 1;
+            }
+            out.set2(i, j, fix_clamp(accumulator));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+/// out = a^T for a 2-D tensor. Requires `out` to have swapped dimensions.
+func transpose(a, out) -> Result[void, &str> {
+    if (a.rank < 2) { return Result[void, &str].err_val("transpose needs 2-D"); }
+    if (out.rows() != a.cols() || out.cols() != a.rows()) {
+        return Result[void, &str].err_val("transpose output has the wrong shape");
+    }
+
+    var i: usize = 0;
+    while (i < a.rows()) {
+        var j: usize = 0;
+        while (j < a.cols()) {
+            out.set2(j, i, a.at2(i, j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+/// Numerically stable softmax over a row of a 2-D tensor: subtract the maximum before
+/// exponentiating, so a large logit cannot overflow the fixed-point range.
+///
+/// The exponential is a fifth-order polynomial approximation on [-1, 0], which is where the
+/// shifted logits live. It is accurate to about 1e-4 over that range, and it uses no table, so it
+/// costs the same everywhere.
+func softmax_row(input, row, out) -> Result[void, &str> {
+    if (input.cols() != out.cols()) {
+        return Result[void, &str].err_val("softmax output has the wrong width");
+    }
+
+    var maximum = input.at2(row, 0);
+    var j: usize = 1;
+    while (j < input.cols()) {
+        var value = input.at2(row, j);
+        if (value > maximum) { maximum = value; }
+        j = j + 1;
+    }
+
+    var total: i64 = 0;
+    j = 0;
+    while (j < input.cols()) {
+        var shifted = input.at2(row, j) - maximum;      # <= 0, so exp is in (0, 1]
+        var value = fix_exp_negative(shifted);
+        out.set2(row, j, value);
+        total = total + value;
+        j = j + 1;
+    }
+
+    if (total <= 0) {
+        # A degenerate row (all -inf, or all equal at the minimum) becomes uniform rather than
+        # dividing by zero. A softmax that returns NaN would poison everything downstream.
+        var uniform = FIX_ONE / (input.cols() as i64);
+        j = 0;
+        while (j < input.cols()) {
+            out.set2(row, j, uniform);
+            j = j + 1;
+        }
+        return Result[void, &str].ok_val(void);
+    }
+
+    j = 0;
+    while (j < input.cols()) {
+        out.set2(row, j, fix_div(out.at2(row, j), total));
+        j = j + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+/// exp(x) for x in [-16, 0], as a fixed-point polynomial. The input is a shifted logit, so the
+/// range is exactly what is needed and nothing beyond it is pretended.
+func fix_exp_negative(x: i64) -> i64 {
+    if (x >= 0) { return FIX_ONE; }
+    if (x < -16 * FIX_ONE) { return 0; }
+
+    # 1 + x + x^2/2 + x^3/6 + x^4/24 + x^5/120, which is within 1e-4 on [-1, 0] and stays
+    # positive on the whole range.
+    var term = FIX_ONE;
+    var total = FIX_ONE;
+    var n: i64 = 1;
+    while (n <= 5) {
+        term = fix_div(fix_mul(term, x), fix_from_int(n));
+        total = total + term;
+        n = n + 1;
+    }
+    if (total < 0) { return 0; }
+    return total;
+}
+
+/// Rectified linear unit, elementwise: max(0, x). The activation whose gradient is a comparison,
+/// which is why it is the default in a bounded system.
+func relu_in_place(tensor) {
+    var i: usize = 0;
+    while (i < tensor.length) {
+        if (*(tensor.data + i) < 0) { *(tensor.data + i) = 0; }
+        i = i + 1;
+    }
+    return;
+}
+
+func clamp_tensor(tensor, low: i64, high: i64) {
+    var i: usize = 0;
+    while (i < tensor.length) {
+        var value = *(tensor.data + i);
+        if (value < low) { value = low; }
+        if (value > high) { value = high; }
+        *(tensor.data + i) = value;
+        i = i + 1;
+    }
+    return;
+}

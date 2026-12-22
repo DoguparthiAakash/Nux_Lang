@@ -168,6 +168,19 @@ from "core/sys" import write, read as rd;   # selected names, optionally renamed
 A selective import binds only the names you asked for, and `nux doctor` verifies each one
 exists in the target — so a typo is a preflight error rather than a link error.
 
+### Data and modelling
+
+`lib/nuxml` is a pure-Nux data stack, in Q16.16 fixed point so a training run is reproducible bit
+for bit on any target:
+
+| You know it as | Here |
+|---|---|
+| numpy | `nuxml/tensor.nux` — up to 4 dims, strides, matmul, softmax |
+| numpy.linalg | `nuxml/linalg.nux` — LU with partial pivoting, solve, inverse, least squares |
+| pandas | `nuxml/dataframe.nux` — columns, filter, sort, group-by, CSV |
+| scipy.stats | `nuxml/stats.nux` — variance, percentiles, correlation, line fit, entropy |
+| torch | `nuxml/autograd.nux` — explicit tape, reverse-mode gradients, Linear, SGD, Adam |
+
 ### Guides
 
 - [Porting to a new chip](docs/PORTING_GUIDE.md) — descriptor to blinking LED,

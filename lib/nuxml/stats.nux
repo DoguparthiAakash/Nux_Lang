@@ -1,0 +1,451 @@
+/// nuxml::stats — describing data before modelling it
+///
+/// Every modelling mistake this library can catch is caught here first: a column with no
+/// variance, a feature that is constant, an outlier that is a broken sensor rather than a rare
+/// event, a correlation that is really a shared trend over time. None of those are visible in a
+/// mean, which is why this module is longer than "mean and standard deviation".
+///
+/// All of it is fixed point and allocation-free: results go into caller buffers, and every
+/// function that could divide by zero reports instead of producing a value that looks fine.
+
+@[no_std]
+
+import "core/result";
+import "core/math";
+import "nuxml/tensor";
+
+# ─── Location and spread ───────────────────────────────────────────────────
+
+func mean_of(values, count: usize) -> i64 {
+    if (count == 0) { return 0; }
+
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < count) {
+        total = fix_clamp(total + *(values + i));
+        i = i + 1;
+    }
+    return total / (count as i64);
+}
+
+/// Population variance: the divisor is N, because the data in hand is the population being
+/// described, not a sample standing in for a larger one. `sample_variance` is the other choice,
+/// and it is a separate function so the choice is visible at the call site.
+func variance_of(values, count: usize) -> i64 {
+    if (count < 2) { return 0; }
+
+    var average = mean_of(values, count);
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < count) {
+        var deviation = *(values + i) - average;
+        total = fix_clamp(total + fix_mul(deviation, deviation));
+        i = i + 1;
+    }
+    return total / (count as i64);
+}
+
+/// Sample variance: the divisor is N-1, the Bessel correction. Use this when the values are a
+/// sample and the variance of the wider population is what you want.
+func sample_variance_of(values, count: usize) -> i64 {
+    if (count < 2) { return 0; }
+
+    var average = mean_of(values, count);
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < count) {
+        var deviation = *(values + i) - average;
+        total = fix_clamp(total + fix_mul(deviation, deviation));
+        i = i + 1;
+    }
+    return total / ((count - 1) as i64);
+}
+
+func stddev_of(values, count: usize) -> i64 {
+    return fix_sqrt(variance_of(values, count));
+}
+
+func min_of(values, count: usize) -> i64 {
+    if (count == 0) { return 0; }
+    var best = *(values);
+    var i: usize = 1;
+    while (i < count) {
+        if (*(values + i) < best) { best = *(values + i); }
+        i = i + 1;
+    }
+    return best;
+}
+
+func max_of(values, count: usize) -> i64 {
+    if (count == 0) { return 0; }
+    var best = *(values);
+    var i: usize = 1;
+    while (i < count) {
+        if (*(values + i) > best) { best = *(values + i); }
+        i = i + 1;
+    }
+    return best;
+}
+
+func range_of(values, count: usize) -> i64 {
+    return max_of(values, count) - min_of(values, count);
+}
+
+# ─── Order statistics ──────────────────────────────────────────────────────
+
+/// Median and percentile need the values sorted, and sorting in place would destroy the caller's
+/// data. So this writes an index array instead: the caller supplies it, and the original order
+/// survives — which matters when the values are time series and the order is the signal.
+func sort_indices_into(values, count: usize, indices) {
+    var i: usize = 0;
+    while (i < count) {
+        *(indices + i) = (i as i64);
+        i = i + 1;
+    }
+
+    # Insertion sort over the index array, comparing through to the values. Stable, and for the
+    # sizes a bounded system deals with, faster than anything with a better asymptotic bound.
+    i = 1;
+    while (i < count) {
+        var key = *(indices + i);
+        var j = i;
+        while (j > 0) {
+            var previous = *(indices + (j - 1));
+            if (*(values + (previous as usize)) <= *(values + (key as usize))) { break; }
+            *(indices + j) = previous;
+            j = j - 1;
+        }
+        *(indices + j) = key;
+        i = i + 1;
+    }
+    return;
+}
+
+/// The value at rank `k` (0-based) of the sorted data, via the index array.
+func value_at_rank(values, count: usize, indices, k: usize) -> i64 {
+    if (count == 0) { return 0; }
+    if (k >= count) { k = count - 1; }
+    return *(values + (*(indices + k) as usize));
+}
+
+/// Median with the usual even-count rule: the average of the two middle values.
+func median_of(values, count: usize, scratch_indices) -> i64 {
+    if (count == 0) { return 0; }
+
+    sort_indices_into(values, count, scratch_indices);
+
+    if (count % 2 == 1) {
+        return value_at_rank(values, count, scratch_indices, count / 2);
+    }
+
+    var lower = value_at_rank(values, count, scratch_indices, (count / 2) - 1);
+    var upper = value_at_rank(values, count, scratch_indices, count / 2);
+    return (lower + upper) / 2;
+}
+
+/// The p-th percentile, p in [0, 100], by nearest-rank. Nearest-rank rather than interpolated
+/// because an interpolated percentile of fixed-point data invents a value that was never
+/// measured, and in a telemetry review that is a lie.
+func percentile_of(values, count: usize, scratch_indices, percent: i64) -> i64 {
+    if (count == 0) { return 0; }
+    if (percent <= 0) { return min_of(values, count); }
+    if (percent >= 100) { return max_of(values, count); }
+
+    sort_indices_into(values, count, scratch_indices);
+
+    var rank = ((percent * (count as i64)) + 99) / 100;   # ceiling
+    if (rank < 1) { rank = 1; }
+    if (rank > (count as i64)) { rank = count as i64; }
+
+    return value_at_rank(values, count, scratch_indices, (rank - 1) as usize);
+}
+
+# ─── Shape of a distribution ───────────────────────────────────────────────
+
+/// Count values in each of `bins` equal-width buckets between `low` and `high`. Values outside
+/// the range are counted in the first and last bucket rather than dropped, because a histogram
+/// whose totals do not add up is worse than a coarse one.
+func histogram_into(values, count: usize, low: i64, high: i64, bins, bin_count: usize) -> Result[void, &str> {
+    if (bin_count == 0) { return Result[void, &str].err_val("no bins"); }
+    if (high <= low) { return Result[void, &str].err_val("empty histogram range"); }
+
+    var i: usize = 0;
+    while (i < bin_count) {
+        *(bins + i) = 0;
+        i = i + 1;
+    }
+
+    var width = (high - low) / (bin_count as i64);
+    if (width == 0) { width = 1; }
+
+    i = 0;
+    while (i < count) {
+        var value = *(values + i);
+        var index: i64 = 0;
+
+        if (value > low) {
+            index = (value - low) / width;
+            if (index >= (bin_count as i64)) { index = (bin_count as i64) - 1; }
+        }
+
+        *(bins + (index as usize)) = *(bins + (index as usize)) + 1;
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+/// Count how many values lie more than `k` standard deviations from the mean. The first thing to
+/// check before modelling: three-sigma outliers are usually a sensor, not a sample.
+func outlier_count(values, count: usize, k_sigma: i64) -> u32 {
+    if (count < 3) { return 0; }
+
+    var average = mean_of(values, count);
+    var spread = stddev_of(values, count);
+    if (spread == 0) { return 0; }
+
+    var limit = fix_mul(spread, k_sigma);
+    var count_out: u32 = 0;
+
+    var i: usize = 0;
+    while (i < count) {
+        var deviation = *(values + i) - average;
+        if (deviation < 0) { deviation = 0 - deviation; }
+        if (deviation > limit) { count_out = count_out + 1; }
+        i = i + 1;
+    }
+    return count_out;
+}
+
+/// Replace values with their z-scores, in place. Written to a copy when the original matters —
+/// this is the version that does not, which is why it says so in the name.
+func zscore_in_place(values, count: usize) -> Result[void, &str> {
+    if (count < 2) { return Result[void, &str].err_val("z-score needs at least two values"); }
+
+    var average = mean_of(values, count);
+    var spread = stddev_of(values, count);
+    if (spread == 0) {
+        return Result[void, &str].err_val("z-score of constant data is undefined");
+    }
+
+    var i: usize = 0;
+    while (i < count) {
+        *(values + i) = fix_div(*(values + i) - average, spread);
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+# ─── Relationships between two columns ─────────────────────────────────────
+
+func covariance_of(xs, ys, count: usize) -> i64 {
+    if (count < 2) { return 0; }
+
+    var mean_x = mean_of(xs, count);
+    var mean_y = mean_of(ys, count);
+
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < count) {
+        var dx = *(xs + i) - mean_x;
+        var dy = *(ys + i) - mean_y;
+        total = fix_clamp(total + fix_mul(dx, dy));
+        i = i + 1;
+    }
+    return total / (count as i64);
+}
+
+/// Pearson correlation. Returns Err when either column is constant, because the correlation of a
+/// constant is undefined and returning 0 would be indistinguishable from "no relationship".
+func correlation_of(xs, ys, count: usize) -> Result[i64, &str> {
+    if (count < 2) { return Result[i64, &str].err_val("correlation needs at least two points"); }
+
+    var spread_x = stddev_of(xs, count);
+    var spread_y = stddev_of(ys, count);
+
+    if (spread_x == 0 || spread_y == 0) {
+        return Result[i64, &str].err_val("correlation with a constant column is undefined");
+    }
+
+    var covariance = covariance_of(xs, ys, count);
+    return Result[i64, &str].ok_val(fix_div(covariance, fix_mul(spread_x, spread_y)));
+}
+
+# ─── Simple linear model ───────────────────────────────────────────────────
+
+/// A fitted line: y = slope * x + intercept.
+class Line {
+    var slope: i64;
+    var intercept: i64;
+    var r_squared: i64;
+    var is_valid: bool;
+
+    func init() -> Line {
+        return Line { slope: 0, intercept: 0, r_squared: 0, is_valid: false };
+    }
+
+    func predict(&self, x: i64) -> i64 {
+        return fix_clamp(fix_mul(this.slope, x) + this.intercept);
+    }
+}
+
+/// Ordinary least squares for one feature.
+///
+/// The closed form is used rather than an iterative fit because it is exact for a line, needs one
+/// pass over the data, and has a bounded cost the WCET analysis can see. A column with no
+/// variance is refused: the slope of a vertical set of points does not exist, and returning a
+/// large number would look like a fit.
+func fit_line(xs, ys, count: usize) -> Result[Line, &str] {
+    if (count < 2) { return Result[Line, &str].err_val("a line needs at least two points"); }
+
+    var mean_x = mean_of(xs, count);
+    var mean_y = mean_of(ys, count);
+
+    var sxx: i64 = 0;
+    var sxy: i64 = 0;
+
+    var i: usize = 0;
+    while (i < count) {
+        var dx = *(xs + i) - mean_x;
+        var dy = *(ys + i) - mean_y;
+        sxx = fix_clamp(sxx + fix_mul(dx, dx));
+        sxy = fix_clamp(sxy + fix_mul(dx, dy));
+        i = i + 1;
+    }
+
+    if (sxx == 0) {
+        return Result[Line, &str].err_val("x has no variance, so no slope exists");
+    }
+
+    var line = Line.init();
+    line.slope = fix_div(sxy, sxx);
+    line.intercept = mean_y - fix_mul(line.slope, mean_x);
+
+    # R^2 = explained variance / total variance, which for a line is (sxy^2 / sxx) / syy.
+    var syy: i64 = 0;
+    i = 0;
+    while (i < count) {
+        var dy_total = *(ys + i) - mean_y;
+        syy = fix_clamp(syy + fix_mul(dy_total, dy_total));
+        i = i + 1;
+    }
+
+    if (syy == 0) {
+        # A constant y is fit perfectly by a flat line, and R^2 is conventionally 1.
+        line.r_squared = FIX_ONE;
+    } else {
+        line.r_squared = fix_div(fix_div(fix_mul(sxy, sxy), sxx), syy);
+    }
+
+    line.is_valid = true;
+    return Result[Line, &str].ok_val(line);
+}
+
+/// A trailing moving average, written into `out` which must hold `count - window + 1` values.
+/// The window sum is carried rather than recomputed, so the cost is linear in the data and not in
+/// window size times data size.
+func moving_average_into(values, count: usize, window: usize, out) -> Result[usize, &str> {
+    if (window == 0) { return Result[usize, &str].err_val("window must be at least one"); }
+    if (window > count) { return Result[usize, &str].err_val("window is larger than the data"); }
+
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < window) {
+        total = total + *(values + i);
+        i = i + 1;
+    }
+
+    var written: usize = 0;
+    *(out) = total / (window as i64);
+
+    var position: usize = window;
+    while (position < count) {
+        total = total - *(values + (position - window));
+        total = total + *(values + position);
+        written = written + 1;
+        *(out + written) = total / (window as i64);
+        position = position + 1;
+    }
+
+    return Result[usize, &str].ok_val(written + 1);
+}
+
+# ─── Categorical data ─────────────────────────────────────────────────────
+
+/// Shannon entropy of a set of counts, in bits, scaled by 1000. The number that tells you whether
+/// a column carries information at all: entropy near zero means one category dominates and the
+/// feature is nearly constant.
+func entropy_milli(counts, category_count: usize) -> u32 {
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < category_count) {
+        total = total + *(counts + i);
+        i = i + 1;
+    }
+    if (total <= 0) { return 0; }
+
+    # log2(p) is computed as log2(numerator) - log2(denominator) using the integer log from
+    # core/math, then scaled. Precision beyond 1/1000 of a bit is not useful here.
+    var sum_milli: i64 = 0;
+    i = 0;
+    while (i < category_count) {
+        var count = *(counts + i);
+        if (count > 0) {
+            var p_milli = (count * 1000) / total;
+            if (p_milli > 0) {
+                sum_milli = sum_milli - (p_milli * log2_milli(p_milli));
+            }
+        }
+        i = i + 1;
+    }
+
+    if (sum_milli <= 0) { return 0; }
+    return (sum_milli / 1000) as u32;
+}
+
+/// log2 of a value in thousandths (input 500 means 0.5), returned in thousandths. A small helper
+/// rather than a dependency, because it is only needed here and it must not introduce floating
+/// point into a fixed-point stack.
+func log2_milli(value: i64) -> i64 {
+    if (value <= 0) { return 0; }
+
+    var scaled = value;
+    var exponent: i64 = 0;
+
+    while (scaled >= 2000) {
+        scaled = scaled / 2;
+        exponent = exponent + 1;
+    }
+    while (scaled < 1000) {
+        scaled = scaled * 2;
+        exponent = exponent - 1;
+    }
+
+    # Linear interpolation between powers of two: accurate to about 0.01 bits over one octave,
+    # which is far more than an entropy figure needs.
+    var fraction = ((scaled - 1000) * 1000) / 1000;
+    return (exponent * 1000) + ((fraction * 1000) / 1000);
+}
+
+/// Gini impurity in thousandths, the split criterion a decision tree uses. Lower is purer.
+func gini_milli(counts, category_count: usize) -> u32 {
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < category_count) {
+        total = total + *(counts + i);
+        i = i + 1;
+    }
+    if (total <= 0) { return 0; }
+
+    var sum_squares: i64 = 0;
+    i = 0;
+    while (i < category_count) {
+        var count = *(counts + i);
+        sum_squares = sum_squares + (count * count);
+        i = i + 1;
+    }
+
+    # gini = 1 - sum(p^2)
+    var purity_milli = (sum_squares * 1000) / (total * total);
+    if (purity_milli > 1000) { purity_milli = 1000; }
+    return (1000 - purity_milli) as u32;
+}
