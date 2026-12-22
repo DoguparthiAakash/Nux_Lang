@@ -58,6 +58,8 @@ core/fs.nux        files and paths, hosted only; fails cleanly on bare metal
 core/log.nux       structured logging with a post-mortem ring, no allocation
 core/bytes.nux     endian-exact reads and writes, bounds-checked cursors, varints
 core/json.nux      JSON parser with a caller-supplied node array, and a writer
+core/encoding.nux  hex, base64 and percent, both directions, into caller buffers
+core/net.nux       TCP with deadlines, numeric IPv4 only, hosted only
 ```
 
 ## Dependency order

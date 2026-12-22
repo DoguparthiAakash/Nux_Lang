@@ -20,6 +20,10 @@ import "nux_check/rules";
 import "nux_verify/verify";
 import "nux_support/support";
 import "nux_backend/baremetal";
+import "nux_backend/symbols";
+import "nux_backend/link";
+import "nux_resolve/modules";
+import "nux_self/doctor";
 import "nux_analysis/stack";
 import "nux_analysis/wcet";
 
@@ -148,6 +152,12 @@ func run(argv) -> u32 {
         return run_support(options);
     }
 
+    # `doctor` is the one command that must work when nothing else does: it checks the
+    # tree's consistency without trusting the compiler to be correct.
+    if (options.command == "doctor") {
+        return run_doctor() as u32;
+    }
+
     # Every other command needs the front end. The pipeline is shared so that
     # `check`, `verify` and `build` all see exactly the same AST — a checker that
     # runs on a different parse than the compiler is a checker that misses bugs.
@@ -174,6 +184,9 @@ func run(argv) -> u32 {
     }
     if (options.command == "build") {
         return run_build(ast, profile_name, options, engine);
+    }
+    if (options.command == "link") {
+        return run_link(options, engine);
     }
     return EXIT_USAGE;
 }
@@ -364,10 +377,85 @@ func print_usage() {
     print("  nux verify <file.nux> [--strict]");
     print("  nux stack  <file.nux> [--profile ...]");
     print("  nux wcet   <file.nux> [--clock Hz]");
+    print("  nux link   <file.nux>            build every import, then link into one image");
+    print("  nux doctor                       preflight: build lists, imports, cycles, seed");
     print("  nux support <code>");
     print("");
     print("  profiles: P0 pragmatic, P1 flight, P2 strict, P3 verifiable");
     print("  exit: 0 ok, 1 build failed, 2 usage, 3 verify failed, 4 budget, 5 internal");
+}
+
+# ─── link ──────────────────────────────────────────────────────────────────
+
+/// Build a program with its imports: load the module graph, compile each module to an
+/// object, then link them into one image.
+///
+/// This is the command that makes the compiler a compiler rather than a syntax checker
+/// with an assembler attached. It is separate from `build` because `build` is the
+/// single-file path that the tests and the bootstrap use, and mixing the two would mean
+/// the single-file path could silently acquire multi-file behaviour.
+func run_link(options, engine) -> u32 {
+    var roots = Vec[&str].new();
+    var ignored_root = roots.push("lib");
+    ignored_root = roots.push("lib/nuxstd");
+    ignored_root = roots.push("nux");
+    ignored_root = roots.push("nux/compiler");
+
+    var loader = Loader.init(engine);
+    var graph = loader.load(options.source, roots);
+
+    if (graph.missing > 0 || graph.cycles > 0) {
+        engine.print_all();
+        print("error: the module graph is not buildable");
+        return EXIT_BUILD_FAILED;
+    }
+
+    print("link: ", int_to_str(graph.order.length()), " modules in dependency order");
+
+    var target = load_target(options.target_path, engine);
+    if (target == 0) {
+        # No descriptor given: use the host default so a `link` on a workstation still
+        # produces something inspectable.
+        target = default_target();
+    }
+
+    var linker = Linker.init(engine, target);
+    linker.set_entry("main");
+
+    var index = 0;
+    while (index < graph.order.length()) {
+        var name = graph.order.get(index);
+        var module = graph.find(name);
+
+        var object = compile_to_object(module.path, module.name, engine);
+        if (object == 0) {
+            print("error: failed to compile ", module.path);
+            engine.print_all();
+            return EXIT_BUILD_FAILED;
+        }
+        linker.add(object);
+        index = index + 1;
+    }
+
+    var image = linker.link();
+    if (image.undefined_count > 0) {
+        engine.print_all();
+        print("error: ", int_to_str(image.undefined_count), " undefined symbols");
+        return EXIT_BUILD_FAILED;
+    }
+
+    print("link: text ", int_to_str(image.text.length() as i64),
+          " B, rodata ", int_to_str(image.rodata.length() as i64),
+          " B, data ", int_to_str(image.data.length() as i64),
+          " B, bss ", int_to_str(image.bss_size as i64), " B");
+    print("link: entry 0x", int_to_hex(image.entry_address as i64),
+          ", ", int_to_str(image.relocation_count as i64), " relocations applied");
+
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        return EXIT_BUILD_FAILED;
+    }
+    return EXIT_OK;
 }
 
 # ─── Helpers the rest of the compiler provides ─────────────────────────────
@@ -377,6 +465,12 @@ func front_end(path, engine);
 
 @[builtin = "nux_lower_to_mir"]
 func lower_to_mir(ast, engine);
+
+@[builtin = "nux_compile_to_object"]
+func compile_to_object(path, module_name, engine);
+
+@[builtin = "int_to_hex"]
+func int_to_hex(value: i64) -> &str;
 
 @[builtin = "nux_load_target"]
 func load_target(path, engine);
