@@ -24,6 +24,7 @@ import "nux_backend/symbols";
 import "nux_backend/link";
 import "nux_resolve/modules";
 import "nux_self/doctor";
+import "nux_vm/interp";
 import "nux_analysis/stack";
 import "nux_analysis/wcet";
 
@@ -76,7 +77,8 @@ func parse_args(argv) -> Options {
         var arg = argv.get(i);
 
         if (arg == "build" || arg == "check" || arg == "verify" || arg == "wcet"
-            || arg == "stack" || arg == "support" || arg == "help") {
+            || arg == "stack" || arg == "support" || arg == "help"
+            || arg == "run" || arg == "link" || arg == "doctor") {
             options.command = arg;
         } else if (arg == "--profile") {
             i = i + 1;
@@ -187,6 +189,9 @@ func run(argv) -> u32 {
     }
     if (options.command == "link") {
         return run_link(options, engine);
+    }
+    if (options.command == "run") {
+        return run_interp(ast, options, engine);
     }
     return EXIT_USAGE;
 }
@@ -372,6 +377,7 @@ func run_support(options) -> u32 {
 func print_usage() {
     print("nux — systems language for hardware you have to trust");
     print("");
+    print("  nux run    <file.nux>             execute in the MIR interpreter (no image, no target)");
     print("  nux build  <file.nux> [--target t.nuxg] [--emit elf|bin|hex|asm] [-o path]");
     print("  nux check  <file.nux> [--profile P0|P1|P2|P3] [--deny warnings] [--json]");
     print("  nux verify <file.nux> [--strict]");
@@ -454,6 +460,55 @@ func run_link(options, engine) -> u32 {
     if (engine.has_errors == 1) {
         engine.print_all();
         return EXIT_BUILD_FAILED;
+    }
+    return EXIT_OK;
+}
+
+# ─── run ───────────────────────────────────────────────────────────────────
+
+/// Execute a program in the MIR interpreter.
+///
+/// This is the fastest way to answer "does this program do what it says?" without a
+/// target, an image or a board — and it is the only way to run anything before the
+/// bootstrap exists. The step budget is finite, so a wrong program reports a line rather
+/// than hanging the terminal.
+func run_interp(ast, options, engine) -> u32 {
+    var mir = lower_to_mir(ast, engine);
+    if (mir == 0) {
+        engine.print_all();
+        print("error: could not lower the program to MIR");
+        return EXIT_INTERNAL;
+    }
+
+    var interpreter = Interpreter.init(mir);
+    interpreter.set_budget(50000000);
+
+    var no_arguments = Vec[Value].new();
+    var result = interpreter.run("main", no_arguments);
+
+    var text = interpreter.output_str();
+    if (text.len > 0) {
+        print(text);
+    }
+
+    if (interpreter.trapped() == true) {
+        print("trap: ");
+        print(interpreter.trap_message);
+        print("\n");
+        return EXIT_BUILD_FAILED;
+    }
+
+    print("run: ");
+    print(int_to_str(interpreter.steps as i64));
+    print(" steps, ");
+    print(int_to_str(interpreter.calls as i64));
+    print(" calls\n");
+
+    if (result.tag == VAL_INT) {
+        if (result.bits != 0) {
+            print("exit " + int_to_str(result.bits) + "\n");
+            return EXIT_BUILD_FAILED;
+        }
     }
     return EXIT_OK;
 }

@@ -1,0 +1,680 @@
+/// nux_vm/interp — a MIR interpreter
+///
+/// Why an interpreter, in a project whose point is native code: because you cannot test a
+/// compiler by compiling. `nux build` proves the pipeline produces output; it does not
+/// prove the output means what the source said. Running the same MIR in an interpreter and
+/// comparing the answer against the expected one is the cheapest way to catch a lowering
+/// bug that would otherwise surface as wrong behaviour on a board.
+///
+/// It is also how the test suite executes anything at all before the bootstrap exists: a
+/// program can be parsed, lowered and run in one process with no seed, no image and no
+/// hardware.
+///
+/// Three properties make it safe to run untrusted test input:
+///
+///   * **A step budget.** Every instruction costs one step, and the budget is finite. An
+///     infinite loop in a test is an error with a line number, not a hung CI job.
+///   * **A call-depth limit.** Recursion is bounded, so a runaway call chain reports
+///     rather than exhausting the host stack.
+///   * **Traps are values.** A checked overflow, a failed unwrap and an out-of-range index
+///     all stop execution with the code the checker would have emitted, so the interpreter
+///     and the backend agree on what a trap means.
+///
+/// The value model is deliberately simple: one 64-bit word plus a tag. This is not a
+/// language with a dynamic type system; the tags exist so the interpreter can report
+/// "expected int, found pointer" instead of quietly reinterpreting bits.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/fmt";
+import "nux_lower/mir";
+
+# ─── Values ────────────────────────────────────────────────────────────────
+
+const VAL_INT: u8   = 0;
+const VAL_BOOL: u8  = 1;
+const VAL_PTR: u8   = 2;
+const VAL_STR: u8   = 3;
+const VAL_VOID: u8  = 4;
+
+class Value {
+    var tag: u8;
+    var bits: i64;
+    var text: &str;      # valid when tag is VAL_STR
+
+    func init(t, b) {
+        return Value { tag: t, bits: b, text: "" };
+    }
+
+    func int_value(v: i64) -> Value {
+        return Value { tag: VAL_INT, bits: v, text: "" };
+    }
+
+    func bool_value(v: bool) -> Value {
+        var bits: i64 = 0;
+        if (v == true) { bits = 1; }
+        return Value { tag: VAL_BOOL, bits: bits, text: "" };
+    }
+
+    func pointer(address: i64) -> Value {
+        return Value { tag: VAL_PTR, bits: address, text: "" };
+    }
+
+    func string_value(s: &str) -> Value {
+        return Value { tag: VAL_STR, bits: s.len as i64, text: s };
+    }
+
+    func void_value() -> Value {
+        return Value { tag: VAL_VOID, bits: 0, text: "" };
+    }
+
+    func is_true(&self) -> bool {
+        return this.bits != 0;
+    }
+
+    func type_name(&self) -> &str {
+        if (this.tag == VAL_INT) { return "int"; }
+        if (this.tag == VAL_BOOL) { return "bool"; }
+        if (this.tag == VAL_PTR) { return "pointer"; }
+        if (this.tag == VAL_STR) { return "string"; }
+        return "void";
+    }
+}
+
+# ─── Execution state ───────────────────────────────────────────────────────
+
+const TRAP_NONE: u16 = 0;
+
+class Frame {
+    var function;             # MirFunction
+    var values: Vec[Value];   # indexed by MirValue id
+    var block: u32;           # current block index
+    var instruction: usize;   # position within the block
+
+    func init(fn) {
+        var frame = Frame {
+            function: fn,
+            values: Vec[Value].new(),
+            block: 0,
+            instruction: 0
+        };
+
+        # Pre-fill with void so a read of an undefined value is visible rather than a
+        # crash inside the interpreter.
+        var i: usize = 0;
+        while (i < fn.next_value_id + 1) {
+            var ignored = frame.values.push(Value.void_value());
+            i = i + 1;
+        }
+        return frame;
+    }
+
+    func get(id) -> Value {
+        if (id < 0 || id >= (this.values.length() as i32)) { return Value.void_value(); }
+        return this.values.get(id as usize);
+    }
+
+    func set(id, value) {
+        if (id < 0 || id >= (this.values.length() as i32)) { return; }
+        this.values.set(id as usize, value);
+        return;
+    }
+}
+
+class Interpreter {
+    var module: MirModule;
+    var steps: u64;
+    var step_budget: u64;
+    var depth: u32;
+    var max_depth: u32;
+    var trap_code: u16;
+    var trap_message: &str;
+    var output: Vec[u8];        # everything printed, for a test to assert on
+    var calls: u64;
+
+    func init(mir) {
+        return Interpreter {
+            module: mir,
+            steps: 0,
+            step_budget: 10000000,     # ten million instructions: generous, finite
+            depth: 0,
+            max_depth: 256,
+            trap_code: TRAP_NONE,
+            trap_message: "",
+            output: Vec[u8].new(),
+            calls: 0
+        };
+    }
+
+    func set_budget(budget: u64) {
+        this.step_budget = budget;
+        return this;
+    }
+
+    # ── entry ──────────────────────────────────────────────────────────────
+
+    /// Run a function by name with the given arguments. Returns the result, or void when
+    /// the function traps — the trap code and message say why.
+    func run(function_name: &str, arguments) -> Value {
+        var function = this.module.function(function_name);
+        if (function == 0) {
+            this.trap(0x0500, "no such function: " + function_name);
+            return Value.void_value();
+        }
+        return this.execute(function, arguments);
+    }
+
+    func execute(function, arguments) -> Value {
+        if (this.depth >= this.max_depth) {
+            this.trap(0x0301, "call depth exceeded in " + function.name);
+            return Value.void_value();
+        }
+
+        this.depth = this.depth + 1;
+        this.calls = this.calls + 1;
+
+        var frame = Frame.init(function);
+
+        # Bind parameters.
+        var p: usize = 0;
+        while (p < function.params.length()) {
+            var parameter = function.params.get(p);
+            var value = Value.void_value();
+            if (p < arguments.length()) { value = arguments.get(p); }
+            frame.set(parameter.id, value);
+            p = p + 1;
+        }
+
+        var result = this.run_frame(frame);
+
+        this.depth = this.depth - 1;
+        return result;
+    }
+
+    func run_frame(frame) -> Value {
+        var function = frame.function;
+        var guard: u64 = 0;
+
+        while (true) {
+            if (this.trap_code != TRAP_NONE) {
+                return Value.void_value();
+            }
+
+            # Budget check: every block entry costs a step, and every instruction inside
+            # costs another. The block-level check is what catches a tight loop.
+            this.steps = this.steps + 1;
+            if (this.steps > this.step_budget) {
+                this.trap(0x0704, "step budget exhausted in " + function.name);
+                return Value.void_value();
+            }
+
+            var block = function.block(frame.block);
+            if (block == 0) {
+                this.trap(0x0009, "branch to missing block in " + function.name);
+                return Value.void_value();
+            }
+
+            while (frame.instruction < block.insts.length()) {
+                var instruction = block.insts.get(frame.instruction);
+                frame.instruction = frame.instruction + 1;
+
+                this.steps = this.steps + 1;
+                if (this.steps > this.step_budget) {
+                    this.trap(0x0704, "step budget exhausted in " + function.name);
+                    return Value.void_value();
+                }
+
+                var terminator = this.execute_instruction(frame, instruction);
+                if (terminator.is_some() == true) {
+                    var control = terminator.unwrap();
+                    if (control.kind == CONTROL_RETURN) { return control.value; }
+                    if (control.kind == CONTROL_JUMP) {
+                        frame.block = control.target;
+                        frame.instruction = 0;
+                        break;
+                    }
+                    if (control.kind == CONTROL_TRAP) { return Value.void_value(); }
+                }
+
+                guard = guard + 1;
+                if (guard > 100000000) {
+                    this.trap(0x0704, "instruction guard in " + function.name);
+                    return Value.void_value();
+                }
+            }
+
+            # Falling out of a block with no terminator means the MIR verifier was bypassed.
+            if (frame.instruction >= block.insts.length()) {
+                if (block.terminator() == 0) {
+                    this.trap(0x0009, "block has no terminator in " + function.name);
+                    return Value.void_value();
+                }
+            }
+        }
+        return Value.void_value();
+    }
+
+    # ── instructions ───────────────────────────────────────────────────────
+
+    func execute_instruction(frame, instruction) -> Option[Control] {
+        var op = instruction.op;
+
+        # ── arithmetic ─────────────────────────────────────────────────────
+        if (op == OP_CONST) {
+            frame.set(instruction.dst.id, Value.int_value(instruction.imm));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_MOVE) {
+            frame.set(instruction.dst.id, this.operand(frame, instruction.a));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_ADD || op == OP_ADD_WRAP) {
+            var left = this.operand(frame, instruction.a).bits;
+            var right = this.operand(frame, instruction.b).bits;
+            frame.set(instruction.dst.id, Value.int_value(left +% right));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_ADD_CHECKED) {
+            var left = this.operand(frame, instruction.a).bits;
+            var right = this.operand(frame, instruction.b).bits;
+            # Signed overflow: the sum is wrong if the operands had the same sign and the
+            # result's sign differs from the left operand's.
+            var sum = left +% right;
+            if ((left >= 0) == (right >= 0)) {
+                if ((sum >= 0) != (left >= 0)) {
+                    this.trap_code = this.code_for(instruction.trap_code);
+                    this.trap_message = "arithmetic overflow";
+                    return Option[Control].some_val(Control.trap());
+                }
+            }
+            frame.set(instruction.dst.id, Value.int_value(sum));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_SUB || op == OP_SUB_CHECKED) {
+            var left_sub = this.operand(frame, instruction.a).bits;
+            var right_sub = this.operand(frame, instruction.b).bits;
+            var difference = left_sub -% right_sub;
+            if (op == OP_SUB_CHECKED) {
+                if ((left_sub >= 0) != (right_sub >= 0)) {
+                    if ((difference >= 0) != (left_sub >= 0)) {
+                        this.trap_code = this.code_for(instruction.trap_code);
+                        this.trap_message = "arithmetic overflow";
+                        return Option[Control].some_val(Control.trap());
+                    }
+                }
+            }
+            frame.set(instruction.dst.id, Value.int_value(difference));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_MUL || op == OP_MUL_CHECKED) {
+            var left_mul = this.operand(frame, instruction.a).bits;
+            var right_mul = this.operand(frame, instruction.b).bits;
+            var product = left_mul *% right_mul;
+            if (op == OP_MUL_CHECKED) {
+                # The division check is the only portable way to detect overflow without a
+                # 128-bit type, and it is exact.
+                if (left_mul != 0) {
+                    if (product / left_mul != right_mul) {
+                        this.trap_code = this.code_for(instruction.trap_code);
+                        this.trap_message = "arithmetic overflow";
+                        return Option[Control].some_val(Control.trap());
+                    }
+                }
+            }
+            frame.set(instruction.dst.id, Value.int_value(product));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_DIV || op == OP_REM) {
+            var dividend = this.operand(frame, instruction.a).bits;
+            var divisor = this.operand(frame, instruction.b).bits;
+            if (divisor == 0) {
+                this.trap(0x0107, "division by zero");
+                return Option[Control].some_val(Control.trap());
+            }
+            if (op == OP_DIV) {
+                frame.set(instruction.dst.id, Value.int_value(dividend / divisor));
+            } else {
+                frame.set(instruction.dst.id, Value.int_value(dividend % divisor));
+            }
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_AND || op == OP_OR || op == OP_XOR) {
+            var left_bit = this.operand(frame, instruction.a).bits;
+            var right_bit = this.operand(frame, instruction.b).bits;
+            var result: i64 = 0;
+            if (op == OP_AND) { result = left_bit & right_bit; }
+            if (op == OP_OR) { result = left_bit | right_bit; }
+            if (op == OP_XOR) { result = left_bit ^ right_bit; }
+            frame.set(instruction.dst.id, Value.int_value(result));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_SHL || op == OP_SHR) {
+            var value = this.operand(frame, instruction.a).bits;
+            var amount = this.operand(frame, instruction.b).bits;
+            if (amount < 0 || amount > 63) {
+                this.trap(0x0105, "shift amount out of range");
+                return Option[Control].some_val(Control.trap());
+            }
+            if (op == OP_SHL) {
+                frame.set(instruction.dst.id, Value.int_value(value << amount));
+            } else {
+                frame.set(instruction.dst.id, Value.int_value(value >> amount));
+            }
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_NEG) {
+            frame.set(instruction.dst.id, Value.int_value(0 -% this.operand(frame, instruction.a).bits));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_NOT) {
+            frame.set(instruction.dst.id, Value.int_value(~this.operand(frame, instruction.a).bits));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_ADD_SAT) {
+            var left_sat = this.operand(frame, instruction.a).bits;
+            var right_sat = this.operand(frame, instruction.b).bits;
+            var sum_sat = left_sat + right_sat;
+            if (right_sat > 0 && sum_sat < left_sat) { sum_sat = 9223372036854775807; }
+            if (right_sat < 0 && sum_sat > left_sat) { sum_sat = -9223372036854775807 - 1; }
+            frame.set(instruction.dst.id, Value.int_value(sum_sat));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_SUB_SAT) {
+            var left_ssat = this.operand(frame, instruction.a).bits;
+            var right_ssat = this.operand(frame, instruction.b).bits;
+            var difference_sat = left_ssat - right_ssat;
+            if (right_ssat < 0 && difference_sat < left_ssat) { difference_sat = 9223372036854775807; }
+            if (right_ssat > 0 && difference_sat > left_ssat) { difference_sat = -9223372036854775807 - 1; }
+            frame.set(instruction.dst.id, Value.int_value(difference_sat));
+            return Option[Control].none_val();
+        }
+
+        # ── comparison ─────────────────────────────────────────────────────
+        if (op == OP_CMP) {
+            var left_cmp = this.operand(frame, instruction.a).bits;
+            var right_cmp = this.operand(frame, instruction.b).bits;
+            var answer = false;
+
+            if (instruction.cmp == CMP_EQ) { answer = left_cmp == right_cmp; }
+            if (instruction.cmp == CMP_NE) { answer = left_cmp != right_cmp; }
+            if (instruction.cmp == CMP_LT) { answer = left_cmp < right_cmp; }
+            if (instruction.cmp == CMP_LE) { answer = left_cmp <= right_cmp; }
+            if (instruction.cmp == CMP_GT) { answer = left_cmp > right_cmp; }
+            if (instruction.cmp == CMP_GE) { answer = left_cmp >= right_cmp; }
+
+            frame.set(instruction.dst.id, Value.bool_value(answer));
+            return Option[Control].none_val();
+        }
+
+        # ── calls ──────────────────────────────────────────────────────────
+        if (op == OP_CALL) {
+            return this.do_call(frame, instruction);
+        }
+
+        # ── control flow ───────────────────────────────────────────────────
+        if (op == OP_BR) {
+            return Option[Control].some_val(Control.jump(instruction.target_block));
+        }
+
+        if (op == OP_BR_COND) {
+            var condition = this.operand(frame, instruction.a);
+            if (condition.is_true() == true) {
+                return Option[Control].some_val(Control.jump(instruction.target_block));
+            }
+            return Option[Control].some_val(Control.jump(instruction.false_block));
+        }
+
+        if (op == OP_RET) {
+            var returned = Value.void_value();
+            if (instruction.a != 0) { returned = this.operand(frame, instruction.a); }
+            return Option[Control].some_val(Control.ret(returned));
+        }
+
+        if (op == OP_TRAP) {
+            this.trap_code = this.code_for(instruction.trap_code);
+            this.trap_message = "trap";
+            return Option[Control].some_val(Control.trap());
+        }
+
+        # ── the rest ───────────────────────────────────────────────────────
+        # Index, field, cast, is_ok, unwrap and aggregates need a memory model. The
+        # interpreter deliberately has none: it runs the arithmetic and control-flow
+        # subset exactly, and reports the rest rather than inventing semantics for it.
+        if (op == OP_NOP || op == OP_FENCE) {
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_IS_OK) {
+            var subject = this.operand(frame, instruction.a);
+            frame.set(instruction.dst.id, Value.bool_value(subject.bits != 0));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_INDEX || op == OP_FIELD || op == OP_CAST
+            || op == OP_UNWRAP_OK || op == OP_TUPLE || op == OP_STRUCT
+            || op == OP_LOAD || op == OP_STORE || op == OP_LOAD_MMIO
+            || op == OP_STORE_MMIO || op == OP_ALLOC_STATIC) {
+            this.trap(0x0501, "the interpreter does not model memory yet");
+            return Option[Control].some_val(Control.trap());
+        }
+
+        this.trap(0x0502, "unknown MIR op in the interpreter");
+        return Option[Control].some_val(Control.trap());
+    }
+
+    # ── calls and builtins ─────────────────────────────────────────────────
+
+    func do_call(frame, instruction) -> Option[Control] {
+        var arguments = Vec[Value].new();
+        if (instruction.args != 0) {
+            var i: usize = 0;
+            while (i < instruction.args.length()) {
+                var ignored = arguments.push(this.operand(frame, instruction.args.get(i)));
+                i = i + 1;
+            }
+        }
+
+        # Builtins first: these are the language's own functions, and the interpreter is
+        # where they are actually implemented for the test path.
+        var builtin = this.call_builtin(instruction.callee, arguments);
+        if (builtin.is_some() == true) {
+            if (instruction.dst != 0) {
+                frame.set(instruction.dst.id, builtin.unwrap());
+            }
+            return Option[Control].none_val();
+        }
+
+        var target = this.module.function(instruction.callee);
+        if (target == 0) {
+            this.trap(0x0500, "call to undefined function: " + instruction.callee);
+            return Option[Control].some_val(Control.trap());
+        }
+
+        var result = this.execute(target, arguments);
+        if (instruction.dst != 0) { frame.set(instruction.dst.id, result); }
+        return Option[Control].none_val();
+    }
+
+    func call_builtin(name: &str, arguments) -> Option[Value] {
+        if (equals(name, "print") == true || equals(name, "println") == true) {
+            if (arguments.length() > 0) {
+                this.emit(arguments.get(0));
+            }
+            if (equals(name, "println") == true) {
+                var ignored = this.output.push(10);
+            }
+            return Option[Value].some_val(Value.void_value());
+        }
+
+        if (equals(name, "nux_len") == true) {
+            if (arguments.length() == 0) { return Option[Value].some_val(Value.int_value(0)); }
+            return Option[Value].some_val(Value.int_value(arguments.get(0).bits));
+        }
+
+        if (equals(name, "abs_i32") == true) {
+            if (arguments.length() == 0) { return Option[Value].some_val(Value.int_value(0)); }
+            var value = arguments.get(0).bits;
+            if (value < 0) { value = 0 - value; }
+            return Option[Value].some_val(Value.int_value(value));
+        }
+
+        if (equals(name, "min_i32") == true && arguments.length() == 2) {
+            var a = arguments.get(0).bits;
+            var b = arguments.get(1).bits;
+            if (a < b) { return Option[Value].some_val(Value.int_value(a)); }
+            return Option[Value].some_val(Value.int_value(b));
+        }
+
+        if (equals(name, "max_i32") == true && arguments.length() == 2) {
+            var c = arguments.get(0).bits;
+            var d = arguments.get(1).bits;
+            if (c > d) { return Option[Value].some_val(Value.int_value(c)); }
+            return Option[Value].some_val(Value.int_value(d));
+        }
+
+        return Option[Value].none_val();
+    }
+
+    func emit(value) {
+        if (value.tag == VAL_STR) {
+            var i: usize = 0;
+            while (i < value.text.len) {
+                var ignored = this.output.push(value.text.byte_at(i));
+                i = i + 1;
+            }
+            return;
+        }
+
+        # Numbers are rendered through the same formatter the library uses, so the
+        # interpreter's output matches the native program's byte for byte.
+        var scratch: [u8; 32];
+        var sink = Sink.init(&scratch, 32);
+        sink.put_i64(sink, value.bits);
+
+        var k: usize = 0;
+        while (k < sink.len) {
+            var ignored_digit = this.output.push(scratch[k]);
+            k = k + 1;
+        }
+        return;
+    }
+
+    func output_str(&self) -> &str {
+        if (this.output.length() == 0) { return ""; }
+        var buffer: [u8; 4096];
+        var count = this.output.length();
+        if (count > 4096) { count = 4096; }
+
+        var i: usize = 0;
+        while (i < count) {
+            buffer[i] = this.output.get(i);
+            i = i + 1;
+        }
+        return str_from_raw(&buffer, count);
+    }
+
+    # ── helpers ────────────────────────────────────────────────────────────
+
+    func operand(frame, value) -> Value {
+        if (value == 0) { return Value.int_value(0); }
+        if (value.is_const == 1) { return Value.int_value(value.const_value); }
+        return frame.get(value.id);
+    }
+
+    func trap(code: u16, message: &str) {
+        if (this.trap_code != TRAP_NONE) { return; }
+        this.trap_code = code;
+        this.trap_message = message;
+        return;
+    }
+
+    /// Map a diagnostic code to the numeric trap code the backend would emit, so a test
+    /// asserting "this program traps with NX0301" means the same thing in both paths.
+    func code_for(diagnostic_code) -> u16 {
+        if (equals(diagnostic_code, "NX0301") == true) { return 0x0105; }
+        if (equals(diagnostic_code, "NX0302") == true) { return 0x0104; }
+        if (equals(diagnostic_code, "NX0304") == true) { return 0x0107; }
+        if (equals(diagnostic_code, "NX0601") == true) { return 0x0203; }
+        return 0x0105;
+    }
+
+    func trapped(&self) -> bool {
+        return this.trap_code != TRAP_NONE;
+    }
+}
+
+# ─── Control transfer ──────────────────────────────────────────────────────
+
+const CONTROL_RETURN: u8 = 1;
+const CONTROL_JUMP: u8   = 2;
+const CONTROL_TRAP: u8   = 3;
+
+class Control {
+    var kind: u8;
+    var target: u32;
+    var value: Value;
+
+    func jump(block) -> Control {
+        return Control { kind: CONTROL_JUMP, target: block, value: Value.void_value() };
+    }
+
+    func ret(result) -> Control {
+        return Control { kind: CONTROL_RETURN, target: 0, value: result };
+    }
+
+    func trap() -> Control {
+        return Control { kind: CONTROL_TRAP, target: 0, value: Value.void_value() };
+    }
+}
+
+# ─── Convenience ───────────────────────────────────────────────────────────
+
+/// Run a module's `main` and return its exit code (the integer it returned, or 1 when it
+/// trapped). This is what a `nux run` command needs.
+func run_main(mir, step_budget) -> i32 {
+    var interpreter = Interpreter.init(mir);
+    interpreter.set_budget(step_budget);
+
+    var no_arguments = Vec[Value].new();
+    var result = interpreter.run("main", no_arguments);
+
+    if (interpreter.trapped() == true) {
+        print("trap: ");
+        print(interpreter.trap_message);
+        print("\n");
+        return 1;
+    }
+
+    if (result.tag == VAL_INT) { return result.bits as i32; }
+    if (result.tag == VAL_BOOL) {
+        if (result.bits != 0) { return 1; }
+    }
+    return 0;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

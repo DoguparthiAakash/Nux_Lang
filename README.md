@@ -175,6 +175,8 @@ concrete:
   (stage1), stage1 builds it again (stage2), and the two must be byte-identical.
 
 ```bash
+nux run main.nux   # execute in the MIR interpreter — no image, no target
+nux doctor         # preflight: build lists, imports, cycles, seed
 nux self verify    # check the pinned seed hash
 nux self build     # stage0 -> stage1 -> stage2, then compare
 nux self test      # run the suite with the compiler that will ship
