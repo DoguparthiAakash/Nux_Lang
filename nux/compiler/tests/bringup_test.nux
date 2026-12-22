@@ -1,0 +1,238 @@
+# bringup_test.nux — clock arithmetic and watchdog discipline
+#
+# Two things that are decided on paper and only discovered on a board: whether a derived timing is inside
+# tolerance, and whether a watchdog window matches the loop it is protecting. Both are pure arithmetic, so
+# both can be tested here — which is the point, because a wrong baud divider looks exactly like a bad cable.
+#
+#   nux run nux/compiler/tests/bringup_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "bare/clock";
+import "bare/watchdog";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("bring-up suite\n");
+
+    test_pll_frequency();
+    test_pll_limits();
+    test_uart_divider();
+    test_timer_reload();
+    test_reset_cause();
+    test_watchdog_window();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the PLL arithmetic ─────────────────────────────────────────────────
+func test_pll_frequency() {
+    # 8 MHz crystal, /2 pre-divider, ×16 multiplier, /2 post-divider = 64 MHz.
+    var node = ClockNode.init(SOURCE_PLL, 8000000, 2, 16, 2);
+    check_int(node.frequency_hz() as i64, 64000000, "8 MHz /2 *16 /2 is 64 MHz");
+
+    # A different shape reaching the same answer: 16 MHz /4 *16 /1 = 64 MHz.
+    var other = ClockNode.init(SOURCE_PLL, 16000000, 4, 16, 1);
+    check_int(other.frequency_hz() as i64, 64000000, "a different tree gives the same clock");
+
+    # A non-PLL source passes through unchanged.
+    var crystal = ClockNode.init(SOURCE_HSE, 16000000, 1, 1, 1);
+    check_int(crystal.frequency_hz() as i64, 16000000, "a direct source is its own frequency");
+
+    # A zero divider is a configuration error, not a divide-by-zero.
+    var broken = ClockNode.init(SOURCE_PLL, 8000000, 0, 16, 2);
+    check_int(broken.frequency_hz() as i64, 0, "a zero divider reports zero rather than crashing");
+    check(broken.is_valid(100000000) == false, "and is rejected as invalid");
+}
+
+# ── 2. limits ─────────────────────────────────────────────────────────────
+func test_pll_limits() {
+    var fast = ClockNode.init(SOURCE_PLL, 8000000, 2, 24, 2);
+    check_int(fast.frequency_hz() as i64, 96000000, "the arithmetic gives 96 MHz");
+
+    # The same node against two different parts: one accepts it, one does not. This is why the limit comes
+    # from the descriptor rather than being baked into the library.
+    check(fast.is_valid(100000000) == true, "a 100 MHz part accepts 96 MHz");
+    check(fast.is_valid(72000000) == false, "a 72 MHz part refuses it");
+}
+
+# ── 3. UART divider and tolerance ─────────────────────────────────────────
+func test_uart_divider() {
+    # 64 MHz into 115200 baud: divider 555, actual 115315, error about 0.1%.
+    var divider = uart_divider(64000000, 115200, 20);
+    check(divider.is_ok() == true, "a standard baud rate divides within tolerance");
+    if (divider.is_ok() == true) {
+        check_int(divider.unwrap() as i64, 555, "the divider is 555");
+    }
+
+    # A clock that cannot reach the rate.
+    check(uart_divider(1000, 115200, 20).is_err() == true, "a clock too slow is refused");
+
+    # A rate that divides badly enough to exceed a tight tolerance.
+    var tight = uart_divider(64000000, 921600, 1);
+    check(tight.is_err() == true, "a 1 per-mille tolerance is refused where 20 is accepted");
+
+    # Zero baud is a configuration error, not a divide-by-zero.
+    check(uart_divider(64000000, 0, 20).is_err() == true, "zero baud is refused");
+}
+
+# ── 4. timer reload ───────────────────────────────────────────────────────
+func test_timer_reload() {
+    # 64 MHz, 1 ms period = 64000 ticks.
+    var reload = timer_reload(64000000, 1000);
+    check(reload.is_ok() == true, "1 ms at 64 MHz is computable");
+    if (reload.is_ok() == true) {
+        check_int(reload.unwrap() as i64, 64000, "the reload value is 64000");
+    }
+
+    # A period that does not fit a 24-bit reload must be refused, not truncated.
+    check(timer_reload(64000000, 1000000).is_err() == true, "a one-second period does not fit");
+
+    # And a period shorter than one tick.
+    check(timer_reload(1000, 1).is_err() == true, "a sub-tick period is refused");
+}
+
+# ── 5. reset cause decoding ───────────────────────────────────────────────
+func test_reset_cause() {
+    var power_on = ResetCause.init(CAUSE_POWER_ON);
+    check(power_on.is_cold == true, "a power-on reset is cold");
+    check(power_on.is_fault == false, "and not a fault");
+    check(equals(power_on.describe(), "power-on ") == true, "it describes as power-on");
+
+    var watchdog = ResetCause.init(CAUSE_WATCHDOG);
+    check(watchdog.is_fault == true, "a watchdog reset is a fault");
+    check(watchdog.is_cold == false, "and not cold, so the state was preserved");
+    check(equals(watchdog.describe(), "watchdog ") == true, "it describes as watchdog");
+
+    # The interesting case: a brownout that then tripped the watchdog. Both facts matter.
+    var combined = ResetCause.init(CAUSE_BROWNOUT | CAUSE_WATCHDOG);
+    check(combined.is_cold == true, "a brownout makes it cold");
+    check(combined.is_fault == true, "and the watchdog makes it a fault");
+    check(equals(combined.describe(), "brownout watchdog ") == true,
+        "both causes are named, in order");
+
+    # A register that reads zero is an unknown cause rather than "no cause".
+    var unknown = ResetCause.init(CAUSE_UNKNOWN);
+    check(equals(unknown.describe(), "unknown") == true, "an empty register is reported as unknown");
+}
+
+# ── 6. the watchdog window ────────────────────────────────────────────────
+func test_watchdog_window() {
+    # A loop that should take between 10 and 20 ticks between refreshes.
+    var watchdog = WindowWatchdog.init(0x40000000, 10, 20);
+
+    # Inside the window: accepted.
+    var on_time = watchdog.refresh(15);
+    check(on_time.is_ok() == true, "a refresh inside the window is accepted");
+    check_int(watchdog.refreshes as i64, 1, "it is counted");
+
+    # Too early: the loop skipped work. Refused and counted, not silently accepted.
+    var early = watchdog.refresh(20);       # 5 ticks after the previous refresh at 15
+    check(early.is_err() == true, "a refresh before the window opens is refused");
+    check_int(watchdog.early as i64, 1, "the early refresh is counted");
+    check_int(watchdog.refreshes as i64, 1, "and is not counted as a refresh");
+
+    # Too late: the loop overran.
+    var late = watchdog.refresh(50);        # 35 ticks after 15
+    check(late.is_err() == true, "a refresh after the window closes is refused");
+    check_int(watchdog.late as i64, 1, "the late refresh is counted");
+
+    # The counts are what a boot report shows, and they are the evidence that the loop misbehaved even
+    # though the watchdog never fired.
+    check(watchdog.early + watchdog.late == 2, "both violations are recorded");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

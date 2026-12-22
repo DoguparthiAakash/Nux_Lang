@@ -195,6 +195,8 @@ The low-level layer is written in Nux, including the parts that are traditionall
 | linker script written by hand | `nux_backend/script.nux` — generated from the target descriptor, symbols included |
 | ISR prologue/epilogue in asm | `nux_backend/trampoline.nux` — per-architecture, generated |
 | `putchar` over UART, `HAL_GetTick` | `nuxstd/bare/sys_bare.nux` — bounded UART writes, wrap-safe ticks |
+| clock/PLL setup with `while (!lock);` | `bare/clock.nux` — bounded lock wait, revert on failure, derived timings checked |
+| watchdog refreshed from a timer ISR | `bare/watchdog.nux` — window watchdog, early and late both counted, reset cause decoded |
 | LDREX/STREX or `__atomic_*` | `AtomicU32` with `has_compare_exchange()` telling you the truth per core |
 
 Only three things remain as intrinsics: the stack pointer initialisation the backend emits before `_start`,
