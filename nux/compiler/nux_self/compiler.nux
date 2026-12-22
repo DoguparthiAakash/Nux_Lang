@@ -389,6 +389,20 @@ func stdlib_sources() -> Vec[&str] {
 
 /// The compiler's own sources, in dependency order. This list is the compiler's
 /// build script — and it is Nux source, which is the point.
+/// Sources compiled only for bare-metal targets.
+///
+/// Kept out of `stdlib_sources` on purpose: these modules declare intrinsics the hosted backend does not
+/// provide (`cpu_wfi`, `cpu_disable_interrupts`), so a hosted build that included them would fail to link
+/// for no useful reason. A bare build compiles the hosted core plus this list.
+func bare_sources() -> Vec[&str] {
+    var list = Vec[&str].new();
+    var ignored = list.push("lib/nuxstd/core/atomic.nux");
+    ignored = list.push("lib/nuxstd/core/mmio.nux");
+    ignored = list.push("lib/nuxstd/bare/start.nux");
+    ignored = list.push("lib/nuxstd/bare/vectors.nux");
+    return list;
+}
+
 func compiler_sources() -> Vec[&str] {
     var list = Vec[&str].new();
     var ignored = list.push("nux/compiler/nux_diagnostics/diagnostics.nux");

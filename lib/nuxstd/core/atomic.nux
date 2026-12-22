@@ -1,0 +1,254 @@
+/// nuxstd::core::atomic — the operations that have to be indivisible
+///
+/// Two things in this module are unusual for a systems library, and both are about honesty:
+///
+///   1. **Capability is queried, not assumed.** `has_compare_exchange()` answers false on a Cortex-M0,
+///      because ARMv6-M has no LDREX/STREX and no CAS instruction. A library that pretends otherwise is a
+///      library that produces a data race on exactly the cheapest part in the fleet.
+///   2. **The fallback is stated.** On cores without CAS, `compare_exchange` runs inside a critical section
+///      — interrupts disabled. That is atomic with respect to interrupts and **not** atomic with respect to
+///      a second core. On a single-core part that is the whole problem; on a multicore part it is not, and
+///      the documentation says so rather than letting a caller discover it.
+///
+/// The memory model is deliberately simple: every operation here is sequentially consistent, and there is no
+/// "relaxed" variant. On a single-issue microcontroller the cost of the stronger ordering is one barrier in
+/// the places where it matters, and a subtle memory-ordering bug is not something a flight program should be
+/// able to express.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Capabilities ──────────────────────────────────────────────────────────
+
+/// Does this core have an atomic compare-and-swap?
+///
+/// ARMv6-M: no. ARMv7-M and later: yes (LDREX/STREX). RISC-V with the A extension: yes. The backend answers
+/// from the target descriptor, so this is a compile-time constant per target.
+@[builtin = "cpu_has_cas"]
+func has_compare_exchange() -> bool;
+
+/// Does this core have a 32-bit atomic add?
+@[builtin = "cpu_atomic_add"]
+func atomic_add_raw(address: *u32, value: u32) -> u32;
+
+/// The raw CAS. Only valid when `has_compare_exchange()` is true; calling it on a core without the
+/// instruction is a link error rather than a wrong answer, which is the failure mode to prefer.
+@[builtin = "cpu_compare_exchange"]
+func compare_exchange_raw(address: *u32, expected: u32, desired: u32) -> bool;
+
+# ─── Barriers ──────────────────────────────────────────────────────────────
+
+@[builtin = "cpu_data_barrier"]
+func data_barrier();
+
+@[builtin = "cpu_instruction_barrier"]
+func instruction_barrier();
+
+@[builtin = "cpu_disable_interrupts"]
+func disable_interrupts() -> u32;
+
+@[builtin = "cpu_enable_interrupts"]
+func enable_interrupts(mask: u32);
+
+# ─── Critical section ──────────────────────────────────────────────────────
+
+/// A critical section that nests.
+///
+/// The nesting depth is the whole reason this is a type rather than a pair of calls: a driver that takes a
+/// critical section while another driver already holds one must not re-enable interrupts when it finishes.
+/// A counter fixes that, and the counter has to live in one place — here.
+class CriticalSection {
+    var depth: u32;
+    var saved_mask: u32;
+
+    func init() -> CriticalSection {
+        return CriticalSection { depth: 0, saved_mask: 0 };
+    }
+
+    func enter(&mut self) {
+        if (this.depth == 0) {
+            this.saved_mask = disable_interrupts();
+        }
+        this.depth = this.depth + 1;
+        return;
+    }
+
+    func leave(&mut self) {
+        if (this.depth == 0) {
+            # Leaving without entering is a bug in the caller, and silently enabling interrupts here would
+            # hide it. The depth stays at zero and nothing changes.
+            return;
+        }
+
+        this.depth = this.depth - 1;
+        if (this.depth == 0) {
+            enable_interrupts(this.saved_mask);
+        }
+        return;
+    }
+
+    func is_held(&self) -> bool {
+        return this.depth > 0;
+    }
+}
+
+var CRITICAL: CriticalSection;
+
+/// Run a function inside a critical section. The alternative — every caller remembering to pair enter and
+/// leave across every early return — is how a system ends up with interrupts permanently disabled.
+func with_interrupts_disabled(work) {
+    CRITICAL.enter();
+    work();
+    CRITICAL.leave();
+    return;
+}
+
+# ─── Atomic cell ───────────────────────────────────────────────────────────
+
+/// A 32-bit word that can be read and written atomically.
+///
+/// The cell does not own storage: it points at a word the caller placed, which is what lets the same type
+/// describe a static flag, a field in a struct shared with an interrupt handler, and a hardware register.
+class AtomicU32 {
+    var address: *u32;
+
+    func init(storage: *u32) -> AtomicU32 {
+        return AtomicU32 { address: storage };
+    }
+
+    /// Load with acquire ordering: reads before this point cannot move after it.
+    func load(&self) -> u32 {
+        var value = *(this.address);
+        data_barrier();
+        return value;
+    }
+
+    /// Store with release ordering: writes before this point cannot move after it.
+    func store(&self, value: u32) {
+        data_barrier();
+        *(this.address) = value;
+        return;
+    }
+
+    /// Add and return the previous value. Used for sequence counters and for claiming a slot.
+    func fetch_add(&self, value: u32) -> u32 {
+        if (has_compare_exchange() == true) {
+            return atomic_add_raw(this.address, value);
+        }
+
+        # Fallback: a critical section. Correct on a single core, and documented as such.
+        CRITICAL.enter();
+        var previous = *(this.address);
+        *(this.address) = previous +% value;
+        CRITICAL.leave();
+        return previous;
+    }
+
+    /// Compare and swap: if the value is `expected`, replace it with `desired`.
+    ///
+    /// Returns true when the swap happened. The loop-free form is deliberate: a caller that wants a
+    /// retry loop writes one, and a caller that wants to know it lost writes a branch. A library that loops
+    /// internally can spin forever, and a spin loop with no bound is the thing this language exists to
+    /// reject.
+    func compare_exchange(&self, expected: u32, desired: u32) -> bool {
+        if (has_compare_exchange() == true) {
+            return compare_exchange_raw(this.address, expected, desired);
+        }
+
+        CRITICAL.enter();
+        var current = *(this.address);
+        var swapped = false;
+        if (current == expected) {
+            *(this.address) = desired;
+            swapped = true;
+        }
+        CRITICAL.leave();
+        return swapped;
+    }
+
+    /// Exchange unconditionally, returning the previous value.
+    func swap(&self, value: u32) -> u32 {
+        CRITICAL.enter();
+        var previous = *(this.address);
+        *(this.address) = value;
+        CRITICAL.leave();
+        return previous;
+    }
+
+    /// Set a single bit atomically. The commonest operation in a driver: a flag an interrupt sets and the
+    /// main loop clears.
+    func set_bit(&self, bit: u32) -> bool {
+        if (bit > 31) { return false; }
+        var mask: u32 = 1 << bit;
+
+        var done = false;
+        var guard: u32 = 0;
+        while (done == false && guard < 16) {
+            var current = this.load();
+            done = this.compare_exchange(current, current | mask);
+            guard = guard + 1;
+        }
+        return done;
+    }
+
+    func clear_bit(&self, bit: u32) -> bool {
+        if (bit > 31) { return false; }
+        var mask: u32 = 1 << bit;
+
+        var done = false;
+        var guard: u32 = 0;
+        while (done == false && guard < 16) {
+            var current = this.load();
+            done = this.compare_exchange(current, current & ~mask);
+            guard = guard + 1;
+        }
+        return done;
+    }
+
+    func test_bit(&self, bit: u32) -> bool {
+        if (bit > 31) { return false; }
+        return (this.load() & (1 << bit)) != 0;
+    }
+}
+
+# ─── Spin lock ─────────────────────────────────────────────────────────────
+
+/// A lock built from the atomic cell, with a bounded spin.
+///
+/// Unbounded spinning in a flight program is a hang waiting for a scheduler that does not exist, so `acquire`
+/// takes a bound and reports failure. The caller decides what to do about a lock it could not take — usually
+/// enter safe state, which is a decision the library must not make.
+class SpinLock {
+    var cell;
+    var acquisitions: u32;
+    var failures: u32;
+
+    func init(storage: *u32) -> SpinLock {
+        *(storage) = 0;
+        return SpinLock { cell: AtomicU32.init(storage), acquisitions: 0, failures: 0 };
+    }
+
+    func acquire(&mut self, max_attempts: u32) -> bool {
+        var attempt: u32 = 0;
+        while (attempt < max_attempts) {
+            if (this.cell.compare_exchange(0, 1) == true) {
+                this.acquisitions = this.acquisitions + 1;
+                return true;
+            }
+            attempt = attempt + 1;
+        }
+
+        this.failures = this.failures + 1;
+        return false;
+    }
+
+    func release(&mut self) {
+        this.cell.store(0);
+        return;
+    }
+
+    func is_locked(&self) -> bool {
+        return this.cell.load() != 0;
+    }
+}

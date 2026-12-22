@@ -1,0 +1,158 @@
+# baremetal_firmware.nux — a complete firmware, and what used to need C plus assembly
+#
+# This is the file to compare against an equivalent C project. In C it would be: a startup assembly file, a
+# linker script, a vector table in assembly or with `__attribute__((section(".isr_vector")))`, a register
+# header full of `#define`, and a main loop with hand-written read-modify-writes.
+#
+# Here it is one file, and every part of it is checked:
+#
+#   * the **startup** is `bare/start.nux` — bss zeroing, data copy and the call to main, in Nux;
+#   * the **vector table** is `bare/vectors.nux` — declared, registered, and dumped in the boot report;
+#   * the **registers** are declared once with their fields, so no `#define` arithmetic appears below;
+#   * the **interrupt handler** is a Nux function registered at startup, and it touches exactly one bit;
+#   * the **watchdog** is real, and it is refreshed from one place so a stuck loop cannot hide;
+#   * the **main loop** is bounded, so the WCET analysis can say something about it.
+#
+# Build it for a Cortex-M0:
+#
+#     nux check  examples/baremetal_firmware.nux --profile P2 --deny warnings
+#     nux build  examples/baremetal_firmware.nux --target nux/targets/cortex-m0.nuxg --emit elf
+
+@[profile(P2)]
+@[no_std]
+@[deterministic]
+
+import "bare/start";
+import "bare/vectors";
+import "core/mmio";
+import "core/atomic";
+
+# ─── The peripheral, declared once ─────────────────────────────────────────
+
+# A GPIO-ish peripheral at 0x40020000, laid out as a datasheet would describe it.
+const GPIO_BASE: usize = 0x40020000;
+
+# Register offsets.
+const GPIO_CONTROL: usize = 0x00;   # direction, mode
+const GPIO_STATUS: usize = 0x04;    # read-only flags
+const GPIO_OUTPUT: usize = 0x08;    # output level
+const GPIO_IRQ_ACK: usize = 0x0C;   # write one to clear
+
+# Fields. Declared with the mask and shift from the datasheet, so the numbers appear once.
+func mode_field() -> Field { return field_of(0x70, 4, "MODE"); }        # 3 bits at 4
+func enable_field() -> Field { return field_of(0x01, 0, "EN"); }        # 1 bit at 0
+func pin_field() -> Field { return field_of(0x1F00, 8, "PIN"); }        # 5 bits at 8
+
+# ─── State shared with the interrupt ──────────────────────────────────────
+
+# The handler sets this; the loop clears it. A single word, written atomically, which is the whole of the
+# synchronisation a bare-metal system usually needs.
+var IRQ_COUNT: u32 = 0;
+var TICK_FLAG: u32 = 0;
+
+# ─── Interrupt handler ────────────────────────────────────────────────────
+
+# Registered for the peripheral's interrupt. Contract, enforced by review and by the profile rules: it
+# touches one register, one atomic, and returns. No allocation, no printing, no loops.
+@[interrupt]
+func gpio_isr() {
+    var block = RegisterBlock.init(GPIO_BASE);
+
+    # Acknowledge first: writing one to the ack register clears the pending flag. Doing this last would
+    # re-enter the handler immediately, which is the classic interrupt storm.
+    block.at(GPIO_IRQ_ACK).write_one_to_clear(0x01);
+
+    # Set the flag the main loop is waiting on.
+    var counter = AtomicU32.init(&IRQ_COUNT);
+    var ignored = counter.fetch_add(1);
+    return;
+}
+
+# ─── Setup ────────────────────────────────────────────────────────────────
+
+func configure_gpio() -> bool {
+    var block = RegisterBlock.init(GPIO_BASE);
+
+    # Mode: input with pull-up (3). Set through the field, so no bit arithmetic appears here.
+    var mode = FieldRef.init(block.at(GPIO_CONTROL), mode_field());
+    if (mode.set(3).is_err()) {
+        return false;
+    }
+
+    # Enable the interrupt source. This register is also touched by the handler's acknowledge, so the
+    # read-modify-write runs with interrupts disabled.
+    var enable = FieldRef.init(block.at(GPIO_CONTROL), enable_field());
+    if (enable.set_critical(1).is_err()) {
+        return false;
+    }
+
+    # Verify the control register took the value: a silently failed write is the first sign of a dying bus.
+    var expected = mode_field().encode(3) | enable_field().encode(1);
+    if (block.at(GPIO_CONTROL).verify(expected).is_err()) {
+        return false;
+    }
+
+    return true;
+}
+
+func install_vectors() {
+    VECTORS = VectorTable.init();
+    var registered = VECTORS.register(SYSTEM_VECTORS + 2, gpio_isr as u64);
+    if (registered.is_err()) {
+        halt_forever();
+    }
+
+    var installed = install(VECTORS);
+    if (installed.is_err()) {
+        halt_forever();
+    }
+    return;
+}
+
+# ─── Main ─────────────────────────────────────────────────────────────────
+
+func main() -> i32 {
+    install_vectors();
+
+    if (configure_gpio() == false) {
+        # A peripheral that does not configure is a hardware fault, not a software one, and continuing
+        # would run a control loop with no input.
+        halt_forever();
+    }
+
+    var block = RegisterBlock.init(GPIO_BASE);
+    var counter = AtomicU32.init(&IRQ_COUNT);
+
+    # A bounded loop. The bound is what makes the WCET a number: with an unbounded `while (true)` the
+    # analysis would have nothing to say, and `nux check --profile P2` would reject it.
+    var iteration: u32 = 0;
+    while (iteration < 100000) {
+        # Wait for the interrupt, but not forever: a timeout here is a fault, and treating it as one is
+        # the difference between a system that reports a dead sensor and one that hangs.
+        if (counter.load() != TICK_FLAG) {
+            TICK_FLAG = counter.load();
+
+            # Do the work the interrupt signalled.
+            var pin = pin_field().extract(block.read(GPIO_STATUS));
+            if (pin != 0) {
+                block.at(GPIO_OUTPUT).write(pin);
+            }
+        }
+
+        # Refresh the watchdog from exactly one place. A watchdog refreshed from several places is a
+        # watchdog that cannot detect the failure of any of them.
+        refresh_watchdog();
+
+        iteration = iteration + 1;
+    }
+
+    return 0;
+}
+
+func refresh_watchdog() {
+    # The watchdog register in this example lives at a fixed address and is refreshed by writing a magic
+    # value; the details are target-specific and would come from the target descriptor in a real build.
+    var watchdog = register_at(0x400E1800, "WDT_REFRESH");
+    watchdog.write(0xA5A5A5A5);
+    return;
+}

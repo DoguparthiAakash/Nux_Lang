@@ -132,6 +132,7 @@ class Doctor {
         this.load_lists();
         this.check_library_files_exist();
         this.check_compiler_files_exist();
+        this.check_bare_files_exist();
         this.check_imports_resolve();
         this.check_no_cycles();
         this.check_manifest();
@@ -228,6 +229,26 @@ class Doctor {
             if (fs.exists(path) == false) {
                 this.report.error("build-list", "library file is listed but missing: " + path,
                     "create the file, or remove it from the list in nux_self/compiler.nux");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    func check_bare_files_exist() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var bare = Vec[&str].new();
+        var ignored = bare.push("lib/nuxstd/core/atomic.nux");
+        ignored = bare.push("lib/nuxstd/core/mmio.nux");
+        ignored = bare.push("lib/nuxstd/bare/start.nux");
+        ignored = bare.push("lib/nuxstd/bare/vectors.nux");
+
+        var i: usize = 0;
+        while (i < bare.length()) {
+            if (fs.exists(bare.get(i)) == false) {
+                this.report.error("bare", "bare-metal source is listed but missing: " + bare.get(i),
+                    "create the file, or remove it from bare_sources in nux_self/compiler.nux");
             }
             i = i + 1;
         }

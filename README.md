@@ -181,6 +181,22 @@ for bit on any target:
 | scipy.stats | `nuxml/stats.nux` — variance, percentiles, correlation, line fit, entropy |
 | torch | `nuxml/autograd.nux` — explicit tape, reverse-mode gradients, Linear, SGD, Adam |
 
+### Replacing C and assembly
+
+The low-level layer is written in Nux, including the parts that are traditionally assembly:
+
+| Traditionally | Here |
+|---|---|
+| `crt0.S` — zero bss, copy data, call main | `nuxstd/bare/start.nux` |
+| vector table in asm or `__attribute__((section))` | `nuxstd/bare/vectors.nux` + `@[interrupt]` |
+| `#define` bit arithmetic in a register header | `nuxstd/core/mmio.nux` — `Register`, `Field`, `FieldRef` |
+| `volatile` + hand-written barriers | `core/mmio` writes a barrier before and after every device access |
+| `__disable_irq()` pairs | `core/atomic.nux` — a nesting critical section |
+| LDREX/STREX or `__atomic_*` | `AtomicU32` with `has_compare_exchange()` telling you the truth per core |
+
+Only three things remain as intrinsics: the stack pointer initialisation the backend emits before `_start`,
+the `wfi`/barrier/`cpsid` instructions, and the CAS instruction on cores that have one.
+
 ### Packages and documentation
 
 - `nux_pkg/semver.nux` — `1.2.3`, `^1.2.3`, `~1.2.3`, `>=1.2.3`, with the caret's 0.x rule handled
