@@ -181,6 +181,21 @@ for bit on any target:
 | scipy.stats | `nuxml/stats.nux` — variance, percentiles, correlation, line fit, entropy |
 | torch | `nuxml/autograd.nux` — explicit tape, reverse-mode gradients, Linear, SGD, Adam |
 
+### Fitting in kilobytes
+
+A program declares what it is allowed to cost, and the build fails if it costs more:
+
+```nux
+@[budget(ram = 8192, flash = 65536, stack = 1024)]
+```
+
+`nux_analysis/footprint.nux` measures static RAM, worst-case stack, code size and per-function frames; the
+report ranks the largest frames, because one oversized frame is usually the whole overage. `lib/nuxstd/tiny`
+is the runtime subset for 8 KB parts: a polled UART, three printing functions and a 12-byte scratch buffer, no
+allocation anywhere.
+
+See [docs/FOOTPRINT.md](docs/FOOTPRINT.md) for the numbers and the trade-offs.
+
 ### Replacing C and assembly
 
 The low-level layer is written in Nux, including the parts that are traditionally assembly:

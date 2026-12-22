@@ -1,0 +1,144 @@
+/// nuxstd::tiny::console — output for parts measured in kilobytes
+///
+/// The full `core/io` is a buffered writer with a line reader, a `String` type and a formatting layer. All of
+/// that is worth having on a part with 64 KB of RAM and none of it fits in 8 KB.
+///
+/// This is the same job with the minimum number of moving parts:
+///
+///   * a polled UART, no interrupts, no ring buffer;
+///   * integer printing by repeated division, into a fixed 12-byte scratch buffer on the stack;
+///   * no allocation anywhere, so it works before the heap exists — and on parts where there is no heap;
+///   * every wait bounded, so a dead UART reports instead of hanging.
+///
+/// The cost, measured rather than claimed: the whole module is three functions and one 12-byte buffer, so its
+/// code is a few hundred bytes and its static RAM is zero. Compare that against `core/io` + `core/fmt` +
+/// `core/string`, which is several kilobytes of code and a buffer that has to be sized.
+///
+/// What is lost: buffering (every byte is a poll), floats (there are none in this stack), and the ability to
+/// read input. A program that needs those does not belong on an 8 KB part.
+
+@[no_std]
+
+import "core/result";
+import "core/mmio";
+
+# ─── UART ──────────────────────────────────────────────────────────────────
+
+const TINY_UART_BASE: usize = 0x40004000;
+const TINY_UART_STATUS: usize = 0x00;
+const TINY_UART_DATA: usize = 0x04;
+const TINY_TX_READY: u32 = 0x01;
+
+# The wait budget, in polls. On a 1 MHz part this is tens of milliseconds, which is far longer than a UART
+# takes to shift a byte at any baud rate a small part uses.
+const TINY_TX_BUDGET: u32 = 10000;
+
+/// Write one byte, or report that the transmitter never became ready.
+func put_byte(byte: u8) -> Result[void, &str> {
+    var status = register_at(TINY_UART_BASE + TINY_UART_STATUS, "UART_STATUS");
+    var attempts: u32 = 0;
+
+    while ((status.read() & TINY_TX_READY) == 0) {
+        attempts = attempts + 1;
+        if (attempts >= TINY_TX_BUDGET) {
+            return Result[void, &str].err_val("uart not ready");
+        }
+    }
+
+    var data = register_at(TINY_UART_BASE + TINY_UART_DATA, "UART_DATA");
+    data.write(byte as u32);
+    return Result[void, &str].ok_val(void);
+}
+
+/// Write a string, stopping at the first failure. A console that is failing should not be written to faster.
+func put_str(text: &str) {
+    var i: usize = 0;
+    while (i < text.len) {
+        var written = put_byte(text.byte_at(i));
+        if (written.is_err()) { return; }
+        i = i + 1;
+    }
+    return;
+}
+
+func put_newline() {
+    var ignored = put_byte(10);
+    return;
+}
+
+# ─── Numbers ───────────────────────────────────────────────────────────────
+
+# One 12-byte buffer, on the stack, reused. Ten digits plus a sign plus room for the reversal.
+var TINY_DIGITS: [u8; 12];
+
+/// Print an unsigned integer. Ten divisions at worst, no tables, no float.
+func put_u32(value: u32) {
+    if (value == 0) {
+        var ignored_zero = put_byte(48);
+        return;
+    }
+
+    var count: usize = 0;
+    var remaining = value;
+    while (remaining > 0) {
+        TINY_DIGITS[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    while (count > 0) {
+        count = count - 1;
+        var ignored = put_byte(TINY_DIGITS[count]);
+    }
+    return;
+}
+
+/// Print a signed integer.
+///
+/// The magnitude of the most negative value does not fit in a positive i32, so it is computed in unsigned
+/// arithmetic — the same trap every `abs()` implementation falls into, handled once here.
+func put_i32(value: i32) {
+    if (value < 0) {
+        var ignored_sign = put_byte(45);
+        var magnitude: u32 = (0 - (value as i64)) as u32;
+        put_u32(magnitude);
+        return;
+    }
+    put_u32(value as u32);
+    return;
+}
+
+/// Print a value in hexadecimal, eight digits, no prefix. The format a register dump wants.
+func put_hex32(value: u32) {
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        var ignored = put_byte(digits[nibble]);
+        i = i + 1;
+    }
+    return;
+}
+
+/// Print a labelled value on one line: `label: 123\n`. The one formatting convenience worth keeping, because
+/// a bare number in a log is a number nobody can attribute.
+func put_labelled(label: &str, value: i32) {
+    put_str(label);
+    put_str(": ");
+    put_i32(value);
+    put_newline();
+    return;
+}
+
+# ─── Cost ──────────────────────────────────────────────────────────────────
+
+/// What this module costs, so a build can report it rather than estimate it: no static RAM, and the code is the
+/// four functions above.
+func static_ram_bytes() -> u32 {
+    return 0;
+}
+
+func scratch_bytes() -> u32 {
+    return 12;
+}

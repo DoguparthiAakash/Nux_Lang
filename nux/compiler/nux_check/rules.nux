@@ -246,6 +246,16 @@ func catalogue() {
         "function exceeds its declared @[wcet]",
         "shorten the loop, or raise the budget with a timing justification"));
 
+    # The two footprint rules. Separate from the stack rule because the fixes differ: RAM over means fewer
+    # globals or a smaller pool, flash over means less code, stack over means a shallower call chain.
+    rules.append(rule("NX0704", "static RAM budget exceeded", "P1", 0,
+        "globals, statics and pools exceed the declared @[budget(ram = ...)]",
+        "shrink the largest frames, drop a static pool, or raise the budget with a justification"));
+
+    rules.append(rule("NX0705", "code size budget exceeded", "P1", 0,
+        "estimated code exceeds the declared @[budget(flash = ...)]",
+        "remove uncalled modules, or avoid generic instantiation on a flash-constrained part"));
+
     return rules;
 }
 
