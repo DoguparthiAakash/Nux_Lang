@@ -295,6 +295,28 @@ nux compat src/control.nux     # edition, guarantee, and deprecated names in use
 
 The full policy is in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
+## Hardware
+
+`nux/targets/catalogue.nux` describes ten parts, smallest first — the range is the claim, and the catalogue is where it is
+checked:
+
+| Part | Word | RAM | Notes |
+|---|---|---|---|
+| ATtiny25 | 8-bit | 128 B | 2 KB flash; no multiply, no divide, no 32-bit access |
+| ATmega328P | 8-bit | 2 KB | adds multiply and 16-bit access |
+| MSP430G2553 | 16-bit | 512 B | no divide; no compare-and-swap |
+| Cortex-M0 | 32-bit | 4 KB | ARMv6-M: no divide, no CAS — both emulated |
+| Cortex-M3 | 32-bit | 64 KB | ARMv7-M: everything native |
+| Cortex-M4F | 32-bit | 192 KB | adds an FPU, described and deliberately unused |
+| Cortex-M33 | 32-bit | 256 KB | ARMv8-M with TrustZone; secure peripheral alias |
+| RV32EC | 32-bit | 4 KB | 16 registers, no multiply, no atomics |
+| RV32IMAC | 32-bit | 128 KB | the microcontroller RISC-V with everything |
+| RV64GC | 64-bit | 16 MB | an application core, same source |
+
+Adding a part is a description, not a port: memory map, peripherals with their register fields, vectors, clock, and the
+operations the part executes natively. `nux_hw/portability.nux` then answers "will this program run there, and what will it
+emulate" before a build.
+
 ## Installing
 
 Five packages, one payload — the tree is identical everywhere because the standard library and compiler sources are

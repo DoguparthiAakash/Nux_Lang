@@ -125,6 +125,8 @@ class Lowering {
 # The costs are nominal single-cycle figures for the common cores in each family. They are for relative
 # comparison and for the WCET analysis to have a starting point; a real timing budget on a specific core wants
 # the datasheet's cycle counts, which is a table swap rather than a code change.
+# The architectures covered, in the order a project meets them: 8-bit, 16-bit, 32-bit microcontroller, 64-bit application.
+# Each family is a column of this table, and a part within a family needs nothing here at all.
 func lowering_for(op: u8, arch: &str) -> Lowering {
     # ARMv6-M: no divide, no CAS, no multi-register load-store tricks.
     if (equals(arch, "armv6m") == true) {
@@ -181,6 +183,29 @@ func lowering_for(op: u8, arch: &str) -> Lowering {
         # The rest match ARMv6-M: same family, same encodings.
         var base = lowering_for(op, "armv6m");
         if (base != 0) { return Lowering.init(op, arch, base.template, base.is_native, base.cycles, base.note); }
+    }
+
+    # ARMv8-M: the same instructions as ARMv7-M for everything the selector emits. TrustZone adds secure and non-secure
+    # state, which is a memory-protection concern rather than an instruction-selection one — so the table is inherited, and
+    # the note says where the difference actually lives.
+    if (equals(arch, "armv8m") == true) {
+        var base7 = lowering_for(op, "armv7m");
+        if (base7 != 0) {
+            var note = base7.note;
+            if (op == P_ATOMIC_CAS || op == P_ATOMIC_ADD) {
+                note = "native, and TrustZone adds a secure variant";
+            }
+            return Lowering.init(op, arch, base7.template, base7.is_native, base7.cycles, note);
+        }
+    }
+
+    # RISC-V 64: the same instructions with 64-bit registers. Nothing the selector emits differs, so the 32-bit table is
+    # inherited — which is the point of an operation set rather than a mnemonic set.
+    if (equals(arch, "rv64") == true || equals(arch, "riscv64") == true) {
+        var base64 = lowering_for(op, "riscv32");
+        if (base64 != 0) {
+            return Lowering.init(op, arch, base64.template, base64.is_native, base64.cycles, base64.note);
+        }
     }
 
     # RISC-V: everything native except that atomics need the A extension, which small cores omit.

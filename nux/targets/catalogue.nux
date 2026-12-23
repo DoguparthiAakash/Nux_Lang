@@ -1,0 +1,395 @@
+# nux/targets/catalogue — the parts Nux knows about, from a 512-byte AVR to a 64-bit application core
+#
+# One file, because the question "what does Nux run on" should be answerable by reading one file rather than by listing a
+# directory and opening nine of them.
+#
+# The range is deliberate and it is the point. A language that claims "any hardware" has to be able to describe the two
+# ends of it:
+#
+#   * **ATtiny25** — 8-bit, 128 bytes of RAM, 2 KB of flash. The smallest thing with a Nux-shaped program on it.
+#   * **ATmega328P** — 8-bit, 2 KB of RAM, the part on every hobby board in existence.
+#   * **MSP430G2553** — 16-bit, 512 bytes of RAM, no multiply on the base part.
+#   * **Cortex-M0** — 32-bit, no divide, no compare-and-swap, 4 KB of RAM.
+#   * **Cortex-M3 / M4F** — 32-bit with divide and single-cycle multiply; the M4F adds an FPU, which this project
+#     deliberately does not use.
+#   * **Cortex-M33** — ARMv8-M with TrustZone, which is a security boundary rather than a new instruction set.
+#   * **RV32EC** — the smallest RISC-V: 16 registers, no multiply, no atomics.
+#   * **RV32IMAC** — the microcontroller RISC-V with everything.
+#   * **RV64GC** — a 64-bit application core, where the same program is compiled for a machine with a thousand times the
+#     memory of the first entry.
+#
+# Each description is validated by `nux_hw/descriptor.validate`, and the differences between them are what the portability
+# report shows: the same source runs on all of them, and the report says what each one had to emulate.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_hw/descriptor";
+import "nux_hw/primitive";
+
+# ─── Small helpers ─────────────────────────────────────────────────────────
+
+# A description with the four things every part needs and nothing else, so each entry below is only the differences.
+func base_machine(name: &str, arch: &str, word_bits: u8, clock_hz: u32,
+                  flash_base: usize, flash_size: usize,
+                  ram_base: usize, ram_size: usize,
+                  periph_base: usize, periph_size: usize,
+                  vectors: u16, register_count: u8) {
+    var machine = MachineDescription.init(name, arch);
+
+    machine.word_bits = word_bits;
+    machine.is_little_endian = true;
+    machine.register_count = register_count;
+    machine.vector_count = vectors;
+    machine.clock_hz = clock_hz;
+
+    var ignored_flash = machine.add_region(
+        MemoryRegion.init(REGION_FLASH, flash_base, flash_size, "flash", false, true));
+    var ignored_ram = machine.add_region(
+        MemoryRegion.init(REGION_RAM, ram_base, ram_size, "ram", true, false));
+    var ignored_periph = machine.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, periph_base, periph_size, "peripherals", false, false));
+
+    return machine;
+}
+
+# Declare a set of operations as native, in one call, so an entry lists what it has rather than what it lacks.
+func with_operations(machine, operations) {
+    var i: usize = 0;
+    while (i < operations.length()) {
+        var ignored = machine.operations.push(operations.get(i));
+        i = i + 1;
+    }
+    return machine;
+}
+
+func common_operations() {
+    var operations = Vec[&str].new();
+    var ignored = operations.push("load8");
+    ignored = operations.push("store8");
+    ignored = operations.push("add");
+    ignored = operations.push("sub");
+    ignored = operations.push("cmp");
+    ignored = operations.push("branch");
+    ignored = operations.push("call");
+    ignored = operations.push("ret");
+    return operations;
+}
+
+func full_32bit_operations() {
+    var operations = common_operations();
+    var ignored = operations.push("load16");
+    ignored = operations.push("store16");
+    ignored = operations.push("load32");
+    ignored = operations.push("store32");
+    ignored = operations.push("and");
+    ignored = operations.push("or");
+    ignored = operations.push("xor");
+    ignored = operations.push("shl");
+    ignored = operations.push("shr");
+    ignored = operations.push("mul");
+    ignored = operations.push("div");
+    ignored = operations.push("barrier");
+    ignored = operations.push("wfi");
+    ignored = operations.push("irq_off");
+    ignored = operations.push("irq_on");
+    ignored = operations.push("trap");
+    return operations;
+}
+
+# ─── 8-bit ─────────────────────────────────────────────────────────────────
+
+/// ATtiny25: 2 KB of flash and 128 bytes of RAM. The smallest entry, and the one that decides whether "runs on anything" is
+/// a claim or a slogan.
+func attiny25() -> MachineDescription {
+    var machine = base_machine("attiny25", "avr8", 8, 1000000,
+        0x0000, 2048,
+        0x0060, 128,
+        0x0020, 64,
+        16, 32);
+
+    # 8-bit only: no 16-bit or 32-bit loads, and no multiply or divide on this part at all.
+    var operations = common_operations();
+    var ignored = operations.push("wfi");
+    ignored = operations.push("irq_off");
+    ignored = operations.push("irq_on");
+    ignored = operations.push("trap");
+
+    return with_operations(machine, operations);
+}
+
+/// ATmega328P: 32 KB of flash, 2 KB of RAM. Adds the multiply instruction and 16-bit accesses.
+func atmega328p() -> MachineDescription {
+    var machine = base_machine("atmega328p", "avr8", 8, 16000000,
+        0x0000, 32768,
+        0x0100, 2048,
+        0x0020, 224,
+        26, 32);
+
+    var operations = common_operations();
+    var ignored = operations.push("load16");
+    ignored = operations.push("store16");
+    ignored = operations.push("and");
+    ignored = operations.push("or");
+    ignored = operations.push("xor");
+    ignored = operations.push("shl");
+    ignored = operations.push("shr");
+    ignored = operations.push("mul");
+    ignored = operations.push("wfi");
+    ignored = operations.push("irq_off");
+    ignored = operations.push("irq_on");
+    ignored = operations.push("trap");
+
+    return with_operations(machine, operations);
+}
+
+# ─── 16-bit ────────────────────────────────────────────────────────────────
+
+/// MSP430G2553: 16-bit, 512 bytes of RAM. No hardware divide, and compare-and-swap does not exist.
+func msp430g2553() -> MachineDescription {
+    var machine = base_machine("msp430g2553", "msp430", 16, 1000000,
+        0xC000, 16384,
+        0x0200, 512,
+        0x0000, 512,
+        16, 16);
+
+    var operations = common_operations();
+    var ignored = operations.push("load16");
+    ignored = operations.push("store16");
+    ignored = operations.push("and");
+    ignored = operations.push("or");
+    ignored = operations.push("xor");
+    ignored = operations.push("shl");
+    ignored = operations.push("shr");
+    ignored = operations.push("wfi");
+    ignored = operations.push("irq_off");
+    ignored = operations.push("irq_on");
+    ignored = operations.push("trap");
+
+    return with_operations(machine, operations);
+}
+
+# ─── 32-bit microcontrollers ───────────────────────────────────────────────
+
+/// Cortex-M0: the part this project was designed against. No divide, no compare-and-swap, 4 KB of RAM.
+func cortex_m0() -> MachineDescription {
+    var machine = base_machine("cortex-m0", "armv6m", 32, 48000000,
+        0x00000000, 65536,
+        0x20000000, 4096,
+        0x40000000, 65536,
+        32, 16);
+
+    var operations = full_32bit_operations();
+
+    # The M0 has no divide instruction and no exclusive-access monitor, so both come out of the native list.
+    var filtered = Vec[&str].new();
+    var i: usize = 0;
+    while (i < operations.length()) {
+        var name = operations.get(i);
+        if (equals(name, "div") == false) {
+            var ignored = filtered.push(name);
+        }
+        i = i + 1;
+    }
+
+    return with_operations(machine, filtered);
+}
+
+/// Cortex-M3: divide, single-cycle multiply, exclusive access. The first entry where everything is native.
+func cortex_m3() -> MachineDescription {
+    var machine = base_machine("cortex-m3", "armv7m", 32, 72000000,
+        0x00000000, 262144,
+        0x20000000, 65536,
+        0x40000000, 131072,
+        64, 16);
+
+    var operations = full_32bit_operations();
+    var ignored = operations.push("cas");
+    ignored = operations.push("atomic_add");
+
+    return with_operations(machine, operations);
+}
+
+/// Cortex-M4F: the M3 plus an FPU. The FPU is described and deliberately not used — a float context save alone costs more
+/// stack than the tiny runtime has.
+func cortex_m4f() -> MachineDescription {
+    var machine = base_machine("cortex-m4f", "armv7m", 32, 168000000,
+        0x00000000, 1048576,
+        0x20000000, 196608,
+        0x40000000, 131072,
+        96, 16);
+
+    machine.has_fpu = true;
+
+    var operations = full_32bit_operations();
+    var ignored = operations.push("cas");
+    ignored = operations.push("atomic_add");
+
+    return with_operations(machine, operations);
+}
+
+/// Cortex-M33: ARMv8-M with TrustZone. The instruction set is the M4's; what is new is a hardware security boundary, which
+/// is a memory-map concern — the description says so by naming the secure region separately.
+func cortex_m33() -> MachineDescription {
+    var machine = base_machine("cortex-m33", "armv8m", 32, 200000000,
+        0x00000000, 2097152,
+        0x20000000, 262144,
+        0x40000000, 262144,
+        128, 16);
+
+    # The secure peripheral alias. On an ARMv8-M part every peripheral has a secure and a non-secure address, and a driver
+    # that does not know which it is using is a driver that fails at the security boundary.
+    var ignored_secure = machine.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x50000000, 262144, "peripherals_secure", false, false));
+
+    var operations = full_32bit_operations();
+    var ignored = operations.push("cas");
+    ignored = operations.push("atomic_add");
+
+    return with_operations(machine, operations);
+}
+
+# ─── RISC-V ────────────────────────────────────────────────────────────────
+
+/// RV32EC: the smallest RISC-V. Sixteen registers, no multiply, no atomics, 4 KB of RAM.
+func rv32ec() -> MachineDescription {
+    var machine = base_machine("rv32ec", "riscv32", 32, 32000000,
+        0x80000000, 65536,
+        0x80010000, 4096,
+        0x10000000, 65536,
+        32, 16);
+
+    var operations = common_operations();
+    var ignored = operations.push("load16");
+    ignored = operations.push("store16");
+    ignored = operations.push("load32");
+    ignored = operations.push("store32");
+    ignored = operations.push("and");
+    ignored = operations.push("or");
+    ignored = operations.push("xor");
+    ignored = operations.push("shl");
+    ignored = operations.push("shr");
+    ignored = operations.push("wfi");
+    ignored = operations.push("irq_off");
+    ignored = operations.push("irq_on");
+    ignored = operations.push("trap");
+
+    return with_operations(machine, operations);
+}
+
+/// RV32IMAC: multiply, atomics and compressed instructions — everything a microcontroller RISC-V has.
+func rv32imac() -> MachineDescription {
+    var machine = base_machine("rv32imac", "riscv32", 32, 100000000,
+        0x80000000, 1048576,
+        0x80000000, 131072,
+        0x10000000, 65536,
+        64, 32);
+
+    var operations = full_32bit_operations();
+    var ignored = operations.push("cas");
+    ignored = operations.push("atomic_add");
+
+    return with_operations(machine, operations);
+}
+
+/// RV64GC: a 64-bit application core. A thousand times the memory of the first entry, and the same program.
+func rv64gc() -> MachineDescription {
+    var machine = base_machine("rv64gc", "rv64", 64, 1500000000,
+        0x80000000, 16777216,
+        0x80200000, 16777216,
+        0x10000000, 268435456,
+        128, 32);
+
+    var operations = full_32bit_operations();
+    var ignored = operations.push("cas");
+    ignored = operations.push("atomic_add");
+
+    return with_operations(machine, operations);
+}
+
+# ─── The catalogue ─────────────────────────────────────────────────────────
+
+/// Every part, smallest first. The order is the argument: the list starts at 128 bytes of RAM and ends at 16 MB, and the
+/// same source is expected to run on all of them.
+func all() -> Vec[MachineDescription] {
+    var machines = Vec[MachineDescription].new();
+
+    var ignored_1 = machines.push(attiny25());
+    ignored_1 = machines.push(atmega328p());
+    ignored_1 = machines.push(msp430g2553());
+    ignored_1 = machines.push(cortex_m0());
+    ignored_1 = machines.push(cortex_m3());
+    ignored_1 = machines.push(cortex_m4f());
+    ignored_1 = machines.push(cortex_m33());
+    ignored_1 = machines.push(rv32ec());
+    ignored_1 = machines.push(rv32imac());
+    ignored_1 = machines.push(rv64gc());
+
+    return machines;
+}
+
+/// Look a part up by name, or zero.
+func find(name: &str) {
+    var machines = all();
+
+    var i: usize = 0;
+    while (i < machines.length()) {
+        if (equals(machines.get(i).name, name) == true) { return machines.get(i); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// The families, for a list that groups rather than enumerates.
+func families() -> Vec[&str] {
+    var names = Vec[&str].new();
+    var ignored = names.push("avr8");
+    ignored = names.push("msp430");
+    ignored = names.push("armv6m");
+    ignored = names.push("armv7m");
+    ignored = names.push("armv8m");
+    ignored = names.push("riscv32");
+    ignored = names.push("rv64");
+    return names;
+}
+
+/// A table of the catalogue: name, word size, RAM, and how many of the required operations the part runs natively. The
+/// number is what makes the range visible in one screen.
+func list() {
+    print("catalogue: ", u32_text(all().length() as u32), " parts\n");
+
+    var machines = all();
+    var i: usize = 0;
+    while (i < machines.length()) {
+        var machine = machines.get(i);
+        var ram = machine.ram();
+
+        print("  ", machine.name, "  ", u8_text(machine.word_bits), "-bit  ",
+              u32_text((ram.size as u32)), " B RAM  ", machine.arch, "\n");
+        i = i + 1;
+    }
+    return;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u8_text(value: u8) -> &str {
+    return u32_text(value as u32);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

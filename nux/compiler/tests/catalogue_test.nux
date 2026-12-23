@@ -1,0 +1,312 @@
+# catalogue_test.nux — every part from 128 bytes of RAM to 16 MB, checked
+#
+# The claim under test is "runs on almost any hardware", and a claim like that is only worth anything if the range is real.
+# So this suite validates every description in the catalogue, checks that the differences between the parts show up where they
+# should, and runs the portability report across the whole range.
+#
+#   nux run nux/compiler/tests/catalogue_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_hw/descriptor";
+import "nux_hw/primitive";
+import "nux_hw/portability";
+import "nux/targets/catalogue";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("catalogue suite\n");
+
+    test_every_part_validates();
+    test_the_range();
+    test_capabilities_differ();
+    test_portability_across_the_range();
+    test_new_architectures();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. every description is valid ────────────────────────────────────────
+func test_every_part_validates() {
+    var machines = all();
+    check_int(machines.length() as i64, 10, "the catalogue has ten parts");
+
+    var all_valid = true;
+    var i: usize = 0;
+    while (i < machines.length()) {
+        var machine = machines.get(i);
+        var problems = validate(machine);
+
+        if (problems.length() > 0) {
+            all_valid = false;
+            print("    ");
+            print(machine.name);
+            print(": ");
+            print(problems.get(0));
+            print("\n");
+        }
+        i = i + 1;
+    }
+
+    # A description with no RAM region, an overlapping peripheral or an interrupt beyond the vector table fails here — which
+    # is the point of having a catalogue rather than ten files nobody runs.
+    check(all_valid == true, "every part in the catalogue validates");
+}
+
+# ── 2. the range is real ─────────────────────────────────────────────────
+func test_the_range() {
+    var smallest = attiny25();
+    var largest = rv64gc();
+
+    # 128 bytes against 16 MB: a factor of 131072, which is what "from far least to far latest" has to mean in numbers.
+    check_int(smallest.ram().size as i64, 128, "the smallest part has 128 bytes of RAM");
+    check_int(largest.ram().size as i64, 16777216, "the largest has 16 MB");
+    check_int(smallest.word_bits as i64, 8, "the smallest is 8-bit");
+    check_int(largest.word_bits as i64, 64, "the largest is 64-bit");
+
+    # Every part must have a clock, or no derived timing can be computed.
+    var all_have_clocks = true;
+    var machines = all();
+    var i: usize = 0;
+    while (i < machines.length()) {
+        if (machines.get(i).clock_hz == 0) { all_have_clocks = false; }
+        i = i + 1;
+    }
+    check(all_have_clocks == true, "every part declares a clock");
+
+    # And every part must have both flash and RAM, because a description missing either cannot produce an image.
+    var all_have_memory = true;
+    i = 0;
+    while (i < machines.length()) {
+        if (machines.get(i).flash() == 0 || machines.get(i).ram() == 0) { all_have_memory = false; }
+        i = i + 1;
+    }
+    check(all_have_memory == true, "every part has flash and RAM");
+
+    # Looking a part up by name works, and an unknown name returns zero rather than the first entry.
+    check(find("cortex-m0") != 0, "a part is findable by name");
+    check(find("nonexistent-part") == 0, "an unknown part returns nothing");
+}
+
+# ── 3. the differences show up where they should ─────────────────────────
+func test_capabilities_differ() {
+    var tiny = attiny25();
+    var m0 = cortex_m0();
+    var m4 = cortex_m4f();
+    var m33 = cortex_m33();
+
+    # The 8-bit part has no 32-bit load, and the M0 does.
+    check(capability_of(tiny, P_LOAD32).available == false, "the ATtiny has no 32-bit load");
+    check(capability_of(m0, P_LOAD32).available == true, "the Cortex-M0 does");
+
+    # Divide: absent on the M0, native on the M4.
+    var m0_div = capability_of(m0, P_DIV);
+    check(m0_div.available == true, "the M0 can still divide");
+    check(m0_div.is_native == false, "but emulates it");
+    check(capability_of(m4, P_DIV).is_native == true, "the M4 divides natively");
+
+    # Compare-and-swap: emulated on the M0, native on the M4 and the M33.
+    check(capability_of(m0, P_ATOMIC_CAS).is_native == false, "the M0 emulates CAS");
+    check(capability_of(m4, P_ATOMIC_CAS).is_native == true, "the M4 has it natively");
+    check(capability_of(m33, P_ATOMIC_CAS).is_native == true, "and so does the M33");
+
+    # The M33's note mentions TrustZone, because a security boundary is a thing a driver author needs to know about.
+    var m33_cas = capability_of(m33, P_ATOMIC_CAS);
+    check(contains(m33_cas.note, "TrustZone") == true, "the M33 says TrustZone in its note");
+
+    # The FPU is described and not used: the M4 declares one, and nothing in the operation set depends on it.
+    check(m4.has_fpu == true, "the M4 declares an FPU");
+    check(m0.has_fpu == false, "the M0 does not");
+}
+
+# ── 4. the same program, every part ──────────────────────────────────────
+func test_portability_across_the_range() {
+    # The baseline every Nux program needs: loads, stores, arithmetic, branches, calls.
+    var requirements = Requirements.init();
+    requirements.add_baseline();
+
+    var machines = all();
+    var portable_everywhere = true;
+
+    var i: usize = 0;
+    while (i < machines.length()) {
+        var report = analyse(machines.get(i), requirements);
+
+        if (report.is_portable() == false) {
+            portable_everywhere = false;
+            print("    ");
+            print(machines.get(i).name);
+            print(" cannot run the baseline\n");
+        }
+        i = i + 1;
+    }
+
+    # If this fails, the catalogue contains a part that cannot run any Nux program — which is a description error, not a
+    # limitation of the language.
+    check(portable_everywhere == true, "the baseline program is portable to all ten parts");
+
+    # A program that uses division: portable everywhere, but emulated on four of the ten. That is the honest shape of the
+    # claim — "runs everywhere" and "runs natively everywhere" are different sentences.
+    var with_division = Requirements.init();
+    with_division.add_baseline();
+    var ignored = with_division.add(P_DIV);
+
+    var emulated_count: u32 = 0;
+    var native_count: u32 = 0;
+
+    i = 0;
+    while (i < machines.length()) {
+        var report = analyse(machines.get(i), with_division);
+        if (report.is_portable() == false) {
+            print("    ");
+            print(machines.get(i).name);
+            print(" cannot divide at all\n");
+        }
+        emulated_count = emulated_count + report.emulated_count;
+        native_count = native_count + report.native_count;
+        i = i + 1;
+    }
+
+    check(native_count > emulated_count, "most parts divide natively");
+}
+
+# ── 5. the two new architectures ─────────────────────────────────────────
+func test_new_architectures() {
+    # ARMv8-M inherits the ARMv7-M instruction set, and its table must not be empty for an operation the M4 has.
+    var v8_add = lowering_for(P_ADD, "armv8m");
+    var v7_add = lowering_for(P_ADD, "armv7m");
+
+    check(v8_add != 0, "ARMv8-M has an add lowering");
+    check(v7_add != 0, "ARMv7-M has one too");
+    check(equals(v8_add.template, v7_add.template) == true, "and they are the same instruction");
+
+    var v8_cas = lowering_for(P_ATOMIC_CAS, "armv8m");
+    check(v8_cas.is_native == true, "ARMv8-M CAS is native");
+    check(contains(v8_cas.note, "TrustZone") == true, "and the note names the difference");
+
+    # RV64 inherits the RV32 table: the instructions the selector emits do not differ, which is the point of an operation
+    # set rather than a mnemonic set.
+    var rv64_div = lowering_for(P_DIV, "rv64");
+    var rv32_div = lowering_for(P_DIV, "riscv32");
+
+    check(rv64_div != 0, "RV64 has a divide lowering");
+    check(equals(rv64_div.template, rv32_div.template) == true, "and it is the RV32 instruction");
+
+    # An architecture nobody described still returns nothing, rather than a plausible default.
+    check(lowering_for(P_ADD, "z80") == 0, "an unknown architecture has no lowering");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

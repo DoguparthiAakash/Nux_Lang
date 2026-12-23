@@ -183,6 +183,11 @@ class MachineDescription {
     var peripherals: Vec[PeripheralSpec];
     var vector_count: u16;
     var clock_hz: u32;
+
+    # Does the part have a floating-point unit? Described so the answer is written down, and deliberately not used by the
+    # standard library: an FPU context save costs more stack than the tiny runtime has, and this project's data stack is
+    # fixed point for exactly that reason.
+    var has_fpu: bool;
     var operations: Vec[&str];  # the primitive operations this part executes natively
     var errors: Vec[&str];
 
@@ -197,6 +202,7 @@ class MachineDescription {
             peripherals: Vec<PeripheralSpec>.new(),
             vector_count: 16,
             clock_hz: 0,
+            has_fpu: false,
             operations: Vec[&str].new(),
             errors: Vec[&str].new()
         };
