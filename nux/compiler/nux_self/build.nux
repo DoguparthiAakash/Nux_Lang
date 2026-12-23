@@ -18,6 +18,7 @@ import "core/sys";
 import "core/io";
 import "core/fmt";
 import "core/string";
+import "nux_self/doctor";
 import "core/hash";
 import "core/result";
 import "core/mem";
@@ -127,6 +128,15 @@ func self_verify() -> i32 {
 # The chain. Each stage is checked and verified before it is used, and the final
 # step compares stage1 with stage2.
 func self_build() -> i32 {
+    # Doctor first: a bootstrap from a tree whose build lists name missing files fails much later, in a way that looks like a
+    # compiler bug. The preflight is cheap and it names the problem.
+    print("self: preflight\n");
+    var doctor_code = run_doctor();
+    if (doctor_code != 0) {
+        eprintln("self: the tree is not consistent — run `nux doctor` for the detail");
+        return doctor_code;
+    }
+
     var verify_code = self_verify();
     if (verify_code != 0) { return verify_code; }
 

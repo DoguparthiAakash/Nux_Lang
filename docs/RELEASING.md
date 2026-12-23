@@ -15,7 +15,21 @@ Six files, one payload:
 
 Plus `SHA256SUMS`. A download page without checksums asks for trust it has not earned.
 
-## The procedure
+## The procedure, as a program
+
+`nux_self/release.nux` is the procedure below, in the order it has to run, with the steps that must pass before the next one
+starts:
+
+```sh
+nux run nux/compiler/nux_self/release.nux --version 0.6.0        # prints the plan, runs nothing
+nux run nux/compiler/nux_self/release.nux --version 0.6.0 --run  # runs it
+```
+
+A dry run is the default, because a release is not something to start by accident and reading the plan is how a release
+manager notices that a step they expected is not there. A required step that fails **stops** the release: running the next step
+on a broken tree produces artefacts nobody should ship.
+
+## The procedure by hand
 
 ```sh
 # 1. build every package
