@@ -1,0 +1,224 @@
+# elf64_test.nux — the header, field by field, against the specification
+#
+# An ELF writer is worth testing byte by byte because a loader that rejects the file says nothing useful: it exits, or it
+# executes the wrong address. Every offset below is from the ELF specification, so a test that passes here is a file a loader
+# can read.
+#
+#   nux run nux/compiler/tests/elf64_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_codegen/elf64";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("elf64 suite\n");
+
+    test_header_fields();
+    test_program_header();
+    test_round_trip();
+    test_refusals();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+func sample_code() {
+    var code = Vec[u8].new();
+    # A plausible RV64 instruction stream: four bytes of a return and three nops.
+    var ignored_a = code.push(0x67);
+    ignored_a = code.push(0x80);
+    ignored_a = code.push(0x00);
+    ignored_a = code.push(0x00);
+    ignored_a = code.push(0x13);
+    ignored_a = code.push(0x00);
+    ignored_a = code.push(0x00);
+    ignored_a = code.push(0x00);
+    return code;
+}
+
+# ── 1. the ELF header ────────────────────────────────────────────────────
+func test_header_fields() {
+    var options = Elf64Options.init(0x80000000, 0x80000000, EM_RISCV);
+    var image = write_elf64(sample_code(), options);
+
+    check(image.is_ok() == true, "the image writes");
+
+    var bytes = image.unwrap();
+
+    # Identification.
+    check_int(bytes.get(0) as i64, 0x7F, "byte 0 is 0x7F");
+    check_int(bytes.get(1) as i64, 0x45, "byte 1 is 'E'");
+    check_int(bytes.get(2) as i64, 0x4C, "byte 2 is 'L'");
+    check_int(bytes.get(3) as i64, 0x46, "byte 3 is 'F'");
+    check_int(bytes.get(4) as i64, 2, "EI_CLASS is 2, a 64-bit file");
+    check_int(bytes.get(5) as i64, 1, "EI_DATA is 1, little-endian");
+    check_int(bytes.get(6) as i64, 1, "EI_VERSION is 1");
+
+    # The header itself.
+    check_int(read_u16(bytes, 16) as i64, 2, "e_type is ET_EXEC");
+    check_int(read_u16(bytes, 18) as i64, 243, "e_machine is EM_RISCV");
+    check_int(read_u32(bytes, 20) as i64, 1, "e_version is 1");
+    check_int(read_u64(bytes, 24) as i64, 0x80000000, "e_entry is the address asked for");
+    check_int(read_u64(bytes, 32) as i64, 64, "e_phoff is 64, straight after the header");
+    check_int(read_u64(bytes, 40) as i64, 0, "e_shoff is 0: no section headers");
+    check_int(read_u16(bytes, 52) as i64, 64, "e_ehsize is 64");
+    check_int(read_u16(bytes, 54) as i64, 56, "e_phentsize is 56");
+    check_int(read_u16(bytes, 56) as i64, 1, "e_phnum is 1");
+    check_int(read_u16(bytes, 58) as i64, 0, "e_shnum is 0");
+
+    # And the total size is the headers plus the code.
+    check_int(bytes.length() as i64, 120 + 8, "the file is 120 bytes of headers and 8 of code");
+}
+
+# ── 2. the program header ────────────────────────────────────────────────
+func test_program_header() {
+    var options = Elf64Options.init(0x80000100, 0x80000000, EM_RISCV);
+    var bytes = write_elf64(sample_code(), options).unwrap();
+
+    check_int(read_u32(bytes, 64) as i64, 1, "p_type is PT_LOAD");
+    check_int(read_u32(bytes, 68) as i64, 5, "p_flags is R|X: read and execute, not writable");
+    check_int(read_u64(bytes, 72) as i64, 120, "p_offset points past both headers");
+    check_int(read_u64(bytes, 80) as i64, 0x80000000, "p_vaddr is the load address");
+    check_int(read_u64(bytes, 88) as i64, 0x80000000, "p_paddr matches, because there is no MMU to differ");
+    check_int(read_u64(bytes, 96) as i64, 8, "p_filesz is the code length");
+    check_int(read_u64(bytes, 104) as i64, 8, "p_memsz matches");
+    check_int(read_u64(bytes, 112) as i64, 0x1000, "p_align is a page");
+
+    # The code starts where the program header says it does.
+    check_int(bytes.get(120) as i64, 0x67, "the first code byte is at offset 120");
+}
+
+# ── 3. what a reader sees ────────────────────────────────────────────────
+func test_round_trip() {
+    var options = Elf64Options.init(0x80200000, 0x80200000, EM_RISCV);
+    var bytes = write_elf64(sample_code(), options).unwrap();
+
+    var header = parse_elf64(bytes);
+
+    check(header.valid == true, "the file parses as a 64-bit ELF");
+    check(header.is_little_endian == true, "as little-endian");
+    check_int(header.machine as i64, 243, "for RISC-V");
+    check_int(header.entry as i64, 0x80200000, "with the entry point it was given");
+    check_int(header.segment_address as i64, 0x80200000, "and the segment at the load address");
+    check_int(header.segment_size as i64, 8, "of the code length");
+
+    # A truncated file must be rejected rather than half-read: a loader that reads a partial header executes garbage.
+    var truncated = Vec[u8].new();
+    var i: usize = 0;
+    while (i < 40) {
+        var ignored = truncated.push(bytes.get(i));
+        i = i + 1;
+    }
+
+    var bad = parse_elf64(truncated);
+    check(bad.valid == false, "a truncated file is rejected");
+    check(bad.problem.len > 0, "with a reason");
+}
+
+# ── 4. what the writer refuses ───────────────────────────────────────────
+func test_refusals() {
+    var empty = Vec[u8].new();
+    var options = Elf64Options.init(0x80000000, 0x80000000, EM_RISCV);
+
+    # An image with no code is not an image: a loader would jump to the entry point and execute whatever follows.
+    check(write_elf64(empty, options).is_err() == true, "an empty image is refused");
+
+    # An entry point below the load address means the code is not where the loader will put it.
+    var below = Elf64Options.init(0x1000, 0x80000000, EM_RISCV);
+    check(write_elf64(sample_code(), below).is_err() == true, "an entry point below the load address is refused");
+
+    # The machine ids, named rather than numeric.
+    check_int(machine_for("rv64") as i64, 243, "rv64 is EM_RISCV");
+    check_int(machine_for("riscv64") as i64, 243, "riscv64 is the same machine");
+    check_int(machine_for("aarch64") as i64, 183, "aarch64 is EM_AARCH64");
+    check_int(machine_for("x86_64") as i64, 62, "x86_64 is EM_X86_64");
+
+    # An unknown architecture returns zero rather than a plausible default: a wrong e_machine produces a file that loads and
+    # does the wrong thing.
+    check_int(machine_for("z80") as i64, 0, "an unknown architecture has no machine id");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
