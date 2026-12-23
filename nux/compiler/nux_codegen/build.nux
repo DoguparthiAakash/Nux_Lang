@@ -29,6 +29,7 @@ import "nux_backend/symbols";
 import "nux_compat/abi";
 import "nux_codegen/emit";
 import "nux_codegen/image";
+import "nux_codegen/elf64";
 import "nux_self/cache";
 
 # ─── Result ────────────────────────────────────────────────────────────────
@@ -45,6 +46,11 @@ class BuildResult {
     var checksum: u32;
     var problem: &str;          # the first thing that went wrong, in words a person can act on
 
+    # The 64-bit ELF, when the target is 64-bit. A 32-bit target has none: its image is a flat binary or an ELF32 from
+    # `image.nux`, and wrapping that in a 64-bit header would produce a file no loader expects.
+    var executable: Vec[u8];
+    var has_executable: bool;
+
     func init() {
         return BuildResult {
             ok: false,
@@ -55,7 +61,9 @@ class BuildResult {
             bss_bytes: 0,
             function_count: 0,
             checksum: 0,
-            problem: ""
+            problem: "",
+            executable: Vec[u8].new(),
+            has_executable: false
         };
     }
 
@@ -165,6 +173,20 @@ func build_module(module, options, target) -> BuildResult {
 
     result.checksum = image_checksum(image);
     result.image = image;
+
+    # 4b. A 64-bit target gets a 64-bit ELF. Emitting ELF32 for rv64gc produces a file whose entry point does not fit its own
+    #     header, and the failure surfaces in somebody's loader rather than in this build.
+    if (target.word_bits == 64) {
+        var executable = write_elf64(text_bytes, Elf64Options.init(
+            entry_address as u64, target.flash_base as u64, machine_for(options.arch)));
+
+        if (executable.is_err()) {
+            return result.fail(executable.err());
+        }
+
+        result.executable = executable.unwrap();
+        result.has_executable = true;
+    }
 
     # 5. Validate against the target's memory. Before this point the build has produced bytes; after it, the bytes are
     #    known to fit somewhere.

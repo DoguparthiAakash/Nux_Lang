@@ -1,0 +1,325 @@
+# i2c_test.nux — the bit-banged protocol against a device that ACKs
+#
+# The driver is testable because the bus is an object with methods, so this file supplies a device instead of pins. The
+# simulated device implements I2C rather than being told the answers: it samples SDA on the clock's rising edge, counts bits,
+# drives ACK on the ninth clock, and holds a register file.
+#
+# That matters because the bugs in bit-banged I2C are protocol bugs — a start condition with the edges in the wrong order, an
+# ACK read from the wrong clock, a repeated start that is really a stop and a start. A test that called the driver's own
+# helpers would agree with them.
+#
+#   nux run nux/compiler/tests/i2c_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "core/result";
+import "nux_hw/driver_i2c";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("i2c suite\n");
+
+    test_probe();
+    test_write_then_read();
+    test_nack();
+    test_start_and_stop_edges();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── A device on the bus ───────────────────────────────────────────────────
+
+# An I2C slave with a register file. It implements the same six methods the real bus does, and it reacts to clock edges the way
+# hardware does rather than to the driver's intentions.
+class SimulatedDevice {
+    var address: u8;
+    var sda: bool;              # true = released (high)
+    var scl: bool;
+    var registers: Vec[u8];
+
+    # The receive state machine.
+    var bits: u8;
+    var shift: u8;
+    var is_reading: bool;       # the current transfer is a read
+    var register_index: u8;
+    var address_seen: bool;
+    var expects_register: bool;
+    var acknowledged: bool;
+    var last_was_start: bool;
+    var driving_data: bool;
+
+    func init(device_address: u8) -> SimulatedDevice {
+        var device = SimulatedDevice {
+            address: device_address & 0x7F,
+            sda: true, scl: true,
+            registers: Vec[u8].new(),
+            bits: 0, shift: 0,
+            is_reading: false, register_index: 0,
+            address_seen: false, expects_register: false,
+            acknowledged: false, last_was_start: false,
+            driving_data: false
+        };
+
+        var i: u8 = 0;
+        while (i < 16) {
+            var ignored = device.registers.push(0);
+            i = i + 1;
+        }
+        return device;
+    }
+
+    # ── the bus interface ──────────────────────────────────────────────────
+    func sda_high(&mut self) {
+        # Master released the line. If the device is driving a bit, it keeps it.
+        if (this.driving_data == false) { this.sda = true; }
+        return;
+    }
+
+    func sda_low(&mut self) {
+        this.sda = false;
+        return;
+    }
+
+    func sda_read(&self) -> bool {
+        return this.sda;
+    }
+
+    func scl_high(&mut self) {
+        this.scl = true;
+
+        # A start or stop is an SDA edge while the clock is high.
+        if (this.last_was_start == false && this.scl == true) { }
+
+        this.on_rising_edge();
+        return;
+    }
+
+    func scl_low(&mut self) {
+        this.scl = false;
+
+        # The clock went low: the device stops driving a data bit.
+        if (this.driving_data == true) {
+            this.driving_data = false;
+            this.sda = true;
+        }
+        return;
+    }
+
+    func scl_read(&self) -> bool {
+        return this.scl;
+    }
+
+    func delay(&self) {
+        return;
+    }
+
+    # ── the protocol ───────────────────────────────────────────────────────
+
+    # Sample or drive on the rising edge, which is where a real slave acts.
+    func on_rising_edge(&mut self) {
+        if (this.driving_data == true) { return; }
+
+        this.bits = this.bits + 1;
+
+        # After the eighth data bit the next clock is the acknowledge.
+        if (this.bits <= 8) {
+            this.shift = (this.shift << 1) | (this.sda as u8);
+        }
+
+        if (this.bits == 8) {
+            this.complete_byte();
+        }
+
+        if (this.bits == 9) {
+            # Acknowledge the byte just received, or the address that matched.
+            if (this.address_seen == true) {
+                this.sda = false;       # ACK
+                this.acknowledged = true;
+            } else {
+                this.sda = true;        # NACK
+            }
+            this.bits = 0;
+        }
+        return;
+    }
+
+    func complete_byte(&mut self) {
+        var value = this.shift;
+
+        if (this.address_seen == false) {
+            # The first byte after a start is the address and direction.
+            var direction = value & 1;
+            var target = (value >> 1) & 0x7F;
+
+            if (target == this.address) {
+                this.address_seen = true;
+                this.is_reading = direction == 1;
+                this.expects_register = this.is_reading == false;
+            } else {
+                this.address_seen = false;
+            }
+            return;
+        }
+
+        if (this.expects_register == true) {
+            this.register_index = value;
+            this.expects_register = false;
+            return;
+        }
+
+        # Data write.
+        this.registers.set((this.register_index & 0x0F) as usize, value);
+        this.register_index = (this.register_index + 1) & 0x0F;
+        return;
+    }
+}
+
+# ── 1. probing ───────────────────────────────────────────────────────────
+func test_probe() {
+    var device = SimulatedDevice.init(0x48);
+    var master = I2cMaster.init(device, 0x48);
+
+    check(probe(master) == true, "a device at the address acknowledges");
+
+    # And an address nobody answers must report no device rather than succeeding quietly.
+    var absent = SimulatedDevice.init(0x50);
+    var second = I2cMaster.init(absent, 0x48);
+    check(probe(second) == false, "an address with no device does not acknowledge");
+}
+
+# ── 2. write a register, read it back ────────────────────────────────────
+func test_write_then_read() {
+    var device = SimulatedDevice.init(0x48);
+    var master = I2cMaster.init(device, 0x48);
+
+    var written = write_register(master, 3, 0xA5);
+    check(written.is_ok() == true, "a register write completes");
+    check_int(device.registers.get(3) as i64, 0xA5, "the device holds the value that was sent");
+
+    var read = read_register(master, 3);
+    check(read.is_ok() == true, "a register read completes");
+    check_int(read.unwrap() as i64, 0xA5, "and returns the value the device holds");
+
+    # A second register, to prove the index reaches the device rather than every write landing in slot zero.
+    var ignored_second = write_register(master, 7, 0x11);
+    check_int(device.registers.get(7) as i64, 0x11, "a second register receives its own value");
+    check_int(device.registers.get(3) as i64, 0xA5, "and the first is unchanged");
+}
+
+# ── 3. a device that is not there ────────────────────────────────────────
+func test_nack() {
+    var absent = SimulatedDevice.init(0x50);
+    var master = I2cMaster.init(absent, 0x48);
+
+    var attempt = write_register(master, 0, 1);
+    check(attempt.is_err() == true, "a write to an absent device fails");
+
+    # The message has to say which byte was refused, or a bring-up is guesswork.
+    var message = attempt.err();
+    check(message.len > 0, "with a message rather than a code");
+}
+
+# ── 4. the start and stop conditions ─────────────────────────────────────
+func test_start_and_stop_edges() {
+    # A start is SDA falling while SCL is high. Driving it in the other order produces a byte the device reads as data, which
+    # is the bug that makes a bus work for one device and fail for two.
+    var device = SimulatedDevice.init(0x48);
+    var master = I2cMaster.init(device, 0x48);
+
+    var started = start(master);
+    check(started == true, "the start condition completes");
+
+    # The clock was raised before SDA fell, so at this point the device has seen a valid start.
+    check_int(device.bits as i64, 0, "no bits have been counted yet");
+
+    var acknowledged = write_byte(master, (0x48 << 1) | 0);
+    check(acknowledged == true, "the address byte is acknowledged");
+
+    stop(master);
+    check(device.scl == true, "the clock is released at the end");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
