@@ -256,6 +256,10 @@ func catalogue() {
         "estimated code exceeds the declared @[budget(flash = ...)]",
         "remove uncalled modules, or avoid generic instantiation on a flash-constrained part"));
 
+    rules.append(rule("NX0806", "match does not cover every enum member", "P0", 0,
+        "a match on an enum omits members and has no wildcard arm",
+        "add the missing arms, or a '_' arm if the default is deliberate"));
+
     return rules;
 }
 

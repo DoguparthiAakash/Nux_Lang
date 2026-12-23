@@ -18,6 +18,7 @@ Ranges:
 | `NX05xx` | check | hardware access is not safe |
 | `NX06xx` | check, verify | a contract is missing, false, or unproved |
 | `NX07xx` | analysis | a resource budget is exceeded |
+| `NX08xx` | lint | not an error: a program that works and is harder to maintain than it needs to be |
 | `NX11xx`–`NX15xx` | parse, resolve, link | structural problems: syntax, names, modules, symbols |
 
 ---
@@ -121,6 +122,22 @@ that list is the appendix a reviewer reads.
 | `NX0501` | MMIO access not naturally aligned | use the accessor whose width matches the register |
 | `NX0502` | register write not verified | `std/hw::write_verify`, which reads back |
 | `NX0503` | device accessed through a non-volatile pointer | use the `std/hw` accessors |
+
+## Lint (`NX08xx`)
+
+Findings here never fail a build unless the caller asks. Each is a program that works.
+
+| Code | Finding | Fix |
+|---|---|---|
+| `NX0801` | parameter is never read | remove it, or use it — usually a signature that changed and a call site that did not |
+| `NX0802` | block has no instructions | a note, not a warning: a join block is legitimate |
+| `NX0803` | function over the instruction budget | split it; a function nobody can hold in their head cannot be reviewed |
+| `NX0804` | block is unreachable | remove it, or fix the branch that was supposed to reach it |
+| `NX0805` | literal repeated four or more times | name it; the day somebody changes one of them is the day the driver breaks |
+| `NX0806` | match omits enum members and has no wildcard | add the missing arms, or a `_` arm if the default is deliberate |
+
+`NX0806` is the one that makes an enum worth having. In C the equivalent is a `switch` with a `default:` that silently
+swallows the case somebody added last week; here the omission is reported at the match, which is where it will be fixed.
 
 ## Contracts and proof (`NX06xx`)
 

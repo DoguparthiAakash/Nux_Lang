@@ -46,7 +46,9 @@ class Checker {
     var depth;           # current AST depth, guards the walker against cycles
     var function_name;   # enclosing function, for messages
     var loop_depth;      # >0 inside a loop, so `break` is legal
-    var in_unsafe;       # >0 inside an unsafe block
+    var in_unsafe;
+    var enum_types: Vec[&str];              # enum names, in declaration order
+    var enum_members: Vec[Vec[&str]];       # their members, index-aligned with enum_types
 
     func init(profile_name, diag_engine) {
         this.profile = profile_by_name(profile_name);
@@ -67,11 +69,15 @@ class Checker {
         this.function_name = "";
         this.loop_depth = 0;
         this.in_unsafe = 0;
+        this.enum_types = Vec[&str].new();
+        this.enum_members = Vec[Vec[&str]].new();
     }
 
     # ── entry point ─────────────────────────────────────────────────────────
 
     func run(module_node) {
+        # Enums first: a match is checked against the member list, so the table has to exist before the walk reaches one.
+        this.collect_enums(module_node);
         this.walk(module_node);
 
         # A profile that demands contracts is meaningless if the module never declares any:
@@ -107,6 +113,7 @@ class Checker {
         if (node.kind == ND_CALL)        { this.check_call(node); }
         if (node.kind == ND_FAULT_BLOCK) { this.check_fault_block(node); }
         if (node.kind == ND_SAFE_STATE)  { this.check_safe_state(node); }
+        if (node.kind == ND_MATCH)       { this.check_match(node); }
 
         # Children, then the fields that hang off the node.
         var i: usize = 0;
@@ -122,6 +129,114 @@ class Checker {
         if (node.type_ref != 0) { this.walk(node.type_ref); }
 
         this.depth = this.depth - 1;
+        return;
+    }
+
+    # ── enums ──────────────────────────────────────────────────────────────
+
+    # Collect every enum's member names, so a match can be checked for exhaustiveness. The table lives on the checker rather
+    # than being passed around, because exactly one pass needs it.
+    func collect_enums(module_node) {
+        var i: usize = 0;
+        while (i < module_node.children.length()) {
+            var declaration = module_node.children.get(i);
+
+            if (declaration.kind == ND_ENUM) {
+                var ignored_name = this.enum_types.push(declaration.name);
+
+                var members = Vec[&str].new();
+                var m: usize = 0;
+                while (m < declaration.children.length()) {
+                    var ignored_member = members.push(declaration.children.get(m).name);
+                    m = m + 1;
+                }
+                var ignored_members = this.enum_members.push(members);
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    func enum_index(name: &str) -> i32 {
+        var i: usize = 0;
+        while (i < this.enum_types.length()) {
+            if (text_equals(this.enum_types.get(i), name) == true) { return i as i32; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    # NX0806: a match on an enum that does not cover every member and has no wildcard.
+    #
+    # This is the check that makes an enum worth having. In C the equivalent is a switch with a `default:` that silently
+    # swallows the case somebody added last week; here the omission is reported at the match, which is where it will be fixed.
+    func check_match(node) {
+        var wildcard = false;
+        var covered = Vec[&str].new();
+        var enum_index_found: i32 = -1;
+
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            var arm = node.children.get(i);
+            if (arm == 0) { i = i + 1; continue; }
+
+            var condition = arm.child(0);
+
+            if (condition != 0 && condition.kind == ND_IDENT && text_equals(condition.name, "_") == true) {
+                wildcard = true;
+            }
+
+            # `Color.Red` in a pattern: a field access whose base names an enum.
+            if (condition != 0 && condition.kind == ND_FIELD) {
+                var base = condition.child(0);
+                if (base != 0 && base.kind == ND_IDENT) {
+                    var index = this.enum_index(base.name);
+                    if (index >= 0) {
+                        enum_index_found = index;
+                        var ignored = covered.push(condition.name);
+                    }
+                }
+            }
+
+            i = i + 1;
+        }
+
+        if (wildcard == true) { return; }
+        if (enum_index_found < 0) { return; }
+
+        var members = this.enum_members.get(enum_index_found as usize);
+        var missing = Vec[&str].new();
+
+        var m: usize = 0;
+        while (m < members.length()) {
+            var member = members.get(m);
+            var found = false;
+
+            var c: usize = 0;
+            while (c < covered.length()) {
+                if (text_equals(covered.get(c), member) == true) { found = true; break; }
+                c = c + 1;
+            }
+
+            if (found == false) {
+                var ignored_missing = missing.push(member);
+            }
+            m = m + 1;
+        }
+
+        if (missing.length() > 0) {
+            var list = "";
+            var k: usize = 0;
+            while (k < missing.length()) {
+                list = list + missing.get(k);
+                if (k + 1 < missing.length()) { list = list + ", "; }
+                k = k + 1;
+            }
+
+            this.emit("NX0806", node,
+                "match on " + this.enum_types.get(enum_index_found as usize) + " does not cover " + list,
+                "add the missing arms, or a '_' arm if the default is deliberate");
+        }
         return;
     }
 
@@ -627,6 +742,17 @@ func slice_until(text: &str, byte: u8) -> &str {
 func str_from_raw(pointer: *u8, len: usize) -> &str;
 
 # ─── Convenience entry point ──────────────────────────────────────────────
+
+# Text equality, local to the checker: three comparisons use it and none of them should depend on a library's rules.
+func text_equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
 
 func check_module(module_node, profile_name, diag_engine) {
     var checker = Checker.init(profile_name, diag_engine);

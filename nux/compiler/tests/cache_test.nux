@@ -1,0 +1,253 @@
+# cache_test.nux — what makes an incremental build correct, not just fast
+#
+# A cache is easy to write and easy to write wrongly: the failure mode is a stale object that produces a bug nobody can
+# reproduce, because clearing the cache makes it vanish. So the tests are about invalidation rather than speed.
+#
+#   nux run nux/compiler/tests/cache_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_self/cache";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("cache suite\n");
+
+    test_key_changes_with_input();
+    test_import_order_does_not_matter();
+    test_hit_and_miss();
+    test_eviction_keeps_the_useful_entry();
+    test_clear_on_upgrade();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── a key for a module, with everything that can change its output ────────
+func make_key(name: &str) {
+    var key = CacheKey.init(name);
+    key.compiler_version = "0.6.0";
+    key.edition = 2026;
+    key.profile = "P1";
+    key.target = "cortex-m0";
+    key.source = "func main() -> i32 { return 0; }";
+    key.options = "-O1";
+    return key;
+}
+
+# ── 1. every input that can change the output changes the key ────────────
+func test_key_changes_with_input() {
+    var base = key_of(make_key("app"));
+
+    # The same input twice is the same key: without that, the cache never hits and the tests below would be meaningless.
+    check(equals(key_of(make_key("app")), base) == true, "the same input gives the same key");
+
+    # A compiler upgrade must invalidate everything. A cache that survives one serves objects built by the old compiler,
+    # which is the worst kind of bug: it disappears when you clear the cache.
+    var upgraded = make_key("app");
+    upgraded.compiler_version = "0.7.0";
+    check(equals(key_of(upgraded), base) == false, "a compiler version change changes the key");
+
+    # The profile: P1 and P3 produce different code from the same source.
+    var other_profile = make_key("app");
+    other_profile.profile = "P3";
+    check(equals(key_of(other_profile), base) == false, "a profile change changes the key");
+
+    # The target: the same source for two parts is two different objects.
+    var other_target = make_key("app");
+    other_target.target = "rv32imac";
+    check(equals(key_of(other_target), base) == false, "a target change changes the key");
+
+    # The source, by one byte.
+    var edited = make_key("app");
+    edited.source = "func main() -> i32 { return 1; }";
+    check(equals(key_of(edited), base) == false, "a one-character source change changes the key");
+
+    # The edition.
+    var old_edition = make_key("app");
+    old_edition.edition = 2024;
+    check(equals(key_of(old_edition), base) == false, "an edition change changes the key");
+
+    # The module name, because two files with identical text are still two modules.
+    check(equals(key_of(make_key("other")), base) == false, "a module name change changes the key");
+}
+
+# ── 2. import order must not matter, import set must ─────────────────────
+func test_import_order_does_not_matter() {
+    var first = make_key("app");
+    var ignored_a = first.imports.push("core/sys");
+    ignored_a = first.imports.push("core/string");
+
+    var second = make_key("app");
+    var ignored_b = second.imports.push("core/string");
+    ignored_b = second.imports.push("core/sys");
+
+    # The same two imports written in a different order is the same program.
+    check(equals(key_of(first), key_of(second)) == true, "import order does not change the key");
+
+    # A different set does: a change to core/sys must invalidate everything that imports it.
+    var third = make_key("app");
+    var ignored_c = third.imports.push("core/sys");
+    ignored_c = third.imports.push("core/string");
+    ignored_c = third.imports.push("core/vec");
+
+    check(equals(key_of(third), key_of(first)) == false, "a different import set changes the key");
+}
+
+# ── 3. lookups, hits and misses ──────────────────────────────────────────
+func test_hit_and_miss() {
+    var cache = BuildCache.init(8);
+    var key = key_of(make_key("app"));
+
+    check(lookup(cache, key) == 0, "an empty cache misses");
+    check_int(cache.stats.misses as i64, 1, "and counts the miss");
+
+    store(cache, key, "build/app.o", 512, 1000);
+    check_int(cache.stats.stores as i64, 1, "the store is counted");
+
+    var hit = lookup(cache, key);
+    check(hit != 0, "the second lookup hits");
+    check_int(cache.stats.hits as i64, 1, "and counts the hit");
+    check_int(cache.stats.hit_rate() as i64, 500, "the hit rate is one of two lookups");
+
+    # Storing the same key again replaces rather than duplicating: a cache that grows an entry per build is a cache that
+    # evicts what it needs.
+    store(cache, key, "build/app.o", 512, 2000);
+    check_int(cache.entries.length() as i64, 1, "storing an existing key does not duplicate it");
+
+    # A replaced artifact under the same key is detected, so a stale object is not served.
+    check(is_current(cache, key, "build/app.o") == true, "the entry knows its artifact");
+    check(is_current(cache, key, "build/other.o") == false, "and rejects a different one");
+}
+
+# ── 4. eviction keeps the entry a build uses ─────────────────────────────
+func test_eviction_keeps_the_useful_entry() {
+    var cache = BuildCache.init(2);
+
+    var busy = key_of(make_key("busy"));
+    var quiet = key_of(make_key("quiet"));
+
+    store(cache, busy, "busy.o", 100, 1000);
+    store(cache, quiet, "quiet.o", 100, 2000);
+
+    # Use the older entry twice so it has hits, then insert a third. Eviction by insertion order would throw away `busy`,
+    # which is the one every build needs.
+    var ignored_hit = lookup(cache, busy);
+    ignored_hit = lookup(cache, busy);
+
+    var third = key_of(make_key("third"));
+    store(cache, third, "third.o", 100, 3000);
+
+    check_int(cache.entries.length() as i64, 2, "the cache stays at its capacity");
+    check(lookup(cache, busy) != 0, "the frequently used entry survived");
+    check(lookup(cache, quiet) == 0, "and the unused one was evicted");
+    check_int(cache.stats.invalidations as i64, 1, "the eviction is counted");
+}
+
+# ── 5. clearing on upgrade ───────────────────────────────────────────────
+func test_clear_on_upgrade() {
+    var cache = BuildCache.init(8);
+    var key = key_of(make_key("app"));
+
+    store(cache, key, "app.o", 100, 1000);
+    check_int(cache.entries.length() as i64, 1, "one entry before the upgrade");
+
+    # An upgrade invalidates everything, and pretending otherwise serves objects built by a different compiler.
+    clear(cache);
+    check_int(cache.entries.length() as i64, 0, "the cache is empty after clearing");
+    check(lookup(cache, key) == 0, "and the old key misses");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

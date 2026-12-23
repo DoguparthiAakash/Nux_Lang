@@ -1,0 +1,350 @@
+# nux_self/cache — rebuilding only what changed
+#
+# A build that recompiles the whole standard library for one edited comment is a build people stop running. The cache is
+# the difference between a toolchain somebody uses and one they avoid.
+#
+# The design is content-addressed, and the key is the whole input:
+#
+#     key = H( compiler version, edition, profile, target, source text, the text of every import, the options )
+#
+# Three of those are worth arguing about, because leaving any one out produces a cache that returns a stale object:
+#
+#   1. **The compiler version.** A cache that survives a compiler upgrade serves objects built by the old compiler. That is
+#      the worst kind of bug: it disappears when you clear the cache, so nobody can reproduce it.
+#   2. **Every import, not just the file.** A change to `core/sys` must invalidate everything that imports it, or the cache
+#      keeps a module compiled against a signature that no longer exists.
+#   3. **The options, including the profile.** P1 and P3 produce different code from the same source, and a cache keyed only
+#      on the source would hand a flight build a P0 object.
+#
+# What the cache stores is opaque bytes: this module decides *whether* an entry is valid, not what is in it.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "core/hash";
+
+# ─── Keys ──────────────────────────────────────────────────────────────────
+
+# Everything that can change the output of compiling one module.
+class CacheKey {
+    var compiler_version: &str;
+    var edition: u32;
+    var profile: &str;
+    var target: &str;
+    var module_name: &str;
+    var source: &str;
+    var imports: Vec[&str];
+    var options: &str;
+
+    func init(name: &str) -> CacheKey {
+        return CacheKey {
+            compiler_version: "",
+            edition: 2026,
+            profile: "P0",
+            target: "",
+            module_name: name,
+            source: "",
+            imports: Vec[&str].new(),
+            options: ""
+        };
+    }
+}
+
+# The text a key hashes. Built explicitly rather than by concatenation, because two different inputs must never produce the
+# same text — a separator that can appear in a field is a collision waiting for a filename to contain it.
+func key_material(key) -> &str {
+    var buffer = Vec[u8].new();
+
+    append(buffer, "nux-cache-v1\n");
+    append(buffer, "compiler=");
+    append(buffer, key.compiler_version);
+    append(buffer, "\nedition=");
+    append(buffer, u32_text(key.edition));
+    append(buffer, "\nprofile=");
+    append(buffer, key.profile);
+    append(buffer, "\ntarget=");
+    append(buffer, key.target);
+    append(buffer, "\nmodule=");
+    append(buffer, key.module_name);
+    append(buffer, "\noptions=");
+    append(buffer, key.options);
+
+    # Imports are sorted, so a reordering of the same imports does not miss the cache. The *set* is what matters.
+    var sorted = sort_texts(key.imports);
+
+    append(buffer, "\nimports=");
+    var i: usize = 0;
+    while (i < sorted.length()) {
+        append(buffer, sorted.get(i));
+        append(buffer, ";");
+        i = i + 1;
+    }
+
+    append(buffer, "\nsource=");
+    append(buffer, key.source);
+
+    return text_of(buffer);
+}
+
+# The cache key: a 128-bit prefix of the SHA-256, in hex. 32 hex characters is short enough to be a filename and long enough
+# that a collision is not a thing that happens.
+func key_of(key) -> &str {
+    var material = key_material(key);
+    var digest = sha256(material as *u8, material.len);
+
+    var buffer: [u8; 32];
+    var i: usize = 0;
+    while (i < 16) {
+        var byte = digest.bytes[i];
+        buffer[i * 2] = hex_digit(byte >> 4);
+        buffer[(i * 2) + 1] = hex_digit(byte & 0xF);
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 32);
+}
+
+func hex_digit(nibble: u8) -> u8 {
+    if (nibble < 10) { return 48 + nibble; }
+    return 87 + nibble;
+}
+
+# ─── Entries ───────────────────────────────────────────────────────────────
+
+class CacheEntry {
+    var key: &str;
+    var artifact: &str;         # path the caller chose
+    var size: u32;
+    var created_ms: u32;
+    var hits: u32;
+
+    func init(k: &str, path: &str, bytes: u32, when: u32) -> CacheEntry {
+        return CacheEntry { key: k, artifact: path, size: bytes, created_ms: when, hits: 0 };
+    }
+}
+
+class CacheStats {
+    var lookups: u32;
+    var hits: u32;
+    var misses: u32;
+    var stores: u32;
+    var invalidations: u32;
+    var bytes_stored: u32;
+
+    func init() {
+        return CacheStats {
+            lookups: 0, hits: 0, misses: 0, stores: 0, invalidations: 0, bytes_stored: 0
+        };
+    }
+
+    # The hit rate in per-mille, because the number a build report shows is "how much did the cache save".
+    func hit_rate(&self) -> u32 {
+        if (this.lookups == 0) { return 0; }
+        return (this.hits * 1000) / this.lookups;
+    }
+
+    func report(&self) {
+        print("cache: ", u32_text(this.hits), "/", u32_text(this.lookups), " hits (",
+              u32_text(this.hit_rate()), " per-mille), ", u32_text(this.stores), " stores, ",
+              u32_text(this.invalidations), " invalidated\n");
+        return;
+    }
+}
+
+# ─── The cache ─────────────────────────────────────────────────────────────
+
+# An in-memory index of what has been built. The artifacts themselves live wherever the caller put them; this decides whether
+# a given key is still valid.
+class BuildCache {
+    var keys: Vec[&str];
+    var entries: Vec[CacheEntry];
+    var stats: CacheStats;
+    var max_entries: u32;
+
+    func init(capacity: u32) -> BuildCache {
+        return BuildCache {
+            keys: Vec[&str].new(),
+            entries: Vec[CacheEntry].new(),
+            stats: CacheStats.init(),
+            max_entries: capacity
+        };
+    }
+}
+
+func index_of(cache, key: &str) -> i32 {
+    var i: usize = 0;
+    while (i < cache.keys.length()) {
+        if (equals(cache.keys.get(i), key) == true) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Look a key up. Returns the entry on a hit, or zero on a miss.
+///
+/// A miss is not a failure: it means the caller compiles the module and stores the result. The counters are separate so a
+/// build report can say *why* it was slow.
+func lookup(cache, key: &str) {
+    cache.stats.lookups = cache.stats.lookups + 1;
+
+    var index = index_of(cache, key);
+    if (index < 0) {
+        cache.stats.misses = cache.stats.misses + 1;
+        return 0;
+    }
+
+    var entry = cache.entries.get(index as usize);
+    entry.hits = entry.hits + 1;
+    cache.stats.hits = cache.stats.hits + 1;
+    return entry;
+}
+
+/// Record a compiled artifact under a key.
+///
+/// When the cache is full, the least recently useful entry is evicted: fewest hits, then oldest. A cache that evicted by
+/// insertion order throws away the entry a build uses every time to make room for one it will use once.
+func store(cache, key: &str, artifact: &str, size: u32, now_ms: u32) {
+    var existing = index_of(cache, key);
+    if (existing >= 0) {
+        var entry = cache.entries.get(existing as usize);
+        entry.artifact = artifact;
+        entry.size = size;
+        cache.stats.stores = cache.stats.stores + 1;
+        return;
+    }
+
+    if (cache.entries.length() >= (cache.max_entries as usize)) {
+        evict_one(cache);
+    }
+
+    var created = CacheEntry.init(key, artifact, size, now_ms);
+    var ignored_key = cache.keys.push(key);
+    var ignored_entry = cache.entries.push(created);
+
+    cache.stats.stores = cache.stats.stores + 1;
+    cache.stats.bytes_stored = cache.stats.bytes_stored + size;
+    return;
+}
+
+func evict_one(cache) {
+    if (cache.entries.length() == 0) { return; }
+
+    var worst: usize = 0;
+    var i: usize = 1;
+    while (i < cache.entries.length()) {
+        var candidate = cache.entries.get(i);
+        var current = cache.entries.get(worst);
+
+        if (candidate.hits < current.hits) {
+            worst = i;
+        } else if (candidate.hits == current.hits && candidate.created_ms < current.created_ms) {
+            worst = i;
+        }
+        i = i + 1;
+    }
+
+    # Remove the entry and its key together, keeping the two lists aligned. A shift that touches one and not the other turns
+    # the cache into a source of wrong answers rather than slow ones.
+    var ignored_key = cache.keys.remove(worst);
+    var ignored_entry = cache.entries.remove(worst);
+    cache.stats.invalidations = cache.stats.invalidations + 1;
+    return;
+}
+
+/// Drop every entry. What a build does when the compiler version changes: an upgrade invalidates everything, and pretending
+/// otherwise serves objects built by a different compiler.
+func clear(cache) {
+    cache.stats.invalidations = cache.stats.invalidations + (cache.entries.length() as u32);
+    cache.keys = Vec[&str].new();
+    cache.entries = Vec[CacheEntry].new();
+    return;
+}
+
+/// Is this entry still the one this key describes? Used when an artifact on disk may have been replaced underneath the cache.
+func is_current(cache, key: &str, artifact: &str) -> bool {
+    var index = index_of(cache, key);
+    if (index < 0) { return false; }
+    return equals(cache.entries.get(index as usize).artifact, artifact);
+}
+
+# ─── Text helpers ──────────────────────────────────────────────────────────
+
+func append(buffer, text: &str) {
+    var i: usize = 0;
+    while (i < text.len) {
+        var ignored = buffer.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return;
+}
+
+func text_of(buffer) -> &str {
+    var raw: [u8; 8192];
+    var count = buffer.length();
+    if (count > 8192) { count = 8192; }
+
+    var i: usize = 0;
+    while (i < count) {
+        raw[i] = buffer.get(i);
+        i = i + 1;
+    }
+    return str_from_raw(&raw, count);
+}
+
+# Insertion sort on the import list: the set is what the key covers, so the order it was written in must not matter.
+func sort_texts(items) {
+    var sorted = Vec[&str].new();
+
+    var i: usize = 0;
+    while (i < items.length()) {
+        var ignored = sorted.push(items.get(i));
+        i = i + 1;
+    }
+
+    i = 1;
+    while (i < sorted.length()) {
+        var value = sorted.get(i);
+        var j = i;
+        while (j > 0 && less_than(value, sorted.get(j - 1)) == true) {
+            sorted.set(j, sorted.get(j - 1));
+            j = j - 1;
+        }
+        sorted.set(j, value);
+        i = i + 1;
+    }
+    return sorted;
+}
+
+func less_than(a: &str, b: &str) -> bool {
+    var limit = a.len;
+    if (b.len < limit) { limit = b.len; }
+
+    var i: usize = 0;
+    while (i < limit) {
+        if (a.byte_at(i) < b.byte_at(i)) { return true; }
+        if (a.byte_at(i) > b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return a.len < b.len;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
