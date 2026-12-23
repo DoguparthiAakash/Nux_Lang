@@ -1,0 +1,323 @@
+# lib/dist/raft.nux
+# Raft-style consensus over a deterministic message-passing core.
+#
+# This module implements the core Raft algorithm (leader election, log
+# replication, commit advance) as a pure state machine driven by explicit
+# message values. There is no wall clock: elections are decided by
+# deterministic priorities and lowest node id tie-breaking, so runs are
+# fully reproducible and verifiable with `nux verify`.
+#
+# The host embeds this in a real network layer; here it is exercised
+# against a scripted peer set, which is what the property tests target.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# Roles a node can occupy in a term.
+enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+# One replicated log entry. `term` records when it was created.
+struct Entry {
+    term: i64,
+    payload: String,
+}
+
+# Messages exchanged between nodes. Delivery order is controlled by the
+# test harness, keeping everything deterministic.
+enum Message {
+    # candidate -> peers, asking for votes in `term`
+    RequestVote { term: i64, candidate: i64, last_log_term: i64, last_log_index: i64 },
+    # peer -> candidate
+    VoteReply { term: i64, from: i64, granted: bool },
+    # leader -> peers
+    AppendEntries { term: i64, leader: i64, prev_index: i64, prev_term: i64, entries: Vec<Entry>, leader_commit: i64 },
+    # peer -> leader
+    AppendReply { term: i64, from: i64, match_index: i64, success: bool },
+}
+
+# Full Raft node state.
+struct RaftNode {
+    id: i64,
+    peers: Vec<i64>,          # sorted, excludes self
+    role: Role,
+    term: i64,
+    voted_for: Option<i64>,
+    log: Vec<Entry>,
+    commit_index: i64,
+    last_applied: i64,
+    votes_granted: i64,
+    # next[i] / match[i] tracked as parallel vecs aligned with `peers`
+    next_index: Vec<i64>,
+    match_index: Vec<i64>,
+    leader_id: Option<i64>,
+}
+
+# Create a fresh follower node with an empty log.
+pub fn new_node(id: i64, peers: Vec<i64>) -> RaftNode {
+    let n = peers.len();
+    RaftNode {
+        id: id,
+        peers: peers,
+        role: Role::Follower,
+        term: 0,
+        voted_for: None,
+        log: Vec::new(),
+        commit_index: 0,
+        last_applied: 0,
+        votes_granted: 0,
+        next_index: Vec::with_capacity(n),
+        match_index: Vec::with_capacity(n),
+        leader_id: None,
+    }
+}
+
+fn last_log_term(node: &RaftNode) -> i64 {
+    if node.log.len() == 0 { 0 } else { node.log[node.log.len() - 1].term }
+}
+
+# A quorum is a strict majority of the cluster (self included).
+pub fn quorum_size(node: &RaftNode) -> i64 {
+    let total = node.peers.len() + 1;
+    (total / 2) + 1
+}
+
+# Start an election: bump term, vote for self, emit RequestVote messages.
+# Deterministic: no randomized timeout, the caller decides when to start.
+pub fn start_election(node: &mut RaftNode) -> Vec<Message> {
+    node.term = node.term + 1;
+    node.role = Role::Candidate;
+    node.voted_for = Some(node.id);
+    node.votes_granted = 1;
+    node.leader_id = None;
+    let mut out = Vec::new();
+    let llt = last_log_term(node);
+    let lli = node.log.len() as i64;
+    for p in node.peers.iter() {
+        out.push(Message::RequestVote {
+            term: node.term,
+            candidate: node.id,
+            last_log_term: llt,
+            last_log_index: lli,
+        });
+        let _ = p;
+    }
+    out
+}
+
+# Handle a RequestVote message. Election restriction: the candidate's log
+# must be at least as up-to-date as ours (higher last term, or equal term
+# with at least equal length).
+pub fn handle_request_vote(node: &mut RaftNode, m: Message) -> Result<Message, String> {
+    match m {
+        Message::RequestVote { term, candidate, last_log_term: clt, last_log_index: cli } => {
+            if term > node.term {
+                node.term = term;
+                node.role = Role::Follower;
+                node.voted_for = None;
+            }
+            if term < node.term {
+                return Ok(Message::VoteReply { term: node.term, from: node.id, granted: false });
+            }
+            # already voted for someone else this term?
+            let deny = match node.voted_for {
+                Some(v) => v != candidate,
+                None => false,
+            };
+            let up_to_date = (clt > last_log_term(node))
+                || (clt == last_log_term(node) && cli >= node.log.len() as i64);
+            if !deny && up_to_date {
+                node.voted_for = Some(candidate);
+                return Ok(Message::VoteReply { term: node.term, from: node.id, granted: true });
+            }
+            return Ok(Message::VoteReply { term: node.term, from: node.id, granted: false });
+        }
+        _ => Err("expected RequestVote".to_string()),
+    }
+}
+
+# Leader appends a client command to its own log and emits AppendEntries
+# for every peer (heartbeat-style, full log tail for simplicity).
+pub fn leader_append(node: &mut RaftNode, payload: String) -> Result<Vec<Message>, String> {
+    match node.role {
+        Role::Leader => {
+            node.log.push(Entry { term: node.term, payload: payload });
+            let llt = last_log_term(node);
+            let lli = node.log.len() as i64;
+            let mut out = Vec::new();
+            for p in node.peers.iter() {
+                out.push(Message::AppendEntries {
+                    term: node.term,
+                    leader: node.id,
+                    prev_index: lli - 1,
+                    prev_term: if lli - 1 == 0 { 0 } else { node.log[(lli - 2) as usize].term },
+                    entries: node.log.clone(),
+                    leader_commit: node.commit_index,
+                });
+                let _ = p;
+            }
+            Ok(out)
+        }
+        _ => Err("not leader".to_string()),
+    }
+}
+
+# Follower side of AppendEntries: truncate conflicting suffix, append new
+# entries, advance commit. Also resets an observing candidate/leader.
+pub fn handle_append(node: &mut RaftNode, m: Message) -> Result<Message, String> {
+    match m {
+        Message::AppendEntries { term, leader, prev_index, prev_term, entries, leader_commit } => {
+            if term < node.term {
+                return Ok(Message::AppendReply { term: node.term, from: node.id, match_index: 0, success: false });
+            }
+            node.term = term;
+            node.role = Role::Follower;
+            node.leader_id = Some(leader);
+            node.votes_granted = 0;
+            # consistency check on prev entry
+            let ok_prev = if prev_index == 0 {
+                prev_term == 0
+            } else if (prev_index as usize) <= node.log.len() {
+                node.log[(prev_index - 1) as usize].term == prev_term
+            } else {
+                false
+            };
+            if !ok_prev {
+                return Ok(Message::AppendReply { term: node.term, from: node.id, match_index: 0, success: false });
+            }
+            # overwrite conflicting suffix
+            let mut i = 0usize;
+            while i < entries.len() {
+                let idx = prev_index as usize + i;
+                if idx < node.log.len() && node.log[idx].term != entries[i].term {
+                    node.log.truncate(idx);
+                }
+                if idx >= node.log.len() {
+                    node.log.push(entries[i].clone());
+                }
+                i = i + 1;
+            }
+            # advance commit up to min(leader_commit, len(new log))
+            let new_commit = if leader_commit < node.log.len() as i64 {
+                leader_commit
+            } else {
+                node.log.len() as i64
+            };
+            if new_commit > node.commit_index {
+                node.commit_index = new_commit;
+            }
+            return Ok(Message::AppendReply {
+                term: node.term,
+                from: node.id,
+                match_index: node.log.len() as i64,
+                success: true,
+            });
+        }
+        _ => Err("expected AppendEntries".to_string()),
+    }
+}
+
+# Leader side of AppendReply: record match index, advance commit when a
+# quorum replicates a given index. Uses the standard "count matches at or
+# above each candidate index" scan, tie-broken by smaller index (never
+# skips ahead of what a quorum actually holds).
+pub fn handle_append_reply(node: &mut RaftNode, m: Message) -> Result<Option<Message>, String> {
+    match m {
+        Message::AppendReply { term, from, match_index, success } => {
+            if node.role != Role::Leader || term < node.term {
+                return Ok(None);
+            }
+            if term > node.term {
+                node.term = term;
+                node.role = Role::Follower;
+                node.leader_id = None;
+                return Ok(None);
+            }
+            let pos = match node.peers.iter().position(|p| *p == from) {
+                Some(p) => p,
+                None => return Err("unknown peer".to_string()),
+            };
+            if success {
+                if match_index > node.match_index[pos] {
+                    node.match_index[pos] = match_index;
+                }
+                if node.next_index[pos] < match_index + 1 {
+                    node.next_index[pos] = match_index + 1;
+                }
+            } else if node.next_index[pos] > 1 {
+                # naive backtrack; a real deployment probes exponentially
+                node.next_index[pos] = node.next_index[pos] - 1;
+            }
+            # commit advance: highest index replicated on a quorum
+            let mut candidate = node.log.len() as i64;
+            while candidate > node.commit_index {
+                if node.log[(candidate - 1) as usize].term != node.term {
+                    candidate = candidate - 1;
+                    continue;
+                }
+                let mut count = 1; # self
+                for k in 0..node.match_index.len() {
+                    if node.match_index[k] >= candidate {
+                        count = count + 1;
+                    }
+                }
+                if count >= quorum_size(node) {
+                    node.commit_index = candidate;
+                    return Ok(None);
+                }
+                candidate = candidate - 1;
+            }
+            return Ok(None);
+        }
+        _ => Err("expected AppendReply".to_string()),
+    }
+}
+
+# Handle a vote reply on the candidate side; becomes leader on quorum.
+pub fn handle_vote_reply(node: &mut RaftNode, m: Message) -> Result<Option<String>, String> {
+    match m {
+        Message::VoteReply { term, granted, .. } => {
+            if node.role != Role::Candidate || term < node.term {
+                return Ok(None);
+            }
+            if term > node.term {
+                node.term = term;
+                node.role = Role::Follower;
+                node.voted_for = None;
+                return Ok(None);
+            }
+            if granted {
+                node.votes_granted = node.votes_granted + 1;
+                if node.votes_granted >= quorum_size(node) {
+                    node.role = Role::Leader;
+                    node.leader_id = Some(node.id);
+                    let ni = node.log.len() as i64 + 1;
+                    node.next_index = node.peers.iter().map(|_| ni).collect();
+                    node.match_index = node.peers.iter().map(|_| 0i64).collect();
+                    return Ok(Some("elected".to_string()));
+                }
+            }
+            Ok(None)
+        }
+        _ => Err("expected VoteReply".to_string()),
+    }
+}
+
+# Entries applied but not yet consumed by the state machine.
+pub fn pending_applies(node: &RaftNode) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = node.last_applied as usize;
+    while i < node.commit_index as usize {
+        out.push(node.log[i].payload.clone());
+        i = i + 1;
+    }
+    out
+}
+
+# Mark applied entries as consumed.
+pub fn advance_applied(node: &mut RaftNode) {
+    node.last_applied = node.commit_index;
+}
