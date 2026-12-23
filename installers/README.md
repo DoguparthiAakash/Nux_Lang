@@ -8,7 +8,7 @@ One directory per platform, each with its own package format, its own installer 
 | `macos/` | `.tar.gz` | Mach-O | `./install.sh` |
 | `bsd/` | `.tar.gz` (`.txz` with the same content) | ELF, FreeBSD ABI | `./install.sh` |
 | `unix/` | `.tar.gz` | none — sources only | `./install.sh` |
-| `windows/` | `.zip` | PE | `.\install.ps1` |
+| `windows/` | `.zip` | PE | `install.cmd` |
 
 ```sh
 installers/build.sh all --version 0.6.0   # every platform this machine can build for
@@ -44,8 +44,10 @@ assembler and PE needs mingw. So `.github/workflows/ci.yml` builds each package 
   installed — a static binary does not need it, and saying otherwise teaches people to ignore the message.
 - **macOS** mentions `xattr -d com.apple.quarantine` for a binary that arrives through a download.
 - **BSD** notes that `pkg info -l nux` lists what an installed package owns.
-- **Windows** ships PowerShell rather than pretending a shell script handles both, plus a POSIX script for WSL and Git Bash
-  that says what it is.
+- **Windows** ships a `.cmd` wrapper as the entry point, because Windows refuses an unsigned `.ps1` by default and the
+  refusal reads like a warning about the package rather than a setting on the machine. The wrapper calls PowerShell with
+  `-ExecutionPolicy Bypass` for one process: nothing changes on the machine, no administrator rights, no policy edit. A
+  POSIX script is included for WSL and Git Bash and says what it is.
 - **Generic POSIX** says plainly that a native package is better if the system has one.
 
 ## Source-only packages are legitimate

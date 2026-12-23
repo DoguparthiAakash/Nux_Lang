@@ -29,6 +29,10 @@ fi
 cp "$installers_dir/windows/install.ps1" "$stage/install.ps1"
 cp "$installers_dir/windows/uninstall.ps1" "$stage/uninstall.ps1"
 
+# The .cmd wrappers are the entry point, because Windows will not run an unsigned .ps1 by default.
+cp "$installers_dir/windows/install.cmd" "$stage/install.cmd"
+cp "$installers_dir/windows/uninstall.cmd" "$stage/uninstall.cmd"
+
 # The shell installer is kept for the case of somebody running this package under Git Bash or WSL, and it says so.
 cp "$installers_dir/windows/install.sh" "$stage/install.sh" 2>/dev/null || true
 

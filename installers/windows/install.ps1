@@ -1,11 +1,19 @@
 # install.ps1 — install Nux on Windows
 #
-#   .\install.ps1                      # into %LOCALAPPDATA%\Nux
-#   .\install.ps1 -Prefix C:\Nux
-#   .\install.ps1 -NoPath
-#   .\install.ps1 -Uninstall
+# Run install.cmd rather than this file. Windows refuses an unsigned .ps1 by default, and the refusal reads like a warning
+# about the package rather than a setting on the machine — so the package ships a .cmd that calls this script with
+# -ExecutionPolicy Bypass for one process, which changes nothing on the machine and needs no administrator rights.
 #
-# May need: powershell -ExecutionPolicy Bypass -File .\install.ps1
+# If you are here deliberately:
+#
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Prefix C:\Nux
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -NoPath
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
+#
+# A file downloaded through a browser also carries a zone marker. If Windows still refuses, remove it:
+#
+#   Unblock-File .\install.ps1
 #
 # The same four rules as the POSIX installers, because they are properties of a good installer rather than of a shell: no
 # administrator rights, no silent environment edits, idempotent, and reversible through a manifest.

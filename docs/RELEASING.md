@@ -44,7 +44,10 @@ gh release create v0.5.0 dist/*.tar.gz dist/*.zip dist/*.deb dist/SHA256SUMS \
    proves the installer is.
 3. **A source-only package is a legitimate release** while the seed is unpinned. The installer says so and tells the user
    what to run next. A package that claimed to contain a compiler it did not have would be worse.
-4. **Never re-upload an asset with the same name.** The checksums in the release notes would be wrong for everyone who
+4. **Test the installer the way a user runs it.** On Windows that means double-clicking the file a download page links to,
+   not running PowerShell with a flag that the user will not know about. An installer that needs a policy change to start is
+   an installer that does not start.
+5. **Never re-upload an asset with the same name.** The checksums in the release notes would be wrong for everyone who
    downloaded the first one.
 
 ## What is not automated yet
