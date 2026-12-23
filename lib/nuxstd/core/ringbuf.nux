@@ -1,0 +1,222 @@
+# nuxstd::core::ringbuf — the one data structure an interrupt and a main loop can share
+#
+# A ring buffer between an interrupt handler and the main loop is the most common concurrency in embedded software,
+# and it is where most of the subtle bugs live: a full buffer that overwrites unread data, an index that wraps at the
+# wrong moment, a "check then write" that an interrupt can invalidate between the two.
+#
+# This is a single-producer, single-consumer ring with the properties that make it safe for exactly that pattern:
+#
+#   1. **One writer, one reader.** The producer writes `head`, the consumer writes `tail`, and neither writes the
+#      other's index — which is why no lock is needed on a single core with interrupts.
+#   2. **Indices are free-running and wrap by arithmetic.** `head` and `tail` are 32-bit counters that wrap; the number
+#      of items is `head - tail` in unsigned arithmetic, which is correct across the wrap. Masking them into the buffer
+#      happens only at the access.
+#   3. **Full and empty are distinguishable.** With free-running indices, `head == tail` is empty and
+#      `head - tail == capacity` is full — a ring that stores only masked indices cannot tell those apart, and that
+#      ambiguity is the classic lost-byte bug.
+#   4. **Overflow is counted, not silent.** A producer that finds the buffer full increments `dropped`. A dropped
+#      sample that nobody counts is a gap in the data that looks like a gap in reality.
+#
+# What the caller must guarantee: exactly one producer context and one consumer context. Two producers need a lock, and
+# a library that pretended otherwise would be the bug it was written to avoid.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/result";
+import "core/atomic";
+
+# ─── Ring ──────────────────────────────────────────────────────────────────
+
+class RingBuffer {
+    var storage: *u8;
+    var capacity: u32;          # items, always a power of two
+    var item_size: u32;         # bytes per item
+    var head: u32;              # free-running, written by the producer only
+    var tail: u32;              # free-running, written by the consumer only
+    var pushed: u32;
+    var popped: u32;
+    var dropped: u32;
+
+    func init(buffer: *u8, cap: u32, size: u32) -> Result[RingBuffer, &str] {
+        # A power-of-two capacity lets the mask be an AND instead of a division, which matters in an interrupt handler.
+        # A capacity that is not a power of two is refused rather than silently rounded: a caller that asked for 100
+        # items and got 64 has a buffer that overflows at a rate they did not plan for.
+        if (is_power_of_two(cap) == false) {
+            return Result[RingBuffer, &str].err_val("ring capacity must be a power of two");
+        }
+        if (size == 0) {
+            return Result<RingBuffer, &str].err_val("ring item size must be non-zero");
+        }
+
+        return Result<RingBuffer, &str].ok_val(RingBuffer {
+            storage: buffer,
+            capacity: cap,
+            item_size: size,
+            head: 0,
+            tail: 0,
+            pushed: 0,
+            popped: 0,
+            dropped: 0
+        });
+    }
+
+    # Items currently held. The subtraction is on free-running counters, so it is correct across a wrap.
+    func count(&self) -> u32 {
+        return this.head -% this.tail;
+    }
+
+    func is_empty(&self) -> bool {
+        return this.head == this.tail;
+    }
+
+    func is_full(&self) -> bool {
+        return this.count() >= this.capacity;
+    }
+
+    func free_space(&self) -> u32 {
+        return this.capacity - this.count();
+    }
+}
+
+func is_power_of_two(value: u32) -> bool {
+    if (value == 0) { return false; }
+    return (value & (value - 1)) == 0;
+}
+
+# The slot index for a free-running counter: the counter masked into the buffer. This is the only place the mask is
+# applied, which is why the full/empty distinction above works.
+func slot_of(ring, counter: u32) -> u32 {
+    return counter & (ring.capacity - 1);
+}
+
+func item_address(ring, slot: u32) -> *u8 {
+    return ring.storage + (slot * ring.item_size);
+}
+
+# ─── Producer side ─────────────────────────────────────────────────────────
+
+/// Push one item. Returns false when the buffer is full, and counts the drop.
+///
+/// The check-then-write is safe because only the producer writes `head`: the consumer cannot make the buffer full
+/// between the check and the write, because it only ever removes items.
+func push(ring, item: *u8) -> bool {
+    if (ring.is_full() == true) {
+        ring.dropped = ring.dropped + 1;
+        return false;
+    }
+
+    var slot = slot_of(ring, ring.head);
+    var destination = item_address(ring, slot);
+
+    var i: u32 = 0;
+    while (i < ring.item_size) {
+        *(destination + i) = *(item + i);
+        i = i + 1;
+    }
+
+    # The barrier before publishing the new head is what makes the data visible to the consumer: without it, the index
+    # can become visible before the bytes it refers to, and the consumer reads stale data that was never written.
+    data_barrier();
+    ring.head = ring.head +% 1;
+    ring.pushed = ring.pushed + 1;
+    return true;
+}
+
+/// Push a byte. The common case, and worth its own function so an interrupt handler does not pass pointers around.
+func push_byte(ring, value: u8) -> bool {
+    if (ring.item_size != 1) {
+        # A byte push into a wider ring is a mistake the caller should hear about, but returning false here would look
+        # like a full buffer. Dropping it silently is worse; so it is refused by counting it as a drop.
+        ring.dropped = ring.dropped + 1;
+        return false;
+    }
+
+    if (ring.is_full() == true) {
+        ring.dropped = ring.dropped + 1;
+        return false;
+    }
+
+    var slot = slot_of(ring, ring.head);
+    *(ring.storage + slot) = value;
+
+    data_barrier();
+    ring.head = ring.head +% 1;
+    ring.pushed = ring.pushed + 1;
+    return true;
+}
+
+# ─── Consumer side ─────────────────────────────────────────────────────────
+
+/// Pop one item into the caller's buffer. Returns false when the buffer is empty.
+func pop(ring, destination: *u8) -> bool {
+    if (ring.is_empty() == true) {
+        return false;
+    }
+
+    # The barrier before reading is the pair of the producer's: the index became visible, and now the data must be read
+    # after it.
+    data_barrier();
+
+    var slot = slot_of(ring, ring.tail);
+    var source = item_address(ring, slot);
+
+    var i: u32 = 0;
+    while (i < ring.item_size) {
+        *(destination + i) = *(source + i);
+        i = i + 1;
+    }
+
+    ring.tail = ring.tail +% 1;
+    ring.popped = ring.popped + 1;
+    return true;
+}
+
+func pop_byte(ring) -> Result[u8, &str] {
+    if (ring.item_size != 1) {
+        return Result[u8, &str].err_val("this ring does not hold bytes");
+    }
+    if (ring.is_empty() == true) {
+        return Result[u8, &str].err_val("ring is empty");
+    }
+
+    data_barrier();
+
+    var slot = slot_of(ring, ring.tail);
+    var value = *(ring.storage + slot);
+
+    ring.tail = ring.tail +% 1;
+    ring.popped = ring.popped + 1;
+    return Result[u8, &str].ok_val(value);
+}
+
+/// Peek without consuming: useful for a parser that needs two bytes of lookahead.
+func peek(ring, offset: u32) -> Result[u8, &str> {
+    if (ring.item_size != 1) {
+        return Result[u8, &str].err_val("this ring does not hold bytes");
+    }
+    if (offset >= ring.count()) {
+        return Result<u8, &str].err_val("offset is past the data");
+    }
+
+    var slot = slot_of(ring, ring.tail +% offset);
+    return Result<u8, &str].ok_val(*(ring.storage + slot));
+}
+
+# ─── Diagnostics ───────────────────────────────────────────────────────────
+
+/// A summary for the boot report. `dropped` is the number that matters: it is data that existed and was not delivered,
+/// and a link whose drop count rises is a link that is being overrun.
+func report(ring, name: &str) {
+    print(name, ": ", u32_text(ring.count()), " of ", u32_text(ring.capacity), " held, ",
+          u32_text(ring.pushed), " pushed, ", u32_text(ring.popped), " popped, ",
+          u32_text(ring.dropped), " dropped\n");
+    return;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

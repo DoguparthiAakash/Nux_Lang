@@ -1,0 +1,264 @@
+# nux_lower/constfold — the cheapest optimisation, and the one that pays most on a small part
+#
+# The emitter translates MIR to bytes and does not optimise, which is the right division of labour — but a program that
+# computes `2 * 8 * 4` at run time on a 1 MHz part is wasting cycles that cost nothing to save. Constant folding is the
+# pass that turns arithmetic the compiler can do into a literal, and it is the only optimisation this project performs,
+# which is a deliberate limit: every optimisation is a place where the code the CPU runs differs from the code the
+# reviewer read.
+#
+# Two transformations, both local and both provable by inspection:
+#
+#   1. **Folding.** An instruction whose operands are all constants becomes a constant. The value is computed here with
+#      the same wrap semantics the target uses, so folding cannot change behaviour.
+#   2. **Dead block removal.** A block that no branch reaches is removed. This matters more than it sounds: a target
+#      that is `if (debug) { ... }` with `debug` folded to false leaves a block behind that the image would otherwise
+#      pay flash for.
+#
+# What it will not do: fold an operation that can trap. A checked add of two constants could overflow, and folding it
+# would turn a run-time trap into a build-time one — a change of behaviour, not an optimisation.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "nux_lower/mir";
+
+# ─── Result ────────────────────────────────────────────────────────────────
+
+class FoldReport {
+    var folded: u32;
+    var dead_blocks_removed: u32;
+    var functions_touched: u32;
+
+    func init() {
+        return FoldReport { folded: 0, dead_blocks_removed: 0, functions_touched: 0 };
+    }
+
+    func summary(&self) -> &str {
+        return "folded " + u32_text(this.folded) + " instructions, removed "
+            + u32_text(this.dead_blocks_removed) + " unreachable blocks";
+    }
+}
+
+# ─── Value helpers ─────────────────────────────────────────────────────────
+
+# A MIR value is a constant when it was created as one. The lowering pass marks literals; anything else is a real
+# computation and is left alone.
+func is_constant(value) -> bool {
+    if (value == 0) { return false; }
+    return value.is_const == 1;
+}
+
+func constant_of(value) -> i64 {
+    if (value == 0) { return 0; }
+    return value.const_value;
+}
+
+# Is this instruction foldable: two constant operands and an operation with no trap path?
+func is_foldable(inst) -> bool {
+    if (is_constant(inst.a) == false) { return false; }
+
+    # A one-operand operation only needs the first.
+    if (inst.op == OP_NEG || inst.op == OP_NOT) { return true; }
+
+    if (is_constant(inst.b) == false) { return false; }
+
+    if (inst.op == OP_ADD || inst.op == OP_SUB || inst.op == OP_MUL) { return true; }
+    if (inst.op == OP_AND || inst.op == OP_OR || inst.op == OP_XOR) { return true; }
+    if (inst.op == OP_SHL || inst.op == OP_SHR) { return true; }
+
+    # Division is foldable only when the divisor is a non-zero constant, because dividing by zero is a trap and a trap
+    # is behaviour the program may be relying on.
+    if (inst.op == OP_DIV) { return constant_of(inst.b) != 0; }
+
+    # Checked and saturating forms are deliberately excluded: folding a checked add could turn a run-time trap into a
+    # build-time constant, which is a change of behaviour rather than an optimisation.
+    return false;
+}
+
+# The arithmetic, with the same wrap semantics the target uses. `+%` rather than `+` because the target wraps, and a
+# folder that trapped where the target wrapped would be a miscompile.
+func fold_value(inst) -> i64 {
+    var a = constant_of(inst.a);
+    var b = constant_of(inst.b);
+
+    if (inst.op == OP_ADD) { return a +% b; }
+    if (inst.op == OP_SUB) { return a -% b; }
+    if (inst.op == OP_MUL) { return a *% b; }
+    if (inst.op == OP_AND) { return a & b; }
+    if (inst.op == OP_OR) { return a | b; }
+    if (inst.op == OP_XOR) { return a ^ b; }
+    if (inst.op == OP_SHL) { return a << (b & 63); }
+    if (inst.op == OP_SHR) { return a >> (b & 63); }
+    if (inst.op == OP_DIV) { return a / b; }
+    if (inst.op == OP_NEG) { return 0 -% a; }
+    if (inst.op == OP_NOT) { return ~a; }
+
+    return 0;
+}
+
+# ─── The pass ──────────────────────────────────────────────────────────────
+
+/// Fold a function's constants and remove its unreachable blocks.
+func fold_function(function) -> FoldReport {
+    var report = FoldReport.init();
+    var touched = false;
+
+    var b: usize = 0;
+    while (b < function.blocks.length()) {
+        var block = function.blocks.get(b);
+
+        var i: usize = 0;
+        while (i < block.insts.length()) {
+            var inst = block.insts.get(i);
+
+            if (is_foldable(inst) == true) {
+                # Replace the computation with its result, in place. The destination value becomes a constant, which
+                # means a later instruction using it can fold too — the pass is single-sweep per block and iterating
+                # would be the next improvement, but one sweep catches the chains that matter.
+                inst.op = OP_CONST;
+                inst.imm = fold_value(inst);
+                inst.a = 0;
+                inst.b = 0;
+
+                if (inst.dst != 0) {
+                    inst.dst.is_const = 1;
+                    inst.dst.const_value = inst.imm;
+                }
+
+                report.folded = report.folded + 1;
+                touched = true;
+            }
+
+            i = i + 1;
+        }
+
+        b = b + 1;
+    }
+
+    var removed = remove_unreachable(function);
+    report.dead_blocks_removed = removed;
+    if (removed > 0) { touched = true; }
+
+    if (touched == true) { report.functions_touched = 1; }
+    return report;
+}
+
+/// Remove blocks no branch reaches.
+///
+/// Reachability is computed from the entry block by following the successors each block records. A block that is not
+/// reached is removed, and the remaining blocks keep their order so the output stays comparable between builds.
+func remove_unreachable(function) -> u32 {
+    if (function.blocks.length() == 0) { return 0; }
+
+    var reachable = Vec[bool].new();
+    var i: usize = 0;
+    while (i < function.blocks.length()) {
+        var ignored = reachable.push(false);
+        i = i + 1;
+    }
+
+    # Depth-first from the entry, with an explicit stack: recursion in a compiler pass is a stack depth that depends on
+    # the program, and this project does not allow that anywhere else either.
+    var stack = Vec[usize].new();
+    var ignored_start = stack.push(0);
+    reachable.set(0, true);
+
+    while (stack.length() > 0) {
+        var index = stack.get(stack.length() - 1);
+        var ignored_pop = stack.pop();
+
+        var block = function.blocks.get(index);
+
+        var target = successor_of(block, false);
+        var other = successor_of(block, true);
+
+        if (target >= 0 && (target as usize) < function.blocks.length()) {
+            if (reachable.get(target as usize) == false) {
+                reachable.set(target as usize, true);
+                var ignored_push = stack.push(target as usize);
+            }
+        }
+
+        if (other >= 0 && (other as usize) < function.blocks.length()) {
+            if (reachable.get(other as usize) == false) {
+                reachable.set(other as usize, true);
+                var ignored_push_2 = stack.push(other as usize);
+            }
+        }
+    }
+
+    # Rebuild the block list in the original order, keeping only the reachable ones.
+    var kept = Vec[BasicBlock].new();
+    var removed: u32 = 0;
+
+    i = 0;
+    while (i < function.blocks.length()) {
+        if (reachable.get(i) == true) {
+            var ignored_keep = kept.push(function.blocks.get(i));
+        } else {
+            removed = removed + 1;
+        }
+        i = i + 1;
+    }
+
+    if (removed > 0) { function.blocks = kept; }
+    return removed;
+}
+
+/// Fold a whole module.
+func fold_module(module) -> FoldReport {
+    var total = FoldReport.init();
+
+    var i: usize = 0;
+    while (i < module.functions.length()) {
+        var report = fold_function(module.functions.get(i));
+
+        total.folded = total.folded + report.folded;
+        total.dead_blocks_removed = total.dead_blocks_removed + report.dead_blocks_removed;
+        total.functions_touched = total.functions_touched + report.functions_touched;
+
+        i = i + 1;
+    }
+
+    return total;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+# The block a terminator jumps to. `second` selects the not-taken edge of a conditional branch, which is the second
+# successor; an unconditional branch and a return have only one.
+#
+# Written here rather than on BasicBlock because reachability is this pass's concern, and putting it in the shared type
+# would invite the next pass to depend on it without needing it.
+func successor_of(block, second: bool) -> i32 {
+    var terminator = block.terminator();
+    if (terminator == 0) { return -1; }
+
+    if (terminator.op == OP_BR) {
+        if (second == true) { return -1; }
+        return block_target(block, terminator.target_block);
+    }
+
+    if (terminator.op == OP_BR_COND) {
+        if (second == true) { return block_target(block, terminator.false_block); }
+        return block_target(block, terminator.target_block);
+    }
+
+    # A return or a trap has no successor: the flow ends there.
+    return -1;
+}
+
+# A block id is stored on the instruction; the block list is ordered, so the id is looked up as an index. Returning -1
+# for an unknown id keeps a malformed graph from turning into a wrong edge.
+func block_target(block, target) -> i32 {
+    if (target == 0) { return -1; }
+    return target as i32;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
