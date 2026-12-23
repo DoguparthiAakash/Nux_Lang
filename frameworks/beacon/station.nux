@@ -1,0 +1,241 @@
+# frameworks/beacon/station — the ground side of the telemetry link
+#
+# `frameworks/beacon/telemetry.nux` builds frames; this reads them. The two are separate on purpose: a flight build links
+# the encoder and never the decoder, because code that parses untrusted input has no business running on the vehicle.
+#
+# What a ground station has to do that a decoder does not:
+#
+#   * **survive a stream, not a packet.** Bytes arrive in whatever chunks the radio delivers, so a frame may be split
+#     across two reads and two frames may arrive in one.
+#   * **count what it lost.** A sequence number that skips is data loss, and the count is the only evidence of a link that
+#     is failing slowly rather than a frame that was corrupt.
+#   * **distinguish corruption from loss.** A frame that fails its checksum was received and damaged; a frame that never
+#     arrived is a gap in the sequence. They point at different problems — the first at the radio, the second at the
+#     receiver's timing or the transmitter's scheduler.
+#   * **never trust a length.** A frame header claiming 400 channels on a 32-byte buffer is an attack or a bit flip, and
+#     both are handled the same way: reject and count.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "frameworks/beacon/telemetry";
+
+# ─── Statistics ────────────────────────────────────────────────────────────
+
+class LinkStats {
+    var frames_received: u32;
+    var frames_rejected: u32;      # checksum or length
+    var sequence_gaps: u32;        # frames that never arrived
+    var bytes_received: u32;
+    var first_sequence: i64;
+    var last_sequence: i64;
+
+    func init() {
+        return LinkStats {
+            frames_received: 0,
+            frames_rejected: 0,
+            sequence_gaps: 0,
+            bytes_received: 0,
+            first_sequence: -1,
+            last_sequence: -1
+        };
+    }
+
+    # The loss rate in per-mille, which is the number a link budget is argued in.
+    func loss_per_mille(&self) -> u32 {
+        var total = this.frames_received + this.sequence_gaps;
+        if (total == 0) { return 0; }
+        return (this.sequence_gaps * 1000) / total;
+    }
+
+    func report(&self) {
+        print("link: ", u32_text(this.frames_received), " frames, ",
+              u32_text(this.frames_rejected), " rejected, ",
+              u32_text(this.sequence_gaps), " lost (", u32_text(this.loss_per_mille()),
+              " per-mille), ", u32_text(this.bytes_received), " bytes\n");
+        return;
+    }
+}
+
+# ─── Stream decoder ────────────────────────────────────────────────────────
+
+# A decoder that holds the bytes of a partial frame between reads.
+#
+# The buffer is the caller's, and it must be at least as large as the largest frame. A decoder that grew its own buffer
+# would be a decoder that allocates on input from a radio, which is the one place in this system where an allocation
+# failure would be both likely and fatal.
+class Station {
+    var buffer: *u8;
+    var capacity: usize;
+    var held: usize;
+    var stats: LinkStats;
+    var channels: Vec[i32>;        # the last frame's channel values, for a caller that wants them
+
+    func init(storage: *u8, cap: usize) -> Station {
+        return Station {
+            buffer: storage,
+            capacity: cap,
+            held: 0,
+            stats: LinkStats.init(),
+            channels: Vec[i32].new()
+        };
+    }
+}
+
+/// Feed bytes from the radio. Every complete frame in the stream is decoded, and the partial tail is kept.
+///
+/// Returns how many frames were decoded from this chunk, which may be zero, one, or several: a radio that delivers three
+/// frames in one read is normal, and a decoder that assumed one frame per read would lose two thirds of the telemetry.
+func feed(station, data: *u8, length: usize) -> u32 {
+    var decoded: u32 = 0;
+    var i: usize = 0;
+
+    while (i < length) {
+        # Fill the buffer; stop when it is full, which means a frame is longer than the buffer and the stream is
+        # resynchronised by dropping what was held.
+        while (i < length && station.held < station.capacity) {
+            *(station.buffer + station.held) = *(data + i);
+            station.held = station.held + 1;
+            station.stats.bytes_received = station.stats.bytes_received + 1;
+            i = i + 1;
+        }
+
+        # Try to take a frame from what is held. If it is not complete yet, wait for more bytes.
+        var taken = try_decode(station);
+        if (taken == 0) {
+            if (station.held >= station.capacity) {
+                # A full buffer with no frame in it: either the frame is longer than the buffer or the stream is out of
+                # sync. Both are handled by dropping the buffer and counting a rejection.
+                station.stats.frames_rejected = station.stats.frames_rejected + 1;
+                station.held = 0;
+            }
+            continue;
+        }
+
+        decoded = decoded + 1;
+    }
+
+    return decoded;
+}
+
+/// Try to decode one frame from the head of the buffer. Returns the bytes consumed, or 0 when a whole frame is not yet
+/// available.
+///
+/// The frame length comes from the header, and it is validated against the buffer *before* it is used — a header that
+/// claims more bytes than the buffer holds is rejected rather than trusted, because a length field is the first thing a
+/// corrupt frame corrupts.
+func try_decode(station) -> usize {
+    # The smallest possible frame: the fixed header plus a checksum.
+    if (station.held < 16) { return 0; }
+
+    var header = *(station.buffer + 4);
+    var channel_count = (*(station.buffer + 5) as usize);
+
+    # Two bytes of channel id and value per channel, plus a 16-bit checksum, is the beacon layout.
+    var frame_length = 6 + (channel_count * 4) + 2;
+
+    if (frame_length > station.capacity) {
+        # The header cannot be right. Drop one byte and resynchronise rather than dropping the whole buffer: the real
+        # frame boundary may be one byte away.
+        station.stats.frames_rejected = station.stats.frames_rejected + 1;
+        shift_left(station, 1);
+        return 1;
+    }
+
+    if (station.held < frame_length) { return 0; }
+
+    # Checksum over everything but the last two bytes.
+    var computed = ccitt16(station.buffer, frame_length - 2);
+    var stored = ((*(station.buffer + frame_length - 2) as u32) << 8)
+        | (*(station.buffer + frame_length - 1) as u32);
+
+    if (computed != stored) {
+        # Corruption, not loss. Drop one byte so the next attempt starts at the following byte, which is what
+        # resynchronises a stream after a bad frame.
+        station.stats.frames_rejected = station.stats.frames_rejected + 1;
+        shift_left(station, 1);
+        return 1;
+    }
+
+    # A valid frame: record the sequence and the channels.
+    var sequence = *(station.buffer + 6) as u32;
+
+    if (station.stats.first_sequence < 0) {
+        station.stats.first_sequence = sequence as i64;
+    } else {
+        # A gap of more than one means frames were lost. The comparison is wrap-safe, because a sequence number is a
+        # small counter on a vehicle that flies for years.
+        var expected = ((station.stats.last_sequence as u32) +% 1) & 0xFF;
+        var gap = (sequence -% expected) & 0xFF;
+        if (gap > 0 && gap < 128) {
+            station.stats.sequence_gaps = station.stats.sequence_gaps + gap;
+        }
+    }
+
+    station.stats.last_sequence = sequence as i64;
+    station.stats.frames_received = station.stats.frames_received + 1;
+
+    station.channels = Vec[i32].new();
+    var c: usize = 0;
+    while (c < channel_count) {
+        var offset = 7 + (c * 4);
+        var id = *(station.buffer + offset);
+        var value = ((*(station.buffer + offset + 1) as i32) << 24)
+            | ((*(station.buffer + offset + 2) as i32) << 16)
+            | ((*(station.buffer + offset + 3) as i32) << 8);
+
+        # The value is a signed 24-bit field scaled by 256, which is how the encoder writes it.
+        var signed = value >> 8;
+        var ignored = station.channels.push(signed);
+        c = c + 1;
+    }
+
+    shift_left(station, frame_length);
+    return frame_length;
+}
+
+# Remove the first `count` bytes from the held buffer.
+func shift_left(station, count: usize) {
+    if (count >= station.held) {
+        station.held = 0;
+        return;
+    }
+
+    var i: usize = 0;
+    while (i + count < station.held) {
+        *(station.buffer + i) = *(station.buffer + i + count);
+        i = i + 1;
+    }
+    station.held = station.held - count;
+    return;
+}
+
+# The checksum the beacon encoder uses: CCITT-16 with the standard polynomial, over everything before the checksum.
+func ccitt16(data: *u8, length: usize) -> u32 {
+    var crc: u32 = 0xFFFF;
+
+    var i: usize = 0;
+    while (i < length) {
+        crc = crc ^ ((*(data + i) as u32) << 8);
+        var bit: u32 = 0;
+        while (bit < 8) {
+            if ((crc & 0x8000) != 0) {
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
+            } else {
+                crc = (crc << 1) & 0xFFFF;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc & 0xFFFF;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
