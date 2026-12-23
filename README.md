@@ -152,6 +152,7 @@ Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fau
 | `nux/compiler/nux_backend/baremetal.nux` | target descriptors, layout, vectors, image writers |
 | `nux/compiler/nux_analysis/stack.nux` | worst-case stack depth and chain |
 | `nux/compiler/nux_analysis/wcet.nux` | static timing bound, per-instruction costs |
+| `nux/compiler/nux_analysis/liveness.nux` | live-in/live-out by dataflow, dead values, interference for allocation |
 | `nux/compiler/nux_typeck/units.nux` | dimension checking, erased before codegen |
 | `nux/compiler/nux_driver/commands.nux` | `nux build/check/verify/stack/wcet/support` |
 

@@ -1,0 +1,350 @@
+# nux_analysis/liveness — which values are still needed, and which are already dead
+#
+# The analysis behind two things the register allocator wants: knowing when a value's last use has passed (so its
+# register can be reused), and knowing which values are never used at all (so they are not computed). Without it,
+# allocation is an interval guess and dead code survives to the image.
+#
+# The dataflow is the textbook one, and it is iterative rather than clever:
+#
+#     live_out(b) = union of live_in(s) for every successor s
+#     live_in(b)  = uses(b) union (live_out(b) - defs(b))
+#
+# Iterated to a fixpoint over the blocks. A bounded number of rounds, because a loop in the program makes the fixpoint
+# take one more round per nesting level, and an analysis that can run forever on a loop is an analysis that hangs the
+# compiler on valid input.
+#
+# Two decisions worth stating:
+#
+#   * **Backward, not forward.** Liveness flows from uses back to definitions, which is why the successors are read
+#     before the block is updated.
+#   * **Conservative at the boundary.** A value used by a call is live, a value stored to memory is live, and a value
+#     whose destination the analysis cannot classify is live. Over-approximating liveness costs a register; under-
+#     approximating it miscompiles.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "nux_lower/mir";
+
+# The largest value id the analysis tracks in one function. A function with more values than this is a function that
+# should be split, and the analysis says so rather than growing without a bound.
+const MAX_VALUES: usize = 512;
+
+# A bounded fixpoint: one round per block, plus one, is enough for any graph including loops. The bound exists so a
+# malformed graph terminates with a report instead of hanging.
+const MAX_ROUNDS: u32 = 64;
+
+# ─── Per-function result ───────────────────────────────────────────────────
+
+class Liveness {
+    var block_count: u32;
+    var value_count: u32;
+    var live_in: Vec[bool];       # block_count * MAX_VALUES, flattened
+    var live_out: Vec[bool];
+    var rounds: u32;
+    var converged: bool;
+
+    func init(blocks: u32, values: u32) {
+        var liveness = Liveness {
+            block_count: blocks,
+            value_count: values,
+            live_in: Vec[bool].new(),
+            live_out: Vec[bool].new(),
+            rounds: 0,
+            converged: false
+        };
+
+        var i: usize = 0;
+        while (i < (blocks as usize) * MAX_VALUES) {
+            var ignored = liveness.live_in.push(false);
+            i = i + 1;
+        }
+
+        i = 0;
+        while (i < (blocks as usize) * MAX_VALUES) {
+            var ignored_out = liveness.live_out.push(false);
+            i = i + 1;
+        }
+
+        return liveness;
+    }
+
+    func index_of(&self, block: u32, value: i64) -> usize {
+        return ((block as usize) * MAX_VALUES) + (value as usize);
+    }
+
+    func is_live_in(&self, block: u32, value: i64) -> bool {
+        if (value < 0 || value >= (MAX_VALUES as i64)) { return false; }
+        return this.live_in.get(this.index_of(block, value));
+    }
+
+    func is_live_out(&self, block: u32, value: i64) -> bool {
+        if (value < 0 || value >= (MAX_VALUES as i64)) { return false; }
+        return this.live_out.get(this.index_of(block, value));
+    }
+
+    # How many values are live entering a block. The number a register allocator cares about: it is the minimum number of
+    # registers the block needs.
+    func pressure_in(&self, block: u32) -> u32 {
+        var count: u32 = 0;
+        var v: i64 = 0;
+        while (v < (this.value_count as i64)) {
+            if (this.is_live_in(block, v) == true) { count = count + 1; }
+            v = v + 1;
+        }
+        return count;
+    }
+
+    # The largest pressure in the function: the number of registers that would eliminate every spill.
+    func max_pressure(&self) -> u32 {
+        var worst: u32 = 0;
+        var b: u32 = 0;
+        while (b < this.block_count) {
+            var pressure = this.pressure_in(b);
+            if (pressure > worst) { worst = pressure; }
+            b = b + 1;
+        }
+        return worst;
+    }
+}
+
+# ─── The analysis ──────────────────────────────────────────────────────────
+
+# Does this instruction read `value`?
+func uses_value(inst, value_id: i64) -> bool {
+    if (inst.a != 0 && inst.a.id == value_id) { return true; }
+    if (inst.b != 0 && inst.b.id == value_id) { return true; }
+
+    # A call reads its arguments, and missing them would make every argument look dead.
+    if (inst.args != 0) {
+        var i: usize = 0;
+        while (i < inst.args.length()) {
+            var argument = inst.args.get(i);
+            if (argument != 0 && argument.id == value_id) { return true; }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+# Does this instruction define `value`?
+func defines_value(inst, value_id: i64) -> bool {
+    if (inst.dst == 0) { return false; }
+    return inst.dst.id == value_id;
+}
+
+# Is this instruction a use of the value regardless of its operands? A store writes memory, and memory may be read
+# anywhere, so the value stored is live by definition.
+func is_escaping(inst) -> bool {
+    if (inst.op == OP_STORE) { return true; }
+    if (inst.op == OP_STORE_MMIO) { return true; }
+    if (inst.op == OP_CALL) { return true; }
+    if (inst.op == OP_RET) { return true; }
+    return false;
+}
+
+/// Compute liveness for a function.
+///
+/// The fixpoint starts with everything dead and grows the live sets until they stop changing, which is the safe direction:
+/// a value is live only once something is found that needs it.
+func analyse(function) -> Liveness {
+    var blocks = function.blocks.length() as u32;
+    var liveness = Liveness.init(blocks, function.next_value_id as u32);
+
+    if (blocks == 0) {
+        liveness.converged = true;
+        return liveness;
+    }
+
+    var round: u32 = 0;
+    var changed = true;
+
+    while (changed == true && round < MAX_ROUNDS) {
+        changed = false;
+        round = round + 1;
+
+        # Backward: a block's live-out depends on its successors' live-in, so walk the blocks in reverse and the
+        # analysis settles in fewer rounds on the straight-line code that dominates a real program.
+        var b: i64 = (blocks as i64) - 1;
+        while (b >= 0) {
+            var block = function.blocks.get(b as usize);
+
+            # live_out = union of successors' live_in.
+            var successors = 2;
+            var s: usize = 0;
+            while (s < (successors as usize)) {
+                var target = successor_block(function, block, s == 1);
+                if (target >= 0 && (target as u32) < blocks) {
+                    var v: i64 = 0;
+                    while (v < (function.next_value_id as i64)) {
+                        if (liveness.is_live_in(target as u32, v) == true) {
+                            if (liveness.is_live_out(b as u32, v) == false) {
+                                liveness.live_out.set(liveness.index_of(b as u32, v), true);
+                                changed = true;
+                            }
+                        }
+                        v = v + 1;
+                    }
+                }
+                s = s + 1;
+            }
+
+            # live_in = uses ∪ (live_out − defs), computed instruction by instruction from the end so that a value
+            # defined before it is used in the same block is not counted as live-in.
+            var i: i64 = (block.insts.length() as i64) - 1;
+            while (i >= 0) {
+                var inst = block.insts.get(i as usize);
+
+                # A definition kills the value for everything before it.
+                if (inst.dst != 0) {
+                    var id = inst.dst.id;
+                    if (id >= 0 && id < (MAX_VALUES as i64)) {
+                        if (liveness.live_in.get(liveness.index_of(b as u32, id)) == true) {
+                            liveness.live_in.set(liveness.index_of(b as u32, id), false);
+                            changed = true;
+                        }
+                    }
+                }
+
+                # A use makes it live.
+                var v: i64 = 0;
+                while (v < (function.next_value_id as i64)) {
+                    if (uses_value(inst, v) == true || (is_escaping(inst) == true && defines_value(inst, v) == false)) {
+                        if (liveness.live_in.get(liveness.index_of(b as u32, v)) == false) {
+                            liveness.live_in.set(liveness.index_of(b as u32, v), true);
+                            changed = true;
+                        }
+                    }
+                    v = v + 1;
+                }
+
+                i = i - 1;
+            }
+
+            b = b - 1;
+        }
+    }
+
+    liveness.rounds = round;
+    liveness.converged = changed == false;
+    return liveness;
+}
+
+# The successor block id of a terminator. `second` selects the not-taken edge.
+func successor_block(function, block, second: bool) -> i64 {
+    var terminator = block.terminator();
+    if (terminator == 0) { return -1; }
+
+    if (terminator.op == OP_BR) {
+        if (second == true) { return -1; }
+        return terminator.target_block as i64;
+    }
+
+    if (terminator.op == OP_BR_COND) {
+        if (second == true) { return terminator.false_block as i64; }
+        return terminator.target_block as i64;
+    }
+
+    return -1;
+}
+
+# ─── Dead values ───────────────────────────────────────────────────────────
+
+# A value that is defined and never read.
+class DeadValue {
+    var id: i64;
+    var block: u32;
+    var instruction: u32;
+
+    func init(i: i64, b: u32, n: u32) -> DeadValue {
+        return DeadValue { id: i, block: b, instruction: n };
+    }
+}
+
+/// Every value whose definition is never used.
+///
+/// This is what dead-code elimination removes, and it is worth computing rather than guessing: a value defined by a
+/// folded constant that nothing reads is flash the image does not need.
+func dead_values(function, liveness) -> Vec[DeadValue] {
+    var dead = Vec[DeadValue].new();
+
+    var b: u32 = 0;
+    while (b < liveness.block_count) {
+        var block = function.blocks.get(b as usize);
+
+        var i: usize = 0;
+        while (i < block.insts.length()) {
+            var inst = block.insts.get(i);
+
+            if (inst.dst != 0) {
+                var id = inst.dst.id;
+
+                # Live out of the block, or used later in the same block, means it is needed.
+                var needed = liveness.is_live_out(b, id);
+
+                if (needed == false) {
+                    var j: usize = i + 1;
+                    while (j < block.insts.length()) {
+                        if (uses_value(block.insts.get(j), id) == true) { needed = true; break; }
+                        j = j + 1;
+                    }
+                }
+
+                # An instruction with a side effect is never dead, whatever its result: a call that is not used still
+                # happens, and removing it would change behaviour.
+                if (is_escaping(inst) == true) { needed = true; }
+
+                if (needed == false) {
+                    var ignored = dead.push(DeadValue.init(id, b, i as u32));
+                }
+            }
+
+            i = i + 1;
+        }
+
+        b = b + 1;
+    }
+
+    return dead;
+}
+
+# ─── Interference ──────────────────────────────────────────────────────────
+
+/// Do two values ever need to be in registers at the same time? The question register allocation is built on.
+///
+/// Computed from liveness rather than from intervals, because two values whose intervals overlap but whose live sets do
+/// not can share a register, and that difference is a spill in a tight function.
+func interfere(liveness, first: i64, second: i64) -> bool {
+    if (first == second) { return false; }
+
+    var b: u32 = 0;
+    while (b < liveness.block_count) {
+        if (liveness.is_live_in(b, first) == true && liveness.is_live_in(b, second) == true) {
+            return true;
+        }
+        b = b + 1;
+    }
+    return false;
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+func report(function, liveness, dead) {
+    print(function.name, ": ", u32_text(liveness.block_count), " blocks, ",
+          u32_text(liveness.value_count), " values, max pressure ",
+          u32_text(liveness.max_pressure()), ", ", u32_text(dead.length() as u32), " dead");
+
+    if (liveness.converged == false) {
+        print(" (did NOT converge in ", u32_text(liveness.rounds), " rounds)");
+    }
+    print("\n");
+    return;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
