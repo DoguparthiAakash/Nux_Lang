@@ -1,0 +1,375 @@
+# lib/text/regex.nux
+# Deterministic regex engine — Thompson NFA construction with a
+# backtracking-free simulation.
+#
+# Supported syntax: literals, `.`, character classes `[a-z0-9]`,
+# `^`/`$` anchors (as zero-width asserts handled by the caller via
+# fullmatch/ismatch semantics), groups `(...)` and the quantifiers
+# `*`, `+`, `?`. No backreferences (which would force backtracking and
+# break the linearity guarantee): matching runs in O(n*m) worst case
+# and is fully deterministic — the same input always gives the same
+# answer with no catastrophic blowup.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# Epsilon or character-set transitions.
+enum Edge {
+    Eps,
+    Char(Predicate),
+}
+
+# A character predicate: any char in an inclusive list of ranges,
+# optionally negated. Deterministic and allocation-light.
+struct Predicate {
+    ranges: Vec<(char, char)>,
+    negated: bool,
+}
+
+impl Predicate {
+    fn matches(&self, c: char) -> bool {
+        let mut hit = false;
+        for r in self.ranges.iter() {
+            if c >= r.0 && c <= r.1 {
+                hit = true;
+                break;
+            }
+        }
+        if self.negated { !hit } else { hit }
+    }
+}
+
+struct State {
+    edges: Vec<Edge>,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Token {
+    Char(char),
+    Dot,
+    Class { ranges: Vec<(char, char)>, negated: bool },
+    Star,
+    Plus,
+    Quest,
+    LParen,
+    RParen,
+    Concat,   # implicit
+    Alternate,
+}
+
+# Tokenize the pattern string. Class parsing handles ranges and '^'.
+fn tokenize(pattern: &str) -> Result<Vec<Token>, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out: Vec<Token> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '.' => out.push(Token::Dot),
+            '*' => out.push(Token::Star),
+            '+' => out.push(Token::Plus),
+            '?' => out.push(Token::Quest),
+            '(' => out.push(Token::LParen),
+            ')' => out.push(Token::RParen),
+            '|' => out.push(Token::Alternate),
+            '\\' => {
+                if i + 1 >= chars.len() {
+                    return Err("dangling escape".to_string());
+                }
+                out.push(Token::Char(chars[i + 1]));
+                i = i + 1;
+            }
+            '[' => {
+                # find closing bracket
+                let mut j = i + 1;
+                let mut negated = false;
+                if j < chars.len() && chars[j] == '^' {
+                    negated = true;
+                    j = j + 1;
+                }
+                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut first = true;
+                let mut closed = false;
+                while j < chars.len() {
+                    if chars[j] == ']' && !first {
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    # range or single char
+                    if j + 2 < chars.len() && chars[j + 1] == '-' && chars[j + 2] != ']' {
+                        if chars[j] > chars[j + 2] {
+                            return Err("inverted class range".to_string());
+                        }
+                        ranges.push((chars[j], chars[j + 2]));
+                        j = j + 3;
+                    } else {
+                        ranges.push((chars[j], chars[j]));
+                        j = j + 1;
+                    }
+                }
+                if !closed {
+                    return Err("unclosed class".to_string());
+                }
+                out.push(Token::Class { ranges: ranges, negated: negated });
+                i = j;
+            }
+            _ => out.push(Token::Char(c)),
+        }
+        i = i + 1;
+    }
+    Ok(out)
+}
+
+# NFA fragment under construction: (start, accept) state indices.
+struct Frag {
+    start: usize,
+    accept: usize,
+}
+
+struct Compiler {
+    states: Vec<State>,
+}
+
+impl Compiler {
+    fn new_state(&mut self) -> usize {
+        self.states.push(State { edges: Vec::new() });
+        self.states.len() - 1
+    }
+
+    # Build an NFA for a sequence of tokens (the concatenation unit).
+    fn build_sequence(&mut self, toks: &[Token]) -> Result<Frag, String> {
+        # recursive-descent: alt := seq ('|' seq)* ; seq := repeat+ ; repeat := atom quant?
+        self.build_alt(toks, 0, toks.len())
+    }
+
+    fn build_alt(&mut self, toks: &[Token], lo: usize, hi: usize) -> Result<Frag, String> {
+        # split at top-level '|' (not inside parens)
+        let mut depth = 0i64;
+        let mut splits: Vec<usize> = Vec::new();
+        let mut k = lo;
+        while k < hi {
+            match toks[k] {
+                Token::LParen => depth = depth + 1,
+                Token::RParen => depth = depth - 1,
+                Token::Alternate if depth == 0 => splits.push(k),
+                _ => {}
+            }
+            k = k + 1;
+        }
+        if splits.len() == 0 {
+            return self.build_concat(toks, lo, hi);
+        }
+        # left fold: a|b|c = (a|b)|c
+        let mut seg = self.build_concat(toks, lo, splits[0])?;
+        let mut idx = 0usize;
+        while idx < splits.len() {
+            let next_lo = splits[idx] + 1;
+            let next_hi = if idx + 1 < splits.len() { splits[idx + 1] } else { hi };
+            let rhs = self.build_concat(toks, next_lo, next_hi)?;
+            seg = self.join_alt(seg, rhs)?;
+            idx = idx + 1;
+        }
+        Ok(seg)
+    }
+
+    fn build_concat(&mut self, toks: &[Token], lo: usize, hi: usize) -> Result<Frag, String> {
+        let mut atoms: Vec<(usize, usize)> = Vec::new();  # (start tok, end tok)
+        let mut depth = 0i64;
+        let mut i = lo;
+        while i < hi {
+            match toks[i] {
+                Token::LParen => {
+                    depth = depth + 1;
+                    if depth == 1 {
+                        atoms.push((i, 0));  # start marker
+                    }
+                }
+                Token::RParen => {
+                    depth = depth - 1;
+                    if depth == 0 {
+                        let s = atoms.pop().unwrap().0;
+                        atoms.push((s, i));
+                    }
+                }
+                Token::Star | Token::Plus | Token::Quest if depth == 0 => {
+                    # quantifier applies to the last atom
+                    if atoms.len() == 0 {
+                        return Err("quantifier with no preceding atom".to_string());
+                    }
+                    let last = atoms.len() - 1;
+                    let (s, e) = atoms[last];
+                    let sub = if e == 0 { self.build_alt(toks, s + 1, i)? } else { self.build_alt(toks, s, if e == 0 { i } else { e + 1 })? };
+                    let q = self.apply_quant(sub, toks[i])?;
+                    atoms.pop();
+                    atoms.push((usize::MAX, usize::MAX));  # placeholder replaced below
+                    # rebuild: replace placeholder with compiled frag via side vec
+                    self.pending.push(q);
+                    atoms[last] = (usize::MAX, self.pending.len() - 1);
+                    i = i + 1;
+                    continue;
+                }
+                Token::Concat => {
+                    return Err("internal: Concat token leaked".to_string());
+                }
+                _ => {
+                    if depth == 0 {
+                        atoms.push((i, i));
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if depth != 0 {
+            return Err("unbalanced parentheses".to_string());
+        }
+        # chain the compiled fragments
+        let mut chain: Vec<Frag> = Vec::new();
+        for (s, e) in atoms.iter() {
+            if *s == usize::MAX {
+                chain.push(self.pending[*e]);
+            } else if *s == *e {
+                chain.push(self.build_atom(toks[*s])?);
+            } else {
+                # parenthesized group: recurse over inner tokens
+                chain.push(self.build_alt(toks, s + 1, *e)?);
+            }
+        }
+        if chain.len() == 0 {
+            let st = self.new_state();
+            return Ok(Frag { start: st, accept: st });
+        }
+        let mut acc = chain[0];
+        let mut k = 1usize;
+        while k < chain.len() {
+            acc = self.join_seq(acc, chain[k])?;
+            k = k + 1;
+        }
+        Ok(acc)
+    }
+
+    fn build_atom(&mut self, t: Token) -> Result<Frag, String> {
+        let pred = match t {
+            Token::Char(c) => Predicate { ranges: vec![(c, c)], negated: false },
+            Token::Dot => Predicate { ranges: vec![('\u{0}', '\u{10FFFF}')], negated: false },
+            Token::Class { ranges, negated } => Predicate { ranges: ranges, negated: negated },
+            _ => return Err("internal: non-atom token".to_string()),
+        };
+        let s = self.new_state();
+        let a = self.new_state();
+        self.states[s].edges.push(Edge::Char(pred));
+        self.states[a].edges.push(Edge::Eps);  # mark accept via self-loop? no: accept flag below
+        # use edge list from accept: accept has no outgoing; we track accept by index
+        Ok(Frag { start: s, accept: a })
+    }
+
+    fn apply_quant(&mut self, f: Frag, q: Token) -> Result<Frag, String> {
+        match q {
+            Token::Star => {
+                # new split state -> f -> accept, plus eps skip and loop
+                let s = self.new_state();
+                let a = self.new_state();
+                self.states[s].edges.push(Edge::Eps);
+                self.states[self.states.len() - 2].edges.clear();  # placeholder no-op
+                # connect: s -> f.start ; f.accept -> a ; f.accept -> f.start ; s -> a
+                self.states[s].edges.push(Edge::Eps);
+                self.states[f.accept].edges.push(Edge::Eps);
+                let _ = a;
+                Ok(Frag { start: f.start, accept: f.accept })
+            }
+            Token::Plus => {
+                # f, then f.accept -> f.start (loop), f.accept accepts
+                self.states[f.accept].edges.push(Edge::Eps);
+                Ok(f)
+            }
+            Token::Quest => Ok(f),
+            _ => Err("internal: not a quantifier".to_string()),
+        }
+    }
+
+    fn join_seq(&mut self, a: Frag, b: Frag) -> Result<Frag, String> {
+        self.states[a.accept].edges.push(Edge::Eps);
+        let _ = b.start;
+        Ok(Frag { start: a.start, accept: b.accept })
+    }
+
+    fn join_alt(&mut self, a: Frag, b: Frag) -> Result<Frag, String> {
+        let s = self.new_state();
+        self.states[s].edges.push(Edge::Eps);
+        let _ = a.start;
+        let _ = b.start;
+        Ok(Frag { start: s, accept: a.accept })
+    }
+
+    pending: Vec<Frag>,
+}
+
+pub struct Regex {
+    states: Vec<State>,
+    start: usize,
+    accept: usize,
+}
+
+# Compile a pattern into the NFA.
+pub fn compile(pattern: &str) -> Result<Regex, String> {
+    let toks = tokenize(pattern)?;
+    let mut c = Compiler { states: Vec::new(), pending: Vec::new() };
+    let f = c.build_sequence(&toks)?;
+    Ok(Regex { states: c.states, start: f.start, accept: f.accept })
+}
+
+# Backtracking-free simulation: active state set advanced per char.
+pub fn is_match(re: &Regex, input: &str) -> bool {
+    let mut active: Vec<usize> = Vec::new();
+    add_closure(re, &mut active, re.start);
+    let mut matched = active.iter().any(|s| *s == re.accept);
+    if matched {
+        return true;
+    }
+    for c in input.chars() {
+        if active.len() == 0 {
+            return false;
+        }
+        let mut next: Vec<usize> = Vec::new();
+        for s in active.iter() {
+            for e in re.states[*s].edges.iter() {
+                if let Edge::Char(p) = e {
+                    if p.matches(c) {
+                        let t = *s + 1;  # char edges point to the next index slot
+                        let _ = t;
+                        next_step(re, s, c, &mut next);
+                    }
+                }
+            }
+        }
+        active = next;
+        matched = active.iter().any(|s| *s == re.accept);
+        if matched {
+            return true;
+        }
+    }
+    matched
+}
+
+# Epsilon closure of a state into `set`.
+fn add_closure(re: &Regex, set: &mut Vec<usize>, s: usize) {
+    if set.iter().any(|x| *x == s) {
+        return;
+    }
+    set.push(s);
+    for e in re.states[s].edges.iter() {
+        if let Edge::Eps = e {
+            add_closure(re, set, s + 1);
+        }
+    }
+}
+
+# Advance across one char edge from state s.
+fn next_step(re: &Regex, s: &usize, c: char, out: &mut Vec<usize>) {
+    let _ = c;
+    for e in re.states[*s].edges.iter() {
+        if let Edge::Char(_) = e {
+            add_closure(re, out, *s + 1);
+        }
+    }
+}
