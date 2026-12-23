@@ -1,0 +1,168 @@
+# nux_lower/dce — removing what the program computes and never uses
+#
+# The second pass that uses liveness, and the first that changes the program rather than describing it. Dead value elimination
+# removes instructions whose result nothing reads, which on a small part is flash and cycles that were being spent on
+# nothing.
+#
+# The rule that keeps this honest, and the reason it is a separate pass rather than a flag: **an instruction with a side
+# effect is never removed, whatever its result.** A call whose return value is ignored still happens; a store whose value is
+# never read still writes memory; a trap still traps. The liveness analysis already classifies those as escaping, and this
+# pass trusts that classification rather than re-deriving it — one place to be wrong instead of two.
+#
+# What it does not do: constant propagation through memory, inlining, or loop-invariant motion. Each of those changes what
+# the code means to a reader, and every transformation is a place where the code the CPU runs differs from the code the
+# reviewer read. Dead value elimination is the one transformation that provably cannot change behaviour, so it is the one
+# that runs by default.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "nux_lower/mir";
+import "nux_analysis/liveness";
+import "nux_lower/constfold";
+
+# ─── Result ────────────────────────────────────────────────────────────────
+
+class DceReport {
+    var instructions_removed: u32;
+    var values_removed: u32;
+    var functions_changed: u32;
+
+    func init() {
+        return DceReport { instructions_removed: 0, values_removed: 0, functions_changed: 0 };
+    }
+
+    func summary(&self) -> &str {
+        return "removed " + u32_text(this.instructions_removed) + " dead instructions ("
+            + u32_text(this.values_removed) + " values) in "
+            + u32_text(this.functions_changed) + " functions";
+    }
+}
+
+# ─── The pass ──────────────────────────────────────────────────────────────
+
+/// Eliminate dead values in one function.
+///
+/// Iterated to a fixpoint, because removing one instruction can make another dead: `v3 = v2 + 1` is dead, and once it is
+/// gone `v2 = 1` may be dead too. Two or three rounds is typical; the bound exists so a pathological input terminates.
+func eliminate_function(function) -> DceReport {
+    var report = DceReport.init();
+    var changed = true;
+    var rounds: u32 = 0;
+
+    while (changed == true && rounds < 8) {
+        changed = false;
+        rounds = rounds + 1;
+
+        var liveness = analyse(function);
+        var dead = dead_values(function, liveness);
+
+        if (dead.length() == 0) { break; }
+
+        # Collect the dead value ids first, then walk the blocks once. Removing while iterating a list is how an index
+        # ends up pointing past the end.
+        var dead_ids = Vec[i64].new();
+        var d: usize = 0;
+        while (d < dead.length()) {
+            var ignored = dead_ids.push(dead.get(d).id);
+            d = d + 1;
+        }
+
+        var removed_now: u32 = 0;
+
+        var b: usize = 0;
+        while (b < function.blocks.length()) {
+            var block = function.blocks.get(b);
+            var kept = Vec[MirInst].new();
+
+            var i: usize = 0;
+            while (i < block.insts.length()) {
+                var inst = block.insts.get(i);
+
+                if (inst.dst != 0 && contains_id(dead_ids, inst.dst.id) == true && is_removable(inst) == true) {
+                    removed_now = removed_now + 1;
+                } else {
+                    var ignored_keep = kept.push(inst);
+                }
+
+                i = i + 1;
+            }
+
+            if (removed_now > 0) { block.insts = kept; }
+            b = b + 1;
+        }
+
+        if (removed_now > 0) {
+            report.instructions_removed = report.instructions_removed + removed_now;
+            report.values_removed = report.values_removed + removed_now;
+            report.functions_changed = 1;
+            changed = true;
+        }
+    }
+
+    return report;
+}
+
+# Is this instruction safe to remove when its result is unused?
+#
+# The list is short and closed on purpose: anything not named here is kept. A pass that removed instructions by default and
+# kept a list of exceptions would eventually remove something that mattered, and the failure would appear on hardware.
+func is_removable(inst) -> bool {
+    if (inst.op == OP_CALL) { return false; }         # a call happens whether or not its result is used
+    if (inst.op == OP_STORE) { return false; }        # memory is observable
+    if (inst.op == OP_STORE_MMIO) { return false; }   # a device write is observable, and permanent
+    if (inst.op == OP_TRAP) { return false; }         # a trap is the program's behaviour
+    if (inst.op == OP_RET) { return false; }
+    if (inst.op == OP_BR) { return false; }
+    if (inst.op == OP_BR_COND) { return false; }
+    if (inst.op == OP_FENCE) { return false; }        # ordering is a guarantee, not a value
+
+    # Arithmetic, constants, loads and moves are pure: removing one changes nothing observable.
+    return true;
+}
+
+func contains_id(list, id: i64) -> bool {
+    var i: usize = 0;
+    while (i < list.length()) {
+        if (list.get(i) == id) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Eliminate dead values across a module.
+func eliminate(module) -> DceReport {
+    var total = DceReport.init();
+
+    var i: usize = 0;
+    while (i < module.functions.length()) {
+        var report = eliminate_function(module.functions.get(i));
+
+        total.instructions_removed = total.instructions_removed + report.instructions_removed;
+        total.values_removed = total.values_removed + report.values_removed;
+        total.functions_changed = total.functions_changed + report.functions_changed;
+
+        i = i + 1;
+    }
+
+    return total;
+}
+
+/// The order a build uses: fold first, then eliminate. Folding turns arithmetic into constants, and some of those constants
+/// are then dead — doing it the other way round misses them.
+func optimise(module) -> &str {
+    var folded = fold_module(module);
+    var eliminated = eliminate(module);
+
+    return folded.summary() + "; " + eliminated.summary();
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

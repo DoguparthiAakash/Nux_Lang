@@ -153,6 +153,10 @@ Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fau
 | `nux/compiler/nux_analysis/stack.nux` | worst-case stack depth and chain |
 | `nux/compiler/nux_analysis/wcet.nux` | static timing bound, per-instruction costs |
 | `nux/compiler/nux_analysis/liveness.nux` | live-in/live-out by dataflow, dead values, interference for allocation |
+| `nux/compiler/nux_check/checker.nux` | the safety rules, per profile, over the real syntax tree |
+| `nux/compiler/nux_check/lint.nux` | five findings that are not errors: unused parameter, empty block, long function, unreachable block, repeated literal |
+| `nux/compiler/nux_lower/constfold.nux` | constant folding and unreachable-block removal |
+| `nux/compiler/nux_lower/dce.nux` | dead value elimination driven by liveness, with a closed list of what is never removed |
 | `nux/compiler/nux_typeck/units.nux` | dimension checking, erased before codegen |
 | `nux/compiler/nux_driver/commands.nux` | `nux build/check/verify/stack/wcet/support` |
 

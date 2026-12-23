@@ -1,0 +1,331 @@
+# nux_check/lint — the findings that are not errors
+#
+# The safety checker enforces rules a program must not break. This enforces nothing: every finding here is a program that
+# works and is harder to maintain than it needs to be. That distinction is why they are separate passes and separate code
+# ranges — a lint finding never fails a build unless the caller asks it to.
+#
+# The five findings, chosen because each one is a real defect in a system that flies:
+#
+#   NX0801  unused parameter        — usually a signature that changed and a call site that did not
+#   NX0802  empty block             — a branch that does nothing is a branch whose intent was lost
+#   NX0803  function too long       — over the instruction budget, a function cannot be reasoned about as a unit
+#   NX0804  unreachable block       — dead code that a reviewer will read and believe
+#   NX0805  repeated literal        — the same magic number five times is a constant that was never named
+#
+# Each carries a threshold or a count, because "too long" without a number is an opinion. The numbers are arguments with
+# defaults, so a project can disagree without forking the checker.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_lower/mir";
+import "nux_analysis/liveness";
+
+# ─── Findings ──────────────────────────────────────────────────────────────
+
+const LINT_NOTE: u8 = 0;
+const LINT_WARNING: u8 = 1;
+
+class Finding {
+    var code: &str;
+    var severity: u8;
+    var function: &str;
+    var message: &str;
+
+    func init(c: &str, sev: u8, fn: &str, msg: &str) -> Finding {
+        return Finding { code: c, severity: sev, function: fn, message: msg };
+    }
+}
+
+class LintReport {
+    var findings: Vec[Finding];
+    var notes: u32;
+    var warnings: u32;
+
+    func init() {
+        return LintReport { findings: Vec[Finding].new(), notes: 0, warnings: 0 };
+    }
+
+    func add(finding) {
+        var ignored = this.findings.push(finding);
+
+        if (finding.severity == LINT_WARNING) { this.warnings = this.warnings + 1; }
+        else { this.notes = this.notes + 1; }
+
+        return this;
+    }
+
+    func is_clean(&self) -> bool {
+        return this.findings.length() == 0;
+    }
+}
+
+# ─── Thresholds ────────────────────────────────────────────────────────────
+
+# A function over this many MIR instructions is one a reviewer cannot hold in their head. The number is a judgement, and it
+# is a named constant so the judgement can be changed in one place rather than argued about in a review.
+const LONG_FUNCTION_INSTRUCTIONS: u32 = 80;
+
+# The same literal appearing this many times is a constant that was never named.
+const REPEATED_LITERAL_THRESHOLD: u32 = 4;
+
+# ─── Checks ────────────────────────────────────────────────────────────────
+
+/// NX0801: a parameter that the function never reads.
+///
+/// A parameter nothing reads is usually a signature that changed while a call site did not, and on a flight system it is
+/// how a value the caller believes it passed gets silently ignored.
+func check_unused_parameters(function, report) {
+    var i: usize = 0;
+    while (i < function.params.length()) {
+        var parameter = function.params.get(i);
+        var used = false;
+
+        var b: usize = 0;
+        while (b < function.blocks.length()) {
+            var block = function.blocks.get(b);
+
+            var k: usize = 0;
+            while (k < block.insts.length()) {
+                var inst = block.insts.get(k);
+
+                if (inst.a != 0 && inst.a.id == parameter.id) { used = true; }
+                if (inst.b != 0 && inst.b.id == parameter.id) { used = true; }
+
+                if (inst.args != 0) {
+                    var a: usize = 0;
+                    while (a < inst.args.length()) {
+                        var argument = inst.args.get(a);
+                        if (argument != 0 && argument.id == parameter.id) { used = true; }
+                        a = a + 1;
+                    }
+                }
+
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+
+        if (used == false) {
+            report.add(Finding.init("NX0801", LINT_WARNING, function.name,
+                "parameter " + u32_text(i as u32) + " is never read"));
+        }
+
+        i = i + 1;
+    }
+    return;
+}
+
+/// NX0802: a block with no instructions other than its terminator.
+///
+/// An empty block is not always wrong — a branch target that only exists to join two paths is legitimate. It is reported as a
+/// note rather than a warning for exactly that reason, and the count in a build report is what tells a developer whether
+/// their program has many of them.
+func check_empty_blocks(function, report) {
+    var b: usize = 0;
+    while (b < function.blocks.length()) {
+        var block = function.blocks.get(b);
+
+        if (block.insts.length() <= 1) {
+            report.add(Finding.init("NX0802", LINT_NOTE, function.name,
+                "block " + u32_text(b as u32) + " has no instructions"));
+        }
+
+        b = b + 1;
+    }
+    return;
+}
+
+/// NX0803: a function over the instruction budget.
+func check_length(function, report) {
+    var total: u32 = 0;
+
+    var b: usize = 0;
+    while (b < function.blocks.length()) {
+        total = total + (function.blocks.get(b).insts.length() as u32);
+        b = b + 1;
+    }
+
+    if (total > LONG_FUNCTION_INSTRUCTIONS) {
+        report.add(Finding.init("NX0803", LINT_WARNING, function.name,
+            "function has " + u32_text(total) + " instructions, over the budget of "
+            + u32_text(LONG_FUNCTION_INSTRUCTIONS)));
+    }
+    return;
+}
+
+/// NX0804: a block no branch reaches.
+///
+/// The constant folder already removes these; this check exists for the case where it was not run, and because a reviewer
+/// reading source needs to know that a block is dead rather than trusting the optimiser to have noticed.
+func check_unreachable(function, report) {
+    if (function.blocks.length() == 0) { return; }
+
+    var reached = Vec[bool].new();
+    var i: usize = 0;
+    while (i < function.blocks.length()) {
+        var ignored = reached.push(false);
+        i = i + 1;
+    }
+
+    var stack = Vec[usize].new();
+    var ignored_start = stack.push(0);
+    reached.set(0, true);
+
+    while (stack.length() > 0) {
+        var index = stack.get(stack.length() - 1);
+        var ignored_pop = stack.pop();
+
+        var block = function.blocks.get(index);
+        var terminator = block.terminator();
+        if (terminator == 0) { continue; }
+
+        if (terminator.op == OP_BR || terminator.op == OP_BR_COND) {
+            var target = terminator.target_block;
+            if (target > 0 && (target as usize) < function.blocks.length()) {
+                if (reached.get(target as usize) == false) {
+                    reached.set(target as usize, true);
+                    var ignored_push = stack.push(target as usize);
+                }
+            }
+        }
+
+        if (terminator.op == OP_BR_COND) {
+            var other = terminator.false_block;
+            if (other > 0 && (other as usize) < function.blocks.length()) {
+                if (reached.get(other as usize) == false) {
+                    reached.set(other as usize, true);
+                    var ignored_push_2 = stack.push(other as usize);
+                }
+            }
+        }
+    }
+
+    i = 0;
+    while (i < function.blocks.length()) {
+        if (reached.get(i) == false) {
+            report.add(Finding.init("NX0804", LINT_WARNING, function.name,
+                "block " + u32_text(i as u32) + " is unreachable"));
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+/// NX0805: the same literal repeated.
+///
+/// Counted per value rather than per instruction: `0xFF` used as a mask in five places is a mask that deserves a name, and
+/// the day somebody changes one of them is the day the driver breaks.
+func check_repeated_literals(function, report) {
+    var seen = Vec[i64].new();
+    var counts = Vec[u32].new();
+
+    var b: usize = 0;
+    while (b < function.blocks.length()) {
+        var block = function.blocks.get(b);
+
+        var i: usize = 0;
+        while (i < block.insts.length()) {
+            var inst = block.insts.get(i);
+
+            if (inst.op == OP_CONST) {
+                var literal = inst.imm;
+                var index = index_of_value(seen, literal);
+
+                if (index < 0) {
+                    var ignored = seen.push(literal);
+                    var ignored_count = counts.push(1);
+                } else {
+                    counts.set(index as usize, counts.get(index as usize) + 1);
+                }
+            }
+
+            i = i + 1;
+        }
+
+        b = b + 1;
+    }
+
+    var v: usize = 0;
+    while (v < seen.length()) {
+        if (counts.get(v) >= REPEATED_LITERAL_THRESHOLD) {
+            report.add(Finding.init("NX0805", LINT_NOTE, function.name,
+                "the literal " + int_to_str(seen.get(v)) + " appears "
+                + u32_text(counts.get(v)) + " times; consider naming it"));
+        }
+        v = v + 1;
+    }
+    return;
+}
+
+func index_of_value(list, value: i64) -> i32 {
+    var i: usize = 0;
+    while (i < list.length()) {
+        if (list.get(i) == value) { return i as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ─── The pass ──────────────────────────────────────────────────────────────
+
+/// Lint a module.
+func lint_module(module) -> LintReport {
+    var report = LintReport.init();
+
+    var i: usize = 0;
+    while (i < module.functions.length()) {
+        var function = module.functions.get(i);
+
+        check_unused_parameters(function, report);
+        check_empty_blocks(function, report);
+        check_length(function, report);
+        check_unreachable(function, report);
+        check_repeated_literals(function, report);
+
+        i = i + 1;
+    }
+
+    return report;
+}
+
+/// The report. Warnings first, then notes, because a list that mixes them gets read as a single severity.
+func report(lint_report) {
+    print("lint: ", u32_text(lint_report.warnings), " warnings, ",
+          u32_text(lint_report.notes), " notes\n");
+
+    var pass: u32 = 0;
+    while (pass < 2) {
+        var i: usize = 0;
+        while (i < lint_report.findings.length()) {
+            var finding = lint_report.findings.get(i);
+
+            var wanted = LINT_NOTE;
+            if (pass == 0) { wanted = LINT_WARNING; }
+
+            if (finding.severity == wanted) {
+                if (finding.severity == LINT_WARNING) { print("  warning "); }
+                else { print("  note    "); }
+
+                print(finding.code, " ", finding.function, ": ", finding.message, "\n");
+            }
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
