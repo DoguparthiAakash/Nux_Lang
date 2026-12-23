@@ -134,6 +134,15 @@ class Interpreter {
     var output: Vec[u8];        # everything printed, for a test to assert on
     var calls: u64;
 
+    # A flat memory model: one byte vector addressed from `memory_base`, with a bump allocator for static slots.
+    #
+    # Flat and byte-addressed on purpose. A segmented or paged model would be more faithful to a real part and would also make
+    # the interpreter a different program from the one being tested; what a test needs is that `store` then `load` gives back
+    # what was stored, and that an address outside the region is a trap rather than a zero.
+    var memory: Vec[u8];
+    var memory_base: u64;
+    var memory_next: u64;       # bump pointer, in addresses rather than offsets
+
     func init(mir) {
         return Interpreter {
             module: mir,
@@ -144,7 +153,10 @@ class Interpreter {
             trap_code: TRAP_NONE,
             trap_message: "",
             output: Vec[u8].new(),
-            calls: 0
+            calls: 0,
+            memory: Vec[u8].new(),
+            memory_base: 0x10000,       # an arbitrary, aligned, non-zero base: a zero address is how a null bug hides
+            memory_next: 0x10000
         };
     }
 
@@ -464,16 +476,122 @@ class Interpreter {
             return Option[Control].none_val();
         }
 
-        if (op == OP_INDEX || op == OP_FIELD || op == OP_CAST
-            || op == OP_UNWRAP_OK || op == OP_TUPLE || op == OP_STRUCT
-            || op == OP_LOAD || op == OP_STORE || op == OP_LOAD_MMIO
-            || op == OP_STORE_MMIO || op == OP_ALLOC_STATIC) {
-            this.trap(0x0501, "the interpreter does not model memory yet");
+        # ── memory ─────────────────────────────────────────────────────────
+        if (op == OP_ALLOC_STATIC) {
+            var slot = this.allocate(8);
+            frame.set(instruction.dst.id, Value.int_value(slot as i64));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_INDEX) {
+            # Element address: base + index * 4. The element size is fixed at a word because that is what the selector emits
+            # for the types the interpreter runs; a byte array would need a type the model does not carry.
+            var base = this.operand(frame, instruction.a).bits;
+            var index = this.operand(frame, instruction.b).bits;
+            var address = base +% (index *% 4);
+
+            frame.set(instruction.dst.id, Value.int_value(address as i64));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_LOAD || op == OP_LOAD_MMIO) {
+            var base = this.operand(frame, instruction.a).bits;
+            var address = base +% instruction.imm;
+
+            if (this.in_memory(address) == false || this.in_memory(address + 3) == false) {
+                this.trap(0x0401, "load outside the modelled memory");
+                return Option[Control].some_val(Control.trap());
+            }
+
+            frame.set(instruction.dst.id, Value.int_value(this.read_word(address) as i64));
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_STORE || op == OP_STORE_MMIO) {
+            var base = this.operand(frame, instruction.a).bits;
+            var address = base +% instruction.imm;
+            var stored = this.operand(frame, instruction.b).bits;
+
+            if (this.in_memory(address) == false || this.in_memory(address + 3) == false) {
+                this.trap(0x0402, "store outside the modelled memory");
+                return Option[Control].some_val(Control.trap());
+            }
+
+            this.write_word(address, stored as u32);
+            return Option[Control].none_val();
+        }
+
+        if (op == OP_CAST) {
+            # The interpreter carries no widths, so a cast is a no-op on the value. Stated rather than silently skipped: a test
+            # that depends on truncation is a test the interpreter cannot run.
+            var source = this.operand(frame, instruction.a);
+            frame.set(instruction.dst.id, source);
+            return Option[Control].none_val();
+        }
+
+        # Aggregates and unwrapping still need a type model the interpreter does not have. Reporting that is better than
+        # inventing a layout.
+        if (op == OP_FIELD || op == OP_UNWRAP_OK || op == OP_TUPLE || op == OP_STRUCT) {
+            this.trap(0x0501, "the interpreter does not model aggregates");
             return Option[Control].some_val(Control.trap());
         }
 
         this.trap(0x0502, "unknown MIR op in the interpreter");
         return Option[Control].some_val(Control.trap());
+    }
+
+    # ── memory ─────────────────────────────────────────────────────────────
+
+    # Reserve `size` bytes and return the address. The region is allocated once and never freed: a program that allocates in a
+    # loop grows the model until the budget stops it, which is the same failure the real target has.
+    func allocate(&mut self, size: u64) -> u64 {
+        var address = this.memory_next;
+
+        var i: u64 = 0;
+        while (i < size) {
+            var ignored = this.memory.push(0);
+            i = i + 1;
+        }
+
+        this.memory_next = this.memory_next + size;
+        return address;
+    }
+
+    func in_memory(&self, address: u64) -> bool {
+        if (address < this.memory_base) { return false; }
+        var offset = address - this.memory_base;
+        return offset < (this.memory.length() as u64);
+    }
+
+    # A word, little-endian, because every target this project describes is little-endian and the interpreter should not invent
+    # a third answer.
+    func read_word(&self, address: u64) -> u32 {
+        var offset = address - this.memory_base;
+
+        var b0 = this.memory.get(offset as usize) as u32;
+        var b1 = this.memory.get((offset + 1) as usize) as u32;
+        var b2 = this.memory.get((offset + 2) as usize) as u32;
+        var b3 = this.memory.get((offset + 3) as usize) as u32;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    func write_word(&mut self, address: u64, value: u32) {
+        var offset = address - this.memory_base;
+
+        this.memory.set(offset as usize, (value & 0xFF) as u8);
+        this.memory.set((offset + 1) as usize, ((value >> 8) & 0xFF) as u8);
+        this.memory.set((offset + 2) as usize, ((value >> 16) & 0xFF) as u8);
+        this.memory.set((offset + 3) as usize, ((value >> 24) & 0xFF) as u8);
+        return;
+    }
+
+    func read_byte(&self, address: u64) -> u8 {
+        return this.memory.get((address - this.memory_base) as usize);
+    }
+
+    func write_byte(&mut self, address: u64, value: u8) {
+        this.memory.set((address - this.memory_base) as usize, value);
+        return;
     }
 
     # ── calls and builtins ─────────────────────────────────────────────────

@@ -159,6 +159,7 @@ Fault-tolerant libraries (`std/checked`, `std/validate`, `std/bounded`, `std/fau
 | `nux/compiler/nux_lower/dce.nux` | dead value elimination driven by liveness, with a closed list of what is never removed |
 | `nux/compiler/nux_typeck/units.nux` | dimension checking, erased before codegen |
 | `nux/compiler/nux_driver/commands.nux` | `nux build/check/verify/stack/wcet/support` |
+| `nux/compiler/nux_vm/interp.nux` | MIR interpreter with a flat memory model: arrays, indexing, and bounds traps |
 
 ### Importing
 
