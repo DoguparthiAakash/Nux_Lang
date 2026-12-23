@@ -1,0 +1,106 @@
+# nuxstd::core::prelude — the four functions every program assumes exist
+#
+# `assert`, `ensure`, `unreachable` and `todo` are the vocabulary of a program that is being written rather than finished.
+# They live here, in Nux, rather than as compiler builtins, because a builtin is a special case the checker and the
+# verifier both have to know about, and these three do not need to be special — they need to be *bounded*.
+#
+# The rules this module follows:
+#
+#   * **`assert` stays in release builds.** A language whose assertions vanish in release has assertions that are never
+#     tested where it matters. A program that cannot afford the check does not write it, and says so.
+#   * **`unreachable` is a claim, and a false claim is a fault.** If control reaches it, the program is wrong and stops
+#     with evidence rather than continuing into undefined behaviour.
+#   * **`todo` reports what is missing.** A stub that returns zero is a stub nobody notices; one that names itself is a
+#     stub that shows up in the first test run.
+#   * **`ensure` is for postconditions a build cannot prove.** Where `nux verify` proves an `ensures` clause the check is
+#     deleted; where it cannot, this is the run-time form, and the distinction is the caller's to make.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/string";
+import "core/panic";
+
+# ─── Assertions ────────────────────────────────────────────────────────────
+
+# Fault codes for the four, so a crash dump says which kind of stop it was.
+const FAULT_ASSERTION: u32 = 0x0100;
+const FAULT_UNREACHABLE: u32 = 0x0101;
+const FAULT_TODO: u32 = 0x0102;
+const FAULT_ENSURE: u32 = 0x0103;
+
+# A counter of passed assertions, so a test run can report how much it actually checked. A suite that asserts nothing and a
+# suite that asserts a thousand things both print "passed" otherwise.
+var ASSERTIONS_PASSED: u32 = 0;
+var ASSERTIONS_FAILED: u32 = 0;
+
+/// Stop unless `condition` holds.
+///
+/// The message is a fixed string rather than a formatted one: formatting allocates or needs a buffer, and an assertion that
+/// can fail to run is not an assertion. Callers who want detail pass a string literal that names the invariant.
+func assert(condition: bool, message: &str) {
+    if (condition == true) {
+        ASSERTIONS_PASSED = ASSERTIONS_PASSED + 1;
+        return;
+    }
+
+    ASSERTIONS_FAILED = ASSERTIONS_FAILED + 1;
+    panic_with(FAULT_ASSERTION, message);
+}
+
+/// Assert a postcondition the verifier could not prove.
+///
+/// Same mechanism, different code, because "the program is wrong" and "the proof did not go through" are different facts in
+/// a crash log and the response to them differs.
+func ensure(condition: bool, message: &str) {
+    if (condition == true) {
+        ASSERTIONS_PASSED = ASSERTIONS_PASSED + 1;
+        return;
+    }
+
+    ASSERTIONS_FAILED = ASSERTIONS_FAILED + 1;
+    panic_with(FAULT_ENSURE, message);
+}
+
+/// State that control cannot arrive here.
+///
+/// This is the one function whose *success* is a fault: reaching it means an earlier assumption was wrong, so it stops with
+/// a code that says so rather than returning a value nobody chose.
+func unreachable() {
+    panic_with(FAULT_UNREACHABLE, "reached unreachable code");
+}
+
+/// A stub that says it is a stub.
+func todo(what: &str) {
+    panic_with(FAULT_TODO, what);
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+/// How many assertions ran. A test harness prints this, because a suite that checks nothing is indistinguishable from a
+/// suite that passes otherwise.
+func assertion_counts() {
+    return Counts { passed: ASSERTIONS_PASSED, failed: ASSERTIONS_FAILED };
+}
+
+class Counts {
+    var passed: u32;
+    var failed: u32;
+
+    func total(&self) -> u32 {
+        return this.passed + this.failed;
+    }
+}
+
+# ─── Plumbing ──────────────────────────────────────────────────────────────
+
+# One place that turns a code and a message into a stop. The panic path differs between hosted and bare metal, so this
+# delegates rather than duplicating: `core/panic` writes to stderr and exits on a host, and halts on a board.
+func panic_with(code: u32, message: &str) {
+    fault_report(code, message);
+}
+
+# Provided by `core/panic`. Declared here rather than imported so this module can be used before the panic path is linked,
+# which is the situation in a test harness.
+@[builtin = "fault_report"]
+func fault_report(code: u32, message: &str);

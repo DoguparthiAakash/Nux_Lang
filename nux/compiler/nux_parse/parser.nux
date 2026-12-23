@@ -77,6 +77,7 @@ class Parser {
         if (token.kind == TK_FUNC) { return this.parse_function(attributes, false); }
         if (token.kind == TK_EXTERN) { return this.parse_extern(attributes); }
         if (token.kind == TK_CLASS) { return this.parse_class(attributes); }
+        if (token.kind == TK_ENUM) { return this.parse_enum(attributes); }
         if (token.kind == TK_INTERFACE) { return this.parse_interface(attributes); }
         if (token.kind == TK_TYPE) { return this.parse_type_alias(attributes); }
         if (token.kind == TK_PUB) {
@@ -385,6 +386,64 @@ class Parser {
             function.kind = ND_EXTERN_FUNC;
         }
         return function;
+    }
+
+    # enum Color : u8 { Red, Green = 5, Blue }
+    #
+    # Three decisions are visible in this grammar:
+    #
+    #   * the underlying type is optional and defaults to i32, because most enums are small counters and writing the type
+    #     every time is noise;
+    #   * an explicit discriminant is allowed and the next member continues from it, which is what makes an enum usable
+    #     for a register value or a wire protocol constant;
+    #   * a trailing comma is accepted, because a list that a person edits by hand always ends up with one.
+    #
+    # Members are constants, not objects: `Color.Red` lowers to a literal, so an enum costs nothing at run time.
+    func parse_enum(attributes) -> Node {
+        var node = Node.init(ND_ENUM, this.tokens.current());
+        var ignored = this.tokens.advance();   # 'enum'
+
+        node.name = this.expect_name("expected an enum name");
+
+        # The underlying type.
+        if (this.tokens.accept(TK_COLON) == true) {
+            node.type_ref = this.parse_type();
+        }
+
+        if (this.tokens.accept(TK_LBRACE) == false) {
+            this.error_here("expected '{' to open the enum body");
+            this.synchronize();
+            return this.apply_attributes(node, attributes);
+        }
+
+        while (this.tokens.check(TK_RBRACE) == false && this.tokens.is_at_end() == false) {
+            var member = Node.init(ND_ENUM_MEMBER, this.tokens.current());
+            member.name = this.expect_name("expected a member name");
+
+            # An explicit discriminant.
+            if (this.tokens.accept(TK_EQ) == true) {
+                if (this.tokens.check(TK_INT) == true) {
+                    member.value = this.tokens.current().int_value;
+                    var ignored_value = this.tokens.advance();
+                } else {
+                    this.error_here("expected an integer discriminant");
+                }
+            } else {
+                # No discriminant written: -1 marks "continue from the previous member", which the lowering pass resolves.
+                member.value = -1;
+            }
+
+            node.add_child(member);
+
+            if (this.tokens.accept(TK_COMMA) == false) { break; }
+        }
+
+        if (this.tokens.accept(TK_RBRACE) == false) {
+            this.error_here("expected '}' to close the enum body");
+        }
+
+        var ignored_semi = this.tokens.accept(TK_SEMI);
+        return this.apply_attributes(node, attributes);
     }
 
     func parse_class(attributes) -> Node {

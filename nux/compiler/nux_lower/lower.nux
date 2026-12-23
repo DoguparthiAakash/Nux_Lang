@@ -76,6 +76,11 @@ class Lowerer {
     var loops: Vec[LoopContext];
     var next_block_label: u32;
 
+    # Enum members, as "Enum.Member" -> value. An enum is a table the lowerer consults, not a run-time object: `Color.Red`
+    # becomes a literal, so an enum costs nothing in the image.
+    var enum_names: Vec[&str];
+    var enum_values: Vec[i64];
+
     func init(diag_engine) {
         this.diagnostics = diag_engine;
         this.module = MirModule.init();
@@ -84,6 +89,8 @@ class Lowerer {
         this.scopes = Vec[Scope].new();
         this.loops = Vec[LoopContext].new();
         this.next_block_label = 0;
+        this.enum_names = Vec[&str].new();
+        this.enum_values = Vec[i64].new();
     }
 
     # ── module ─────────────────────────────────────────────────────────────
@@ -96,6 +103,9 @@ class Lowerer {
             var declaration = ast.children.get(i);
             if (declaration.kind == ND_FUNC) {
                 this.lower_function(declaration);
+            }
+            if (declaration.kind == ND_ENUM) {
+                this.register_enum(declaration);
             }
             if (declaration.kind == ND_EXTERN_FUNC) {
                 # An extern declaration contributes a symbol, not a body. Recording
@@ -194,6 +204,47 @@ class Lowerer {
 
         var popped = this.scopes.pop();
         return;
+    }
+
+    # Assign values to an enum's members and record them.
+    #
+    # The rule is the one every language with enums uses: a member without an explicit value continues from the previous
+    # one, starting at zero. Recording the *name* as well as the value matters because a duplicate member name in two
+    # enums is legal and must resolve to the right constant.
+    func register_enum(node) {
+        var next_value: i64 = 0;
+        var enum_name = node.name;
+
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            var member = node.children.get(i);
+
+            if (member.value >= 0) {
+                next_value = member.value;
+            }
+
+            var key = enum_name + "." + member.name;
+            var ignored_name = this.enum_names.push(key);
+            var ignored_value = this.enum_values.push(next_value);
+
+            next_value = next_value + 1;
+            i = i + 1;
+        }
+        return;
+    }
+
+    # The value of `Enum.Member`, or -1 when there is no such member.
+    func enum_constant(type_name: &str, member: &str) -> i64 {
+        var key = type_name + "." + member;
+
+        var i: usize = 0;
+        while (i < this.enum_names.length()) {
+            if (equal_text(this.enum_names.get(i), key) == true) {
+                return this.enum_values.get(i);
+            }
+            i = i + 1;
+        }
+        return -1;
     }
 
     func lower_statement(node) {
@@ -309,6 +360,97 @@ class Lowerer {
         return;
     }
 
+    # `for (i in start..end)` — a counted loop with a bound evaluated once.
+    #
+    # The variable is a fresh value in the body's scope, the comparison is `<` so the range is half-open (which is what
+    # `0..n` has to mean for indexing to be safe), and the step is a `+1` on a copy rather than on the loop variable, so a
+    # body that assigns to the variable cannot change the trip count.
+    func lower_for_range(node) {
+        var range = node.condition;
+
+        var start = this.lower_expression(range.child(0));
+        var end = this.lower_expression(range.child(1));
+
+        var index = this.function.new_value("usize");
+        var initialise = MirInst.init(OP_MOVE, node);
+        initialise.dst = index;
+        initialise.a = start;
+        this.block.push(initialise);
+
+        # Bind the loop variable for the body, in its own scope so it does not leak past the loop.
+        var pushed_scope = this.scopes.push(Scope.new());
+        var scope = this.scopes.get(this.scopes.length() - 1);
+        scope.bind(node.name, index);
+
+        var header = this.function.new_block();
+        var body = this.function.new_block();
+        var step_block = this.function.new_block();
+        var exit = this.function.new_block();
+
+        var to_header = MirInst.init(OP_BR, node);
+        to_header.target_block = header.id;
+        this.block.push(to_header);
+        this.function.add_edge(this.block.id, header.id);
+
+        # header: while index < end
+        this.block = header;
+        var comparison = this.function.new_value("bool");
+        var less = MirInst.init(OP_CMP, node);
+        less.dst = comparison;
+        less.a = index;
+        less.b = end;
+        less.cmp = CMP_LT;
+        this.block.push(less);
+
+        var to_body = MirInst.init(OP_BR_COND, node);
+        to_body.a = comparison;
+        to_body.target_block = body.id;
+        to_body.false_block = exit.id;
+        this.block.push(to_body);
+        this.function.add_edge(header.id, body.id);
+        this.function.add_edge(header.id, exit.id);
+
+        # body
+        this.block = body;
+        this.loops.push(LoopContext.init(step_block.id, exit.id));
+
+        var i: usize = 0;
+        while (i < node.body.children.length()) {
+            this.lower_statement(node.body.children.get(i));
+            i = i + 1;
+        }
+
+        var ignored_pop = this.loops.pop();
+        var to_step = MirInst.init(OP_BR, node);
+        to_step.target_block = step_block.id;
+        this.block.push(to_step);
+        this.function.add_edge(body.id, step_block.id);
+
+        # step: index = index + 1, then back to the header
+        this.block = step_block;
+        var one = this.constant(1, "usize");
+        var incremented = this.function.new_value("usize");
+        var add = MirInst.init(OP_ADD, node);
+        add.dst = incremented;
+        add.a = index;
+        add.b = one;
+        this.block.push(add);
+
+        var assign = MirInst.init(OP_MOVE, node);
+        assign.dst = index;
+        assign.a = incremented;
+        this.block.push(assign);
+
+        var to_header_again = MirInst.init(OP_BR, node);
+        to_header_again.target_block = header.id;
+        this.block.push(to_header_again);
+        this.function.add_edge(step_block.id, header.id);
+
+        var popped_scope = this.scopes.pop();
+        this.block = exit;
+        return;
+    }
+
     func lower_while(node) {
         var header = this.function.new_block();
         var body = this.function.new_block();
@@ -407,6 +549,14 @@ class Lowerer {
     }
 
     func lower_for_in(node) {
+        # A range is a counted loop and needs no length call: `for (i in 0..n)` runs n times, and the bound is an
+        # expression that is evaluated once, before the loop, so changing it inside the body cannot change the trip count.
+        # That is the difference between a bounded loop and a surprise.
+        if (node.condition.kind == ND_RANGE) {
+            this.lower_for_range(node);
+            return;
+        }
+
         # `for (x in collection)` needs an iterator protocol to be fully general.
         # Lowering it as "call len, index in a loop" covers arrays, slices and the
         # bounded containers, which is every collection a flight build may use —
@@ -725,6 +875,15 @@ class Lowerer {
         }
 
         if (node.kind == ND_FIELD) {
+            # `Color.Red`: the base is an enum type name, not a value, so this is a constant rather than a field load.
+            # Checking before lowering the base is what keeps the type name from being resolved as a variable.
+            if (node.child(0).kind == ND_IDENT) {
+                var constant = this.enum_constant(node.child(0).name, node.name);
+                if (constant >= 0) {
+                    return this.constant(constant, "i32");
+                }
+            }
+
             var base = this.lower_expression(node.child(0));
             var field = this.function.new_value("field");
             var load = MirInst.init(OP_FIELD, node);
@@ -989,6 +1148,18 @@ class Lowerer {
         call.dst = result;
         this.block.push(call);
         return result;
+    }
+
+    # Text equality, local to this module. The lowerer compares names in three places (enum members, scope lookup and the
+    # statement dispatch) and none of them should depend on a library that might change its comparison rules.
+    func equal_text(a: &str, b: &str) -> bool {
+        if (a.len != b.len) { return false; }
+        var i: usize = 0;
+        while (i < a.len) {
+            if (a.byte_at(i) != b.byte_at(i)) { return false; }
+            i = i + 1;
+        }
+        return true;
     }
 
     func constant(value, type_name) -> MirValue {

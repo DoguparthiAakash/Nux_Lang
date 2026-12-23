@@ -438,6 +438,65 @@ comptime func is_debug() -> bool { return DEBUG_MODE; }
 @[no_std]
 
 # ========================================
+# 20a. ENUMS
+# ========================================
+# A named set of constants. Members are compile-time values, not objects,
+# so an enum costs nothing at run time: `Color.Green` lowers to a literal.
+#
+#   enum Color : u8 { Red, Green = 5, Blue }
+#
+#   func describe(c: Color) -> &str {
+#       if (c == Color.Red) { return "red"; }
+#       return "other";
+#   }
+#
+# The rules:
+#   * the underlying type is optional and defaults to i32;
+#   * a member without a discriminant continues from the previous one, from 0;
+#   * an explicit discriminant is honoured, which is what makes an enum usable
+#     for a register value or a wire protocol constant;
+#   * a trailing comma is accepted.
+#
+# Enums exist because the alternative is `const RED: u8 = 1;` repeated in a
+# header, which is a set of numbers nobody can check for completeness.
+
+# ========================================
+# 20c. RANGE LOOPS
+# ========================================
+#   for (i in 0..count) { ... }
+#
+# A counted loop, and the two properties that make it safe to write:
+#
+#   1. the range is half-open, so `0..count` runs exactly `count` times and
+#      `arr[i]` inside it can never be out of bounds by one;
+#   2. the bound is evaluated once, before the loop, so a body that changes
+#      `count` cannot change the trip count. That is the difference between a
+#      bounded loop and a surprise, and it is what the WCET analysis needs.
+#
+# `for (x in collection)` remains the walk over a collection, which needs a
+# length. The two forms are distinguished by the range expression, not by a
+# keyword, because both are "for each element" to a reader.
+
+# ========================================
+# 20d. THE PRELUDE
+# ========================================
+# Four functions every program assumes, provided by `core/prelude`:
+#
+#   assert(condition, message)   stops with a fault when false
+#   ensure(condition, message)   a postcondition the verifier could not prove
+#   unreachable()                a claim that control cannot arrive
+#   todo(what)                   a stub that says it is a stub
+#
+# They are library functions, not builtins, so the checker and the verifier do
+# not need a special case for them. Three rules they keep:
+#
+#   * `assert` stays in release builds. An assertion that vanishes in release
+#     is an assertion never tested where it matters.
+#   * `unreachable` treats success as a fault: arriving there means an earlier
+#     assumption was wrong, so it stops with evidence.
+#   * `todo` names itself. A stub returning zero is a stub nobody notices.
+
+# ========================================
 # 20b. DOCUMENTATION COMMENTS
 # ========================================
 # `#` is the language's only comment character, so a run of `#` lines
