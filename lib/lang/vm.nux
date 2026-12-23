@@ -1,0 +1,293 @@
+# lib/lang/vm.nux
+# Deterministic stack-based bytecode virtual machine.
+#
+# Nux compiles verified contracts down to this bytecode so third parties
+# can execute the same program with the same result on any host: the VM
+# uses only i64/i32/f64 arithmetic with explicit conversions, fixed
+# 64 KiB memory arenas, and a bounded step budget (no unbounded loops).
+# Errors are reported via Result, never panics.
+#
+# Pipeline: source-level front ends build `Func` bodies out of `Ins`
+# instructions, `Vm::call` executes one function with its args.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# Maximum data stack depth and memory size, enforced by the interpreter.
+pub const STACK_LIMIT: usize = 1024;
+pub const MEM_SIZE: usize = 65536;
+pub const STEP_LIMIT: u64 = 1_000_000;
+
+# Opcodes. Immediate operands (PushI, PushF, Load, Store, Call, JumpIf,
+# JumpIfNot) follow the opcode in the instruction value itself via
+# separate fields on `Ins`.
+enum Op {
+    PushI,      # push i64 immediate
+    PushF,      # push f64 immediate
+    Load,       # push local[i]
+    Store,      # pop into local[i]
+    Add,        # pop b, pop a, push a + b (i64)
+    Sub,
+    Mul,
+    Div,        # i64 division; trap on divide by zero
+    FAdd,       # f64 variants
+    FSub,
+    FMul,
+    FDiv,
+    F2I,        # f64 -> i64 truncation
+    I2F,        # i64 -> f64
+    Lt,         # pop b, pop a, push 1/0
+    Gt,
+    Eq,
+    And,        # bitwise i64
+    Or,
+    Xor,
+    Shl,
+    Shr,        # arithmetic shift
+    Jump,       # absolute jump
+    JumpIf,     # jump if top != 0 (pops)
+    JumpIfNot,  # jump if top == 0 (pops)
+    LoadMem,    # pop addr, push i64 read from memory
+    StoreMem,   # pop value, pop addr
+    Dup,
+    Drop,
+    Nop,
+    Halt,
+}
+
+# One instruction = opcode + optional immediate.
+struct Ins {
+    op: Op,
+    imm: i64,   # unused for pure ops; also encodes f64 bits via cast
+}
+
+struct Func {
+    name: String,
+    n_locals: usize,
+    body: Vec<Ins>,
+}
+
+pub fn new_func(name: String, n_locals: usize, body: Vec<Ins>) -> Func {
+    Func { name: name, n_locals: n_locals, body: body }
+}
+
+# Helper builders keep hand-written bytecode readable.
+pub fn push_i(v: i64) -> Ins { Ins { op: Op::PushI, imm: v } }
+pub fn load(i: i64) -> Ins { Ins { op: Op::Load, imm: i } }
+pub fn store(i: i64) -> Ins { Ins { op: Op::Store, imm: i } }
+pub fn jump(target: i64) -> Ins { Ins { op: Op::Jump, imm: target } }
+pub fn jump_if(target: i64) -> Ins { Ins { op: Op::JumpIf, imm: target } }
+pub fn jump_if_not(target: i64) -> Ins { Ins { op: Op::JumpIfNot, imm: target } }
+pub fn halt() -> Ins { Ins { op: Op::Halt, imm: 0 } }
+
+enum Slot {
+    Int(i64),
+    Float(f64),
+}
+
+pub const ERR_STACK_UNDERFLOW: &str = "stack underflow";
+pub const ERR_STACK_OVERFLOW: &str = "stack overflow";
+pub const ERR_BAD_JUMP: &str = "jump out of range";
+pub const ERR_DIV_ZERO: &str = "division by zero";
+pub const ERR_OOB_MEM: &str = "memory access out of bounds";
+pub const ERR_STEP_LIMIT: &str = "step limit exceeded";
+pub const ERR_BAD_LOCAL: &str = "local index out of range";
+pub const ERR_TYPE: &str = "type mismatch";
+
+struct Vm {
+    stack: Vec<Slot>,
+    mem: Vec<u8>,           # little-endian i64 loads/stores
+    steps: u64,
+}
+
+pub fn new_vm() -> Vm {
+    Vm { stack: Vec::new(), mem: Vec::with_capacity(0), steps: 0 }
+}
+
+fn push(vm: &mut Vm, s: Slot) -> Result<(), String> {
+    if vm.stack.len() >= STACK_LIMIT {
+        return Err(ERR_STACK_OVERFLOW.to_string());
+    }
+    vm.stack.push(s);
+    Ok(())
+}
+
+fn pop_i(vm: &mut Vm) -> Result<i64, String> {
+    match vm.stack.pop() {
+        Some(Slot::Int(v)) => Ok(v),
+        Some(Slot::Float(_)) => Err(ERR_TYPE.to_string()),
+        None => Err(ERR_STACK_UNDERFLOW.to_string()),
+    }
+}
+
+fn pop_f(vm: &mut Vm) -> Result<f64, String> {
+    match vm.stack.pop() {
+        Some(Slot::Float(v)) => Ok(v),
+        Some(Slot::Int(_)) => Err(ERR_TYPE.to_string()),
+        None => Err(ERR_STACK_UNDERFLOW.to_string()),
+    }
+}
+
+# Read a little-endian i64 from the memory arena.
+fn mem_load(mem: &Vec<u8>, addr: i64) -> Result<i64, String> {
+    if addr < 0 || (addr as usize) + 8 > MEM_SIZE {
+        return Err(ERR_OOB_MEM.to_string());
+    }
+    let mut v: i64 = 0;
+    let mut k = 0;
+    while k < 8 {
+        let b = mem[(addr as usize) + k] as i64;
+        v = v | (b << (8 * k));
+        k = k + 1;
+    }
+    Ok(v)
+}
+
+fn mem_store(mem: &mut Vec<u8>, addr: i64, value: i64) -> Result<(), String> {
+    if addr < 0 || (addr as usize) + 8 > MEM_SIZE {
+        return Err(ERR_OOB_MEM.to_string());
+    }
+    while mem.len() < (addr as usize) + 8 {
+        mem.push(0);
+    }
+    let mut k = 0;
+    while k < 8 {
+        mem[(addr as usize) + k] = ((value >> (8 * k)) & 0xff) as u8;
+        k = k + 1;
+    }
+    Ok(())
+}
+
+# Execute one function with the given i64 args (become locals 0..n).
+# Returns the top of stack on Halt, or an error.
+pub fn call(vm: &mut Vm, func: &Func, args: Vec<i64>) -> Result<i64, String> {
+    if args.len() > func.n_locals {
+        return Err(ERR_BAD_LOCAL.to_string());
+    }
+    let mut locals: Vec<i64> = Vec::with_capacity(func.n_locals);
+    for a in args.iter() {
+        locals.push(*a);
+    }
+    while locals.len() < func.n_locals {
+        locals.push(0);
+    }
+    vm.stack.clear();
+    vm.steps = 0;
+    let mut pc: i64 = 0;
+    let body_len = func.body.len() as i64;
+    loop {
+        if pc < 0 || pc >= body_len {
+            return Err(ERR_BAD_JUMP.to_string());
+        }
+        vm.steps = vm.steps + 1;
+        if vm.steps > STEP_LIMIT {
+            return Err(ERR_STEP_LIMIT.to_string());
+        }
+        let ins = &func.body[pc as usize];
+        match ins.op {
+            Op::PushI => { push(vm, Slot::Int(ins.imm))?; pc = pc + 1; }
+            Op::PushF => {
+                # immediate encodes f64 bits as an i64 bit pattern
+                push(vm, Slot::Float(f64::from_bits(ins.imm as u64)))?;
+                pc = pc + 1;
+            }
+            Op::Load => {
+                let i = ins.imm;
+                if i < 0 || i >= locals.len() as i64 {
+                    return Err(ERR_BAD_LOCAL.to_string());
+                }
+                push(vm, Slot::Int(locals[i as usize]))?;
+                pc = pc + 1;
+            }
+            Op::Store => {
+                let i = ins.imm;
+                let v = pop_i(vm)?;
+                if i < 0 || i >= locals.len() as i64 {
+                    return Err(ERR_BAD_LOCAL.to_string());
+                }
+                locals[i as usize] = v;
+                pc = pc + 1;
+            }
+            Op::Add => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a.wrapping_add(b)))?; pc = pc + 1; }
+            Op::Sub => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a.wrapping_sub(b)))?; pc = pc + 1; }
+            Op::Mul => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a.wrapping_mul(b)))?; pc = pc + 1; }
+            Op::Div => {
+                let b = pop_i(vm)?;
+                let a = pop_i(vm)?;
+                if b == 0 { return Err(ERR_DIV_ZERO.to_string()); }
+                push(vm, Slot::Int(a / b))?;
+                pc = pc + 1;
+            }
+            Op::FAdd => { let b = pop_f(vm)?; let a = pop_f(vm)?; push(vm, Slot::Float(a + b))?; pc = pc + 1; }
+            Op::FSub => { let b = pop_f(vm)?; let a = pop_f(vm)?; push(vm, Slot::Float(a - b))?; pc = pc + 1; }
+            Op::FMul => { let b = pop_f(vm)?; let a = pop_f(vm)?; push(vm, Slot::Float(a * b))?; pc = pc + 1; }
+            Op::FDiv => {
+                let b = pop_f(vm)?;
+                let a = pop_f(vm)?;
+                if b == 0.0 { return Err(ERR_DIV_ZERO.to_string()); }
+                push(vm, Slot::Float(a / b))?;
+                pc = pc + 1;
+            }
+            Op::F2I => { let f = pop_f(vm)?; push(vm, Slot::Int(f as i64))?; pc = pc + 1; }
+            Op::I2F => { let i = pop_i(vm)?; push(vm, Slot::Float(i as f64))?; pc = pc + 1; }
+            Op::Lt => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(if a < b { 1 } else { 0 }))?; pc = pc + 1; }
+            Op::Gt => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(if a > b { 1 } else { 0 }))?; pc = pc + 1; }
+            Op::Eq => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(if a == b { 1 } else { 0 }))?; pc = pc + 1; }
+            Op::And => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a & b))?; pc = pc + 1; }
+            Op::Or  => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a | b))?; pc = pc + 1; }
+            Op::Xor => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a ^ b))?; pc = pc + 1; }
+            Op::Shl => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a << (b & 63)))?; pc = pc + 1; }
+            Op::Shr => { let b = pop_i(vm)?; let a = pop_i(vm)?; push(vm, Slot::Int(a >> (b & 63)))?; pc = pc + 1; }
+            Op::Jump => { pc = ins.imm; }
+            Op::JumpIf => {
+                let c = pop_i(vm)?;
+                if c != 0 { pc = ins.imm; } else { pc = pc + 1; }
+            }
+            Op::JumpIfNot => {
+                let c = pop_i(vm)?;
+                if c == 0 { pc = ins.imm; } else { pc = pc + 1; }
+            }
+            Op::LoadMem => {
+                let addr = pop_i(vm)?;
+                push(vm, Slot::Int(mem_load(&vm.mem, addr)?))?;
+                pc = pc + 1;
+            }
+            Op::StoreMem => {
+                let v = pop_i(vm)?;
+                let addr = pop_i(vm)?;
+                mem_store(&mut vm.mem, addr, v)?;
+                pc = pc + 1;
+            }
+            Op::Dup => {
+                let v = pop_i(vm)?;
+                push(vm, Slot::Int(v))?;
+                push(vm, Slot::Int(v))?;
+                pc = pc + 1;
+            }
+            Op::Drop => { pop_i(vm)?; pc = pc + 1; }
+            Op::Nop => { pc = pc + 1; }
+            Op::Halt => {
+                return pop_i(vm);
+            }
+        }
+    }
+}
+
+# Convenience: run and discard the VM (fresh state each call).
+pub fn run(func: &Func, args: Vec<i64>) -> Result<i64, String> {
+    let mut vm = new_vm();
+    call(&mut vm, func, args)
+}
+
+# Disassemble a function to a compact listing string (one op per line).
+pub fn disassemble(func: &Func) -> String {
+    let mut out = Vec::new();
+    out.push(format!("func {} ({} locals)", func.name, func.n_locals));
+    let mut i = 0usize;
+    while i < func.body.len() {
+        let ins = &func.body[i];
+        out.push(format!("{:04}: {:?}", i, ins.imm));
+        i = i + 1;
+    }
+    out.join("\n")
+}

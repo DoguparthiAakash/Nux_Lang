@@ -1,0 +1,237 @@
+# lib/ai/boost.nux
+# Gradient-boosted decision trees for tabular regression and ranking.
+#
+# Built entirely in Nux on top of the determinism rules: threshold
+# candidates are exact feature values (no floating midpoints), ties on
+# split gain resolve to the smallest feature index then smallest
+# threshold, so every run produces the identical model.
+#
+# Model: K shallow regression trees fit stage-wise on squared-error
+# gradients with a learning rate. Prediction is the sum of tree outputs.
+
+use std::result::{Result, Ok, Err};
+
+# A single regression tree node. Leaves store a constant; internal nodes
+# route on feature < threshold.
+enum TreeNode {
+    Leaf { value: f64 },
+    Branch { feature: i64, threshold: f64, left: Box<TreeNode>, right: Box<TreeNode> },
+}
+
+# A fitted boosted ensemble.
+pub struct BoostModel {
+    learning_rate: f64,
+    trees: Vec<TreeNode>,
+}
+
+struct Dataset {
+    xs: Vec<Vec<f64>>,
+    ys: Vec<f64>,
+}
+
+fn dataset(xs: Vec<Vec<f64>>, ys: Vec<f64>) -> Dataset {
+    Dataset { xs: xs, ys: ys }
+}
+
+# Sum of squared errors gradient for squared loss: r_i = y_i - y_hat_i.
+fn residuals(ys: &Vec<f64>, preds: &Vec<f64>) -> Vec<f64> {
+    let mut out = Vec::with_capacity(ys.len());
+    for i in 0..ys.len() {
+        out.push(ys[i] - preds[i]);
+    }
+    out
+}
+
+# Fit one regression tree to targets with bounded depth.
+# Greedy exhaustive split search over exact observed values; ties resolve
+# deterministically (smallest feature index, then smallest threshold).
+fn fit_tree(xs: &Vec<Vec<f64>>, targets: &Vec<f64>, indices: &Vec<usize>, depth: i64, max_depth: i64) -> TreeNode {
+    # leaf condition: depth exhausted, too few samples, or constant target
+    let n = indices.len();
+    if depth >= max_depth || n < 2 {
+        let mut s = 0.0;
+        for i in indices.iter() {
+            s = s + targets[*i];
+        }
+        let v = if n == 0 { 0.0 } else { s / n as f64 };
+        return TreeNode::Leaf { value: v };
+    }
+    let mut const_target = true;
+    let first = targets[indices[0]];
+    for i in indices.iter() {
+        if targets[*i] != first {
+            const_target = false;
+            break;
+        }
+    }
+    if const_target {
+        return TreeNode::Leaf { value: first };
+    }
+    let n_features = xs[0].len();
+    let mut best_gain = 0.0;
+    let mut best_feature: i64 = -1;
+    let mut best_threshold = 0.0;
+    let mut best_split: usize = 0;
+    for f in 0..n_features {
+        # collect (value, index) pairs and sort by value; stable via index
+        let mut pairs: Vec<(f64, usize)> = Vec::with_capacity(n);
+        for i in indices.iter() {
+            pairs.push((xs[*i][f], *i));
+        }
+        pairs.sort_by(|a, b| {
+            if a.0 < b.0 { std::cmp::Ordering::Less }
+            else if a.0 > b.0 { std::cmp::Ordering::Greater }
+            else { std::cmp::Ordering::Equal }
+        });
+        # scan candidate splits between distinct values
+        let mut left_sum = 0.0;
+        let mut left_count = 0usize;
+        let mut total_sum = 0.0;
+        for (_, i) in pairs.iter() {
+            total_sum = total_sum + targets[*i];
+        }
+        let total_mean = total_sum / n as f64;
+        let mut k = 0usize;
+        while k < pairs.len() - 1 {
+            left_sum = left_sum + targets[pairs[k].1];
+            left_count = left_count + 1;
+            let v = pairs[k].0;
+            let next_v = pairs[k + 1].0;
+            if v == next_v {
+                k = k + 1;
+                continue;
+            }
+            let right_count = n - left_count;
+            if left_count == 0 || right_count == 0 {
+                k = k + 1;
+                continue;
+            }
+            let left_mean = left_sum / left_count as f64;
+            let right_mean = (total_sum - left_sum) / right_count as f64;
+            # variance reduction = n * mean^2 terms; deterministic in f64 ops
+            let gain = left_count as f64 * (left_mean - total_mean) * (left_mean - total_mean)
+                + right_count as f64 * (right_mean - total_mean) * (right_mean - total_mean);
+            if gain > best_gain + 1e-12 || (gain > best_gain - 1e-12 && best_feature < 0) {
+                best_gain = gain;
+                best_feature = f as i64;
+                # threshold: exact lower value (route uses value < threshold)
+                best_threshold = v;
+                best_split = k + 1;
+            }
+            k = k + 1;
+        }
+    }
+    if best_feature < 0 {
+        let mut s = 0.0;
+        for i in indices.iter() {
+            s = s + targets[*i];
+        }
+        return TreeNode::Leaf { value: s / n as f64 };
+    }
+    # partition indices by the chosen threshold, preserving original order
+    let f = best_feature as usize;
+    let mut left_idx: Vec<usize> = Vec::new();
+    let mut right_idx: Vec<usize> = Vec::new();
+    for i in indices.iter() {
+        if xs[*i][f] < best_threshold {
+            left_idx.push(*i);
+        } else {
+            right_idx.push(*i);
+        }
+    }
+    let left = Box::new(fit_tree(xs, targets, &left_idx, depth + 1, max_depth));
+    let right = Box::new(fit_tree(xs, targets, &right_idx, depth + 1, max_depth));
+    TreeNode::Branch { feature: best_feature, threshold: best_threshold, left: left, right: right }
+}
+
+fn tree_predict(t: &TreeNode, x: &Vec<f64>) -> f64 {
+    match t {
+        TreeNode::Leaf { value } => *value,
+        TreeNode::Branch { feature, threshold, left, right } => {
+            if x[*feature as usize] < *threshold {
+                tree_predict(left, x)
+            } else {
+                tree_predict(right, x)
+            }
+        }
+    }
+}
+
+fn model_predict(model: &BoostModel, x: &Vec<f64>) -> f64 {
+    let mut acc = 0.0;
+    for t in model.trees.iter() {
+        acc = acc + tree_predict(t, x);
+    }
+    acc * model.learning_rate
+}
+
+# Fit a boosted ensemble: K rounds of gradient fitting on residuals.
+# Contract-style guarantees: xs non-empty, square shape, ys same length.
+pub fn fit(xs: Vec<Vec<f64>>, ys: Vec<f64>, n_trees: i64, max_depth: i64, learning_rate: f64) -> Result<BoostModel, String> {
+    if xs.len() == 0 {
+        return Err("empty dataset".to_string());
+    }
+    if xs.len() != ys.len() {
+        return Err("xs/ys length mismatch".to_string());
+    }
+    let n_features = xs[0].len();
+    for x in xs.iter() {
+        if x.len() != n_features {
+            return Err("ragged rows".to_string());
+        }
+    }
+    if n_trees <= 0 {
+        return Err("n_trees must be positive".to_string());
+    }
+    let indices: Vec<usize> = (0..xs.len()).collect();
+    let mut preds: Vec<f64> = vec![0.0; xs.len()];
+    let mut trees: Vec<TreeNode> = Vec::new();
+    let mut k = 0;
+    while k < n_trees {
+        let grad = residuals(&ys, &preds);
+        let tree = fit_tree(&xs, &grad, &indices, 0, max_depth);
+        # update predictions from the raw tree output (lr applied at predict)
+        for i in 0..xs.len() {
+            preds[i] = preds[i] + tree_predict(&tree, &xs[i]);
+        }
+        trees.push(tree);
+        k = k + 1;
+    }
+    Ok(BoostModel { learning_rate: learning_rate, trees: trees })
+}
+
+# Predict a single row.
+pub fn predict(model: &BoostModel, x: Vec<f64>) -> f64 {
+    model_predict(model, &x)
+}
+
+# Mean squared error over a dataset; used by verify/properties roundtrips.
+pub fn mse(model: &BoostModel, xs: &Vec<Vec<f64>>, ys: &Vec<f64>) -> f64 {
+    let mut acc = 0.0;
+    for i in 0..xs.len() {
+        let d = model_predict(model, &xs[i]) - ys[i];
+        acc = acc + d * d;
+    }
+    if xs.len() == 0 { 0.0 } else { acc / xs.len() as f64 }
+}
+
+# Feature importance: accumulated variance-reduction proxy via leaf
+# counts per feature. Deterministic post-hoc measure.
+pub fn feature_counts(model: &BoostModel, n_features: i64) -> Vec<i64> {
+    let mut out = vec![0; n_features as usize];
+    for t in model.trees.iter() {
+        count_nodes(t, &mut out);
+    }
+    out
+}
+
+fn count_nodes(t: &TreeNode, out: &mut Vec<i64>) {
+    match t {
+        TreeNode::Leaf { .. } => {}
+        TreeNode::Branch { feature, left, right, .. } => {
+            out[*feature as usize] = out[*feature as usize] + 1;
+            count_nodes(left, out);
+            count_nodes(right, out);
+        }
+    }
+}
