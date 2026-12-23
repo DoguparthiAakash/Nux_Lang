@@ -1,0 +1,351 @@
+# lib/tools/project.nux
+# Project creation: manifests, semver, dependency resolution, scaffolding.
+#
+# This module powers `nux init` and `nux add`. A project is described by
+# a `Nux.toml`-style manifest (a minimal TOML subset parser is included,
+# enough for tables, string and integer values, and array values).
+# Dependency resolution is a deterministic, acyclic, topological solve
+# with smallest-version-first ordering and cycle detection.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# Semantic version: MAJOR.MINOR.PATCH.
+#[derive(PartialEq, PartialOrd)]
+struct Semver {
+    major: i64,
+    minor: i64,
+    patch: i64,
+}
+
+pub fn semver(major: i64, minor: i64, patch: i64) -> Semver {
+    Semver { major: major, minor: minor, patch: patch }
+}
+
+# Parse "MAJOR.MINOR.PATCH". Rejects negatives and extra components.
+pub fn parse_semver(s: &str) -> Result<Semver, String> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() != 3 {
+        return Err(format!("bad semver: {}", s));
+    }
+    let mut nums = [0i64; 3];
+    let mut i = 0;
+    while i < 3 {
+        if parts[i].len() == 0 {
+            return Err(format!("empty component: {}", s));
+        }
+        let mut v: i64 = 0;
+        for c in parts[i].chars() {
+            if c < '0' || c > '9' {
+                return Err(format!("non-numeric component: {}", s));
+            }
+            v = v * 10 + (c as i64 - '0' as i64);
+        }
+        nums[i] = v;
+        i = i + 1;
+    }
+    Ok(Semver { major: nums[0], minor: nums[1], patch: nums[2] })
+}
+
+fn cmp_semver(a: &Semver, b: &Semver) -> i64 {
+    if a.major != b.major { return a.major - b.major; }
+    if a.minor != b.minor { return a.minor - b.minor; }
+    a.patch - b.patch
+}
+
+# Bump a version per conventional bump kinds: "major", "minor", "patch".
+pub fn bump(v: &Semver, kind: &str) -> Result<Semver, String> {
+    match kind {
+        "major" => Ok(Semver { major: v.major + 1, minor: 0, patch: 0 }),
+        "minor" => Ok(Semver { major: v.major, minor: v.minor + 1, patch: 0 }),
+        "patch" => Ok(Semver { major: v.major, minor: v.minor, patch: v.patch + 1 }),
+        _ => Err(format!("unknown bump kind: {}", kind)),
+    }
+}
+
+# A dependency requirement: name plus a minimum acceptable version.
+# (Full range specifiers arrive with the lockfile work; min-version is
+# enough for deterministic smallest-first resolution.)
+struct Requirement {
+    name: String,
+    min: Semver,
+}
+
+# A registry entry: a known version of a known package.
+struct RegistryEntry {
+    name: String,
+    version: Semver,
+    deps: Vec<Requirement>,
+}
+
+# Solved node: package name + chosen version (topologically ordered).
+pub struct SolvedNode {
+    pub name: String,
+    pub version: Semver,
+    pub depth: i64,
+}
+
+# Resolve a root requirement set against the registry.
+# Deterministic: requirements processed in given order, candidates are
+# chosen as the smallest registry version >= min; cycles are rejected.
+pub fn resolve(roots: Vec<Requirement>, registry: &Vec<RegistryEntry>) -> Result<Vec<SolvedNode>, String> {
+    # state per package name: chosen version index
+    let mut chosen: Vec<String> = Vec::new();
+    let mut chosen_ver: Vec<Semver> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();      # finish order for topo output
+    let mut in_stack: Vec<usize> = Vec::new();   # names on the DFS stack (cycles)
+    let mut depth: Vec<i64> = Vec::new();
+
+    # find index of name in chosen list
+    fn find(chosen: &Vec<String>, name: &str) -> i64 {
+        let mut i = 0;
+        while i < chosen.len() {
+            if chosen[i] == name {
+                return i as i64;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    # pick smallest registry version >= min for a package
+    fn pick(registry: &Vec<RegistryEntry>, name: &str, min: &Semver) -> Result<usize, String> {
+        let mut best: i64 = -1;
+        for i in 0..registry.len() {
+            let e = &registry[i];
+            if e.name != name {
+                continue;
+            }
+            if cmp_semver(&e.version, min) < 0 {
+                continue;
+            }
+            if best < 0 || cmp_semver(&e.version, &registry[best as usize].version) < 0 {
+                best = i as i64;
+            }
+        }
+        if best < 0 {
+            return Err(format!("no candidate for {} >= {}.{}.{}", name, min.major, min.minor, min.patch));
+        }
+        Ok(best as usize)
+    }
+
+    fn visit(
+        name: &str,
+        min: &Semver,
+        depth0: i64,
+        registry: &Vec<RegistryEntry>,
+        chosen: &mut Vec<String>,
+        chosen_ver: &mut Vec<Semver>,
+        order: &mut Vec<usize>,
+        in_stack: &mut Vec<usize>,
+        depth: &mut Vec<i64>,
+    ) -> Result<(), String> {
+        let existing = find(chosen, name);
+        if existing >= 0 {
+            # already selected; only enforce the minimum
+            if cmp_semver(&chosen_ver[existing as usize], min) < 0 {
+                return Err(format!("conflicting requirements on {}", name));
+            }
+            return Ok(());
+        }
+        if in_stack.iter().any(|i| chosen[*i] == name) {
+            return Err(format!("dependency cycle at {}", name));
+        }
+        let idx = pick(registry, name, min)?;
+        chosen.push(name.to_string());
+        chosen_ver.push(registry[idx].version.clone());
+        in_stack.push(chosen.len() - 1);
+        depth.push(depth0);
+        # visit deps in declared order
+        for r in registry[idx].deps.iter() {
+            visit(&r.name, &r.min, depth0 + 1, registry, chosen, chosen_ver, order, in_stack, depth)?;
+        }
+        in_stack.pop();
+        order.push(idx);
+        Ok(())
+    }
+
+    let mut chosen_m = chosen;
+    let mut chosen_ver_m = chosen_ver;
+    let mut order_m = order;
+    let mut in_stack_m = in_stack;
+    let mut depth_m = depth;
+    for r in roots.iter() {
+        visit(&r.name, &r.min, 0, registry, &mut chosen_m, &mut chosen_ver_m, &mut order_m, &mut in_stack_m, &mut depth_m)?;
+    }
+    # emit deepest-first by finishing order (deps before dependents)
+    let mut out = Vec::new();
+    for idx in order_m.iter() {
+        let name = registry[*idx].name.clone();
+        let pos = find(&chosen_m, &name);
+        out.push(SolvedNode {
+            name: name,
+            version: chosen_ver_m[pos as usize].clone(),
+            depth: depth_m[pos as usize],
+        });
+    }
+    Ok(out)
+}
+
+# -----------------------------------------------------------------------
+# Minimal TOML-subset manifest parsing.
+# Supports: `key = value` where value is "string", integer, or [a, b, c]
+# of strings; `[section]` headers. Enough for Nux.toml.
+# -----------------------------------------------------------------------
+
+#[derive(PartialEq)]
+enum TVal {
+    Str(String),
+    Int(i64),
+    List(Vec<String>),
+}
+
+# Parse a manifest into flat "section.key" -> value entries.
+pub fn parse_manifest(src: &str) -> Result<Vec<(String, TVal)>, String> {
+    let mut out: Vec<(String, TVal)> = Vec::new();
+    let mut section = String::new();
+    for raw in src.lines() {
+        let line = raw.trim();
+        if line.len() == 0 || line.starts_with("#") {
+            continue;
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..line.len() - 1].to_string();
+            continue;
+        }
+        let eq = match line.find('=') {
+            Some(i) => i,
+            None => return Err(format!("malformed line: {}", raw)),
+        };
+        let key = line[..eq].trim().to_string();
+        let val = parse_tval(line[eq + 1..].trim())?;
+        let full = if section.len() == 0 {
+            key
+        } else {
+            format!("{}.{}", section, key)
+        };
+        out.push((full, val));
+    }
+    Ok(out)
+}
+
+fn parse_tval(s: &str) -> Result<TVal, String> {
+    if s.starts_with("[") && s.ends_with("]") {
+        let inner = &s[1..s.len() - 1];
+        let mut items = Vec::new();
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p.len() == 0 {
+                continue;
+            }
+            items.push(unquote(p)?);
+        }
+        return Ok(TVal::List(items));
+    }
+    if s.starts_with("\"") {
+        return Ok(TVal::Str(unquote(s)?));
+    }
+    let mut v: i64 = 0;
+    let mut any = false;
+    for c in s.chars() {
+        if c < '0' || c > '9' {
+            return Err(format!("bad value: {}", s));
+        }
+        v = v * 10 + (c as i64 - '0' as i64);
+        any = true;
+    }
+    if !any {
+        return Err(format!("bad value: {}", s));
+    }
+    Ok(TVal::Int(v))
+}
+
+fn unquote(s: &str) -> Result<String, String> {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return Ok(s[1..s.len() - 1].to_string());
+    }
+    Err(format!("unquoted string: {}", s))
+}
+
+# Manifest accessor: get a string value by dotted key.
+pub fn manifest_get_str(m: &Vec<(String, TVal)>, key: &str) -> Result<String, String> {
+    for (k, v) in m.iter() {
+        if k == key {
+            match v {
+                TVal::Str(s) => return Ok(s.clone()),
+                _ => return Err(format!("not a string: {}", key)),
+            }
+        }
+    }
+    Err(format!("missing key: {}", key))
+}
+
+pub fn manifest_get_list(m: &Vec<(String, TVal)>, key: &str) -> Result<Vec<String>, String> {
+    for (k, v) in m.iter() {
+        if k == key {
+            match v {
+                TVal::List(items) => return Ok(items.clone()),
+                _ => return Err(format!("not a list: {}", key)),
+            }
+        }
+    }
+    Err(format!("missing key: {}", key))
+}
+
+# -----------------------------------------------------------------------
+# Scaffolding: the file set `nux init` writes for a new project.
+# -----------------------------------------------------------------------
+
+struct ScaffoldFile {
+    path: String,
+    content: String,
+}
+
+# Generate the starter project tree for a named package.
+# Deterministic content: same name -> identical files, byte for byte.
+pub fn scaffold(name: &str) -> Result<Vec<ScaffoldFile>, String> {
+    if name.len() == 0 {
+        return Err("empty package name".to_string());
+    }
+    for c in name.chars() {
+        if !(c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()) {
+            return Err(format!("invalid package name char: {}", c));
+        }
+    }
+    Ok(vec![
+        ScaffoldFile {
+            path: "Nux.toml".to_string(),
+            content: format!(
+                "# Nux.toml\n[package]\nname = \"{}\"\nversion = \"0.1.0\"\n\n[deps]\n",
+                name
+            ),
+        },
+        ScaffoldFile {
+            path: "src/main.nux".to_string(),
+            content: "# src/main.nux\n# Entry point for the {} binary.\n\nfn main() {\n    println(\"hello from {}\");\n}\n".replace("{}", name),
+        },
+        ScaffoldFile {
+            path: "lib/lib.nux".to_string(),
+            content: format!(
+                "# lib/lib.nux\n# Library root for {}.\n\npub fn greet() -> String {{\n    \"hello\".to_string()\n}}\n"
+            ),
+        },
+        ScaffoldFile {
+            path: ".gitignore".to_string(),
+            content: "target/\n*.lock.tmp\n".to_string(),
+        },
+    ])
+}
+
+# Render a solved dependency graph as Nux.toml `[deps]` lines.
+pub fn render_deps(nodes: &Vec<SolvedNode>) -> String {
+    let mut out = Vec::new();
+    out.push("[deps]".to_string());
+    for n in nodes.iter() {
+        out.push(format!(
+            "{} = \"{}.{}.{}\"",
+            n.name, n.version.major, n.version.minor, n.version.patch
+        ));
+    }
+    out.join("\n")
+}

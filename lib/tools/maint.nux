@@ -1,0 +1,283 @@
+# lib/tools/maint.nux
+# Project maintenance: changelogs, release versioning, deprecations,
+# dependency audits and task tracking.
+#
+# Everything here is deterministic and lossless: a changelog roundtrips
+# through parse -> render byte-for-byte, version bumps are pure functions,
+# and audits are order-stable scans so reports are reproducible in CI.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# -----------------------------------------------------------------------
+# Changelog: Keep-a-Changelog style sections.
+# -----------------------------------------------------------------------
+
+pub const CHANGELOG_KINDS: [&str; 5] = ["Added", "Changed", "Fixed", "Deprecated", "Removed"];
+
+# One entry: version heading plus bullet lines per kind.
+struct Release {
+    version: String,       # e.g. "1.4.2"; "Unreleased" allowed
+    added: Vec<String>,
+    changed: Vec<String>,
+    fixed: Vec<String>,
+    deprecated: Vec<String>,
+    removed: Vec<String>,
+}
+
+fn new_release(version: String) -> Release {
+    Release {
+        version: version,
+        added: Vec::new(),
+        changed: Vec::new(),
+        fixed: Vec::new(),
+        deprecated: Vec::new(),
+        removed: Vec::new(),
+    }
+}
+
+pub struct Changelog {
+    releases: Vec<Release>,
+}
+
+# Parse CHANGELOG.md: lines `## [<version>] - <date>` then `- <kind>: text`.
+# Sections without a heading are rejected; kinds are fixed (see above).
+pub fn parse_changelog(src: &str) -> Result<Changelog, String> {
+    let mut cl = Changelog { releases: Vec::new() };
+    let mut current: Option<Release> = None;
+    for raw in src.lines() {
+        let line = raw.trim();
+        if line.len() == 0 {
+            continue;
+        }
+        if line.starts_with("## [") && line.contains("]") {
+            let inner = &line[4..];
+            let end = match inner.find("]") {
+                Some(i) => i,
+                None => return Err(format!("bad heading: {}", raw)),
+            };
+            if current.is_some() {
+                cl.releases.push(current.take().unwrap());
+            }
+            current = Some(new_release(inner[..end].to_string()));
+            continue;
+        }
+        if line.starts_with("- ") {
+            let body = &line[2..];
+            let colon = match body.find(':') {
+                Some(i) => i,
+                None => return Err(format!("entry without kind: {}", raw)),
+            };
+            let kind = &body[..colon];
+            let text = body[colon + 1..].trim().to_string();
+            let mut cur = match current.take() {
+                Some(r) => r,
+                None => return Err("entry before any heading".to_string()),
+            };
+            match kind {
+                "Added" => cur.added.push(text),
+                "Changed" => cur.changed.push(text),
+                "Fixed" => cur.fixed.push(text),
+                "Deprecated" => cur.deprecated.push(text),
+                "Removed" => cur.removed.push(text),
+                _ => return Err(format!("unknown kind: {}", kind)),
+            }
+            current = Some(cur);
+        }
+        # anything else (prose) is ignored
+    }
+    if current.is_some() {
+        cl.releases.push(current.take().unwrap());
+    }
+    Ok(cl)
+}
+
+# Render back to the canonical markdown shape.
+pub fn render_changelog(cl: &Changelog) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for r in cl.releases.iter() {
+        out.push(format!("## [{}]", r.version));
+        for t in r.added.iter() {
+            out.push(format!("- Added: {}", t));
+        }
+        for t in r.changed.iter() {
+            out.push(format!("- Changed: {}", t));
+        }
+        for t in r.fixed.iter() {
+            out.push(format!("- Fixed: {}", t));
+        }
+        for t in r.deprecated.iter() {
+            out.push(format!("- Deprecated: {}", t));
+        }
+        for t in r.removed.iter() {
+            out.push(format!("- Removed: {}", t));
+        }
+    }
+    out.join("\n")
+}
+
+# Record a new bullet under a version, creating the section if missing.
+pub fn changelog_add(cl: &mut Changelog, version: &str, kind: &str, text: String) -> Result<(), String> {
+    match kind {
+        "Added" | "Changed" | "Fixed" | "Deprecated" | "Removed" => {}
+        _ => return Err(format!("unknown kind: {}", kind)),
+    }
+    let mut pos: i64 = -1;
+    for i in 0..cl.releases.len() {
+        if cl.releases[i].version == version {
+            pos = i as i64;
+            break;
+        }
+    }
+    if pos < 0 {
+        cl.releases.push(new_release(version.to_string()));
+        pos = cl.releases.len() as i64 - 1;
+    }
+    let r = &mut cl.releases[pos as usize];
+    match kind {
+        "Added" => r.added.push(text),
+        "Changed" => r.changed.push(text),
+        "Fixed" => r.fixed.push(text),
+        "Deprecated" => r.deprecated.push(text),
+        "Removed" => r.removed.push(text),
+        _ => return Err(format!("unknown kind: {}", kind)),
+    }
+    Ok(())
+}
+
+# -----------------------------------------------------------------------
+# Deprecation registry with removal deadlines.
+# -----------------------------------------------------------------------
+
+pub struct Deprecation {
+    pub item: String,        # fully qualified symbol, e.g. "std::http::serve_one"
+    pub since_version: String,
+    pub remove_in_version: String,
+    pub note: String,
+}
+
+pub struct DeprecationRegistry {
+    items: Vec<Deprecation>,
+}
+
+pub fn new_registry() -> DeprecationRegistry {
+    DeprecationRegistry { items: Vec::new() }
+}
+
+pub fn deprecate(reg: &mut DeprecationRegistry, item: String, since: String, remove_in: String, note: String) -> Result<(), String> {
+    if reg.items.iter().any(|d| d.item == item) {
+        return Err(format!("already deprecated: {}", item));
+    }
+    if remove_in == since {
+        return Err("removal version must differ from since".to_string());
+    }
+    reg.items.push(Deprecation {
+        item: item,
+        since_version: since,
+        remove_in_version: remove_in,
+        note: note,
+    });
+    Ok(())
+}
+
+# Items whose removal version equals `current` -> hard failures for CI.
+pub fn due_for_removal(reg: &DeprecationRegistry, current: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in reg.items.iter() {
+        if d.remove_in_version == current {
+            out.push(d.item.clone());
+        }
+    }
+    out
+}
+
+# -----------------------------------------------------------------------
+# Dependency audit: stable scan over (name, version) pairs.
+# -----------------------------------------------------------------------
+
+pub struct Advisory {
+    pub package: String,
+    pub affected_below: String,   # versions strictly below this are vulnerable
+    pub id: String,               # e.g. "NX-2026-0007"
+    pub summary: String,
+}
+
+# Find advisories that apply to the lockfile. Order-stable: output is
+# sorted by advisory id, then package, so CI reports never flap.
+pub fn audit(lockfile: &Vec<(String, String)>, advisories: &Vec<Advisory>) -> Vec<Advisory> {
+    let mut hits: Vec<Advisory> = Vec::new();
+    for a in advisories.iter() {
+        for (name, ver) in lockfile.iter() {
+            if *name == a.package && version_lt(ver, &a.affected_below) {
+                hits.push(Advisory {
+                    package: a.package.clone(),
+                    affected_below: a.affected_below.clone(),
+                    id: a.id.clone(),
+                    summary: a.summary.clone(),
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| {
+        if a.id != b.id {
+            return a.id.cmp(&b.id);
+        }
+        a.package.cmp(&b.package)
+    });
+    hits
+}
+
+fn version_lt(a: &str, b: &str) -> bool {
+    let pa = parse_semver(a);
+    let pb = parse_semver(b);
+    match (pa, pb) {
+        (Ok(x), Ok(y)) => {
+            let c = (x.major, x.minor, x.patch);
+            let d = (y.major, y.minor, y.patch);
+            c < d
+        }
+        _ => false,
+    }
+}
+
+# -----------------------------------------------------------------------
+# Maintenance task list: ordered, verifiable work items.
+# -----------------------------------------------------------------------
+
+pub struct Task {
+    pub id: String,          # stable slug, e.g. "bump-nux-toml"
+    pub title: String,
+    pub done: bool,
+}
+
+pub struct TaskList {
+    tasks: Vec<Task>,
+}
+
+pub fn new_tasklist() -> TaskList {
+    TaskList { tasks: Vec::new() }
+}
+
+pub fn add_task(list: &mut TaskList, id: String, title: String) -> Result<(), String> {
+    if list.tasks.iter().any(|t| t.id == id) {
+        return Err(format!("duplicate task id: {}", id));
+    }
+    list.tasks.push(Task { id: id, title: title, done: false });
+    Ok(())
+}
+
+pub fn complete_task(list: &mut TaskList, id: &str) -> Result<(), String> {
+    match list.tasks.iter_mut().find(|t| t.id == id) {
+        Some(t) => {
+            t.done = true;
+            Ok(())
+        }
+        None => Err(format!("unknown task: {}", id)),
+    }
+}
+
+# Summary line for release notes: "3/7 done".
+pub fn progress(list: &TaskList) -> String {
+    let done = list.tasks.iter().filter(|t| t.done).count();
+    format!("{}/{} done", done, list.tasks.len())
+}

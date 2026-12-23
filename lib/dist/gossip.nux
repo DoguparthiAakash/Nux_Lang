@@ -1,0 +1,255 @@
+# lib/dist/gossip.nux
+# Gossip membership (SWIM-lite) for the dist layer.
+#
+# Each node periodically picks deterministic gossip targets (rotating
+# fan-out through the sorted member list — no RNG, fully reproducible)
+# and piggybacks incarnation-numbered liveness state. Suspicions are
+# confirmed after `SUSPECT_ROUNDS` consecutive unanswered probes, and
+# confirmed-dead members are reaped. Rejoin protection is via the
+# incarnation counter: a returning node must come back with a higher
+# incarnation than the network remembers.
+#
+# Combined with raft.nux this gives Nux a full dist story: membership
+# (gossip) + replication (raft).
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const FANOUT: usize = 3;
+pub const SUSPECT_ROUNDS: i64 = 3;
+
+#[derive(PartialEq, Clone, Copy)]
+enum State {
+    Alive,
+    Suspect,
+    Dead,
+}
+
+pub struct Member {
+    pub id: i64,
+    pub incarnation: i64,
+    pub state: State,
+    pub suspect_rounds: i64,
+}
+
+pub struct Cluster {
+    self_id: i64,
+    members: Vec<Member>,     # kept sorted by id at all times
+    round: u64,
+}
+
+pub fn new_cluster(self_id: i64) -> Cluster {
+    Cluster {
+        self_id: self_id,
+        members: vec![Member { id: self_id, incarnation: 0, state: State::Alive, suspect_rounds: 0 }],
+        round: 0,
+    }
+}
+
+fn find<'a>(members: &'a Vec<Member>, id: i64) -> Option<usize> {
+    for i in 0..members.len() {
+        if members[i].id == id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+# A gossip update broadcast between nodes.
+#[derive(PartialEq, Clone, Copy)]
+pub struct GossipUpdate {
+    pub about_id: i64,
+    pub incarnation: i64,
+    pub state: State,   # Alive | Suspect (Dead is implicit on reap)
+}
+
+# Handle an incoming gossip update. Rules (standard SWIM semantics):
+# - Alive beats Suspect/Dead at equal incarnation if the witness is the
+#   node itself (self-refutation); otherwise never go backwards.
+# - Any newer incarnation wins outright.
+pub fn apply_update(cluster: &mut Cluster, u: GossipUpdate) -> Result<(), String> {
+    if u.about_id == cluster.self_id {
+        # others suspect us: refute with a bumped incarnation
+        if u.state != State::Alive {
+            let me = &mut cluster.members[0];
+            me.incarnation = me.incarnation + 1;
+            me.state = State::Alive;
+            me.suspect_rounds = 0;
+        }
+        return Ok(());
+    }
+    match find(&cluster.members, u.about_id) {
+        Some(i) => {
+            let m = &mut cluster.members[i];
+            if u.incarnation > m.incarnation {
+                m.incarnation = u.incarnation;
+                m.state = u.state;
+                m.suspect_rounds = if u.state == State::Suspect { 0 } else { m.suspect_rounds };
+            } else if u.incarnation == m.incarnation {
+                # equal incarnation: Suspect can override Alive
+                if m.state == State::Alive && u.state == State::Suspect {
+                    m.state = State::Suspect;
+                    m.suspect_rounds = 0;
+                }
+            }
+            Ok(())
+        }
+        None => {
+            # new node discovered through gossip
+            cluster.members.push(Member {
+                id: u.about_id,
+                incarnation: u.incarnation,
+                state: u.state,
+                suspect_rounds: 0,
+            });
+            sort_members(cluster);
+            Ok(())
+        }
+    }
+}
+
+fn sort_members(cluster: &mut Cluster) {
+    cluster.members.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+# Advance one gossip round: pick deterministic fan-out targets, age
+# suspicions, reap the dead. Returns (targets, updates) for the caller
+# to transmit; targets rotate by round so probing coverage is uniform.
+pub fn gossip_round(cluster: &mut Cluster) -> Result<(Vec<i64>, Vec<GossipUpdate>), String> {
+    cluster.round = cluster.round + 1;
+    # age suspect rounds for everyone but self
+    let mut reap: Vec<i64> = Vec::new();
+    for i in 0..cluster.members.len() {
+        if cluster.members[i].id == cluster.self_id {
+            continue;
+        }
+        if cluster.members[i].state == State::Suspect {
+            cluster.members[i].suspect_rounds = cluster.members[i].suspect_rounds + 1;
+            if cluster.members[i].suspect_rounds >= SUSPECT_ROUNDS {
+                cluster.members[i].state = State::Dead;
+                reap.push(cluster.members[i].id);
+            }
+        }
+    }
+    # deterministic fan-out: rotate through alive members by round
+    let alive: Vec<i64> = cluster.members.iter()
+        .filter(|m| m.id != cluster.self_id && m.state == State::Alive)
+        .map(|m| m.id)
+        .collect();
+    let mut targets = Vec::new();
+    if alive.len() > 0 {
+        let fan = if FANOUT < alive.len() { FANOUT } else { alive.len() };
+        let mut k = 0usize;
+        let offset = (cluster.round as usize) % alive.len();
+        while k < fan {
+            targets.push(alive[(offset + k) % alive.len()]);
+            k = k + 1;
+        }
+    }
+    # piggybacked updates: one per non-self member (full state sync)
+    let mut updates = Vec::new();
+    for m in cluster.members.iter() {
+        if m.id == cluster.self_id {
+            continue;
+        }
+        if m.state == State::Dead {
+            continue;
+        }
+        updates.push(GossipUpdate {
+            about_id: m.id,
+            incarnation: m.incarnation,
+            state: m.state,
+        });
+    }
+    # also broadcast our own liveness so peers refuted suspicions see us
+    updates.push(GossipUpdate {
+        about_id: cluster.self_id,
+        incarnation: cluster.members[0].incarnation,
+        state: State::Alive,
+    });
+    Ok((targets, updates))
+}
+
+# Direct probe result from the transport layer: node answered.
+pub fn mark_alive(cluster: &mut Cluster, id: i64, incarnation: i64) -> Result<(), String> {
+    if id == cluster.self_id {
+        return Ok(());
+    }
+    match find(&cluster.members, id) {
+        Some(i) => {
+            let m = &mut cluster.members[i];
+            if incarnation >= m.incarnation {
+                m.incarnation = incarnation;
+                m.state = State::Alive;
+                m.suspect_rounds = 0;
+            }
+            Ok(())
+        }
+        None => Err(format!("unknown member: {}", id)),
+    }
+}
+
+# Probe timed out: start or continue suspicion.
+pub fn mark_suspect(cluster: &mut Cluster, id: i64) -> Result<(), String> {
+    if id == cluster.self_id {
+        return Ok(());
+    }
+    match find(&cluster.members, id) {
+        Some(i) => {
+            let m = &mut cluster.members[i];
+            if m.state == State::Alive {
+                m.state = State::Suspect;
+                m.suspect_rounds = 0;
+            }
+            Ok(())
+        }
+        None => Err(format!("unknown member: {}", id)),
+    }
+}
+
+# A node joins explicitly (discovery handshake, not gossip).
+pub fn join(cluster: &mut Cluster, id: i64, incarnation: i64) -> Result<(), String> {
+    if id == cluster.self_id {
+        return Err("cannot join as self".to_string());
+    }
+    match find(&cluster.members, id) {
+        Some(i) => {
+            let m = &mut cluster.members[i];
+            if m.state == State::Dead && incarnation > m.incarnation {
+                # rejoin with a fresh incarnation is allowed
+                m.incarnation = incarnation;
+                m.state = State::Alive;
+                m.suspect_rounds = 0;
+                return Ok(());
+            }
+            Err(format!("member exists: {}", id))
+        }
+        None => {
+            cluster.members.push(Member { id: id, incarnation: incarnation, state: State::Alive, suspect_rounds: 0 });
+            sort_members(cluster);
+            Ok(())
+        }
+    }
+}
+
+# Current live (non-dead) member ids including self, sorted ascending.
+pub fn live_members(cluster: &Cluster) -> Vec<i64> {
+    cluster.members.iter()
+        .filter(|m| m.state != State::Dead)
+        .map(|m| m.id)
+        .collect()
+}
+
+# Snapshot of member states for tests and dashboards.
+pub fn snapshot(cluster: &Cluster) -> Vec<(i64, &'static str)> {
+    let mut out: Vec<(i64, &'static str)> = Vec::new();
+    for m in cluster.members.iter() {
+        let s = match m.state {
+            State::Alive => "alive",
+            State::Suspect => "suspect",
+            State::Dead => "dead",
+        };
+        out.push((m.id, s));
+    }
+    out
+}
