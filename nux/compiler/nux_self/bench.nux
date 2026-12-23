@@ -1,0 +1,166 @@
+# nux_self/bench — measuring the compiler, because "fast" is a number
+#
+# A build that takes forty seconds is a build people batch their work around. The only way to know whether that is improving is
+# to measure it, and the only way to measure it honestly is to measure the same input every time.
+#
+# What this harness measures, and why each one is separate:
+#
+#   * **lexing** — characters per second. The stage most likely to be accidentally quadratic, because a lexer that scans for the
+#     end of a token twice looks fine on a small file.
+#   * **parsing** — tokens per second. Cheap to measure and the first thing to regress when the grammar grows.
+#   * **lowering** — instructions per second, which is the number that matters for a large module.
+#   * **encoding** — bytes per second, the last stage and the one the image writer waits on.
+#
+# What it does not measure: wall-clock time across a whole build, because that depends on the machine, the cache and the
+# filesystem. Per-stage throughput is comparable between runs on the same machine, which is the comparison that matters.
+#
+# The synthetic corpus is generated rather than read from disk: a benchmark whose input changes is a benchmark whose numbers
+# cannot be compared.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+
+# ─── Results ───────────────────────────────────────────────────────────────
+
+class Measurement {
+    var stage: &str;
+    var units: u32;             # what was processed: characters, tokens, instructions, bytes
+    var unit_name: &str;
+    var elapsed_us: u32;
+    var samples: u32;
+
+    func init(s: &str, count: u32, unit: &str, elapsed: u32) {
+        return Measurement {
+            stage: s, units: count, unit_name: unit, elapsed_us: elapsed, samples: 1
+        };
+    }
+
+    # Units per second, in thousands, which is the scale a person can hold in their head.
+    func rate_k(&self) -> u32 {
+        if (this.elapsed_us == 0) { return 0; }
+        var per_second = (this.units as u64) * 1000000 / (this.elapsed_us as u64);
+        return (per_second / 1000) as u32;
+    }
+
+    func report(&self) {
+        print("  ", this.stage, ": ", u32_text(this.units), " ", this.unit_name, " in ",
+              u32_text(this.elapsed_us), " us  (", u32_text(this.rate_k()), "k/s)\n");
+        return;
+    }
+}
+
+class Benchmark {
+    var measurements: Vec[Measurement];
+
+    func init() {
+        return Benchmark { measurements: Vec[Measurement].new() };
+    }
+
+    func add(measurement) {
+        var ignored = this.measurements.push(measurement);
+        return this;
+    }
+
+    func report(&self) {
+        print("benchmark\n");
+        var i: usize = 0;
+        while (i < this.measurements.length()) {
+            this.measurements.get(i).report();
+            i = i + 1;
+        }
+        return;
+    }
+}
+
+# ─── The corpus ────────────────────────────────────────────────────────────
+
+# A synthetic module of N functions. Generated rather than read, so two runs measure the same thing.
+func synthetic_module(function_count: u32) -> &str {
+    var buffer = Vec[u8].new();
+
+    append_text(buffer, "# generated benchmark input\n\n");
+    append_text(buffer, "enum Mode : u8 { Off, Slow, Fast }\n\n");
+
+    var i: u32 = 0;
+    while (i < function_count) {
+        append_text(buffer, "func compute_");
+        append_text(buffer, u32_text(i));
+        append_text(buffer, "(a: i32, b: i32) -> i32 {\n");
+        append_text(buffer, "    var total = 0;\n");
+        append_text(buffer, "    for (k in 0..10) {\n");
+        append_text(buffer, "        total = total + (a *% k) + b;\n");
+        append_text(buffer, "    }\n");
+        append_text(buffer, "    if (total > 100) { return 100; }\n");
+        append_text(buffer, "    return total;\n");
+        append_text(buffer, "}\n\n");
+        i = i + 1;
+    }
+
+    return text_of(buffer);
+}
+
+# ─── Running ───────────────────────────────────────────────────────────────
+
+# A clock reading, in microseconds. Provided by the platform: a benchmark that cannot read a clock is not a benchmark.
+func now_us() -> u32 {
+    return clock_us();
+}
+
+/// Time one stage. The work is done by the caller's function, and the measurement is the difference between two clock reads.
+///
+/// A single sample is not a measurement: the first call to anything includes whatever initialisation it does. So the harness
+/// runs the stage three times and reports the last, which is warm.
+func time_stage(name: &str, units: u32, unit: &str, work) -> Measurement {
+    var samples: u32 = 0;
+    var elapsed: u32 = 0;
+
+    while (samples < 3) {
+        var start = now_us();
+        work();
+        var finish = now_us();
+
+        elapsed = finish - start;
+        samples = samples + 1;
+    }
+
+    return Measurement.init(name, units, unit, elapsed);
+}
+
+# ─── Reporting helpers ─────────────────────────────────────────────────────
+
+func append_text(buffer, text: &str) {
+    var i: usize = 0;
+    while (i < text.len) {
+        var ignored = buffer.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return;
+}
+
+func text_of(buffer) -> &str {
+    var raw: [u8; 16384];
+    var count = buffer.length();
+    if (count > 16384) { count = 16384; }
+
+    var i: usize = 0;
+    while (i < count) {
+        raw[i] = buffer.get(i);
+        i = i + 1;
+    }
+    return str_from_raw(&raw, count);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+@[builtin = "clock_us"]
+func clock_us() -> u32;

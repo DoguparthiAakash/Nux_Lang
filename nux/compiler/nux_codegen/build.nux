@@ -29,6 +29,7 @@ import "nux_backend/symbols";
 import "nux_compat/abi";
 import "nux_codegen/emit";
 import "nux_codegen/image";
+import "nux_self/cache";
 
 # ─── Result ────────────────────────────────────────────────────────────────
 
@@ -97,11 +98,11 @@ class BuildOptions {
     }
 }
 
-/// Build a module into an image.
-///
-/// Every failure returns a `BuildResult` with a sentence in it rather than an error code, because a build that fails
-/// has to tell someone what to do next: which operation had no encoding, which target was missing, which section
-/// overflowed.
+# Build a module into an image.
+#
+# Every failure returns a `BuildResult` with a sentence in it rather than an error code, because a build that fails
+# has to tell someone what to do next: which operation had no encoding, which target was missing, which section
+# overflowed.
 func build_module(module, options, target) -> BuildResult {
     var result = BuildResult.init();
 
@@ -176,14 +177,69 @@ func build_module(module, options, target) -> BuildResult {
     return result;
 }
 
+# ─── Cached build ──────────────────────────────────────────────────────────
+
+# What a cached build returns. `was_cached` is the number a build report shows, and the artifact path is what a linker needs
+# when the object came from the cache rather than from this run.
+class CachedBuild {
+    var result;
+    var was_cached: bool;
+    var artifact: &str;
+
+    func init(r, cached: bool, path: &str) {
+        return CachedBuild { result: r, was_cached: cached, artifact: path };
+    }
+}
+
+# Build a module, or take it from the cache.
+#
+# The key is built from everything that can change the output — see `nux_self/cache.nux`, where the three easily-forgotten
+# inputs are argued. On a hit this returns the recorded sizes and the artifact path without compiling; on a miss it compiles,
+# stores, and returns what it built.
+#
+# The one thing a cache must never do is return a result whose artifact is gone. That is why a hit is reported with the path
+# rather than with an image: the linker reads the file, and a missing file fails there with a message about the file.
+func build_cached(module, options, target, cache, source_text, imports, artifact_path, now_ms) -> CachedBuild {
+    var key = CacheKey.init(module_name_of(module));
+    key.compiler_version = "0.6.0";
+    key.edition = options.edition;
+    key.profile = "P0";
+    key.target = options.arch;
+    key.source = source_text;
+    key.options = options.entry_symbol;
+    key.imports = imports;
+
+    var cache_key = key_of(key);
+    var entry = lookup(cache, cache_key);
+
+    if (entry != 0) {
+        # A hit: the sizes are what the object was when it was stored, and the path is where it lives.
+        var result = BuildResult.init();
+        result.ok = true;
+        result.code_bytes = entry.size;
+        result.checksum = 0;
+
+        return CachedBuild.init(result, true, entry.artifact);
+    }
+
+    var built = build_module(module, options, target);
+
+    # Only a successful build is worth storing: a cache of failures would make a transient error permanent.
+    if (built.ok == true) {
+        store(cache, cache_key, artifact_path, built.code_bytes, now_ms);
+    }
+
+    return CachedBuild.init(built, false, artifact_path);
+}
+
 # ─── Checksum ──────────────────────────────────────────────────────────────
 
-/// CRC-32 over the image's stored bytes: code, read-only data and initialised data. Bss is excluded because it does
-/// not exist in the file — it is zeroed by startup, and a checksum over it would describe something that is not in the
-/// image.
-///
-/// The same polynomial as the model files and the configuration store, so one implementation covers all three and a
-/// reviewer only has to trust one.
+# CRC-32 over the image's stored bytes: code, read-only data and initialised data. Bss is excluded because it does
+# not exist in the file — it is zeroed by startup, and a checksum over it would describe something that is not in the
+# image.
+#
+# The same polynomial as the model files and the configuration store, so one implementation covers all three and a
+# reviewer only has to trust one.
 func image_checksum(image) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
 
@@ -229,7 +285,7 @@ func crc_step(crc: u32) -> u32 {
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// The build report: what was produced, how big it is, and whether it fits.
+# The build report: what was produced, how big it is, and whether it fits.
 func report(build_result, target) {
     if (build_result.ok == false) {
         print("build failed: ", build_result.problem, "\n");
@@ -249,7 +305,7 @@ func report(build_result, target) {
     return;
 }
 
-/// The one-line form for CI, where a line per build is all anyone reads.
+# The one-line form for CI, where a line per build is all anyone reads.
 func summary_line(build_result) -> &str {
     if (build_result.ok == false) {
         return "build failed: " + build_result.problem;
