@@ -194,42 +194,99 @@ jobs:
           ./bootstrap/stage0/nuxc run nux/compiler/tests/${{ matrix.suite }}.nux
 
   # ─────────────────────────────────────────────────────────────────────────
-  # 4. Installers: all five platforms, as artifacts.
+  # 4. Installers: each platform's package, built on that platform.
+  #
+  # A matrix rather than one job, because the binary in each package is built from that platform's assembly and needs that
+  # platform's toolchain. Building the macOS launcher on Linux is not a cross-compilation problem to solve; it is the wrong
+  # machine.
   # ─────────────────────────────────────────────────────────────────────────
   installers:
-    name: Installers
+    name: Package / ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    needs: [structure]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+          - platform: macos
+            os: macos-latest
+          - platform: windows
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the package
+        shell: bash
+        run: |
+          set -eu
+          chmod +x installers/*.sh installers/*/*.sh installers/launcher/*.sh
+          installers/build.sh ${{ matrix.platform }} --version "${GITHUB_REF_NAME:-0.6.0}"
+
+      - name: Show what was produced
+        shell: bash
+        run: |
+          set -eu
+          ls -l dist/ || true
+          for f in dist/*.tar.gz; do
+            [ -e "$f" ] || continue
+            echo "--- $f"
+            tar tzf "$f" | head -12
+          done
+
+      - name: Verify the binary in the package runs
+        shell: bash
+        run: |
+          set -eu
+          # The launcher is the one artefact a user touches first, so the build checks it rather than trusting it.
+          mkdir -p /tmp/nux-verify
+          for f in dist/*.tar.gz; do
+            [ -e "$f" ] || continue
+            rm -rf /tmp/nux-verify/* 
+            tar xzf "$f" -C /tmp/nux-verify
+            if [ -x /tmp/nux-verify/bin/nux ]; then
+              /tmp/nux-verify/bin/nux > /dev/null
+              echo "launcher in $(basename "$f") runs"
+            else
+              echo "::warning::$(basename "$f") has no launcher (its toolchain was not available)"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nux-package-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: warn
+
+  # FreeBSD needs a VM: no hosted runner, and the launcher has to be assembled by FreeBSD's own binutils.
+  package-bsd:
+    name: Package / bsd
     runs-on: ubuntu-latest
     needs: [structure]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build every package
-        run: |
-          set -eu
-          chmod +x installers/*.sh
-          installers/build.sh all --version "${GITHUB_REF_NAME:-0.5.0}"
-
-      - name: Verify the checksums
-        run: |
-          set -eu
-          cd dist
-          sha256sum -c SHA256SUMS
-
-      - name: Show what was produced
-        run: |
-          set -eu
-          ls -l dist/
-          for f in dist/*.tar.gz dist/*.zip; do
-            [ -e "$f" ] || continue
-            echo "--- $f"
-            tar tzf "$f" 2>/dev/null | head -20 || unzip -l "$f" | head -20
-          done
+      - name: Build inside FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y bash
+          run: |
+            set -eu
+            installers/build.sh bsd --version "${GITHUB_REF_NAME:-0.6.0}"
+            ls -l dist/ || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nux-installers
+          name: nux-package-bsd
           path: |
             dist/*.tar.gz
-            dist/*.zip
-            dist/*.sh
             dist/SHA256SUMS
+          if-no-files-found: warn

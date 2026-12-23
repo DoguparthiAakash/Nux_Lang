@@ -12,8 +12,12 @@ set -eu
 
 # ─── Paths ─────────────────────────────────────────────────────────────────
 
-# The repository root, derived from this file's location so the scripts work from any directory.
-installers_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# The repository root. A platform builder sets `installers_dir` before sourcing this file, because when lib.sh is sourced from
+# `installers/linux/build.sh` its own `$0` is the builder rather than the library — and a path computed from the wrong file is
+# a package built from the wrong tree.
+if [ -z "${installers_dir:-}" ]; then
+    installers_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+fi
 root_dir=$(CDPATH= cd -- "$installers_dir/.." && pwd)
 
 dist_dir="$root_dir/dist"
@@ -104,9 +108,9 @@ stage_payload() {
 
     # The installer and its inverse travel with the package, so a user who downloads one file has everything needed to
     # install and to remove it.
-    cp "$installers_dir/install.sh" "$stage/install.sh"
-    cp "$installers_dir/uninstall.sh" "$stage/uninstall.sh"
-    chmod 755 "$stage/install.sh" "$stage/uninstall.sh"
+    # The shared install machinery travels with the package: a platform installer that sourced something outside the
+    # download would be a package that only works in a checkout.
+    cp "$installers_dir/lib.sh" "$stage/install-lib.sh"
 }
 
 # A version file, so an installed tree can say what it is without consulting git.
@@ -129,7 +133,8 @@ write_version_file() {
 make_tarball() {
     stage="$1"
     name="$2"
-    output="$dist_dir/$name.tar.gz"
+    out_dir="${3:-$dist_dir}"
+    output="$out_dir/$name.tar.gz"
 
     # BSD tar and GNU tar disagree about flags; --format is the one both accept for a portable archive.
     ( cd "$stage" && tar --format ustar -czf "$output" . ) 2>/dev/null \
@@ -141,7 +146,8 @@ make_tarball() {
 make_zip() {
     stage="$1"
     name="$2"
-    output="$dist_dir/$name.zip"
+    out_dir="${3:-$dist_dir}"
+    output="$out_dir/$name.zip"
 
     if command -v zip >/dev/null 2>&1; then
         ( cd "$stage" && zip -qr "$output" . )
@@ -159,10 +165,11 @@ make_zip() {
 # One file with every package's hash, in the format `sha256sum -c` reads. A download page without checksums is a download
 # page that asks for trust it has not earned.
 write_checksums() {
-    output="$dist_dir/SHA256SUMS"
+    out_dir="${1:-$dist_dir}"
+    output="$out_dir/SHA256SUMS"
     : > "$output"
 
-    for file in "$dist_dir"/*.tar.gz "$dist_dir"/*.zip; do
+    for file in "$out_dir"/*.tar.gz "$out_dir"/*.zip "$out_dir"/*.deb; do
         [ -f "$file" ] || continue
 
         base=$(basename "$file")
@@ -176,4 +183,130 @@ write_checksums() {
     done
 
     say "  $output"
+}
+
+# ─── Installing (shared by every platform's install.sh) ────────────────────
+
+# Copy the payload into the prefix, recording every path created.
+#
+# The manifest is the whole reason uninstall is exact rather than "delete the prefix and hope": every file and directory
+# this creates is written down, and removal walks that list backwards.
+install_payload() {
+    package_dir="$1"
+    prefix="$2"
+    manifest="$prefix/MANIFEST"
+
+    mkdir -p "$prefix"
+    : > "$manifest"
+
+    install_tree() {
+        source_dir="$1"
+        target_dir="$2"
+
+        [ -d "$source_dir" ] || return 0
+        mkdir -p "$target_dir"
+        printf '%s\n' "$target_dir" >> "$manifest"
+
+        find "$source_dir" -type d | while IFS= read -r dir; do
+            relative=${dir#"$source_dir"}
+            mkdir -p "$target_dir$relative"
+            printf '%s\n' "$target_dir$relative" >> "$manifest"
+        done
+
+        find "$source_dir" -type f | while IFS= read -r file; do
+            relative=${file#"$source_dir"}
+            cp "$file" "$target_dir$relative"
+            printf '%s\n' "$target_dir$relative" >> "$manifest"
+        done
+    }
+
+    for dir in bin lib share; do
+        if [ -d "$package_dir/$dir" ]; then
+            install_tree "$package_dir/$dir" "$prefix/$dir"
+        fi
+    done
+
+    for file in VERSION LICENSE README.md; do
+        if [ -f "$package_dir/$file" ]; then
+            cp "$package_dir/$file" "$prefix/$file"
+            printf '%s\n' "$prefix/$file" >> "$manifest"
+        fi
+    done
+
+    if [ -d "$package_dir/bin" ]; then
+        chmod 755 "$prefix"/bin/* 2>/dev/null || true
+    fi
+}
+
+# Remove an installation using its manifest.
+#
+# `rmdir` rather than `rm -rf`: it removes an empty directory and refuses a non-empty one, so a wrong manifest cannot delete
+# something that was not installed.
+remove_payload() {
+    prefix="$1"
+    manifest="$prefix/MANIFEST"
+
+    [ -f "$manifest" ] || die "nothing installed at $prefix (no MANIFEST)"
+
+    sort -r "$manifest" > "$manifest.removal"
+
+    while IFS= read -r entry; do
+        [ -e "$entry" ] || continue
+        if [ -d "$entry" ]; then
+            rmdir "$entry" 2>/dev/null || true
+        else
+            rm -f "$entry"
+        fi
+    done < "$manifest.removal"
+
+    rm -f "$manifest.removal" "$manifest"
+    rmdir "$prefix" 2>/dev/null || true
+}
+
+# The profile for the shell the user is actually in. Writing to .bashrc for somebody running zsh is an installer that does
+# nothing and says it worked.
+profile_for_shell() {
+    case "${SHELL:-}" in
+        */zsh)  printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
+        */bash) printf '%s\n' "$HOME/.bashrc" ;;
+        */ksh)  printf '%s\n' "$HOME/.kshrc" ;;
+        */fish) printf '%s\n' "$HOME/.config/fish/config.fish" ;;
+        *)      printf '%s\n' "$HOME/.profile" ;;
+    esac
+}
+
+path_marker() {
+    printf '%s\n' "# added by the nux installer"
+}
+
+add_path_line() {
+    prefix="$1"
+    profile=$(profile_for_shell)
+
+    [ -f "$profile" ] || touch "$profile"
+
+    if grep -F "$(path_marker)" "$profile" >/dev/null 2>&1; then
+        say "  PATH already configured in $profile"
+        return
+    fi
+
+    {
+        printf '\n'
+        path_marker
+        printf 'export PATH="%s/bin:$PATH"\n' "$prefix"
+    } >> "$profile"
+
+    say "  added $prefix/bin to PATH in $profile"
+    say "  run: . $profile   (or open a new shell)"
+}
+
+remove_path_line() {
+    for candidate in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc" "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.kshrc" "$HOME/.config/fish/config.fish"; do
+        [ -f "$candidate" ] || continue
+        grep -F "$(path_marker)" "$candidate" >/dev/null 2>&1 || continue
+
+        sed -e "/$(path_marker)/,+1d" "$candidate" > "$candidate.nux-tmp"
+        mv "$candidate.nux-tmp" "$candidate"
+        say "  removed the PATH line from $candidate"
+    done
 }

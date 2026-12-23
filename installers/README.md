@@ -1,59 +1,60 @@
 # Installers
 
-Five packages, one payload. The tree is identical on every platform because the standard library and the compiler
-sources are portable Nux — a package that differed per system would be packaging a different language per system.
+One directory per platform, each with its own package format, its own installer and **its own binary**.
 
-| Package | Format | Installer the user runs |
-|---|---|---|
-| `nux-<v>-linux-x86_64` | `.tar.gz` + optional `.deb` | `./install.sh` |
-| `nux-<v>-macos` | `.tar.gz` | `./install.sh` |
-| `nux-<v>-bsd-x86_64` | `.tar.gz` | `./install.sh` |
-| `nux-<v>-unix` | `.tar.gz` | `./install.sh` |
-| `nux-<v>-windows-x86_64` | `.zip` | `.\install.ps1` |
-
-## Building
+| Directory | Produces | Binary | Installer |
+|---|---|---|---|
+| `linux/` | `.tar.gz`, `.deb` when `dpkg-deb` is present | static ELF, no libc | `./install.sh` |
+| `macos/` | `.tar.gz` | Mach-O | `./install.sh` |
+| `bsd/` | `.tar.gz` (`.txz` with the same content) | ELF, FreeBSD ABI | `./install.sh` |
+| `unix/` | `.tar.gz` | none — sources only | `./install.sh` |
+| `windows/` | `.zip` | PE | `.\install.ps1` |
 
 ```sh
-installers/build.sh all                 # every platform, into dist/
-installers/build.sh linux macos         # the named ones
-installers/build.sh all --version 1.0.0
+installers/build.sh all --version 0.6.0   # every platform this machine can build for
+installers/build.sh linux                 # just one
 ```
 
-Each run writes `dist/SHA256SUMS`, in the format `sha256sum -c` reads. A download page without checksums asks for trust
-it has not earned.
+A platform whose toolchain is missing is reported and **skipped**, not failed: a package with no binary in it is worse than
+no package, and a build that stops at the first missing cross-compiler is a build nobody can run.
 
-## What goes in a package
+## The binary
 
-```
-bin/            the compiler, when one has been built
-lib/nuxstd/     the standard library, pure Nux
-lib/nux/compiler/  the compiler's own sources, so the toolchain can rebuild itself
-share/nux/      docs, examples, targets, boards, frameworks
-install.sh      the installer, and uninstall.sh beside it
-VERSION         version, build time, commit, platform
-```
+Each package contains a launcher built from assembly for that platform: `installers/launcher/linux-x86_64.s` is three
+syscalls and an exit, statically linked, with no libc and no dynamic loader.
 
-The test fixtures, the CI configuration and the vendored Rust tree stay out. A user installing a language does not need
-the compiler's own tests, and shipping them triples the download.
+It prints the version and the platform, says where the toolchain lives, and tells the user what to run next. That is a real
+binary doing a real job — a package whose `nux` is a shell script is a package that needs a shell to start its own compiler.
 
-## What the installer does, and what it refuses to do
+Building it per platform is not a cross-compilation problem to solve, it is the wrong machine: Mach-O needs Apple's
+assembler and PE needs mingw. So `.github/workflows/ci.yml` builds each package **on its own runner** — `ubuntu-latest`,
+`macos-latest`, `windows-latest`, and a FreeBSD VM — and uploads them as artifacts.
 
-- **No sudo.** The default prefix is `~/.nux`. A system prefix is opt-in via `--prefix /usr/local`.
-- **No silent edits.** The PATH line is added once, marked with a comment, and `--no-path` skips it entirely. An
-  installer that appends on every run leaves a shell profile nobody can read after five upgrades.
-- **Idempotent.** Running it twice produces one installation.
-- **Reversible.** Every path created is recorded in `MANIFEST`, and uninstall removes exactly those. It uses `rmdir`
-  rather than `rm -rf`, so a wrong manifest cannot delete something that was not installed.
+## What every installer keeps
 
-## Source-only packages are normal
+1. **No sudo by default.** `~/.nux` on POSIX, `%LOCALAPPDATA%\Nux` on Windows; a system prefix is opt-in.
+2. **No silent edits.** The PATH line is added once, marked with a comment, and `--no-path` skips it entirely.
+3. **Idempotent.** Running it twice produces one installation.
+4. **Reversible.** Every path is recorded in `MANIFEST`, and removal walks that list backwards using `rmdir` rather than
+   `rm -rf`, so a wrong manifest cannot delete something that was not installed.
 
-If no compiler binary is present when the package is built, the package installs the sources and says so:
+## Platform differences that are real
+
+- **Linux** checks that the static launcher runs after installing, and only mentions `ldconfig` if a shared library was
+  installed — a static binary does not need it, and saying otherwise teaches people to ignore the message.
+- **macOS** mentions `xattr -d com.apple.quarantine` for a binary that arrives through a download.
+- **BSD** notes that `pkg info -l nux` lists what an installed package owns.
+- **Windows** ships PowerShell rather than pretending a shell script handles both, plus a POSIX script for WSL and Git Bash
+  that says what it is.
+- **Generic POSIX** says plainly that a native package is better if the system has one.
+
+## Source-only packages are legitimate
+
+`installers/build.sh all` on a machine with no cross-toolchain produces packages without binaries. The installer says so:
 
 ```
   this package has no compiler binary; sources only
-  build it with: nux self build   (see bootstrap/README.md)
+  build it with: nux self build
 ```
 
-That is the honest state today: `bootstrap/stage0.lock` pins the seed with `sha256 = PENDING`, and `nux self verify`
-fails by design until it is filled in. A package that claimed to contain a compiler it did not have would be worse than
-one that explains what to do next.
+That is the honest state while `bootstrap/stage0.lock` says `sha256 = PENDING`.
