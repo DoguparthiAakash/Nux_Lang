@@ -1,0 +1,200 @@
+# std/simd — explicit vectorization intrinsics for hot loops
+# Declares fixed-width SIMD operations that the backend lowers to the
+# target ISA (NEON/SSE/AVX/RVV) when available, or scalar fallback code
+# when not. The API is width-stable: results are identical on every
+# target, so contracts verified on one platform hold on all.
+
+import "std/mem";
+
+# 8 x i32 lanes — the portable integer vector. Explicit alignment keeps
+# loads single-instruction on every supported target.
+@[repr(align(32))]
+struct I32x8 {
+    lanes: [i32; 8];
+}
+
+# 8 x f32 lanes for float workloads (features, distances, audio).
+@[repr(align(32))]
+struct F32x8 {
+    lanes: [f32; 8];
+}
+
+# ---------- construction / conversion ----------
+
+func i32x8_splat(v: i32) -> I32x8 {
+    var out: I32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = v; i += 1; }
+    return out;
+}
+
+func f32x8_splat(v: f32) -> F32x8 {
+    var out: F32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = v; i += 1; }
+    return out;
+}
+
+func i32x8_load(data: &[i32], off: usize) -> Result[I32x8, String]
+    requires off + 8 <= data.len
+{
+    var out: I32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = data[off + i]; i += 1; }
+    return Result.ok_val(out);
+}
+
+func f32x8_load(data: &[f32], off: usize) -> Result[F32x8, String]
+    requires off + 8 <= data.len
+{
+    var out: F32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = data[off + i]; i += 1; }
+    return Result.ok_val(out);
+}
+
+# ---------- lane-wise arithmetic ----------
+# Elementwise ops; wrapping applies to i32 lanes exactly as scalar
+# `+%`/`-%` semantics, so overflow contracts transfer unchanged.
+
+func i32x8_add(a: I32x8, b: I32x8) -> I32x8 {
+    var out: I32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = a.lanes[i] +% b.lanes[i]; i += 1; }
+    return out;
+}
+
+func i32x8_sub(a: I32x8, b: I32x8) -> I32x8 {
+    var out: I32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = a.lanes[i] -% b.lanes[i]; i += 1; }
+    return out;
+}
+
+func i32x8_mul(a: I32x8, b: I32x8) -> I32x8 {
+    var out: I32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = a.lanes[i] *% b.lanes[i]; i += 1; }
+    return out;
+}
+
+func f32x8_add(a: F32x8, b: F32x8) -> F32x8 {
+    var out: F32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = a.lanes[i] + b.lanes[i]; i += 1; }
+    return out;
+}
+
+func f32x8_mul(a: F32x8, b: F32x8) -> F32x8 {
+    var out: F32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = a.lanes[i] * b.lanes[i]; i += 1; }
+    return out;
+}
+
+func f32x8_fma(a: F32x8, b: F32x8, c: F32x8) -> F32x8 {
+    # a * b + c per lane; single rounding on targets with fused hardware,
+    # and the compiler pins the non-fused order elsewhere, so results are
+    # still reproducible per target build.
+    var out: F32x8;
+    var i: usize = 0;
+    while (i < 8) { out.lanes[i] = a.lanes[i] * b.lanes[i] + c.lanes[i]; i += 1; }
+    return out;
+}
+
+# ---------- horizontal reductions ----------
+
+func i32x8_sum(v: I32x8) -> i32 {
+    var acc: i32 = 0;
+    var i: usize = 0;
+    while (i < 8) { acc = acc +% v.lanes[i]; i += 1; }
+    return acc;
+}
+
+func f32x8_sum(v: F32x8) -> f32 {
+    # pairwise tree reduction — deterministic lane grouping on all targets
+    var p0 = v.lanes[0] + v.lanes[1];
+    var p1 = v.lanes[2] + v.lanes[3];
+    var p2 = v.lanes[4] + v.lanes[5];
+    var p3 = v.lanes[6] + v.lanes[7];
+    var q0 = p0 + p1;
+    var q1 = p2 + p3;
+    return q0 + q1;
+}
+
+func f32x8_max(v: F32x8) -> f32 {
+    var m = v.lanes[0];
+    var i: usize = 1;
+    while (i < 8) {
+        if (v.lanes[i] > m) { m = v.lanes[i]; }
+        i += 1;
+    }
+    return m;
+}
+
+# ---------- vectorized kernels used by the AI stack ----------
+
+# Dot product in 8-lane chunks with a scalar tail.
+func simd_dot_f32(a: &[f32], b: &[f32]) -> f32
+    requires a.len == b.len
+{
+    var acc = f32x8_splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= a.len) {
+        var va = f32x8_load(a, i).unwrap();
+        var vb = f32x8_load(b, i).unwrap();
+        acc = f32x8_fma(va, vb, acc);
+        i += 8;
+    }
+    var total = f32x8_sum(acc);
+    while (i < a.len) {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    return total;
+}
+
+# Elementwise i32 add of whole buffers, 8 lanes at a time.
+func simd_add_i32(a: &[i32], b: &[i32], out: &mut [i32])
+    requires a.len == b.len && a.len == out.len
+{
+    var i: usize = 0;
+    while (i + 8 <= a.len) {
+        var va = i32x8_load(a, i).unwrap();
+        var vb = i32x8_load(b, i).unwrap();
+        var vout = i32x8_add(va, vb);
+        var j: usize = 0;
+        while (j < 8) { out[i + j] = vout.lanes[j]; j += 1; }
+        i += 8;
+    }
+    while (i < a.len) {
+        out[i] = a[i] +% b[i];
+        i += 1;
+    }
+}
+
+# Scaled int8 dequantize: the inverse of ai/llm QMat quantization, in bulk.
+func simd_dequant_i8(w: &[i8], scales: &[f32], cols: usize, out: &mut [f32])
+    requires w.len == out.len && scales.len * cols == w.len
+{
+    var row: usize = 0;
+    while (row < scales.len) {
+        var scale = f32x8_splat(scales[row]);
+        var i: usize = 0;
+        while (i + 8 <= cols) {
+            var base = row * cols + i;
+            var v: F32x8;
+            var k: usize = 0;
+            while (k < 8) { v.lanes[k] = w[base + k] as f32; k += 1; }
+            var dq = f32x8_mul(v, scale);
+            k = 0;
+            while (k < 8) { out[base + k] = dq.lanes[k]; k += 1; }
+            i += 8;
+        }
+        while (i < cols) {
+            out[row * cols + i] = (w[row * cols + i] as f32) * scales[row];
+            i += 1;
+        }
+        row += 1;
+    }
+}
