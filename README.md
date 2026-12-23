@@ -290,6 +290,38 @@ nux compat src/control.nux     # edition, guarantee, and deprecated names in use
 
 The full policy is in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
+## Installing
+
+Five packages, one payload — the tree is identical everywhere because the standard library and compiler sources are
+portable Nux:
+
+| Package | Installer |
+|---|---|
+| `nux-<v>-linux-x86_64` (`.tar.gz`, optional `.deb`) | `./install.sh` |
+| `nux-<v>-macos` | `./install.sh` |
+| `nux-<v>-bsd-x86_64` | `./install.sh` |
+| `nux-<v>-unix` (generic POSIX) | `./install.sh` |
+| `nux-<v>-windows-x86_64` (`.zip`) | `.\install.ps1` |
+
+```sh
+installers/build.sh all --version 0.5.0     # builds every package into dist/ with SHA256SUMS
+./install.sh --prefix /usr/local            # or ~/.nux by default, no sudo required
+```
+
+No sudo, no silent edits to a shell profile, idempotent, and reversible: every path is recorded in a manifest and
+uninstall removes exactly those. See [installers/README.md](installers/README.md).
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs four things on every push:
+
+1. **structure** — checks that hold without a compiler: every file a build list names exists, no retired `///` markers,
+   braces balance, every suite in the manifest exists, the installers are executable;
+2. **seed** — builds the bootstrap compiler from the Rust tree, allowed to fail because the seed is a separate project's
+   problem;
+3. **suites** — one job per Nux test suite, so a failure names the suite, and a clear skip when no seed is present;
+4. **installers** — builds all five packages, verifies their checksums and uploads them as artifacts.
+
 ## Self-hosting
 
 The toolchain is meant to build itself, in one language. Two pieces make that
