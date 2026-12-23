@@ -1,0 +1,279 @@
+# build_cached_test.nux — the cache in the build path, not beside it
+#
+# `cache_test.nux` tests the cache as a data structure. This tests the thing that uses it, because the interesting failures
+# are at the join: a hit that returns sizes the caller cannot use, a failed build that gets stored, a key that ignores the
+# input it should have covered.
+#
+#   nux run nux/compiler/tests/build_cached_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_lower/mir";
+import "nux_self/cache";
+import "nux_codegen/build";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("cached build suite\n");
+
+    test_miss_then_hit();
+    test_failure_is_not_stored();
+    test_key_follows_the_source();
+    test_hit_reports_the_artifact();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── MIR helpers ───────────────────────────────────────────────────────────
+
+func span0() {
+    var span = new Span();
+    span.init(0, 0, 0);
+    return span;
+}
+
+func value(id: i64) {
+    return MirValue.init(id, "i32");
+}
+
+func inst(op: u8, dst, a, b) {
+    var i = MirInst.init(op, span0());
+    i.dst = dst;
+    i.a = a;
+    i.b = b;
+    return i;
+}
+
+# A module that builds: two values added and returned.
+func buildable_module() {
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var a = value(1);
+    var b = value(2);
+    var sum = value(3);
+
+    var ignored_params = function.params.push(a);
+    ignored_params = function.params.push(b);
+
+    var ignored_a = block.insts.push(inst(OP_ADD, sum, a, b));
+    ignored_a = block.insts.push(inst(OP_RET, 0, sum, 0));
+
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+    return module;
+}
+
+# A module that cannot build: a checked add has no encoder yet.
+func unbuildable_module() {
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var a = value(1);
+    var b = value(2);
+    var sum = value(3);
+
+    var ignored_a = block.insts.push(inst(OP_ADD_CHECKED, sum, a, b));
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+    return module;
+}
+
+func small_target() {
+    return target_from_descriptor("test-part", "riscv32", 0x08000000, 0x08000000, 65536,
+        0x20000000, 8192);
+}
+
+func no_imports() {
+    return Vec[&str].new();
+}
+
+# ── 1. a miss compiles, a second call hits ────────────────────────────────
+func test_miss_then_hit() {
+    var cache = BuildCache.init(8);
+    var module = buildable_module();
+    var options = BuildOptions.init("riscv32", "main");
+    var source = "func main() -> i32 { return 1; }";
+
+    var first = build_cached(module, options, small_target(), cache, source, no_imports(), "out/main.o", 1000);
+
+    check(first.was_cached == false, "the first build is not cached");
+    check(first.result.ok == true, "and it succeeds");
+    check_int(cache.stats.misses as i64, 1, "the cache recorded a miss");
+    check_int(cache.stats.stores as i64, 1, "and a store");
+
+    var second = build_cached(module, options, small_target(), cache, source, no_imports(), "out/main.o", 2000);
+
+    check(second.was_cached == true, "the second build is a hit");
+    check_int(cache.stats.hits as i64, 1, "and counted as one");
+
+    # The sizes on a hit come from the recorded entry, so a build report is the same whether the object was built or reused.
+    check_int(second.result.code_bytes as i64, first.result.code_bytes as i64,
+        "a hit reports the same size as the build it stands in for");
+}
+
+# ── 2. a failed build is not stored ──────────────────────────────────────
+func test_failure_is_not_stored() {
+    var cache = BuildCache.init(8);
+    var module = unbuildable_module();
+    var options = BuildOptions.init("riscv32", "main");
+    var source = "func main() -> i32 { return 1 +% 2; }";
+
+    var attempt = build_cached(module, options, small_target(), cache, source, no_imports(), "out/bad.o", 1000);
+
+    check(attempt.result.ok == false, "the build fails");
+    check(attempt.was_cached == false, "and is not reported as cached");
+
+    # A cache of failures makes a transient error permanent: the compiler is fixed, the cache still says it fails.
+    check_int(cache.stats.stores as i64, 0, "nothing was stored");
+
+    var retry = build_cached(module, options, small_target(), cache, source, no_imports(), "out/bad.o", 2000);
+    check(retry.was_cached == false, "a retry compiles again rather than serving the failure");
+}
+
+# ── 3. the key follows the source ────────────────────────────────────────
+func test_key_follows_the_source() {
+    var cache = BuildCache.init(8);
+    var module = buildable_module();
+    var options = BuildOptions.init("riscv32", "main");
+
+    var first = build_cached(module, options, small_target(), cache,
+        "func main() -> i32 { return 1; }", no_imports(), "out/main.o", 1000);
+    check(first.was_cached == false, "the first build compiles");
+
+    # One character different is a different program, so it must not hit.
+    var edited = build_cached(module, options, small_target(), cache,
+        "func main() -> i32 { return 2; }", no_imports(), "out/main.o", 2000);
+    check(edited.was_cached == false, "an edited source misses the cache");
+
+    # A changed import set is also a different program: a change to core/sys must invalidate what imports it.
+    var imports = Vec[&str].new();
+    var ignored_import = imports.push("core/sys");
+    var with_import = build_cached(module, options, small_target(), cache,
+        "func main() -> i32 { return 2; }", imports, "out/main.o", 3000);
+    check(with_import.was_cached == false, "a changed import set misses the cache");
+
+    # And the same input again hits, which proves the misses above were about the input rather than a broken key.
+    var repeat = build_cached(module, options, small_target(), cache,
+        "func main() -> i32 { return 2; }", imports, "out/main.o", 4000);
+    check(repeat.was_cached == true, "the same input hits");
+}
+
+# ── 4. a hit carries the artifact path ───────────────────────────────────
+func test_hit_reports_the_artifact() {
+    var cache = BuildCache.init(8);
+    var module = buildable_module();
+    var options = BuildOptions.init("riscv32", "main");
+    var source = "func main() -> i32 { return 7; }";
+
+    var ignored_first = build_cached(module, options, small_target(), cache, source, no_imports(),
+        "build/obj/main.o", 1000);
+
+    var hit = build_cached(module, options, small_target(), cache, source, no_imports(),
+        "build/obj/main.o", 2000);
+
+    # The linker reads the file, so a hit has to name it. A cache that returned an image would be a cache that pretends it
+    # rebuilt something.
+    check(hit.was_cached == true, "the second build hits");
+    check(hit.artifact.len > 0, "and names the artifact the linker should read");
+    check(equals(hit.artifact, "build/obj/main.o") == true, "which is the path the caller supplied");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

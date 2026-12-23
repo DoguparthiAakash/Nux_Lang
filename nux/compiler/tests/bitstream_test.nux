@@ -1,0 +1,242 @@
+# bitstream_test.nux — bit fields, against values that can be worked out on paper
+#
+# The two orders are the point of the module, so both are tested with the same fields: a 3-bit mode, a 1-bit flag and a
+# 12-bit value, which is the shape of most protocol headers.
+#
+#   nux run nux/compiler/tests/bitstream_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "core/bitstream";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("bitstream suite\n");
+
+    test_msb_round_trip();
+    test_lsb_round_trip();
+    test_signed_fields();
+    test_bounds();
+    test_copy();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+var BUFFER: [u8; 16];
+
+# ── 1. MSB-first ─────────────────────────────────────────────────────────
+func test_msb_round_trip() {
+    var writer = BitWriter.init(&BUFFER, 16, MSB_FIRST);
+    clear_buffer(writer);
+
+    # A 3-bit mode of 5, a 1-bit flag of 1, a 12-bit value of 0xABC: 16 bits, two bytes.
+    var mode = write_bits(writer, 5, 3);
+    var flag = write_bits(writer, 1, 1);
+    var value = write_bits(writer, 0xABC, 12);
+
+    check(mode.is_ok() == true && flag.is_ok() == true && value.is_ok() == true, "the fields write");
+
+    # Hand-computed: 101 1 101010111100 = 1011 1010 1011 1100 = 0xBA 0xBC.
+    check_int(BUFFER[0] as i64, 0xBA, "the first byte is 0xBA");
+    check_int(BUFFER[1] as i64, 0xBC, "the second is 0xBC");
+
+    var reader = BitReader.init(&BUFFER, 2, MSB_FIRST);
+    check_int(read_bits(reader, 3).unwrap() as i64, 5, "the mode reads back");
+    check_int(read_bits(reader, 1).unwrap() as i64, 1, "the flag reads back");
+    check_int(read_bits(reader, 12).unwrap() as i64, 0xABC, "the value reads back");
+    check(reader.at_end() == true, "and the reader is at the end");
+}
+
+# ── 2. LSB-first ─────────────────────────────────────────────────────────
+func test_lsb_round_trip() {
+    var writer = BitWriter.init(&BUFFER, 16, LSB_FIRST);
+    clear_buffer(writer);
+
+    var ignored_a = write_bits(writer, 5, 3);
+    var ignored_b = write_bits(writer, 1, 1);
+    var ignored_c = write_bits(writer, 0xABC, 12);
+
+    # LSB-first puts the first bit read in the least significant position, so the byte order differs from MSB-first while the
+    # fields round-trip identically. That difference is exactly what a decoder gets wrong.
+    var reader = BitReader.init(&BUFFER, 2, LSB_FIRST);
+    check_int(read_bits(reader, 3).unwrap() as i64, 5, "the mode round-trips in LSB-first");
+    check_int(read_bits(reader, 1).unwrap() as i64, 1, "the flag round-trips");
+    check_int(read_bits(reader, 12).unwrap() as i64, 0xABC, "the value round-trips");
+
+    # And the two orders really do differ, or the test above proves nothing.
+    var msb_writer = BitWriter.init(&BUFFER, 16, MSB_FIRST);
+    clear_buffer(msb_writer);
+    var ignored_m = write_bits(msb_writer, 5, 3);
+    var msb_first_byte = BUFFER[0];
+
+    var lsb_writer = BitWriter.init(&BUFFER, 16, LSB_FIRST);
+    clear_buffer(lsb_writer);
+    var ignored_l = write_bits(lsb_writer, 5, 3);
+    var lsb_first_byte = BUFFER[0];
+
+    check(msb_first_byte != lsb_first_byte, "the two orders produce different bytes");
+}
+
+# ── 3. signed fields ─────────────────────────────────────────────────────
+func test_signed_fields() {
+    var writer = BitWriter.init(&BUFFER, 16, MSB_FIRST);
+    clear_buffer(writer);
+
+    # A 12-bit signed field: -100 must fit, and 4096 must not.
+    var negative = write_signed(writer, -100, 12);
+    check(negative.is_ok() == true, "a negative value fits a 12-bit signed field");
+
+    var reader = BitReader.init(&BUFFER, 2, MSB_FIRST);
+    check_int(read_signed(reader, 12).unwrap() as i64, -100, "and reads back as -100");
+
+    # The range edges, which are where sign extension goes wrong.
+    var edges = BitWriter.init(&BUFFER, 16, MSB_FIRST);
+    clear_buffer(edges);
+    var ignored_min = write_signed(edges, -2048, 12);
+    var min_reader = BitReader.init(&BUFFER, 2, MSB_FIRST);
+    check_int(read_signed(min_reader, 12).unwrap() as i64, -2048, "-2048 is the minimum of a 12-bit field");
+
+    clear_buffer(edges);
+    var ignored_max = write_signed(edges, 2047, 12);
+    var max_reader = BitReader.init(&BUFFER, 2, MSB_FIRST);
+    check_int(read_signed(max_reader, 12).unwrap() as i64, 2047, "2047 is the maximum");
+
+    # Out of range is refused rather than truncated: a truncated field decodes as a different number entirely.
+    clear_buffer(edges);
+    check(write_signed(edges, 4096, 12).is_err() == true, "4096 is refused by a 12-bit field");
+    check(write_signed(edges, -2049, 12).is_err() == true, "and so is -2049");
+}
+
+# ── 4. bounds ────────────────────────────────────────────────────────────
+func test_bounds() {
+    var reader = BitReader.init(&BUFFER, 1, MSB_FIRST);
+
+    check_int(reader.bits_remaining() as i64, 8, "a one-byte buffer has eight bits");
+    var ignored = read_bits(reader, 8);
+    check(reader.at_end() == true, "reading all eight bits reaches the end");
+
+    # A read past the end is an error, not a zero: a decoder that invents a value reports something nobody sent.
+    check(read_bits(reader, 1).is_err() == true, "a read past the end is refused");
+
+    var writer = BitWriter.init(&BUFFER, 1, MSB_FIRST);
+    clear_buffer(writer);
+    var ignored_ok = write_bits(writer, 0xFF, 8);
+    check(write_bits(writer, 1, 1).is_err() == true, "a write past the end is refused");
+    check(writer.overflowed == true, "and the overflow is recorded");
+
+    # A single bit at a time still works, which is what a shift-register protocol does.
+    var single = BitReader.init(&BUFFER, 1, MSB_FIRST);
+    var count: u32 = 0;
+    while (single.at_end() == false) {
+        var bit = read_bits(single, 1);
+        if (bit.is_ok() == true && bit.unwrap() == 1) { count = count + 1; }
+    }
+    check_int(count as i64, 8, "eight single-bit reads find eight set bits");
+}
+
+# ── 5. copying a field ───────────────────────────────────────────────────
+func test_copy() {
+    var source_writer = BitWriter.init(&BUFFER, 16, MSB_FIRST);
+    clear_buffer(source_writer);
+    var ignored_a = write_bits(source_writer, 3, 2);
+    var ignored_b = write_bits(source_writer, 0x55, 7);
+    var ignored_c = write_bits(source_writer, 1, 1);
+
+    var source = BitReader.init(&BUFFER, 2, MSB_FIRST);
+
+    var destination_buffer: [u8; 16];
+    var destination_writer = BitWriter.init(&destination_buffer, 16, MSB_FIRST);
+    clear_buffer(destination_writer);
+
+    var copied = copy_bits(source, destination_writer, 10);
+    check(copied.is_ok() == true, "ten bits copy across");
+
+    var destination = BitReader.init(&destination_buffer, 2, MSB_FIRST);
+    check_int(read_bits(destination, 2).unwrap() as i64, 3, "the first field survived the copy");
+    check_int(read_bits(destination, 7).unwrap() as i64, 0x55, "the second field survived");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();
