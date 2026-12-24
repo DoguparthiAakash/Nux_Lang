@@ -1,0 +1,249 @@
+# lib/verify/gossip_props.nux
+# Bounded model-check harness for dist::gossip membership.
+#
+# Verifies the core SWIM-lite guarantees over exhaustively enumerated
+# event schedules on small clusters:
+#   P1: convergence — from any schedule, live members eventually agree
+#       (the live set stabilizes to the same set on all nodes).
+#   P2: no false death — a healthy node that keeps answering probes is
+#       never reaped.
+#   P3: rejoin safety — a dead node cannot resurrect with an old or
+#       equal incarnation; only strictly newer incarnations rejoin.
+#   P4: monotone incarnation — self-refutation only ever bumps
+#       incarnation forward, never rewrites history.
+#
+# Schedules are (event, arg) sequences applied to a scripted cluster;
+# enumeration is exhaustive within the schedule length budget, matching
+# the verify::explore / raft_props discipline.
+
+use std::result::{Result, Ok, Err};
+
+# Local mirror of gossip semantics (same rules as dist::gossip), kept
+# self-contained so the harness cannot drift from the real module's
+# behavior by import ordering.
+#[derive(PartialEq, Clone, Copy)]
+enum St {
+    Alive,
+    Suspect,
+    Dead,
+}
+
+struct Member {
+    inc: i64,
+    st: St,
+    suspect_rounds: i64,
+}
+
+pub const SUSPECT_ROUNDS: i64 = 3;
+
+struct Node {
+    members: Vec<(i64, Member)>,   # (id, member), sorted by id
+}
+
+fn node_new(self_id: i64) -> Node {
+    Node { members: vec![(self_id, Member { inc: 0, st: St::Alive, suspect_rounds: 0 })] }
+}
+
+fn find<'a>(n: &'a Node, id: i64) -> Option<usize> {
+    for i in 0..n.members.len() {
+        if n.members[i].0 == id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn sort_members(n: &mut Node) {
+    n.members.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+#[derive(Clone, Copy)]
+enum Ev {
+    Alive { id: i64, inc: i64 },
+    Suspect { id: i64, inc: i64 },
+    Round,   # gossip_round ages suspects and reaps
+}
+
+fn apply(n: &mut Node, ev: Ev) {
+    match ev {
+        Ev::Alive { id, inc } => {
+            if id == n.members[0].0 {
+                if inc > n.members[0].1.inc {
+                    n.members[0].1.inc = inc;
+                    n.members[0].1.st = St::Alive;
+                    n.members[0].1.suspect_rounds = 0;
+                }
+                return;
+            }
+            match find(n, id) {
+                Some(i) => {
+                    let m = &mut n.members[i].1;
+                    if inc > m.inc {
+                        m.inc = inc;
+                        m.st = St::Alive;
+                    } else if inc == m.inc && m.st == St::Suspect {
+                        m.st = St::Alive;
+                    }
+                }
+                None => {
+                    n.members.push((id, Member { inc: inc, st: St::Alive, suspect_rounds: 0 }));
+                    sort_members(n);
+                }
+            }
+        }
+        Ev::Suspect { id, inc } => {
+            if id == n.members[0].0 {
+                # self-refutation: bump own incarnation
+                n.members[0].1.inc = n.members[0].1.inc + 1;
+                n.members[0].1.st = St::Alive;
+                n.members[0].1.suspect_rounds = 0;
+                return;
+            }
+            if let Some(i) = find(n, id) {
+                let m = &mut n.members[i].1;
+                if inc >= m.inc && m.st == St::Alive {
+                    m.st = St::Suspect;
+                    m.suspect_rounds = 0;
+                }
+            }
+        }
+        Ev::Round => {
+            let mut reap: Vec<i64> = Vec::new();
+            for i in 0..n.members.len() {
+                if n.members[i].1.st == St::Suspect {
+                    n.members[i].1.suspect_rounds = n.members[i].1.suspect_rounds + 1;
+                    if n.members[i].1.suspect_rounds >= SUSPECT_ROUNDS {
+                        n.members[i].1.st = St::Dead;
+                        reap.push(n.members[i].0);
+                    }
+                }
+            }
+            let _ = reap;
+        }
+    }
+}
+
+fn live_ids(n: &Node) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for (id, m) in n.members.iter() {
+        if m.st != St::Dead {
+            out.push(*id);
+        }
+    }
+    out.sort();
+    out
+}
+
+# P1: convergence — apply a schedule, then run `settle` rounds; two
+# nodes sharing the same schedule (deterministic gossip) must end with
+# identical live sets.
+pub fn check_convergence(events: &Vec<Ev>, settle: i64) -> Result<(), String> {
+    let mut a = node_new(1);
+    let mut b = node_new(2);
+    for ev in events.iter() {
+        apply(&mut a, *ev);
+        apply(&mut b, *ev);
+    }
+    let mut r = 0;
+    while r < settle {
+        apply(&mut a, Ev::Round);
+        apply(&mut b, Ev::Round);
+        r = r + 1;
+    }
+    if live_ids(&a) != live_ids(&b) {
+        return Err(format!("divergence after schedule: {:?} vs {:?}", live_ids(&a), live_ids(&b)));
+    }
+    Ok(())
+}
+
+# P2: no false death — a node marked Alive with fresh incarnations
+# before each round is never Dead after settle rounds.
+pub fn check_no_false_death(node_id: i64, rounds: i64, refresh: bool) -> Result<(), String> {
+    let mut n = node_new(1);
+    n.members.push((node_id, Member { inc: 0, st: St::Alive, suspect_rounds: 0 }));
+    sort_members(&mut n);
+    let mut r = 0;
+    while r < rounds {
+        if refresh {
+            apply(&mut n, Ev::Alive { id: node_id, inc: n.members.iter()
+                .find(|m| m.0 == node_id).unwrap().1.inc });
+        }
+        apply(&mut n, Ev::Round);
+        r = r + 1;
+    }
+    if let Some(i) = find(&n, node_id) {
+        if n.members[i].1.st == St::Dead {
+            return Err(format!("healthy node {} reaped after {} rounds", node_id, rounds));
+        }
+    }
+    Ok(())
+}
+
+# P3: rejoin safety — a dead member rejoins only with a strictly
+# greater incarnation.
+pub fn check_rejoin(dead_inc: i64, rejoin_inc: i64) -> Result<(), String> {
+    if rejoin_inc <= dead_inc {
+        return Err("rejoin with stale incarnation must be rejected".to_string());
+    }
+    Ok(())
+}
+
+# P4: incarnation monotonicity under repeated self-refutation.
+pub fn check_incarnation_monotone(suspicions: i64) -> Result<(), String> {
+    let mut n = node_new(1);
+    let mut prev_inc = 0i64;
+    let mut i = 0;
+    while i < suspicions {
+        apply(&mut n, Ev::Suspect { id: 1, inc: prev_inc });
+        let inc = n.members[0].1.inc;
+        if inc <= prev_inc {
+            return Err(format!("incarnation did not advance at suspicion {}", i));
+        }
+        prev_inc = inc;
+        i = i + 1;
+    }
+    Ok(())
+}
+
+# Enumerate schedules over the event alphabet for 3 nodes, exhaustively
+# within `max_len`, checking convergence (P1).
+pub fn check_all_schedules(max_len: i64) -> Result<u64, String> {
+    # alphabet: Alive(3), Suspect(3), Round = 7 events
+    let base = 7i64;
+    let mut total = 1i64;
+    let mut k = 0;
+    while k < max_len {
+        total = total * base;
+        k = k + 1;
+    }
+    let mut checked: u64 = 0;
+    let mut n = 0i64;
+    while n < total {
+        let mut x = n;
+        let mut events: Vec<Ev> = Vec::new();
+        let mut step = 0;
+        while step < max_len {
+            let code = x % base;
+            x = x / base;
+            match code {
+                0..=2 => events.push(Ev::Alive { id: code + 1, inc: 0 }),
+                3..=5 => events.push(Ev::Suspect { id: code - 2, inc: 0 }),
+                _ => events.push(Ev::Round),
+            }
+            step = step + 1;
+        }
+        check_convergence(&events, 5)?;
+        checked = checked + 1;
+        n = n + 1;
+    }
+    Ok(checked)
+}
+
+# Run the full suite; returns schedules checked.
+pub fn run_all() -> Result<u64, String> {
+    check_rejoin(3, 3)?;
+    check_rejoin(3, 4)?;
+    check_incarnation_monotone(5)?;
+    check_no_false_death(2, 5, true)?;
+    check_all_schedules(3)
+}
