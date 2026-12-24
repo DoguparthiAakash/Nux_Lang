@@ -1,0 +1,157 @@
+# lib/dist/clocks.nux
+# Logical clocks: Lamport clocks and vector clocks.
+#
+# Distributed layers in Nux never trust wall time. Lamport clocks give
+# a total "happens-before" order for causal chains (raft logs, agent
+# traces); vector clocks detect concurrency precisely, which is what
+# the CRDT layer needs to decide merge vs conflict.
+#
+# Both are pure data structures with deterministic comparisons —
+# identical inputs always give identical orderings.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# -----------------------------------------------------------------------
+# Lamport clock: a single counter per process.
+# -----------------------------------------------------------------------
+
+pub const ERR_NEGATIVE: &str = "timestamp must be non-negative";
+
+pub struct LamportClock {
+    now: u64,
+}
+
+pub fn new_lamport() -> LamportClock {
+    LamportClock { now: 0 }
+}
+
+# Local event: increment and return the new timestamp.
+pub fn lamport_tick(c: &mut LamportClock) -> u64 {
+    c.now = c.now + 1;
+    c.now
+}
+
+# Receive a remote timestamp: max(local, remote) + 1.
+pub fn lamport_recv(c: &mut LamportClock, remote: u64) -> u64 {
+    if remote > c.now {
+        c.now = remote;
+    }
+    c.now = c.now + 1;
+    c.now
+}
+
+pub fn lamport_now(c: &LamportClock) -> u64 {
+    c.now
+}
+
+# -----------------------------------------------------------------------
+# Vector clock: one counter per replica.
+# -----------------------------------------------------------------------
+
+pub struct VectorClock {
+    entries: Vec<u64>,   # index = replica id
+}
+
+pub fn new_vector(n_replicas: usize) -> VectorClock {
+    VectorClock { entries: vec![0; n_replicas] }
+}
+
+fn ensure_len(v: &mut VectorClock, n: usize) {
+    while v.entries.len() < n {
+        v.entries.push(0);
+    }
+}
+
+# Local event at `replica`: bump its own component.
+pub fn vc_tick(v: &mut VectorClock, replica: usize) -> u64 {
+    ensure_len(v, replica + 1);
+    v.entries[replica] = v.entries[replica] + 1;
+    v.entries[replica]
+}
+
+# Merge a remote clock (componentwise max) then tick locally.
+pub fn vc_recv(v: &mut VectorClock, replica: usize, remote: &VectorClock) -> u64 {
+    ensure_len(v, remote.entries.len());
+    for i in 0..remote.entries.len() {
+        if remote.entries[i] > v.entries[i] {
+            v.entries[i] = remote.entries[i];
+        }
+    }
+    vc_tick(v, replica)
+}
+
+#[derive(PartialEq)]
+pub enum Causal {
+    Before,       # a strictly happened before b
+    After,        # b strictly happened before a
+    Equal,        # identical histories
+    Concurrent,   # neither dominates: true conflict / parallel work
+}
+
+# Compare two vector clocks.
+# a <= b iff every component of a is <= b's.
+pub fn vc_compare(a: &VectorClock, b: &VectorClock) -> Causal {
+    let n = if a.entries.len() > b.entries.len() { a.entries.len() } else { b.entries.len() };
+    let mut a_le = true;
+    let mut b_le = true;
+    let mut i = 0usize;
+    while i < n {
+        let av = if i < a.entries.len() { a.entries[i] } else { 0 };
+        let bv = if i < b.entries.len() { b.entries[i] } else { 0 };
+        if av > bv {
+            a_le = false;
+        }
+        if bv > av {
+            b_le = false;
+        }
+        i = i + 1;
+    }
+    if a_le && b_le {
+        return Causal::Equal;
+    }
+    if a_le {
+        return Causal::Before;
+    }
+    if b_le {
+        return Causal::After;
+    }
+    Causal::Concurrent
+}
+
+# Merge two clocks without a local tick (pure union view).
+pub fn vc_merge(a: &mut VectorClock, b: &VectorClock) {
+    ensure_len(a, b.entries.len());
+    for i in 0..b.entries.len() {
+        if b.entries[i] > a.entries[i] {
+            a.entries[i] = b.entries[i];
+        }
+    }
+}
+
+# Compact serialization: comma-separated counters.
+pub fn vc_serialize(v: &VectorClock) -> String {
+    v.entries.iter().map(|x| format!("{}", x)).collect::<Vec<String>>().join(",")
+}
+
+# Parse the compact form; rejects negative or non-numeric parts.
+pub fn vc_deserialize(text: &str) -> Result<VectorClock, String> {
+    let mut out: Vec<u64> = Vec::new();
+    if text.len() > 0 {
+        for part in text.split(',') {
+            match part.parse::<u64>() {
+                Ok(x) => out.push(x),
+                Err(_) => return Err(format!("bad component: {}", part)),
+            }
+        }
+    }
+    Ok(VectorClock { entries: out })
+}
+
+# Happens-before query for two events carrying vector stamps.
+pub fn happened_before(a: &VectorClock, b: &VectorClock) -> bool {
+    match vc_compare(a, b) {
+        Causal::Before => true,
+        _ => false,
+    }
+}
