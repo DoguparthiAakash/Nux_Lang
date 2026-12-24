@@ -1,0 +1,375 @@
+# lib/ai/cf.nux
+# Collaborative filtering: recommendation by deterministic matrix
+# factorization and item-item similarity.
+#
+# Two recommenders, both reproducible run-to-run:
+# - Item-item cosine similarity over the user-item rating matrix
+#   (integer dot products, no floating accumulation drift).
+# - ALS-style alternating least squares in fixed-point arithmetic:
+#   latent factors per user/item fit by least squares with a ridge
+#   term, alternating user/item passes for a fixed round count.
+#
+# Ratings are i64 in [1..5] (0 = unrated). All recurrences are closed
+# form on the given matrix — identical inputs always produce identical
+# recommendations.
+
+use std::result::{Result, Ok, Err};
+
+pub const ERR_EMPTY: &str = "empty rating matrix";
+pub const ERR_RAGGED: &str = "ragged rating matrix";
+pub const ERR_BAD_FACTORS: &str = "n_factors must be >= 1";
+pub const ERR_UNKNOWN_ITEM: &str = "unknown item";
+
+# -----------------------------------------------------------------------
+# Item-item cosine similarity, scaled by 1_000_000.
+# sim(a, b) = sum(r_a * r_b) / (||r_a|| * ||r_b||), unrated treated 0.
+# -----------------------------------------------------------------------
+
+pub fn cosine_scaled(a: &Vec<i64>, b: &Vec<i64>) -> Result<i64, String> {
+    if a.len() != b.len() {
+        return Err(ERR_RAGGED.to_string());
+    }
+    let mut dot = 0i64;
+    let mut na = 0i64;
+    let mut nb = 0i64;
+    let mut i = 0usize;
+    while i < a.len() {
+        dot = dot + a[i] * b[i];
+        na = na + a[i] * a[i];
+        nb = nb + b[i] * b[i];
+        i = i + 1;
+    }
+    if na == 0 || nb == 0 {
+        return Ok(0);
+    }
+    # integer cosine approximation: dot * SCALE / sqrt(na*nb)
+    let prod = na * nb;
+    let mut guess = prod;
+    let mut prev = 0i64;
+    while guess != prev {
+        prev = guess;
+        guess = (guess + (prod / (guess + 1))) / 2;
+        if guess > prev {
+            break;
+        }
+    }
+    Ok(dot * 1_000_000 / guess)
+}
+
+# Top-k similar items to `item`, deterministic tie-break by item index.
+pub fn similar_items(matrix: &Vec<Vec<i64>>, item: usize, k: usize) -> Result<Vec<(usize, i64)>, String> {
+    if matrix.len() == 0 {
+        return Err(ERR_EMPTY.to_string());
+    }
+    if item >= matrix.len() {
+        return Err(ERR_UNKNOWN_ITEM.to_string());
+    }
+    let mut sims: Vec<(usize, i64)> = Vec::new();
+    let mut j = 0usize;
+    while j < matrix.len() {
+        if j == item {
+            j = j + 1;
+            continue;
+        }
+        let s = cosine_scaled(&matrix[item], &matrix[j])?;
+        if s > 0 {
+            sims.push((j, s));
+        }
+        j = j + 1;
+    }
+    sims.sort_by(|a, b| {
+        if a.1 != b.1 {
+            return b.1.cmp(&a.1);  # descending similarity
+        }
+        a.0.cmp(&b.0)              # tie -> smaller index
+    });
+    sims.truncate(k);
+    Ok(sims)
+}
+
+# Score unrated items for a user via item-item similarity.
+pub fn recommend_by_similarity(matrix: &Vec<Vec<i64>>, user: usize, k: usize) -> Result<Vec<(usize, i64)>, String> {
+    if matrix.len() == 0 {
+        return Err(ERR_EMPTY.to_string());
+    }
+    if user >= matrix[0].len() {
+        return Err(ERR_UNKNOWN_ITEM.to_string());
+    }
+    # column j = ratings for item j across users
+    let n_items = matrix[0].len();
+    let mut candidates: Vec<(usize, i64)> = Vec::new();
+    let mut j = 0usize;
+    while j < n_items {
+        if matrix[user][j] != 0 {
+            j = j + 1;
+            continue;
+        }
+        # score = weighted sum of the user's rated items' similarity to j
+        let mut score = 0i64;
+        let mut jj = 0usize;
+        while jj < n_items {
+            if matrix[user][jj] != 0 && jj != j {
+                let col_j: Vec<i64> = matrix.iter().map(|r| r[j]).collect();
+                let col_jj: Vec<i64> = matrix.iter().map(|r| r[jj]).collect();
+                let s = cosine_scaled(&col_j, &col_jj)?;
+                score = score + s * matrix[user][jj];
+            }
+            jj = jj + 1;
+        }
+        if score > 0 {
+            candidates.push((j, score));
+        }
+        j = j + 1;
+    }
+    candidates.sort_by(|a, b| {
+        if a.1 != b.1 {
+            return b.1.cmp(&a.1);
+        }
+        a.0.cmp(&b.0)
+    });
+    candidates.truncate(k);
+    Ok(candidates)
+}
+
+# -----------------------------------------------------------------------
+# Fixed-point ALS matrix factorization.
+# -----------------------------------------------------------------------
+
+pub const SCALE: i64 = 1000;   # fixed-point factor precision
+
+pub struct FactorModel {
+    pub n_factors: usize,
+    pub user_f: Vec<Vec<i64>>,   # [user][factor], scaled
+    pub item_f: Vec<Vec<i64>>,   # [item][factor], scaled
+}
+
+# Ridge-regularized least squares solve for one entity's factors:
+# solves (M^T M + lam * I) f = M^T r over the observed entries, where
+# M = other side's factor matrix rows and r = this entity's ratings.
+# Gaussian elimination in fixed point; deterministic pivoting (first
+# nonzero row, never ties broken by floats).
+fn solve_factors(
+    m: &Vec<Vec<i64>>,      # [observed][factor]
+    r: &Vec<i64>,           # observed ratings
+    lam: i64,
+    n_factors: usize,
+) -> Vec<i64> {
+    # normal equations: A = M^T M + lam*I (scaled), b = M^T r
+    let n = n_factors;
+    let mut a = vec![vec![0i64; n]; n];
+    let mut b = vec![0i64; n];
+    for i in 0..n {
+        for j in 0..n {
+            let mut s = 0i64;
+            for k in 0..m.len() {
+                s = s + m[k][i] * m[k][j];
+            }
+            a[i][j] = s + if i == j { lam * SCALE } else { 0 };
+        }
+        let mut s2 = 0i64;
+        for k in 0..m.len() {
+            s2 = s2 + m[k][i] * r[k];
+        }
+        b[i] = s2 * SCALE;
+    }
+    # Gaussian elimination with first-nonzero pivoting
+    let mut col = 0usize;
+    while col < n {
+        let mut piv = col;
+        while piv < n && a[piv][col] == 0 {
+            piv = piv + 1;
+        }
+        if piv >= n {
+            col = col + 1;
+            continue;
+        }
+        a.swap(col, piv);
+        let p = a[col][col];
+        let mut j = col + 1;
+        while j < n {
+            let f = a[j][col];
+            if f != 0 {
+                let mut k = col;
+                while k < n {
+                    a[j][k] = a[j][k] - (f * a[col][k]) / p;
+                    k = k + 1;
+                }
+                b[j] = b[j] - (f * b[col]) / p;
+            }
+            j = j + 1;
+        }
+        col = col + 1;
+    }
+    # back substitution
+    let mut x = vec![0i64; n];
+    let mut i = n;
+    while i > 0 {
+        i = i - 1;
+        let mut s = b[i];
+        let mut j = i + 1;
+        while j < n {
+            s = s - a[i][j] * x[j];
+            j = j + 1;
+        }
+        x[i] = if a[i][i] != 0 { s / a[i][i] } else { 0 };
+    }
+    x
+}
+
+# Fit a factor model with ALS for `rounds` alternating passes.
+pub fn fit_als(matrix: &Vec<Vec<i64>>, n_factors: usize, lam: i64, rounds: i64) -> Result<FactorModel, String> {
+    if matrix.len() == 0 {
+        return Err(ERR_EMPTY.to_string());
+    }
+    let n_users = matrix.len();
+    let n_items = matrix[0].len();
+    for row in matrix.iter() {
+        if row.len() != n_items {
+            return Err(ERR_RAGGED.to_string());
+        }
+    }
+    if n_factors < 1 {
+        return Err(ERR_BAD_FACTORS.to_string());
+    }
+    # deterministic init: factor f of entity e = ((e + f) % 7 - 3) * SCALE/4
+    let init = |e: usize, f: usize| -> i64 { ((e + f) % 7 - 3) * (SCALE / 4) };
+    let mut user_f: Vec<Vec<i64>> = Vec::new();
+    let mut u = 0usize;
+    while u < n_users {
+        let mut row = Vec::new();
+        let mut f = 0usize;
+        while f < n_factors {
+            row.push(init(u, f));
+            f = f + 1;
+        }
+        user_f.push(row);
+        u = u + 1;
+    }
+    let mut item_f: Vec<Vec<i64>> = Vec::new();
+    let mut j = 0usize;
+    while j < n_items {
+        let mut row = Vec::new();
+        let mut f = 0usize;
+        while f < n_factors {
+            row.push(init(j, f));
+            f = f + 1;
+        }
+        item_f.push(row);
+        j = j + 1;
+    }
+    let mut round = 0;
+    while round < rounds {
+        # user pass: for each user, solve factors over rated items
+        let mut u = 0usize;
+        while u < n_users {
+            let mut m: Vec<Vec<i64>> = Vec::new();
+            let mut r: Vec<i64> = Vec::new();
+            let mut j = 0usize;
+            while j < n_items {
+                if matrix[u][j] != 0 {
+                    m.push(item_f[j].clone());
+                    r.push(matrix[u][j] * SCALE);
+                }
+                j = j + 1;
+            }
+            if m.len() > 0 {
+                user_f[u] = solve_factors(&m, &r, lam, n_factors);
+            }
+            u = u + 1;
+        }
+        # item pass: symmetric
+        let mut j = 0usize;
+        while j < n_items {
+            let mut m: Vec<Vec<i64>> = Vec::new();
+            let mut r: Vec<i64> = Vec::new();
+            let mut u = 0usize;
+            while u < n_users {
+                if matrix[u][j] != 0 {
+                    m.push(user_f[u].clone());
+                    r.push(matrix[u][j] * SCALE);
+                }
+                u = u + 1;
+            }
+            if m.len() > 0 {
+                item_f[j] = solve_factors(&m, &r, lam, n_factors);
+            }
+            j = j + 1;
+        }
+        round = round + 1;
+    }
+    Ok(FactorModel { n_factors: n_factors, user_f: user_f, item_f: item_f })
+}
+
+# Predict a rating for (user, item) from the fitted model, unscaled
+# back to rating units.
+pub fn predict(model: &FactorModel, user: usize, item: usize) -> Result<i64, String> {
+    if user >= model.user_f.len() || item >= model.item_f.len() {
+        return Err(ERR_UNKNOWN_ITEM.to_string());
+    }
+    let mut s = 0i64;
+    let mut f = 0usize;
+    while f < model.n_factors {
+        s = s + model.user_f[user][f] * model.item_f[item][f];
+        f = f + 1;
+    }
+    Ok(s / (SCALE * SCALE))
+}
+
+# Top-k unrated recommendations by predicted rating (ties -> index).
+pub fn recommend(model: &FactorModel, user: usize, k: usize) -> Result<Vec<(usize, i64)>, String> {
+    if user >= model.user_f.len() {
+        return Err(ERR_UNKNOWN_ITEM.to_string());
+    }
+    let mut out: Vec<(usize, i64)> = Vec::new();
+    let mut j = 0usize;
+    while j < model.item_f.len() {
+        let p = predict(model, user, j)?;
+        if p > 0 {
+            out.push((j, p));
+        }
+        j = j + 1;
+    }
+    out.sort_by(|a, b| {
+        if a.1 != b.1 {
+            return b.1.cmp(&a.1);
+        }
+        a.0.cmp(&b.0)
+    });
+    out.truncate(k);
+    Ok(out)
+}
+
+# Training RMSE over observed entries (integer, scaled by 1000).
+pub fn train_rmse(model: &FactorModel, matrix: &Vec<Vec<i64>>) -> i64 {
+    let mut acc = 0i64;
+    let mut count = 0i64;
+    let mut u = 0usize;
+    while u < matrix.len() {
+        let mut j = 0usize;
+        while j < matrix[u].len() {
+            if matrix[u][j] != 0 {
+                let p = predict(model, u, j).unwrap_or(0);
+                let d = p - matrix[u][j];
+                acc = acc + d * d;
+                count = count + 1;
+            }
+            j = j + 1;
+        }
+        u = u + 1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    let mse = acc / count;
+    # integer sqrt, scaled by 1000
+    let mut guess = mse * 1000;
+    let mut prev = 0i64;
+    while guess != prev {
+        prev = guess;
+        guess = (guess + (mse * 1000 * 1000 / (guess + 1))) / 2;
+        if guess > prev {
+            break;
+        }
+    }
+    guess / 1000
+}
