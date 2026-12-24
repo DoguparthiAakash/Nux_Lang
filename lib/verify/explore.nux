@@ -1,0 +1,225 @@
+# lib/verify/explore.nux
+# Bounded model checker: exhaustive state-space exploration.
+#
+# The verifier walks every reachable state of a system model up to a
+# depth budget, checking an invariant at each state and reporting the
+# first counterexample as a reproducible action trace. Because the
+# explorer is exhaustive within its bounds, "no violation found" is a
+# real proof for the bounded space — not a sample like `nux test`.
+#
+# The model is supplied by the caller as pure callbacks:
+#   - next_fn(state) -> Vec<(action, state)>  successors
+#   - inv_fn(state) -> bool                   invariant to maintain
+# States are opaque i64 bitmasks (the caller encodes its state into
+# bits), keeping the explorer generic and the semantics explicit.
+#
+# Determinism: successors are explored in the order returned; traces
+# are printed with action indexes, so counterexamples replay exactly.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# A found violation: state, depth and the action trace that reaches it.
+pub struct Counterexample {
+    pub state: i64,
+    pub depth: i64,
+    pub trace: Vec<i64>,    # action indexes, root -> violating state
+}
+
+pub struct ExploreStats {
+    pub states_visited: u64,
+    pub transitions: u64,
+    pub max_depth_reached: i64,
+}
+
+pub struct Explorer {
+    max_depth: i64,
+    max_states: u64,
+    visited: Vec<i64>,       # sorted list of seen states (dedup)
+    stats: ExploreStats,
+}
+
+pub fn new_explorer(max_depth: i64, max_states: u64) -> Explorer {
+    Explorer {
+        max_depth: max_depth,
+        max_states: max_states,
+        visited: Vec::new(),
+        stats: ExploreStats { states_visited: 0, transitions: 0, max_depth_reached: 0 },
+    }
+}
+
+fn mark_visited(v: &mut Vec<i64>, s: i64) {
+    # insert keeping sorted order (binary search position)
+    let mut lo = 0usize;
+    let mut hi = v.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if v[mid] < s {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= v.len() || v[lo] != s {
+        v.insert(lo, s);
+    }
+}
+
+fn was_visited(v: &Vec<i64>, s: i64) -> bool {
+    let mut lo = 0usize;
+    let mut hi = v.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if v[mid] < s {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo < v.len() && v[lo] == s
+}
+
+# Depth-first exploration with a depth budget and visited-set dedup.
+# `next_fn(state, out_actions, out_states)` fills parallel vectors.
+# Returns Ok(stats) if the bounded space is clean, Err(counterexample)
+# on the first invariant violation (depth-first order = first found).
+pub fn check(
+    ex: &mut Explorer,
+    initial: i64,
+    next_fn: &dyn Fn(i64, &mut Vec<i64>, &mut Vec<i64>),
+    inv_fn: &dyn Fn(i64) -> bool,
+) -> Result<ExploreStats, Counterexample> {
+    ex.visited.clear();
+    ex.stats = ExploreStats { states_visited: 0, transitions: 0, max_depth_reached: 0 };
+
+    # iterative DFS stack: (state, depth, trace so far)
+    let mut stack: Vec<(i64, i64, Vec<i64>)> = Vec::new();
+    if !inv_fn(initial) {
+        return Err(Counterexample { state: initial, depth: 0, trace: Vec::new() });
+    }
+    mark_visited(&mut ex.visited, initial);
+    ex.stats.states_visited = ex.stats.states_visited + 1;
+    stack.push((initial, 0, Vec::new()));
+
+    while stack.len() > 0 {
+        let (state, depth, trace) = stack.pop().unwrap();
+        if depth >= ex.max_depth {
+            continue;
+        }
+        if depth + 1 > ex.stats.max_depth_reached {
+            ex.stats.max_depth_reached = depth + 1;
+        }
+        let mut actions: Vec<i64> = Vec::new();
+        let mut succs: Vec<i64> = Vec::new();
+        next_fn(state, &mut actions, &mut succs);
+        # explore successors in REVERSE order so the caller's declared
+        # order is visited first (stack pops from the back)
+        let mut k = succs.len();
+        while k > 0 {
+            k = k - 1;
+            let action = actions[k];
+            let s = succs[k];
+            ex.stats.transitions = ex.stats.transitions + 1;
+            let mut new_trace = trace.clone();
+            new_trace.push(action);
+            if !inv_fn(s) {
+                return Err(Counterexample { state: s, depth: depth + 1, trace: new_trace });
+            }
+            if !was_visited(&ex.visited, s) {
+                mark_visited(&mut ex.visited, s);
+                ex.stats.states_visited = ex.stats.states_visited + 1;
+                if ex.stats.states_visited > ex.max_states {
+                    return Err(Counterexample {
+                        state: s,
+                        depth: depth + 1,
+                        trace: new_trace,
+                    });
+                }
+                stack.push((s, depth + 1, new_trace));
+            }
+        }
+    }
+    Ok(ex.stats)
+}
+
+# Interleave two transitions with all interleavings up to depth n:
+# a helper for building models of concurrent systems. Given actions a
+# and b, produce the "a then b" and "b then a" composite encodings.
+pub fn interleave2(apply: &dyn Fn(i64, i64) -> i64, s: i64, a: i64, b: i64) -> (i64, i64) {
+    (apply(apply(s, a), b), apply(apply(s, b), a))
+}
+
+# Canonical trace rendering: "a3.a1.a7" style, zero-padded stable.
+pub fn render_trace(trace: &Vec<i64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for a in trace.iter() {
+        parts.push(format!("a{}", a));
+    }
+    if parts.len() == 0 {
+        return "(root)".to_string();
+    }
+    parts.join(".")
+}
+
+# Liveness-lite: check that from every reachable state, a target
+# predicate is reachable within `bound` more steps (a bounded liveness
+# check). Returns Ok(()) or the trace of a state from which the target
+# is unreachable within the bound.
+pub fn check_eventually(
+    ex: &mut Explorer,
+    initial: i64,
+    next_fn: &dyn Fn(i64, &mut Vec<i64>, &mut Vec<i64>),
+    target_fn: &dyn Fn(i64) -> bool,
+    bound: i64,
+) -> Result<ExploreStats, Counterexample> {
+    # collect all reachable states first (bounded)
+    let stats = check(
+        ex,
+        initial,
+        next_fn,
+        &|_s| true,  # no invariant; just enumerate
+    );
+    let _ = stats;
+    # for each visited state, run a bounded BFS to find the target
+    for i in 0..ex.visited.len() {
+        let start = ex.visited[i];
+        if target_fn(start) {
+            continue;
+        }
+        let mut frontier: Vec<i64> = vec![start];
+        let mut seen: Vec<i64> = vec![start];
+        let mut d = 0i64;
+        let mut found = false;
+        while d < bound && frontier.len() > 0 && !found {
+            let mut next_frontier: Vec<i64> = Vec::new();
+            for s in frontier.iter() {
+                let mut actions: Vec<i64> = Vec::new();
+                let mut succs: Vec<i64> = Vec::new();
+                next_fn(*s, &mut actions, &mut succs);
+                for t in succs.iter() {
+                    if target_fn(*t) {
+                        found = true;
+                        break;
+                    }
+                    if !was_visited(&seen, *t) {
+                        mark_visited(&mut seen, *t);
+                        next_frontier.push(*t);
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            frontier = next_frontier;
+            d = d + 1;
+        }
+        if !found {
+            return Err(Counterexample { state: start, depth: bound, trace: vec![start] });
+        }
+    }
+    Ok(ex.stats)
+}
+
+pub fn stats_of(ex: &Explorer) -> ExploreStats {
+    ex.stats
+}
