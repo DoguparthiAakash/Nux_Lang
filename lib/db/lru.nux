@@ -1,0 +1,156 @@
+# lib/db/lru.nux
+# Bounded LRU cache with per-entry TTL and hit-ratio statistics.
+#
+# Eviction is exact LRU over a recency list (not an approximation);
+# TTL expiry is evaluated against a caller-supplied logical tick, so
+# behavior is reproducible without a wall clock. Statistics track
+# hits/misses/evictions/expiries for capacity planning.
+#
+# Capacity and TTL are fixed at construction; zero capacity disables
+# caching (every lookup misses).
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# A resident entry. `tick_in` is the logical tick it was inserted;
+# `expire_at` is tick_in + ttl (i64::MAX-ish sentinel when ttl is 0).
+struct Slot {
+    key: String,
+    value: String,
+    tick_in: i64,
+    expire_at: i64,
+}
+
+pub struct LruCache {
+    capacity: usize,
+    ttl: i64,             # 0 = no expiry
+    slots: Vec<Slot>,     # most-recent first
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    expiries: u64,
+}
+
+pub fn new_cache(capacity: usize, ttl: i64) -> LruCache {
+    LruCache {
+        capacity: capacity,
+        ttl: ttl,
+        slots: Vec::new(),
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        expiries: 0,
+    }
+}
+
+# Is a slot expired at `tick`?
+fn expired(s: &Slot, tick: i64) -> bool {
+    s.expire_at != -1 && tick >= s.expire_at
+}
+
+fn find(slots: &Vec<Slot>, key: &str) -> Option<usize> {
+    for i in 0..slots.len() {
+        if slots[i].key == key {
+            return Some(i);
+        }
+    }
+    None
+}
+
+# Look up a key at logical `tick`. Hit refreshes recency.
+# Expired entries are counted as expiry (not eviction) and removed.
+pub fn get(c: &mut LruCache, key: &str, tick: i64) -> Option<String> {
+    match find(&c.slots, key) {
+        Some(i) => {
+            if expired(&c.slots[i], tick) {
+                c.slots.remove(i);
+                c.expiries = c.expiries + 1;
+                c.misses = c.misses + 1;
+                return None;
+            }
+            let v = c.slots[i].value.clone();
+            # touch: move to front
+            let s = c.slots.remove(i);
+            c.slots.insert(0, s);
+            c.hits = c.hits + 1;
+            Some(v)
+        }
+        None => {
+            c.misses = c.misses + 1;
+            None
+        }
+    }
+}
+
+# Insert or refresh a key at logical `tick`. Refresh resets TTL.
+# On overflow, the least-recently-used slot is evicted.
+pub fn put(c: &mut LruCache, key: String, value: String, tick: i64) {
+    # remove existing (refresh path)
+    if let Some(i) = find(&c.slots, &key) {
+        c.slots.remove(i);
+    }
+    let expire_at = if c.ttl <= 0 { -1 } else { tick + c.ttl };
+    c.slots.insert(0, Slot { key: key, value: value, tick_in: tick, expire_at: expire_at });
+    while c.slots.len() > c.capacity {
+        c.slots.pop();  # least recently used is at the back
+        c.evictions = c.evictions + 1;
+    }
+}
+
+# Compute-on-miss helper: returns cached value, else runs `compute`
+# (here: the caller supplies the value) and caches it.
+pub fn get_or_put(c: &mut LruCache, key: String, tick: i64, computed: String) -> String {
+    match get(c, &key, tick) {
+        Some(v) => v,
+        None => {
+            put(c, key, computed.clone(), tick);
+            computed
+        }
+    }
+}
+
+# Number of live slots.
+pub fn len(c: &LruCache) -> usize {
+    c.slots.len()
+}
+
+# Keys in recency order (most recent first).
+pub fn keys(c: &LruCache) -> Vec<String> {
+    c.slots.iter().map(|s| s.key.clone()).collect()
+}
+
+# Drop all expired entries at `tick`; returns how many were removed.
+pub fn sweep(c: &mut LruCache, tick: i64) -> usize {
+    let mut removed = 0usize;
+    let mut i = 0usize;
+    while i < c.slots.len() {
+        if expired(&c.slots[i], tick) {
+            c.slots.remove(i);
+            c.expiries = c.expiries + 1;
+            removed = removed + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    removed
+}
+
+# Hit ratio in thousandths (0..1000): hits / (hits + misses).
+# Deterministic integer math; 1000 means every access hit.
+pub fn hit_ratio_permille(c: &LruCache) -> i64 {
+    let total = c.hits + c.misses;
+    if total == 0 {
+        return 0;
+    }
+    (c.hits * 1000) / total
+}
+
+# Stats snapshot: (hits, misses, evictions, expiries).
+pub fn stats(c: &LruCache) -> (u64, u64, u64, u64) {
+    (c.hits, c.misses, c.evictions, c.expiries)
+}
+
+# Clear all entries, keeping stats.
+pub fn clear(c: &mut LruCache) {
+    c.slots.clear();
+}
