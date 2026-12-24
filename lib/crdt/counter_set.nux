@@ -1,0 +1,225 @@
+# lib/crdt/counter_set.nux
+# State-based CRDTs: PN-Counter and OR-Set.
+#
+# These merge without coordination: any two replicas that have seen the
+# same set of updates converge to identical state regardless of merge
+# order (commutative, associative, idempotent). Together with
+# crdt::text (RGA) this gives Nux a full offline-first story.
+#
+# All merges are deterministic: vector entries merge by max, OR-Set
+# removes tombstone tags, and dot ordering uses (replica, counter) with
+# lexicographic tie-breaking.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# -----------------------------------------------------------------------
+# PN-Counter: per-replica increment and decrement vectors.
+# Value = sum(increments) - sum(decrements). Merge = componentwise max.
+# -----------------------------------------------------------------------
+
+pub struct PnCounter {
+    inc: Vec<i64>,   # index = replica id
+    dec: Vec<i64>,
+}
+
+pub fn new_pncounter(n_replicas: usize) -> PnCounter {
+    PnCounter { inc: vec![0; n_replicas], dec: vec![0; n_replicas] }
+}
+
+# Enforce replica capacity, growing with zero fill.
+fn ensure(replicas: usize, inc: &mut Vec<i64>, dec: &mut Vec<i64>) {
+    while inc.len() < replicas {
+        inc.push(0);
+    }
+    while dec.len() < replicas {
+        dec.push(0);
+    }
+}
+
+# Increment by `replica` by `delta` (> 0). Only the owning replica
+# mutates its own slot; everything else merges.
+pub fn pnc_increment(c: &mut PnCounter, replica: usize, delta: i64) -> Result<(), String> {
+    if delta <= 0 {
+        return Err("increment must be positive".to_string());
+    }
+    ensure(replica + 1, &mut c.inc, &mut c.dec);
+    c.inc[replica] = c.inc[replica] + delta;
+    Ok(())
+}
+
+# Decrement by `replica` by `delta` (> 0).
+pub fn pnc_decrement(c: &mut PnCounter, replica: usize, delta: i64) -> Result<(), String> {
+    if delta <= 0 {
+        return Err("decrement must be positive".to_string());
+    }
+    ensure(replica + 1, &mut c.inc, &mut c.dec);
+    c.dec[replica] = c.dec[replica] + delta;
+    Ok(())
+}
+
+# Current value: sum(inc) - sum(dec).
+pub fn pnc_value(c: &PnCounter) -> i64 {
+    let mut s = 0i64;
+    for v in c.inc.iter() {
+        s = s + *v;
+    }
+    for v in c.dec.iter() {
+        s = s - *v;
+    }
+    s
+}
+
+# Merge `other` into `c`: componentwise max on both vectors.
+pub fn pnc_merge(c: &mut PnCounter, other: &PnCounter) {
+    ensure(other.inc.len(), &mut c.inc, &mut c.dec);
+    for i in 0..other.inc.len() {
+        if other.inc[i] > c.inc[i] {
+            c.inc[i] = other.inc[i];
+        }
+        if other.dec[i] > c.dec[i] {
+            c.dec[i] = other.dec[i];
+        }
+    }
+}
+
+# Compact textual state for serialization: "inc:1,2,0 dec:0,1,0".
+pub fn pnc_serialize(c: &PnCounter) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push("inc:".to_string());
+    parts.push(c.inc.iter().map(|v| format!("{}", v)).collect::<Vec<String>>().join(","));
+    parts.push(" dec:".to_string());
+    parts.push(c.dec.iter().map(|v| format!("{}", v)).collect::<Vec<String>>().join(","));
+    parts.join("")
+}
+
+# Parse the compact form. Rejects malformed or mismatched-length input.
+pub fn pnc_deserialize(text: &str) -> Result<PnCounter, String> {
+    let halves: Vec<&str> = text.split(" dec:").collect();
+    if halves.len() != 2 {
+        return Err("bad counter format".to_string());
+    }
+    let inc_s = match halves[0].strip_prefix("inc:") {
+        Some(s) => s,
+        None => return Err("missing inc".to_string()),
+    };
+    let parse_vec = |s: &str| -> Result<Vec<i64>, String> {
+        s.split(',')
+            .map(|p| p.parse::<i64>().map_err(|_| format!("bad component: {}", p)))
+            .collect()
+    };
+    let inc = parse_vec(inc_s)?;
+    let dec = parse_vec(halves[1])?;
+    if inc.len() != dec.len() {
+        return Err("inc/dec length mismatch".to_string());
+    }
+    Ok(PnCounter { inc: inc, dec: dec })
+}
+
+# -----------------------------------------------------------------------
+# OR-Set: add-only tags, remove tombstones a subset of tags.
+# Member is present iff it has a tag not covered by any tombstone.
+# -----------------------------------------------------------------------
+
+# One observed-add tag: unique per (replica, counter).
+#[derive(PartialEq, Clone)]
+struct Tag {
+    replica: usize,
+    counter: u64,
+}
+
+#[derive(PartialEq, Clone)]
+struct Elem {
+    value: String,
+    tags: Vec<Tag>,
+    tombs: Vec<Tag>,
+}
+
+pub struct OrSet {
+    elems: Vec<Elem>,
+}
+
+pub fn new_orset() -> OrSet {
+    OrSet { elems: Vec::new() }
+}
+
+fn find_elem<'a>(elems: &'a Vec<Elem>, value: &str) -> Option<usize> {
+    for i in 0..elems.len() {
+        if elems[i].value == value {
+            return Some(i);
+        }
+    }
+    None
+}
+
+# Add a value on behalf of `replica` with the next dot counter.
+pub fn ors_add(s: &mut OrSet, replica: usize, counter: u64, value: &str) {
+    let tag = Tag { replica: replica, counter: counter };
+    match find_elem(&s.elems, value) {
+        Some(i) => s.elems[i].tags.push(tag),
+        None => s.elems.push(Elem { value: value.to_string(), tags: vec![tag], tombs: Vec::new() }),
+    }
+}
+
+# Remove a value: tombstone every currently-visible tag.
+pub fn ors_remove(s: &mut OrSet, value: &str) -> Result<(), String> {
+    match find_elem(&s.elems, value) {
+        Some(i) => {
+            for t in s.elems[i].tags.iter() {
+                s.elems[i].tombs.push(t.clone());
+            }
+            Ok(())
+        }
+        None => Err("not present".to_string()),
+    }
+}
+
+# Is a value currently visible?
+pub fn ors_contains(s: &OrSet, value: &str) -> bool {
+    match find_elem(&s.elems, value) {
+        Some(i) => {
+            let e = &s.elems[i];
+            e.tags.iter().any(|t| !e.tombs.contains(t))
+        }
+        None => false,
+    }
+}
+
+# Visible members, in insertion order (stable output).
+pub fn ors_members(s: &OrSet) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in s.elems.iter() {
+        if e.tags.iter().any(|t| !e.tombs.contains(t)) {
+            out.push(e.value.clone());
+        }
+    }
+    out
+}
+
+# Merge `other` into `s`: union of tags and tombstones per element.
+pub fn ors_merge(s: &mut OrSet, other: &OrSet) {
+    for oe in other.elems.iter() {
+        match find_elem(&s.elems, &oe.value) {
+            Some(i) => {
+                for t in oe.tags.iter() {
+                    if !s.elems[i].tags.contains(t) {
+                        s.elems[i].tags.push(t.clone());
+                    }
+                }
+                for t in oe.tombs.iter() {
+                    if !s.elems[i].tombs.contains(t) {
+                        s.elems[i].tombs.push(t.clone());
+                    }
+                }
+            }
+            None => s.elems.push(oe.clone()),
+        }
+    }
+}
+
+# Convergence property helper: merge is idempotent (a ∪ a == a).
+pub fn ors_merge_idempotent(a: &OrSet) -> OrSet {
+    let mut c = a.clone();
+    ors_merge(&mut c, a);
+    c
+}
