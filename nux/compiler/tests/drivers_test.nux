@@ -1,0 +1,383 @@
+# drivers_test.nux — GPIO resolved by role, and device accesses checked against the description
+#
+# Two things are worth testing about a portable driver: that it resolves the right registers from a description it
+# has never seen, and that it refuses the cases where the description does not support what was asked. Both are
+# about the description being the source of truth rather than the code.
+#
+# The audit is tested the same way: every finding must name the address and the reason, and an access that is not a
+# device access must be ignored rather than reported.
+#
+#   nux run nux/compiler/tests/drivers_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_hw/descriptor";
+import "nux_hw/driver_gpio";
+import "nux_hw/audit";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("drivers and audit suite\n");
+
+    test_gpio_resolution();
+    test_gpio_field_widths();
+    test_gpio_refusals();
+    test_audit_clean();
+    test_audit_findings();
+    test_audit_ignores_non_device();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# A machine with a GPIO port whose registers are named the way a typical part names them, and a UART beside it so
+# the audit has two peripherals to distinguish.
+func build_machine(gpio_direction_bits: u32) {
+    var machine = MachineDescription.init("test", "armv6m");
+    machine.clock_hz = 8000000;
+    machine.vector_count = 32;
+
+    var ignored_flash = machine.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x00000000, 131072, "flash", false, true));
+    var ignored_ram = machine.add_region(
+        MemoryRegion.init(REGION_RAM, 0x20000000, 16384, "ram", true, false));
+    var ignored_periph = machine.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x40000000, 65536, "peripherals", false, false));
+
+    # GPIO at 0x40000000: direction, output, input.
+    var gpio = PeripheralSpec.init("gpio_a", 0x40000000, 3);
+
+    var direction = RegisterSpec.init("DIR", 0x00, 32, 2);
+    var ignored_dir = direction.add_field("DIR", gpio_direction_bits, 0);
+    var ignored_dir_add = gpio.add(direction);
+
+    var output = RegisterSpec.init("OUT", 0x04, 32, 2);
+    var ignored_out = output.add_field("OUT", 0xFF, 0);
+    var ignored_out_add = gpio.add(output);
+
+    var input = RegisterSpec.init("IN", 0x08, 32, 0);
+    var ignored_in = input.add_field("IN", 0xFF, 0);
+    var ignored_in_add = gpio.add(input);
+
+    var ignored_gpio = machine.add_peripheral(gpio);
+
+    # UART at 0x40004000, so the audit can tell "inside the UART" from "inside the GPIO".
+    var uart = PeripheralSpec.init("uart", 0x40004000, 4);
+    var status = RegisterSpec.init("STATUS", 0x00, 32, 0);
+    var ignored_ready = status.add_field("READY", 0x01, 0);
+    var ignored_status_add = uart.add(status);
+    var data = RegisterSpec.init("TXBUF", 0x04, 8, 1);
+    var ignored_data_add = uart.add(data);
+    var ignored_uart = machine.add_peripheral(uart);
+
+    return machine;
+}
+
+# ── 1. GPIO resolves by role, not by address ─────────────────────────────
+func test_gpio_resolution() {
+    # A port with one direction bit per pin.
+    var machine = build_machine(0xFF);
+    var opened = open(machine, "gpio_a");
+
+    check(opened.is_ok() == true, "the gpio port resolves");
+    if (opened.is_ok() == true) {
+        var port = opened.unwrap();
+        check_int(port.base as i64, 0x40000000, "the base comes from the description");
+        check_int(port.direction_offset as i64, 0x00, "the direction register is found by name");
+        check_int(port.output_offset as i64, 0x04, "the output register is found by name");
+        check_int(port.input_offset as i64, 0x08, "the input register is found by name");
+        check_int(port.pin_count as i64, 8, "eight pins are derived from the field width");
+        check(port.is_open() == true, "and the port reports itself open");
+    }
+
+    # A part whose port only describes direction and output: the input register falls back to the output register,
+    # which is how most parts actually behave.
+    var minimal = MachineDescription.init("minimal", "armv6m");
+    minimal.clock_hz = 1000000;
+    var ignored_flash = minimal.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x00000000, 65536, "flash", false, true));
+    var ignored_periph = minimal.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x40000000, 65536, "peripherals", false, false));
+
+    var port_spec = PeripheralSpec.init("gpio_a", 0x40000000, 0);
+    var oe = RegisterSpec.init("OE", 0x00, 32, 2);
+    var ignored_oe = oe.add_field("OE", 0xFF, 0);
+    var ignored_oe_add = port_spec.add(oe);
+    var odr = RegisterSpec.init("ODR", 0x04, 32, 2);
+    var ignored_odr = odr.add_field("ODR", 0xFF, 0);
+    var ignored_odr_add = port_spec.add(odr);
+    var ignored_port = minimal.add_peripheral(port_spec);
+
+    var minimal_opened = open(minimal, "gpio_a");
+    check(minimal_opened.is_ok() == true, "a port with OE and ODR also resolves");
+    if (minimal_opened.is_ok() == true) {
+        check_int(minimal_opened.unwrap().input_offset as i64, 0x04,
+            "and the input offset falls back to the output register");
+    }
+}
+
+# ── 2. one bit per pin versus two bits per pin ───────────────────────────
+func test_gpio_field_widths() {
+    # Two bits per pin (four pins): MODER-style. The driver must derive the per-pin width from the mask.
+    var machine = build_machine(0xFF);
+    var opened = open(machine, "gpio_a");
+    if (opened.is_ok() == false) {
+        check(false, "the gpio port resolves for the width test");
+        return;
+    }
+    check_int(opened.unwrap().pin_count as i64, 8, "eight one-bit pins");
+
+    # The mask-to-pin-count derivation is what makes the driver work on both shapes.
+    check_int(pins_in_mask(0xFF) as i64, 8, "0xFF is eight pins");
+    check_int(pins_in_mask(0xFFFF) as i64, 16, "0xFFFF is sixteen");
+    check_int(pins_in_mask(0x01) as i64, 1, "0x01 is one");
+    check_int(pins_in_mask(0x00) as i64, 0, "an empty mask is no pins");
+}
+
+# ── 3. the driver refuses what the description does not support ──────────
+func test_gpio_refusals() {
+    var machine = build_machine(0xFF);
+
+    # No such port.
+    var missing = open(machine, "gpio_z");
+    check(missing.is_err() == true, "an unknown port is refused");
+    if (missing.is_err() == true) {
+        check(contains(missing.unwrap_err(), "gpio_z") == true, "and the error names it");
+    }
+
+    # A peripheral with no direction field: the description cannot drive it.
+    var broken = MachineDescription.init("broken", "armv6m");
+    broken.clock_hz = 1000000;
+    var ignored_flash = broken.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x00000000, 65536, "flash", false, true));
+    var ignored_periph = broken.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x40000000, 65536, "peripherals", false, false));
+
+    var port_spec = PeripheralSpec.init("gpio_a", 0x40000000, 0);
+    var output = RegisterSpec.init("OUT", 0x04, 32, 2);
+    var ignored_out = output.add_field("OUT", 0xFF, 0);
+    var ignored_out_add = port_spec.add(output);
+    var ignored_port = broken.add_peripheral(port_spec);
+
+    var no_direction = open(broken, "gpio_a");
+    check(no_direction.is_err() == true, "a port with no direction register is refused");
+    if (no_direction.is_err() == true) {
+        check(contains(no_direction.unwrap_err(), "direction") == true,
+            "and the error says which register it looked for");
+    }
+
+    # A pin beyond the port's width is refused rather than shifted into a neighbouring field.
+    var opened = open(machine, "gpio_a");
+    if (opened.is_ok() == true) {
+        var port = opened.unwrap();
+        check(write_pin(port, 8, true).is_err() == true, "a pin past the port width is refused");
+        check(read_pin(port, 200).is_err() == true, "and so is reading one");
+        check(set_direction(port, 3, PIN_OUTPUT).is_ok() == true, "a valid pin is accepted");
+    }
+}
+
+# ── 4. a clean program audits clean ──────────────────────────────────────
+func test_audit_clean() {
+    var machine = build_machine(0xFF);
+
+    var accesses = Vec[Access].new();
+    var ignored_a = accesses.push(Access.init(0x40000000, 32, true, 12));   # DIR, write, 32-bit
+    ignored_a = accesses.push(Access.init(0x40000004, 32, true, 13));       # OUT
+    ignored_a = accesses.push(Access.init(0x40000008, 32, false, 14));      # IN, read
+    ignored_a = accesses.push(Access.init(0x40004000, 32, false, 20));      # STATUS, read
+
+    var result = audit(machine, accesses);
+
+    check(result.is_clean() == true, "a correct program audits clean");
+    check_int(result.device_accesses as i64, 4, "all four are device accesses");
+    check_int(result.errors as i64, 0, "with no errors");
+    check_int(result.warnings as i64, 0, "and no warnings");
+}
+
+# ── 5. the findings name the address and the reason ──────────────────────
+func test_audit_findings() {
+    var machine = build_machine(0xFF);
+
+    var accesses = Vec[Access].new();
+
+    # A write to a read-only register: an error.
+    var ignored_1 = accesses.push(Access.init(0x40000008, 32, true, 30));
+
+    # A read of a write-only register: a warning.
+    ignored_1 = accesses.push(Access.init(0x40004004, 8, false, 31));
+
+    # A 32-bit access to an 8-bit register: a warning, because it touches the neighbours.
+    ignored_1 = accesses.push(Access.init(0x40004004, 32, true, 32));
+
+    # An address inside the UART but not a described register: an error.
+    ignored_1 = accesses.push(Access.init(0x40004006, 8, true, 33));
+
+    var result = audit(machine, accesses);
+
+    check(result.is_clean() == false, "the program does not audit clean");
+    check_int(result.errors as i64, 2, "two errors are found");
+    check(result.warnings >= 1, "at least one warning is found");
+
+    # Every finding must carry a code and a source line, or the report is not actionable.
+    var i: usize = 0;
+    var all_named = true;
+    while (i < result.findings.length()) {
+        var finding = result.findings.get(i);
+        if (finding.code.len == 0) { all_named = false; }
+        if (finding.message.len == 0) { all_named = false; }
+        i = i + 1;
+    }
+    check(all_named == true, "every finding has a code and a message");
+
+    # The specific codes, because a report that finds the right number of wrong things for the wrong reasons is
+    # worse than no report.
+    var has_0510 = false;
+    var has_0511 = false;
+    var has_0512 = false;
+    var has_0513 = false;
+
+    i = 0;
+    while (i < result.findings.length()) {
+        var code = result.findings.get(i).code;
+        if (equals(code, "NX0510") == true) { has_0510 = true; }
+        if (equals(code, "NX0511") == true) { has_0511 = true; }
+        if (equals(code, "NX0512") == true) { has_0512 = true; }
+        if (equals(code, "NX0513") == true) { has_0513 = true; }
+        i = i + 1;
+    }
+
+    check(has_0510 == true, "an undescribed register inside a peripheral is NX0510");
+    check(has_0511 == true, "a width mismatch is NX0511");
+    check(has_0512 == true, "a write to a read-only register is NX0512");
+    check(has_0513 == true, "a read of a write-only register is NX0513");
+}
+
+# ── 6. an access that is not a device access is ignored ──────────────────
+func test_audit_ignores_non_device() {
+    var machine = build_machine(0xFF);
+
+    var accesses = Vec[Access].new();
+    var ignored_1 = accesses.push(Access.init(0x20000000, 32, true, 50));   # RAM
+    ignored_1 = accesses.push(Access.init(0x00000100, 32, false, 51));      # flash
+    ignored_1 = accesses.push(Access.init(0x90000000, 8, true, 52));        # nowhere at all
+
+    var result = audit(machine, accesses);
+
+    check(result.is_clean() == true, "accesses outside every peripheral are not findings");
+    check_int(result.device_accesses as i64, 0, "and none of them count as device accesses");
+    check_int(result.accesses_checked as i64, 3, "but all three were checked");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

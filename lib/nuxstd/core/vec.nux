@@ -1,0 +1,204 @@
+# nuxstd::core::vec — a growable array, in Nux, on the Nux heap
+#
+# The heap-backed container, for the hosted path. Flight profiles (P1 and above)
+# use the fixed-capacity containers in `std/bounded` instead, and the checker
+# rejects this type there — which is why this file can be written for
+# convenience without weakening any safety claim.
+#
+# Two rules keep it honest:
+#   * every operation that can fail returns a Result, and the failure is
+#     "out of memory" — never a silent truncation;
+#   * growth is explicit: `reserve` is public, so a caller can preallocate and
+#     avoid the reallocation that a real-time path cannot afford.
+
+@[no_std]
+
+import "core/result";
+import "core/mem";
+
+class Vec[T] {
+    var buffer: *T;
+    var len: usize;
+    var capacity: usize;
+
+    func new() -> Vec[T] {
+        return Vec[T] { buffer: 0, len: 0, capacity: 0 };
+    }
+
+    func with_capacity(elements: usize) -> Result[Vec[T], &str> {
+        var v = Vec[T] { buffer: 0, len: 0, capacity: 0 };
+        var room = v.reserve(elements);
+        if (room.is_err()) {
+            return Result[Vec[T], &str].err_val("out of memory");
+        }
+        return Result[Vec[T], &str].ok_val(v);
+    }
+
+    # Ensure room for `extra` more elements. Doubling keeps appends amortised
+    # constant time; the caller can also reserve exactly, when it knows.
+    func reserve(&mut self, extra: usize) -> Result[void, &str> {
+        var needed = this.len + extra;
+        if (needed <= this.capacity) { return Result[void, &str].ok_val(void); }
+
+        var wanted = this.capacity * 2;
+        if (wanted < needed) { wanted = needed; }
+        if (wanted < 4) { wanted = 4; }
+
+        var bytes = wanted * sizeof_element[T]();
+        var old_bytes = this.capacity * sizeof_element[T]();
+        var fresh = mem.realloc(this.buffer as *u8, old_bytes, bytes);
+        if (fresh.is_none()) {
+            return Result[void, &str].err_val("out of memory");
+        }
+        this.buffer = fresh.unwrap() as *T;
+        this.capacity = wanted;
+        return Result[void, &str].ok_val(void);
+    }
+
+    func push(&mut self, value: T) -> Result[void, &str> {
+        var room = this.reserve(1);
+        if (room.is_err()) { return room; }
+        *(this.buffer + this.len) = value;
+        this.len = this.len + 1;
+        return Result[void, &str].ok_val(void);
+    }
+
+    func pop(&mut self) -> Option[T] {
+        if (this.len == 0) { return Option[T].none_val(); }
+        this.len = this.len - 1;
+        return Option[T].some_val(*(this.buffer + this.len));
+    }
+
+    # Bounds-checked read. In P2/P3 this becomes a proof obligation, so verified
+    # code pays nothing for it; in P0 it is a branch and a fault.
+    func get(&self, index: usize) -> Option[T] {
+        if (index >= this.len) { return Option[T].none_val(); }
+        return Option[T].some_val(*(this.buffer + index));
+    }
+
+    # Proven read: the caller has established `index < len`.
+    func at(&self, index: usize) -> T
+        requires { index < self.len }
+    {
+        return *(this.buffer + index);
+    }
+
+    func set(&mut self, index: usize, value: T) -> Result[void, &str> {
+        if (index >= this.len) { return Result[void, &str].err_val("index out of bounds"); }
+        *(this.buffer + index) = value;
+        return Result[void, &str].ok_val(void);
+    }
+
+    # Insert keeping order. The shift is a backward loop, which is the only way
+    # to move the tail without overwriting the element that is about to be
+    # written.
+    func insert(&mut self, index: usize, value: T) -> Result[void, &str> {
+        if (index > this.len) { return Result[void, &str].err_val("index out of bounds"); }
+        var room = this.reserve(1);
+        if (room.is_err()) { return room; }
+
+        var i = this.len;
+        while (i > index) {
+            *(this.buffer + i) = *(this.buffer + (i - 1));
+            i = i - 1;
+        }
+        *(this.buffer + index) = value;
+        this.len = this.len + 1;
+        return Result[void, &str].ok_val(void);
+    }
+
+    func remove(&mut self, index: usize) -> Option[T] {
+        if (index >= this.len) { return Option[T].none_val(); }
+        var removed = *(this.buffer + index);
+
+        var i = index;
+        while (i + 1 < this.len) {
+            *(this.buffer + i) = *(this.buffer + (i + 1));
+            i = i + 1;
+        }
+        this.len = this.len - 1;
+        return Option[T].some_val(removed);
+    }
+
+    # Append every element of a borrowed slice.
+    func extend_from_slice(&mut self, source: &[T]) -> Result[void, &str> {
+        var room = this.reserve(source.len);
+        if (room.is_err()) { return room; }
+
+        var i: usize = 0;
+        while (i < source.len) {
+            *(this.buffer + this.len + i) = source[i];
+            i = i + 1;
+        }
+        this.len = this.len + source.len;
+        return Result[void, &str].ok_val(void);
+    }
+
+    # A borrowed view of the contents. Valid until the next push.
+    func slice(&self) -> &[T] {
+        return slice_from_raw(this.buffer, this.len);
+    }
+
+    # Insertion sort. Chosen over quicksort because its worst case is O(n²) but
+    # its worst case is *known* — no adversarial input makes it quadratic-with-a-
+    # bad-constant, and the recursion in quicksort is one more thing the stack
+    # analysis has to bound.
+    func sort_by(&mut self, less: func(T, T) -> bool) {
+        var i: usize = 1;
+        while (i < this.len) {
+            var key = *(this.buffer + i);
+            var j = i;
+            while (j > 0 && less(key, *(this.buffer + (j - 1))) == true) {
+                *(this.buffer + j) = *(this.buffer + (j - 1));
+                j = j - 1;
+            }
+            *(this.buffer + j) = key;
+            i = i + 1;
+        }
+        return;
+    }
+
+    # Linear search. A hash map is the right structure for large lookups; for the
+    # tens of elements a compiler's tables usually hold, this is faster and has
+    # no hash function to get wrong.
+    func position_of(&self, equal: func(T) -> bool) -> Option[usize] {
+        var i: usize = 0;
+        while (i < this.len) {
+            if (equal(*(this.buffer + i)) == true) {
+                return Option[usize].some_val(i);
+            }
+            i = i + 1;
+        }
+        return Option[usize].none_val();
+    }
+
+    func clear(&mut self) {
+        this.len = 0;
+        return;
+    }
+
+    func is_empty(&self) -> bool {
+        return this.len == 0;
+    }
+
+    func length(&self) -> usize {
+        return this.len;
+    }
+
+    # Release the buffer. Explicit, as with String: no destructor, no collector.
+    func free(&mut self) {
+        if (this.buffer != 0) {
+            var ignored = mem.dealloc(this.buffer as *u8);
+        }
+        this.buffer = 0;
+        this.len = 0;
+        this.capacity = 0;
+        return;
+    }
+}
+
+@[builtin = "sizeof_element"]
+func sizeof_element[T]() -> usize;
+
+@[builtin = "slice_from_raw"]
+func slice_from_raw[T](pointer: *T, len: usize) -> &[T];

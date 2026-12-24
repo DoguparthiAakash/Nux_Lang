@@ -1,0 +1,191 @@
+# nuxstd::core::panic — the fault path, with no allocation and no libc
+#
+# When something goes wrong badly enough to stop, this runs. It must therefore
+# work when the heap is corrupted, when the stack is nearly full, and when the
+# console is the only working peripheral. That rules out formatting through
+# String, and it rules out anything that allocates.
+#
+# What happens depends on the target:
+#   * hosted: write the fault to stderr through a static buffer, then exit 101.
+#   * bare metal: write to the blackbox, then enter the safe state. Never halt
+#     silently — a silent halt is indistinguishable from a hang, and the next
+#     reset has no evidence in it.
+#
+# The message format is fixed and short on purpose: a fault handler that prints
+# three lines may not get the third one out before the watchdog fires.
+
+@[no_std]
+
+import "core/sys";
+import "core/fmt";
+import "core/result";
+
+# ─── Fault codes ───────────────────────────────────────────────────────────
+
+# The compiler and stdlib raise these. Numbers are stable so a crash log can be
+# decoded without symbols — which matters, because a stripped flight image has no
+# symbols to decode with.
+const FAULT_NONE: u16            = 0x0000;
+const FAULT_UNWRAP_NONE: u16     = 0x0101;
+const FAULT_UNWRAP_ERR: u16      = 0x0102;
+const FAULT_UNWRAP_OK: u16       = 0x0103;
+const FAULT_BOUNDS: u16          = 0x0104;
+const FAULT_OVERFLOW: u16        = 0x0105;
+const FAULT_ALLOC: u16           = 0x0106;
+const FAULT_DIVIDE_ZERO: u16     = 0x0107;
+const FAULT_ASSERT: u16          = 0x0201;
+const FAULT_UNREACHABLE: u16     = 0x0202;
+const FAULT_CONTRACT: u16        = 0x0203;
+const FAULT_CONTRACT_POST: u16   = 0x0204;
+const FAULT_ASSUMPTION: u16      = 0x0205;
+const FAULT_STACK_GUARD: u16     = 0x0301;
+const FAULT_HEAP_CORRUPT: u16    = 0x0302;
+const FAULT_IO: u16              = 0x0401;
+const FAULT_INTERNAL: u16        = 0x0500;
+
+# Human-readable name for a fault code. A table, not a match with logic: this
+# must work when nothing else does.
+func fault_name(code: u16) -> &str {
+    if (code == FAULT_UNWRAP_NONE) { return "unwrap of None"; }
+    if (code == FAULT_UNWRAP_ERR) { return "unwrap of Err"; }
+    if (code == FAULT_UNWRAP_OK) { return "unwrap_err of Ok"; }
+    if (code == FAULT_BOUNDS) { return "index out of bounds"; }
+    if (code == FAULT_OVERFLOW) { return "arithmetic overflow"; }
+    if (code == FAULT_ALLOC) { return "allocation failed"; }
+    if (code == FAULT_DIVIDE_ZERO) { return "division by zero"; }
+    if (code == FAULT_ASSERT) { return "assertion failed"; }
+    if (code == FAULT_UNREACHABLE) { return "reached unreachable code"; }
+    if (code == FAULT_CONTRACT) { return "precondition violated"; }
+    if (code == FAULT_CONTRACT_POST) { return "postcondition violated"; }
+    if (code == FAULT_ASSUMPTION) { return "unsafe assumption violated"; }
+    if (code == FAULT_STACK_GUARD) { return "stack guard hit"; }
+    if (code == FAULT_HEAP_CORRUPT) { return "heap corrupted"; }
+    if (code == FAULT_IO) { return "i/o failure"; }
+    return "internal fault";
+}
+
+# ─── Fault record ──────────────────────────────────────────────────────────
+
+# What is known at the moment of failure. Filled before the message is written,
+# so a fault during the fault handler still has something to report.
+class FaultReport {
+    var code: u16;
+    var file: &str;
+    var line: u32;
+    var function: &str;
+    var value_a: usize;
+    var value_b: usize;
+
+    func init(c: u16) {
+        this.code = c;
+        this.file = "?";
+        this.line = 0;
+        this.function = "?";
+        this.value_a = 0;
+        this.value_b = 0;
+    }
+}
+
+var LAST_FAULT: FaultReport = FaultReport.init(0);
+var FAULT_COUNT: u32 = 0;
+
+# ─── The handler ───────────────────────────────────────────────────────────
+
+# Report a fault and stop. This is the function every `unwrap`, every bounds
+# check and every failed contract calls.
+#
+# It writes through a 256-byte stack buffer and a direct syscall — no heap, no
+# String, no formatter that could fail.
+func nux_fault(code: u16) -> never {
+    LAST_FAULT.code = code;
+    FAULT_COUNT = FAULT_COUNT + 1;
+
+    write_fault_line(code);
+    flush_and_die(code);
+}
+
+# The richer entry point: the compiler emits a call to this when it can supply
+# source information, which is every case in a debug build and none in a release
+# build (where the message is not worth the flash).
+func nux_fault_at(code: u16, file: &str, line: u32, function: &str) -> never {
+    LAST_FAULT.code = code;
+    LAST_FAULT.file = file;
+    LAST_FAULT.line = line;
+    LAST_FAULT.function = function;
+    FAULT_COUNT = FAULT_COUNT + 1;
+
+    write_fault_line(code);
+    write_location(file, line, function);
+    flush_and_die(code);
+}
+
+func write_fault_line(code: u16) {
+    var scratch: [u8; 256];
+    var sink = Sink.init(&scratch, 256);
+
+    sink.put_str("fault: 0x");
+    sink.put_hex(sink, code as u64, 4);
+    sink.put_str(" ");
+    sink.put_str(fault_name(code));
+    sink.put_byte(10);
+
+    var ignored = sys.write_all(sys.FD_STDERR, &scratch, sink.len);
+    return;
+}
+
+func write_location(file: &str, line: u32, function: &str) {
+    var scratch: [u8; 256];
+    var sink = Sink.init(&scratch, 256);
+
+    sink.put_str("  at ");
+    sink.put_str(function);
+    sink.put_str(" (");
+    sink.put_str(file);
+    sink.put_byte(58);        # ':'
+    sink.put_u32(sink, line);
+    sink.put_str(")");
+    sink.put_byte(10);
+
+    var ignored = sys.write_all(sys.FD_STDERR, &scratch, sink.len);
+    return;
+}
+
+func flush_and_die(code: u16) -> never {
+    # On bare metal there is no exit: enter the safe state, which the application
+    # provides. It must be total and allocation-free — the checker enforces both.
+    if (sys.is_baremetal() == true) {
+        baremetal_safe_state(code);
+    }
+    sys.exit(101);
+}
+
+# ─── Assertions ────────────────────────────────────────────────────────────
+
+# Assert in a debug build. In a release build the compiler removes the call
+# entirely, because a check whose condition is proven has no work to do.
+func assert(condition: bool, code: u16) {
+    if (condition == false) {
+        nux_fault(code);
+    }
+    return;
+}
+
+func assert_eq(a: usize, b: usize, code: u16) {
+    if (a != b) {
+        LAST_FAULT.value_a = a;
+        LAST_FAULT.value_b = b;
+        nux_fault(code);
+    }
+    return;
+}
+
+func unreachable() -> never {
+    nux_fault(FAULT_UNREACHABLE);
+}
+
+# ─── Bare-metal hook ───────────────────────────────────────────────────────
+
+# The application's terminal state. Declared here so the panic path does not
+# depend on the whole fault library.
+@[builtin = "nux_baremetal_safe_state"]
+func baremetal_safe_state(code: u16) -> never;

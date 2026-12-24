@@ -1,0 +1,401 @@
+# nux_codegen/build — MIR in, a flashable image out
+#
+# This is the function a build actually calls. Everything below it already exists — allocation, encoding, symbols,
+# section layout, the image format, the checksum — and this module puts them in the only order that works:
+#
+#   1. **emit** every function to bytes, and refuse the module if any operation had no encoding;
+#   2. **collect symbols**, with their section and offset, because a linker and a debugger both need them;
+#   3. **lay out sections** in the order the hardware expects: the vector table first, then code, then read-only data,
+#      then initialised data, then bss;
+#   4. **build the image** and check it against the target's memory, before anything is written to a file.
+#
+# The order is not arbitrary and the step that is easiest to skip is the last one. An image that overflows flash is a
+# file that programs fine and does not run; validating before writing turns that into a build error with a number in
+# it.
+#
+# What this does not do: link against other modules. `nux_backend/link.nux` does that, and it takes objects rather than
+# an emitted module. The split is deliberate: one module to bytes is a code generation problem, several modules into
+# one image is a symbol resolution problem, and they fail for different reasons.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "nux_lower/mir";
+import "nux_hw/encode";
+import "nux_hw/disassemble";
+import "nux_backend/symbols";
+import "nux_compat/abi";
+import "nux_codegen/emit";
+import "nux_codegen/image";
+import "nux_codegen/elf64";
+import "nux_self/cache";
+
+# ─── Result ────────────────────────────────────────────────────────────────
+
+# What a build produced, or why it did not.
+class BuildResult {
+    var ok: bool;
+    var image;                  # the Image, or 0
+    var code_bytes: u32;
+    var rodata_bytes: u32;
+    var data_bytes: u32;
+    var bss_bytes: u32;
+    var function_count: u32;
+    var checksum: u32;
+    var problem: &str;          # the first thing that went wrong, in words a person can act on
+
+    # The 64-bit ELF, when the target is 64-bit. A 32-bit target has none: its image is a flat binary or an ELF32 from
+    # `image.nux`, and wrapping that in a 64-bit header would produce a file no loader expects.
+    var executable: Vec[u8];
+    var has_executable: bool;
+
+    func init() {
+        return BuildResult {
+            ok: false,
+            image: 0,
+            code_bytes: 0,
+            rodata_bytes: 0,
+            data_bytes: 0,
+            bss_bytes: 0,
+            function_count: 0,
+            checksum: 0,
+            problem: "",
+            executable: Vec[u8].new(),
+            has_executable: false
+        };
+    }
+
+    func fail(reason: &str) {
+        this.ok = false;
+        this.problem = reason;
+        return this;
+    }
+
+    func total_flash(&self) -> u32 {
+        return this.code_bytes + this.rodata_bytes + this.data_bytes;
+    }
+
+    func total_ram(&self) -> u32 {
+        return this.data_bytes + this.bss_bytes;
+    }
+}
+
+# ─── Build ─────────────────────────────────────────────────────────────────
+
+# A description of what is being built, kept separate from the MIR so a caller can build the same module for several
+# parts without touching the module.
+class BuildOptions {
+    var arch: &str;
+    var entry_symbol: &str;
+    var edition: u32;
+    var rodata: Vec[u8];        # constant data the caller wants in the image
+    var data: Vec[u8];          # initialised data
+    var bss_bytes: u32;
+
+    func init(architecture: &str, entry: &str) -> BuildOptions {
+        return BuildOptions {
+            arch: architecture,
+            entry_symbol: entry,
+            edition: 2026,
+            rodata: Vec[u8].new(),
+            data: Vec[u8].new(),
+            bss_bytes: 0
+        };
+    }
+}
+
+# Build a module into an image.
+#
+# Every failure returns a `BuildResult` with a sentence in it rather than an error code, because a build that fails
+# has to tell someone what to do next: which operation had no encoding, which target was missing, which section
+# overflowed.
+func build_module(module, options, target) -> BuildResult {
+    var result = BuildResult.init();
+
+    # 1. Emit. An operation with no encoding stops the build here, because the alternative is an image with a hole in
+    #    it that runs off the end of a function.
+    var emitted = emit_module(module, options.arch);
+    if (emitted.is_complete() == false) {
+        var reason = "no encoder for: ";
+        var i: usize = 0;
+        while (i < emitted.refused.length()) {
+            reason = reason + emitted.refused.get(i) + " ";
+            i = i + 1;
+        }
+        return result.fail(reason);
+    }
+
+    if (emitted.functions.length() == 0) {
+        return result.fail("the module has no functions to emit");
+    }
+
+    # 2. Symbols: one per function, in the text section, at the offset the emitter assigned.
+    var table = SymbolTable.new();
+    var i: usize = 0;
+    while (i < emitted.functions.length()) {
+        var function = emitted.functions.get(i);
+        # Declared global, because a function that the image calls must be visible to the linker and to a debugger.
+        var symbol = table.declare(function.name, SYMBOL_KIND_FUNCTION, module_name_of(module));
+        symbol.offset = emitted.symbol_offsets.get(i);
+        symbol.section = 1;      # .text
+        symbol.size = function.size() as u32;
+        symbol.is_defined = true;
+        i = i + 1;
+    }
+
+    # The entry point must exist, or the image has no defined place to start. This is the check that catches a target
+    # descriptor pointing at a symbol the program never defined.
+    var entry_offset = emitted.symbol_offset(options.entry_symbol);
+    if (entry_offset < 0) {
+        return result.fail("entry symbol '" + options.entry_symbol + "' is not in the module");
+    }
+
+    # 3. Sections: code, then the caller's read-only and initialised data, then bss counted but not stored.
+    var text_bytes = Vec[u8].new();
+    i = 0;
+    while (i < emitted.functions.length()) {
+        append_bytes(text_bytes, emitted.functions.get(i).bytes);
+        i = i + 1;
+    }
+
+    result.code_bytes = text_bytes.length() as u32;
+    result.rodata_bytes = options.rodata.length() as u32;
+    result.data_bytes = options.data.length() as u32;
+    result.bss_bytes = options.bss_bytes;
+    result.function_count = emitted.functions.length() as u32;
+
+    # 4. The image, then the checksum over the bytes that will be programmed.
+    var entry_address = target.flash_base + (entry_offset as u32);
+    var image = build(text_bytes, options.rodata, options.data, options.bss_bytes,
+        table, entry_address, arch_id(options.arch), options.edition);
+
+    result.checksum = image_checksum(image);
+    result.image = image;
+
+    # 4b. A 64-bit target gets a 64-bit ELF. Emitting ELF32 for rv64gc produces a file whose entry point does not fit its own
+    #     header, and the failure surfaces in somebody's loader rather than in this build.
+    if (target.word_bits == 64) {
+        var executable = write_elf64(text_bytes, Elf64Options.init(
+            entry_address as u64, target.flash_base as u64, machine_for(options.arch)));
+
+        if (executable.is_err()) {
+            return result.fail(executable.err());
+        }
+
+        result.executable = executable.unwrap();
+        result.has_executable = true;
+    }
+
+    # 5. Validate against the target's memory. Before this point the build has produced bytes; after it, the bytes are
+    #    known to fit somewhere.
+    var problems = validate(image, target);
+    if (problems.length() > 0) {
+        return result.fail(problems.get(0));
+    }
+
+    result.ok = true;
+    return result;
+}
+
+# ─── Cached build ──────────────────────────────────────────────────────────
+
+# What a cached build returns. `was_cached` is the number a build report shows, and the artifact path is what a linker needs
+# when the object came from the cache rather than from this run.
+class CachedBuild {
+    var result;
+    var was_cached: bool;
+    var artifact: &str;
+
+    func init(r, cached: bool, path: &str) {
+        return CachedBuild { result: r, was_cached: cached, artifact: path };
+    }
+}
+
+# Build a module, or take it from the cache.
+#
+# The key is built from everything that can change the output — see `nux_self/cache.nux`, where the three easily-forgotten
+# inputs are argued. On a hit this returns the recorded sizes and the artifact path without compiling; on a miss it compiles,
+# stores, and returns what it built.
+#
+# The one thing a cache must never do is return a result whose artifact is gone. That is why a hit is reported with the path
+# rather than with an image: the linker reads the file, and a missing file fails there with a message about the file.
+func build_cached(module, options, target, cache, source_text, imports, artifact_path, now_ms) -> CachedBuild {
+    var key = CacheKey.init(module_name_of(module));
+    key.compiler_version = "0.6.0";
+    key.edition = options.edition;
+    key.profile = "P0";
+    key.target = options.arch;
+    key.source = source_text;
+    key.options = options.entry_symbol;
+    key.imports = imports;
+
+    var cache_key = key_of(key);
+    var entry = lookup(cache, cache_key);
+
+    if (entry != 0) {
+        # A hit: the sizes are what the object was when it was stored, and the path is where it lives.
+        var result = BuildResult.init();
+        result.ok = true;
+        result.code_bytes = entry.size;
+        result.checksum = 0;
+
+        return CachedBuild.init(result, true, entry.artifact);
+    }
+
+    var built = build_module(module, options, target);
+
+    # Only a successful build is worth storing: a cache of failures would make a transient error permanent.
+    if (built.ok == true) {
+        store(cache, cache_key, artifact_path, built.code_bytes, now_ms);
+    }
+
+    return CachedBuild.init(built, false, artifact_path);
+}
+
+# ─── Checksum ──────────────────────────────────────────────────────────────
+
+# CRC-32 over the image's stored bytes: code, read-only data and initialised data. Bss is excluded because it does
+# not exist in the file — it is zeroed by startup, and a checksum over it would describe something that is not in the
+# image.
+#
+# The same polynomial as the model files and the configuration store, so one implementation covers all three and a
+# reviewer only has to trust one.
+func image_checksum(image) -> u32 {
+    var crc: u32 = 0xFFFFFFFF;
+
+    var i: usize = 0;
+    while (i < image.text.length()) {
+        crc = crc ^ (image.text.get(i) as u32);
+        crc = crc_step(crc);
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < image.rodata.length()) {
+        crc = crc ^ (image.rodata.get(i) as u32);
+        crc = crc_step(crc);
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < image.data.length()) {
+        crc = crc ^ (image.data.get(i) as u32);
+        crc = crc_step(crc);
+        i = i + 1;
+    }
+
+    return crc ^ 0xFFFFFFFF;
+}
+
+# Eight rounds of the CRC-32 polynomial, in one function so the two loops above read as what they are.
+func crc_step(crc: u32) -> u32 {
+    var value = crc;
+    var bit: u32 = 0;
+
+    while (bit < 8) {
+        if ((value & 1) != 0) {
+            value = (value >> 1) ^ 0xEDB88320;
+        } else {
+            value = value >> 1;
+        }
+        bit = bit + 1;
+    }
+    return value;
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+# The build report: what was produced, how big it is, and whether it fits.
+func report(build_result, target) {
+    if (build_result.ok == false) {
+        print("build failed: ", build_result.problem, "\n");
+        return;
+    }
+
+    print("built ", u32_text(build_result.function_count), " functions for ", target.name, "\n");
+    print("  code    ", u32_text(build_result.code_bytes), " bytes\n");
+    print("  rodata  ", u32_text(build_result.rodata_bytes), " bytes\n");
+    print("  data    ", u32_text(build_result.data_bytes), " bytes\n");
+    print("  bss     ", u32_text(build_result.bss_bytes), " bytes (not stored)\n");
+    print("  flash   ", u32_text(build_result.total_flash()), " of ",
+          u32_text(target.flash_size), " bytes used\n");
+    print("  ram     ", u32_text(build_result.total_ram()), " of ",
+          u32_text(target.ram_size), " bytes used\n");
+    print("  checksum 0x", hex(build_result.checksum), "\n");
+    return;
+}
+
+# The one-line form for CI, where a line per build is all anyone reads.
+func summary_line(build_result) -> &str {
+    if (build_result.ok == false) {
+        return "build failed: " + build_result.problem;
+    }
+    return "built " + u32_text(build_result.total_flash()) + " B flash, "
+        + u32_text(build_result.total_ram()) + " B RAM, checksum 0x" + hex(build_result.checksum);
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+# The image stores an architecture id; the emitter takes a name. One conversion, so the two cannot drift.
+func arch_id(name: &str) -> u32 {
+    if (equals(name, "armv6m") == true) { return 1; }
+    if (equals(name, "armv7m") == true) { return 2; }
+    if (equals(name, "riscv32") == true) { return 3; }
+    if (equals(name, "riscv64") == true) { return 4; }
+    if (equals(name, "avr8") == true) { return 5; }
+    return 0;
+}
+
+# The module name for symbol mangling. Taken from the first function's name when the module does not carry one, so a
+# single-module build still produces readable symbols.
+func module_name_of(module) -> &str {
+    return "nux";
+}
+
+# ELF symbol kind for a function (STT_FUNC). Named rather than written as a bare 2, because a reader should not have to
+# know the ELF constants to check this line.
+const SYMBOL_KIND_FUNCTION: u8 = 2;
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func append_bytes(destination, source) {
+    var i: usize = 0;
+    while (i < source.length()) {
+        var ignored = destination.push(source.get(i));
+        i = i + 1;
+    }
+    return;
+}
+
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

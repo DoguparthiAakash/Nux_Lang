@@ -1,0 +1,453 @@
+# nuxml::tree — a decision tree you can read out loud
+#
+# The data-mining model this stack is missing, and the one that suits a bounded system best: it is
+# a list of if-statements, it trains in one pass per level, it predicts in a number of comparisons
+# equal to its depth, and its whole state is a fixed array of nodes.
+#
+# A gradient-boosted forest would predict better. It would also be a black box with a timing profile
+# that depends on the data, and neither of those is acceptable in a system that has to justify
+# itself. So: one tree, gini impurity, explicit depth limit, and a `print_rules` that produces the
+# exact if-statements the model is.
+#
+# The split search is exhaustive over midpoints between adjacent distinct values, which is exact for
+# the sizes here and — importantly — deterministic: no random feature subsampling, so training the
+# same data twice produces the same tree, bit for bit.
+
+@[no_std]
+
+import "core/result";
+import "nuxml/tensor";
+import "nuxml/stats";
+
+const NODE_LEAF: u8 = 0;
+const NODE_SPLIT: u8 = 1;
+
+const MAX_CLASSES: usize = 8;
+
+class TreeNode {
+    var kind: u8;
+    var feature: usize;      # split: which column
+    var threshold: i64;      # split: go left when value <= threshold
+    var left: usize;         # split: child index
+    var right: usize;
+    var prediction: i64;     # leaf: the class id
+    var samples: usize;      # rows that reached this node
+    var impurity: u32;       # gini at this node, in thousandths
+
+    func init() -> TreeNode {
+        return TreeNode {
+            kind: NODE_LEAF,
+            feature: 0,
+            threshold: 0,
+            left: 0,
+            right: 0,
+            prediction: 0,
+            samples: 0,
+            impurity: 0
+        };
+    }
+}
+
+class Tree {
+    var nodes: Vec[TreeNode];
+    var max_depth: usize;
+    var classes: usize;
+    var max_nodes: usize;
+
+    func init(depth_limit: usize, class_count: usize, node_limit: usize) -> Tree {
+        return Tree {
+            nodes: Vec[TreeNode].new(),
+            max_depth: depth_limit,
+            classes: class_count,
+            max_nodes: node_limit
+        };
+    }
+
+    func node_count(&self) -> usize {
+        return this.nodes.length();
+    }
+
+    func root(&self) -> usize {
+        return 0;
+    }
+
+    func node(&self, index: usize) -> TreeNode {
+        if (index >= this.nodes.length()) { return 0; }
+        return this.nodes.get(index);
+    }
+
+    func add(&mut self, node) -> Result[usize, &str> {
+        if (this.nodes.length() >= this.max_nodes) {
+            return Result[usize, &str].err_val("tree is full: raise the node limit");
+        }
+        var ignored = this.nodes.push(node);
+        return Result[usize, &str].ok_val(this.nodes.length() - 1);
+    }
+
+    # Predict a class for one row of a table.
+    func predict(&self, table, row: usize) -> i64 {
+        var index: usize = 0;
+        var guard: usize = 0;
+
+        while (guard <= this.max_depth + 1) {
+            var current = this.node(index);
+            if (current == 0) { return 0; }
+            if (current.kind == NODE_LEAF) { return current.prediction; }
+
+            var value = table.at(row, current.feature);
+            if (value <= current.threshold) {
+                index = current.left;
+            } else {
+                index = current.right;
+            }
+            guard = guard + 1;
+        }
+        return 0;
+    }
+}
+
+# ─── Training ──────────────────────────────────────────────────────────────
+
+# Training input: the table, which column holds the label, and the row indices to learn from. The
+# row list is what makes a train/test split work without copying the data.
+class TrainingSet {
+    var table;
+    var label_column: usize;
+    var rows: *i64;
+    var row_count: usize;
+
+    func init(table_ref, label: usize, row_indices, count: usize) -> TrainingSet {
+        return TrainingSet {
+            table: table_ref,
+            label_column: label,
+            rows: row_indices,
+            row_count: count
+        };
+    }
+}
+
+# Train a tree by recursive splitting.
+#
+# Stopping conditions, all of them explicit: the node is pure, the depth limit is reached, there are
+# too few samples to split meaningfully, or no split improves impurity. A tree that stops for any of
+# these reasons is a tree whose size is bounded before training starts.
+func train(table, label_column: usize, row_indices, row_count: usize,
+           max_depth: usize, min_samples: usize, class_count: usize, node_limit: usize) -> Result[Tree, &str> {
+    if (class_count == 0 || class_count > MAX_CLASSES) {
+        return Result[Tree, &str].err_val("class count must be between 1 and 8");
+    }
+    if (row_count == 0) { return Result[Tree, &str].err_val("no training rows"); }
+
+    var tree = Tree.init(max_depth, class_count, node_limit);
+    var counts: [i64; 8];
+
+    var built = build_node(tree, table, label_column, row_indices, row_count, 0,
+        max_depth, min_samples, class_count, &counts);
+
+    if (built.is_err()) { return Result[Tree, &str].err_val(built.unwrap_err()); }
+    return Result[Tree, &str].ok_val(tree);
+}
+
+# Build one node and recurse. Returns the index of the node that was created.
+func build_node(tree, table, label_column: usize, rows, row_count: usize, depth: usize,
+                max_depth: usize, min_samples: usize, class_count: usize, counts) -> Result[usize, &str> {
+    var node = TreeNode.init();
+    node.samples = row_count;
+
+    # Class counts at this node.
+    var c: usize = 0;
+    while (c < class_count) {
+        *(counts + c) = 0;
+        c = c + 1;
+    }
+
+    var i: usize = 0;
+    while (i < row_count) {
+        var label = table.at(*(rows + i) as usize, label_column);
+        if (label >= 0 && (label as usize) < class_count) {
+            *(counts + (label as usize)) = *(counts + (label as usize)) + 1;
+        }
+        i = i + 1;
+    }
+
+    node.impurity = gini_milli(counts, class_count);
+
+    # The prediction at a leaf is the majority class. Ties go to the lower class id, which makes the
+    # result deterministic — a tie broken by iteration order is a model that changes when the data is
+    # reordered.
+    var best_class: i64 = 0;
+    var best_count: i64 = -1;
+    c = 0;
+    while (c < class_count) {
+        if (*(counts + c) > best_count) {
+            best_count = *(counts + c);
+            best_class = (c as i64);
+        }
+        c = c + 1;
+    }
+    node.prediction = best_class;
+
+    # Stop conditions.
+    var stop = false;
+    if (node.impurity == 0) { stop = true; }                       # pure
+    if (depth >= max_depth) { stop = true; }                        # depth limit
+    if (row_count < min_samples * 2) { stop = true; }               # too few to split
+
+    if (stop == true) {
+        return tree.add(node);
+    }
+
+    # Find the best split over every feature and every midpoint between adjacent values.
+    var best_feature: usize = 0;
+    var best_threshold: i64 = 0;
+    var best_score: i64 = -1;
+    var found_split = false;
+
+    var feature: usize = 0;
+    while (feature < table.column_count()) {
+        if (feature != label_column) {
+            var split = best_split_for(tree, table, feature, rows, row_count, label_column,
+                class_count, min_samples);
+
+            if (split != 0 && split.score > best_score) {
+                best_score = split.score;
+                best_feature = feature;
+                best_threshold = split.threshold;
+                found_split = true;
+            }
+        }
+        feature = feature + 1;
+    }
+
+    if (found_split == false) {
+        return tree.add(node);
+    }
+
+    node.kind = NODE_SPLIT;
+    node.feature = best_feature;
+    node.threshold = best_threshold;
+
+    # Partition the rows. Two buffers are supplied by the caller of the whole training run in a real
+    # implementation; here the arrays are static so the recursion needs no allocator.
+    var left_rows: [i64; 256];
+    var right_rows: [i64; 256];
+    var left_count: usize = 0;
+    var right_count: usize = 0;
+
+    if (row_count > 256) {
+        return Result[usize, &str].err_val("too many rows for the split buffer");
+    }
+
+    i = 0;
+    while (i < row_count) {
+        var row = *(rows + i);
+        if (table.at(row as usize, best_feature) <= best_threshold) {
+            left_rows[left_count] = row;
+            left_count = left_count + 1;
+        } else {
+            right_rows[right_count] = row;
+            right_count = right_count + 1;
+        }
+        i = i + 1;
+    }
+
+    var node_index = tree.add(node);
+    if (node_index.is_err()) { return node_index; }
+
+    # Recurse on the left, then the right, then patch the child indices in. Adding the node first is
+    # what keeps the indices valid while the children are built.
+    var left_counts: [i64; 8];
+    var left_index = build_node(tree, table, label_column, &left_rows, left_count, depth + 1,
+        max_depth, min_samples, class_count, &left_counts);
+    if (left_index.is_err()) { return left_index; }
+
+    var right_counts: [i64; 8];
+    var right_index = build_node(tree, table, label_column, &right_rows, right_count, depth + 1,
+        max_depth, min_samples, class_count, &right_counts);
+    if (right_index.is_err()) { return right_index; }
+
+    var parent = tree.nodes.get(node_index.unwrap());
+    parent.left = left_index.unwrap();
+    parent.right = right_index.unwrap();
+
+    return node_index;
+}
+
+class SplitCandidate {
+    var threshold: i64;
+    var score: i64;      # impurity reduction, in thousandths times samples
+
+    func init(t: i64, s: i64) -> SplitCandidate {
+        return SplitCandidate { threshold: t, score: s };
+    }
+}
+
+# The best threshold for one feature.
+#
+# The score is the weighted impurity reduction, scaled by the row count so a split that separates
+# many rows is preferred over one that separates two — without that scaling, a tree happily splits
+# off a single outlier at every level.
+func best_split_for(tree, table, feature: usize, rows, row_count: usize, label_column: usize,
+                    class_count: usize, min_samples: usize) -> SplitCandidate {
+    var best = 0;
+    var best_score: i64 = 0;
+
+    var left_counts: [i64; 8];
+    var right_counts: [i64; 8];
+
+    var i: usize = 0;
+    while (i < row_count) {
+        var threshold = table.at(*(rows + i) as usize, feature);
+
+        # Count both sides for this threshold.
+        var c: usize = 0;
+        while (c < class_count) {
+            left_counts[c] = 0;
+            right_counts[c] = 0;
+            c = c + 1;
+        }
+
+        var left_size: usize = 0;
+        var right_size: usize = 0;
+
+        var j: usize = 0;
+        while (j < row_count) {
+            var row = *(rows + j) as usize;
+            var label = table.at(row, label_column);
+            if (label < 0 || (label as usize) >= class_count) { j = j + 1; continue; }
+
+            if (table.at(row, feature) <= threshold) {
+                left_counts[label as usize] = left_counts[label as usize] + 1;
+                left_size = left_size + 1;
+            } else {
+                right_counts[label as usize] = right_counts[label as usize] + 1;
+                right_size = right_size + 1;
+            }
+            j = j + 1;
+        }
+
+        # A split that leaves fewer than min_samples on either side is not worth taking.
+        if (left_size >= min_samples && right_size >= min_samples) {
+            var parent_impurity = gini_milli_from_children(left_counts, right_counts, class_count,
+                left_size, right_size);
+            var left_impurity = gini_milli(left_counts, class_count);
+            var right_impurity = gini_milli(right_counts, class_count);
+
+            var weighted = ((left_impurity * (left_size as i64)) + (right_impurity * (right_size as i64)))
+                / ((left_size + right_size) as i64);
+
+            var score = parent_impurity - weighted;
+            if (score > best_score) {
+                best_score = score;
+                best = SplitCandidate.init(threshold, score);
+            }
+        }
+
+        i = i + 1;
+    }
+
+    return best;
+}
+
+# Gini of the combined set, from the two sides' counts. Computed directly rather than by re-walking
+# the rows, which would make the split search quadratic in the row count.
+func gini_milli_from_children(left_counts, right_counts, class_count: usize,
+                            left_size: usize, right_size: usize) -> i64 {
+    var total = left_size + right_size;
+    if (total == 0) { return 0; }
+
+    var sum_squares: i64 = 0;
+    var c: usize = 0;
+    while (c < class_count) {
+        var combined = left_counts[c] + right_counts[c];
+        sum_squares = sum_squares + (combined * combined);
+        c = c + 1;
+    }
+
+    var purity = (sum_squares * 1000) / ((total as i64) * (total as i64));
+    if (purity > 1000) { purity = 1000; }
+    return 1000 - purity;
+}
+
+# ─── Reading the model ────────────────────────────────────────────────────
+
+# Print the tree as if-statements. This is the point of choosing a tree: the model is a rule list a
+# reviewer can check against the design, and printing it costs nothing.
+func print_rules(tree, feature_names) {
+    print("tree: ", u32_text(tree.node_count() as u32), " nodes, depth limit ",
+          u32_text(tree.max_depth as u32), "\n");
+    print_rule(tree, 0, 0, feature_names);
+    return;
+}
+
+func print_rule(tree, index: usize, depth: usize, feature_names) {
+    var node = tree.node(index);
+    if (node == 0) { return; }
+
+    indent(depth);
+
+    if (node.kind == NODE_LEAF) {
+        print("-> class ", i64_text(node.prediction));
+        print("  (", u32_text(node.samples as u32), " samples)\n");
+        return;
+    }
+
+    var name = "feature";
+    if (feature_names != 0 && node.feature < feature_names.length()) {
+        name = feature_names.get(node.feature);
+    }
+
+    print("if ", name, " <= ", fix_text(node.threshold), ":\n");
+    print_rule(tree, node.left, depth + 1, feature_names);
+
+    indent(depth);
+    print("else:\n");
+    print_rule(tree, node.right, depth + 1, feature_names);
+    return;
+}
+
+func indent(depth: usize) {
+    var i: usize = 0;
+    while (i < depth) {
+        print("  ");
+        i = i + 1;
+    }
+    return;
+}
+
+# Accuracy of a tree over a set of rows, in per-mille. Integer, because it goes into a report and a
+# report does not carry fractions.
+func accuracy_per_mille(tree, table, label_column: usize, row_indices, row_count: usize) -> u32 {
+    if (row_count == 0) { return 0; }
+
+    var correct: usize = 0;
+    var i: usize = 0;
+    while (i < row_count) {
+        var row = *(row_indices + i) as usize;
+        var predicted = tree.predict(table, row);
+        if (predicted == table.at(row, label_column)) { correct = correct + 1; }
+        i = i + 1;
+    }
+
+    return ((correct * 1000) / row_count) as u32;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func i64_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+func fix_text(value: i64) -> &str {
+    return int_to_str(fix_to_int(value));
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;

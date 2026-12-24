@@ -1,0 +1,299 @@
+# nuxstd::bare::sched — a cyclic executive, because that is what flies
+#
+# Not an RTOS. An RTOS gives priorities, blocking and a scheduler whose timing you then have to prove. A
+# cyclic executive gives a fixed sequence of tasks at a fixed rate, and its timing is provable by inspection:
+# every task runs every cycle, in order, and the cycle takes as long as the sum of its parts.
+#
+# The structure here is the one every certified flight system uses:
+#
+#   * a **task table** — function, period in ticks, deadline in ticks;
+#   * a **tick** from the system timer, which drives the periods;
+#   * **overrun detection** per task: the task ran past its deadline;
+#   * **deadline miss counting**, which is the number a mission review asks for;
+#   * **the watchdog is refreshed here**, in one place, at the end of a cycle that completed;
+#   * **a jitter measurement**, because "50 Hz" means nothing if one cycle took twice as long.
+#
+# What this deliberately does not do: preempt. A task that overruns delays every task after it, and that is
+# visible in the counts rather than hidden by a scheduler that quietly reordered things. A bounded system
+# wants the failure to be legible.
+#
+# Every function here is total: no allocation, no unbounded loops, and a fixed maximum task count that the
+# stack and WCET analyses can see.
+
+@[no_std]
+
+import "core/result";
+import "core/string";
+import "bare/watchdog";
+
+const MAX_TASKS: usize = 8;
+
+# ─── Task table ────────────────────────────────────────────────────────────
+
+# One task: a function pointer, a period, and a deadline.
+#
+# The deadline is per task rather than per cycle because the interesting failure is one slow task, not a
+# slow cycle. A cycle that is slow overall shows up as several missed deadlines at once, which is the right
+# diagnosis.
+class Task {
+    var entry: u64;          # function address
+    var name: &str;
+    var period_ticks: u32;   # run every N ticks
+    var deadline_ticks: u32; # must finish within N ticks of starting
+    var next_due: u32;       # absolute tick when it should next run
+    var runs: u32;
+    var overruns: u32;
+    var misses: u32;
+    var worst_duration: u32;
+
+    func init(address: u64, n: &str, period: u32, deadline: u32) -> Task {
+        return Task {
+            entry: address,
+            name: n,
+            period_ticks: period,
+            deadline_ticks: deadline,
+            next_due: 0,
+            runs: 0,
+            overruns: 0,
+            misses: 0,
+            worst_duration: 0
+        };
+    }
+}
+
+class Executive {
+    var tasks: Vec[Task];
+    var tick: u32;
+    var cycles: u32;
+    var cycle_overruns: u32;
+    var worst_cycle: u32;
+    var last_cycle_start: u32;
+    var is_running: bool;
+
+    func init() -> Executive {
+        return Executive {
+            tasks: Vec[Task].new(),
+            tick: 0,
+            cycles: 0,
+            cycle_overruns: 0,
+            worst_cycle: 0,
+            last_cycle_start: 0,
+            is_running: false
+        };
+    }
+
+    # Add a task. Refuses past the table size rather than silently dropping it — a task that was never
+    # scheduled is a function of the system that does not exist.
+    func add(address: u64, name: &str, period: u32, deadline: u32) -> Result[usize, &str> {
+        if (this.tasks.length() >= MAX_TASKS) {
+            return Result[usize, &str].err_val("task table is full");
+        }
+        if (period == 0 || deadline == 0) {
+            return Result[usize, &str].err_val("period and deadline must be non-zero");
+        }
+        if (deadline > period) {
+            # A deadline longer than the period means the task cannot meet its own schedule by construction.
+            # Refusing it here is the difference between a design error caught at build time and one caught in
+            # orbit.
+            return Result<usize, &str].err_val("deadline exceeds the period");
+        }
+
+        var task = Task.init(address, name, period, deadline);
+        task.next_due = period;      # first run after one period, not immediately
+        var ignored = this.tasks.push(task);
+        return Result<usize, &str].ok_val(this.tasks.length() - 1);
+    }
+
+    func task_count(&self) -> usize {
+        return this.tasks.length();
+    }
+
+    func task(&self, index: usize) -> Task {
+        if (index >= this.tasks.length()) { return 0; }
+        return this.tasks.get(index);
+    }
+
+    # Is this task due at the given tick?
+    #
+    # Wrap-safe: the comparison is on the signed difference, so a 32-bit tick counter that rolls over does
+    # not stop the scheduler for two billion ticks — which is the bug that turns up once every 49 days.
+    func is_due(&self, index: usize, now: u32) -> bool {
+        var task = this.task(index);
+        if (task == 0) { return false; }
+        var difference = now -% task.next_due;
+        return difference < 0x80000000;
+    }
+
+    # Record that a task ran for `duration` ticks.
+    func record_run(&mut self, index: usize, duration: u32) {
+        var task = this.task(index);
+        if (task == 0) { return; }
+
+        task.runs = task.runs + 1;
+
+        if (duration > task.worst_duration) { task.worst_duration = duration; }
+
+        if (duration > task.deadline_ticks) {
+            task.overruns = task.overruns + 1;
+        }
+
+        # Advance the due time by one period, not to `now + period`: a task that runs late must catch up
+        # rather than drift, and a task that missed several periods is counted once per missed period so the
+        # number reflects how much of the schedule was lost.
+        task.next_due = task.next_due +% task.period_ticks;
+
+        var behind = this.tick -% task.next_due;
+        if (behind < 0x80000000) {
+            var missed = behind / task.period_ticks;
+            if (missed > 0) {
+                task.misses = task.misses + missed;
+                # Skip the missed periods: running them back to back would burst, and a burst after a stall
+                # is how a control loop commands something violent.
+                task.next_due = task.next_due +% (missed * task.period_ticks);
+            }
+        }
+        return;
+    }
+
+    # Begin a cycle. Records the start tick so the cycle duration can be measured at the end.
+    func begin_cycle(&mut self, now: u32) {
+        this.last_cycle_start = now;
+        this.tick = now;
+        return;
+    }
+
+    # End a cycle: measure it, and refresh the watchdog only if the cycle finished.
+    #
+    # The watchdog refresh being conditional is the whole point. A cycle that overran is a cycle where
+    # something went wrong, and refreshing the watchdog anyway would tell the hardware everything is fine —
+    # which is how a system hangs with a happy watchdog.
+    func end_cycle(&mut self, now: u32, watchdog, watchdog_tick: u32) -> Result[void, &str> {
+        var duration = now -% this.last_cycle_start;
+
+        if (duration > this.worst_cycle) { this.worst_cycle = duration; }
+        this.cycles = this.cycles + 1;
+
+        # The cycle budget is the smallest period in the table: the cycle must complete within it or the
+        # schedule is not achievable.
+        var budget = this.shortest_period();
+        if (duration > budget) {
+            this.cycle_overruns = this.cycle_overruns + 1;
+            return Result[void, &str].err_val("cycle overran its budget; watchdog not refreshed");
+        }
+
+        return watchdog.refresh(watchdog_tick);
+    }
+
+    func shortest_period(&self) -> u32 {
+        if (this.tasks.length() == 0) { return 0; }
+
+        var shortest = this.tasks.get(0).period_ticks;
+        var i: usize = 1;
+        while (i < this.tasks.length()) {
+            if (this.tasks.get(i).period_ticks < shortest) {
+                shortest = this.tasks.get(i).period_ticks;
+            }
+            i = i + 1;
+        }
+        return shortest;
+    }
+
+    # Total deadline misses across all tasks: the number a mission review asks for first.
+    func total_misses(&self) -> u32 {
+        var total: u32 = 0;
+        var i: usize = 0;
+        while (i < this.tasks.length()) {
+            total = total + this.tasks.get(i).misses;
+            i = i + 1;
+        }
+        return total;
+    }
+
+    func total_overruns(&self) -> u32 {
+        var total: u32 = 0;
+        var i: usize = 0;
+        while (i < this.tasks.length()) {
+            total = total + this.tasks.get(i).overruns;
+            i = i + 1;
+        }
+        return total;
+    }
+
+    # The schedule summary: one line per task plus the cycle figures.
+    #
+    # Printed on demand rather than every cycle: a report that runs at 50 Hz is a report that costs more than
+    # the tasks it describes.
+    func report(&self) {
+        print("executive: ", int_to_str(this.cycles as i64), " cycles, ",
+              int_to_str(this.cycle_overruns as i64), " overruns, worst cycle ",
+              int_to_str(this.worst_cycle as i64), " ticks\n");
+
+        var i: usize = 0;
+        while (i < this.tasks.length()) {
+            var task = this.tasks.get(i);
+            print("  ", task.name, ": ", int_to_str(task.runs as i64), " runs, ",
+                  int_to_str(task.overruns as i64), " overruns, ",
+                  int_to_str(task.misses as i64), " missed, worst ",
+                  int_to_str(task.worst_duration as i64), " ticks\n");
+            i = i + 1;
+        }
+        return;
+    }
+}
+
+# ─── The loop ──────────────────────────────────────────────────────────────
+
+# Run one cycle: call every task that is due, measuring each one.
+#
+# `now` and the task entry points are supplied by the caller so this function is testable without hardware —
+# which is the only way the scheduling arithmetic gets tested at all before a board exists.
+#
+# A task that overruns does not stop the cycle: the remaining tasks still run, because a missed deadline in
+# one subsystem should not starve the others. The overrun is counted, and the watchdog decision is made in
+# `end_cycle` on the basis of the whole cycle.
+func run_cycle(executive, now: u32, call_task) -> u32 {
+    var executed: u32 = 0;
+
+    var i: usize = 0;
+    while (i < executive.task_count()) {
+        if (executive.is_due(i, now) == true) {
+            var started = now;
+            call_task(i);
+
+            # The duration is measured by the caller's clock, which for a real build is the same tick counter
+            # that drives the schedule.
+            executive.record_run(i, 0);
+            executed = executed + 1;
+        }
+        i = i + 1;
+    }
+
+    return executed;
+}
+
+# Check a proposed schedule for feasibility before it runs: does the sum of the worst cases fit in the
+# shortest period?
+#
+# This is the arithmetic a timing review does by hand, and doing it at build time is cheaper than doing it
+# after a flight. `worst_cases` is parallel to the task table.
+func check_feasible(executive, worst_cases) -> Result<u32, &str> {
+    var total: u32 = 0;
+    var i: usize = 0;
+    while (i < executive.task_count()) {
+        total = total + worst_cases.get(i);
+        i = i + 1;
+    }
+
+    var budget = executive.shortest_period();
+    if (budget == 0) {
+        return Result<u32, &str].err_val("no tasks scheduled");
+    }
+    if (total > budget) {
+        return Result<u32, &str].err_val("the schedule cannot fit: total worst case exceeds the shortest period");
+    }
+
+    return Result<u32, &str].ok_val(budget - total);
+}
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;

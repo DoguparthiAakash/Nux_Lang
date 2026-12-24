@@ -1,0 +1,250 @@
+# nuxstd::core::bitstream — reading and writing fields that are not byte-aligned
+#
+# Protocols pack fields at bit offsets: a 3-bit mode, a 1-bit flag, a 12-bit value, and everything after it moves. Doing that
+# with shifts and masks in the middle of a driver is how a protocol gets an off-by-one that only shows up on the third field.
+#
+# Two readers, because the two orders are both real and neither is a mistake:
+#
+#   * **MSB-first** — the high bit of the first byte is bit 0 of the stream. This is what most wire protocols use, and what
+#     "bit 0" means when a datasheet draws a register left to right.
+#   * **LSB-first** — the low bit of the first byte comes first. This is what a shift register produces, and what several
+#     sensor buses use.
+#
+# Everything is bounds-checked: a read past the end returns an error rather than whatever was in the buffer, because a
+# protocol decoder that reads past its frame is a decoder that reports a value nobody sent.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/string";
+import "core/result";
+
+const MSB_FIRST: u8 = 0;
+const LSB_FIRST: u8 = 1;
+
+# ─── Reading ───────────────────────────────────────────────────────────────
+
+class BitReader {
+    var data: *u8;
+    var length_bytes: usize;
+    var bit_position: usize;     # 0 .. length_bytes*8
+    var order: u8;
+
+    func init(buffer: *u8, length: usize, bit_order: u8) -> BitReader {
+        return BitReader {
+            data: buffer,
+            length_bytes: length,
+            bit_position: 0,
+            order: bit_order
+        };
+    }
+
+    func bits_remaining(&self) -> usize {
+        var total = this.length_bytes * 8;
+        if (this.bit_position >= total) { return 0; }
+        return total - this.bit_position;
+    }
+
+    func at_end(&self) -> bool {
+        return this.bits_remaining() == 0;
+    }
+}
+
+# The bit at a stream position, in the reader's order.
+func bit_at(reader, position: usize) -> u8 {
+    var byte_index = position / 8;
+    var bit_index = position % 8;
+
+    if (byte_index >= reader.length_bytes) { return 0; }
+    var byte = *(reader.data + byte_index);
+
+    if (reader.order == MSB_FIRST) {
+        # Bit 0 of the stream is bit 7 of the byte.
+        var shift = 7 - bit_index;
+        return (byte >> shift) & 1;
+    }
+
+    # LSB-first: bit 0 of the stream is bit 0 of the byte.
+    return (byte >> bit_index) & 1;
+}
+
+/// Read `count` bits as an unsigned value, up to 32.
+///
+/// The accumulator shifts left in MSB-first order and right-to-left in LSB-first order, because those are the two
+/// conventions: MSB-first builds the number from the top, LSB-first from the bottom. Getting this backwards produces a
+/// value that is bit-reversed within each field, which looks plausible in a log and is completely wrong.
+func read_bits(reader, count: u8) -> Result[u32, &str] {
+    if (count == 0) { return Result[u32, &str].ok_val(0); }
+    if (count > 32) { return Result[u32, &str].err_val("cannot read more than 32 bits at once"); }
+    if ((count as usize) > reader.bits_remaining()) {
+        return Result[u32, &str].err_val("read past the end of the buffer");
+    }
+
+    var value: u32 = 0;
+
+    if (reader.order == MSB_FIRST) {
+        var i: u8 = 0;
+        while (i < count) {
+            value = (value << 1) | (bit_at(reader, reader.bit_position) as u32);
+            reader.bit_position = reader.bit_position + 1;
+            i = i + 1;
+        }
+        return Result[u32, &str].ok_val(value);
+    }
+
+    # LSB-first: the first bit read is the least significant bit of the result.
+    var shift: u8 = 0;
+    while (shift < count) {
+        value = value | ((bit_at(reader, reader.bit_position) as u32) << shift);
+        reader.bit_position = reader.bit_position + 1;
+        shift = shift + 1;
+    }
+    return Result[u32, &str].ok_val(value);
+}
+
+/// Read `count` bits as a two's-complement signed value.
+///
+/// Sign extension is done by hand rather than by casting, because the width is not a type: a 12-bit signed field is neither
+/// an i16 nor an i8, and the cast that looks right for one is wrong for the other.
+func read_signed(reader, count: u8) -> Result[i32, &str> {
+    var raw = read_bits(reader, count);
+    if (raw.is_err()) { return Result[i32, &str].err_val("read past the end of the buffer"); }
+
+    var value = raw.unwrap();
+    if (count == 0) { return Result<i32, &str].ok_val(0); }
+
+    var sign_bit = (value >> (count - 1)) & 1;
+    if (sign_bit == 0) { return Result<i32, &str].ok_val(value as i32); }
+
+    # Set everything above the field.
+    var mask: u32 = 0xFFFFFFFF << count;
+    var extended = value | mask;
+    return Result<i32, &str].ok_val(extended as i32);
+}
+
+# ─── Writing ───────────────────────────────────────────────────────────────
+
+class BitWriter {
+    var data: *u8;
+    var capacity_bytes: usize;
+    var bit_position: usize;
+    var order: u8;
+    var overflowed: bool;
+
+    func init(buffer: *u8, capacity: usize, bit_order: u8) -> BitWriter {
+        return BitWriter {
+            data: buffer,
+            capacity_bytes: capacity,
+            bit_position: 0,
+            order: bit_order,
+            overflowed: false
+        };
+    }
+
+    func bits_written(&self) -> usize {
+        return this.bit_position;
+    }
+
+    func bytes_written(&self) -> usize {
+        return (this.bit_position + 7) / 8;
+    }
+}
+
+# Zero a buffer before writing into it. A writer that assumes the caller zeroed is a writer that ORs into garbage.
+func clear_buffer(writer) {
+    var i: usize = 0;
+    while (i < writer.capacity_bytes) {
+        *(writer.data + i) = 0;
+        i = i + 1;
+    }
+    return;
+}
+
+func set_bit(writer, position: usize, value: u8) {
+    var byte_index = position / 8;
+    var bit_index = position % 8;
+
+    if (byte_index >= writer.capacity_bytes) {
+        writer.overflowed = true;
+        return;
+    }
+
+    var shift: u8 = 0;
+    if (writer.order == MSB_FIRST) {
+        shift = 7 - bit_index;
+    } else {
+        shift = bit_index;
+    }
+
+    var current = *(writer.data + byte_index);
+    var mask: u8 = 1 << shift;
+
+    if (value != 0) {
+        *(writer.data + byte_index) = current | mask;
+    } else {
+        *(writer.data + byte_index) = current & (0xFF ^ mask);
+    }
+    return;
+}
+
+/// Write the low `count` bits of `value`.
+func write_bits(writer, value: u32, count: u8) -> Result[usize, &str] {
+    if (count == 0) { return Result[usize, &str].ok_val(writer.bit_position); }
+    if (count > 32) { return Result<usize, &str].err_val("cannot write more than 32 bits at once"); }
+    if ((count as usize) > (writer.capacity_bytes * 8) - writer.bit_position) {
+        writer.overflowed = true;
+        return Result<usize, &str].err_val("write past the end of the buffer");
+    }
+
+    if (writer.order == MSB_FIRST) {
+        var i: u8 = 0;
+        while (i < count) {
+            var shift = (count - 1) - i;
+            var bit = ((value >> shift) & 1) as u8;
+            set_bit(writer, writer.bit_position, bit);
+            writer.bit_position = writer.bit_position + 1;
+            i = i + 1;
+        }
+        return Result<usize, &str].ok_val(writer.bit_position);
+    }
+
+    var shift_in: u8 = 0;
+    while (shift_in < count) {
+        var bit = ((value >> shift_in) & 1) as u8;
+        set_bit(writer, writer.bit_position, bit);
+        writer.bit_position = writer.bit_position + 1;
+        shift_in = shift_in + 1;
+    }
+    return Result<usize, &str].ok_val(writer.bit_position);
+}
+
+/// Write a signed value into `count` bits, two's complement. Refuses a value that does not fit, rather than truncating it:
+/// a truncated field is a value the other end will decode as something else entirely.
+func write_signed(writer, value: i32, count: u8) -> Result[usize, &str> {
+    if (count == 0 || count > 32) {
+        return Result[usize, &str].err_val("a signed field must be between 1 and 32 bits");
+    }
+
+    var minimum: i32 = 0 - (1 << (count - 1));
+    var maximum: i32 = (1 << (count - 1)) - 1;
+
+    if (value < minimum || value > maximum) {
+        return Result<usize, &str].err_val("value does not fit the field");
+    }
+
+    var mask: u32 = 0xFFFFFFFF;
+    if (count < 32) { mask = (1 << count) - 1; }
+
+    return write_bits(writer, (value as u32) & mask, count);
+}
+
+# ─── Round trip ────────────────────────────────────────────────────────────
+
+/// Copy `count` bits from one reader to one writer. The operation a protocol translator needs, and the one that catches a
+/// field-boundary mistake: the bits are copied by value, so a wrong offset shows up as a wrong value rather than as a crash.
+func copy_bits(reader, writer, count: u8) -> Result[usize, &str> {
+    var value = read_bits(reader, count);
+    if (value.is_err()) { return Result<usize, &str].err_val("source ended before the field did"); }
+
+    return write_bits(writer, value.unwrap(), count);
+}

@@ -1,0 +1,358 @@
+# nux_analysis/footprint — what the program costs, measured and enforced
+#
+# "Runs on very little memory" is a claim until something counts the bytes. This module counts them, compares
+# them against the budget the program declared, and names the functions responsible when the budget is blown.
+#
+# The four numbers that matter, and why each is separate:
+#
+#   * **static RAM** — globals, statics and pools. Known at link time, and the number that decides whether the
+#     program fits a part at all.
+#   * **stack** — the worst-case chain, which is *not* the sum of all frames. A program can have a large
+#     total frame size and a small stack, and the other way round.
+#   * **code** — flash. Cheap on most parts and the binding constraint on the smallest ones.
+#   * **per-function cost** — the only number that tells you what to fix. A total that is 200 bytes over is
+#     useless without knowing that one function's frame is 180 of them.
+#
+# The estimates are stated as estimates. Instruction bytes come from a per-architecture average rather than a
+# real encoding, because the encoder lives in the assembler and this pass runs before it. A budget check that
+# pretends to be exact is worse than one that says "within 5%".
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_lower/mir";
+
+# ─── Budget ────────────────────────────────────────────────────────────────
+
+# What a program is allowed to cost. Declared per project — `@[budget(ram = 8192, flash = 65536)]` — because
+# the numbers belong to the part, not to the language.
+class Budget {
+    var ram_bytes: u32;
+    var flash_bytes: u32;
+    var stack_bytes: u32;
+    var is_declared: bool;
+
+    func init(ram: u32, flash: u32, stack: u32) -> Budget {
+        return Budget {
+            ram_bytes: ram,
+            flash_bytes: flash,
+            stack_bytes: stack,
+            is_declared: true
+        };
+    }
+
+    func none() -> Budget {
+        return Budget { ram_bytes: 0, flash_bytes: 0, stack_bytes: 0, is_declared: false };
+    }
+}
+
+# ─── Measurement ───────────────────────────────────────────────────────────
+
+# One function's contribution. Kept per function because the aggregate is not actionable and this is.
+class FunctionCost {
+    var name: &str;
+    var frame_bytes: u32;
+    var instruction_count: u32;
+    var estimated_code_bytes: u32;
+    var call_depth: u32;
+
+    func init(n: &str, frame: u32, instructions: u32, bytes: u32, depth: u32) -> FunctionCost {
+        return FunctionCost {
+            name: n,
+            frame_bytes: frame,
+            instruction_count: instructions,
+            estimated_code_bytes: bytes,
+            call_depth: depth
+        };
+    }
+}
+
+class Footprint {
+    var static_ram: u32;
+    var stack_bytes: u32;
+    var code_bytes: u32;
+    var functions: Vec[FunctionCost];
+    var globals: u32;
+    var pools: u32;
+
+    func init() {
+        return Footprint {
+            static_ram: 0,
+            stack_bytes: 0,
+            code_bytes: 0,
+            functions: Vec[FunctionCost].new(),
+            globals: 0,
+            pools: 0
+        };
+    }
+
+    # Total RAM the program needs at run time: statics plus the stack. This is the number to compare against
+    # the part's SRAM, and the number that decides whether an 8 KB part can run it.
+    func total_ram(&self) -> u32 {
+        return this.static_ram + this.stack_bytes;
+    }
+
+    func function_count(&self) -> usize {
+        return this.functions.length();
+    }
+
+    # The largest frames, biggest first. This is the list that makes a budget failure actionable: nine times
+    # out of ten, one function is the problem.
+    func largest_frames(&self, count: usize) -> Vec[FunctionCost] {
+        var sorted = Vec[FunctionCost].new();
+
+        var i: usize = 0;
+        while (i < this.functions.length()) {
+            var ignored = sorted.push(this.functions.get(i));
+            i = i + 1;
+        }
+
+        # Insertion sort by frame size, descending. The lists are short and this is a report, not a hot path.
+        i = 1;
+        while (i < sorted.length()) {
+            var key = sorted.get(i);
+            var j = i;
+            while (j > 0) {
+                if (sorted.get(j - 1).frame_bytes >= key.frame_bytes) { break; }
+                sorted.set(j, sorted.get(j - 1));
+                j = j - 1;
+            }
+            sorted.set(j, key);
+            i = i + 1;
+        }
+
+        var limited = Vec[FunctionCost].new();
+        i = 0;
+        while (i < sorted.length() && i < count) {
+            var ignored = limited.push(sorted.get(i));
+            i = i + 1;
+        }
+        return limited;
+    }
+}
+
+# ─── Estimation ────────────────────────────────────────────────────────────
+
+# Average encoded size of one MIR instruction, per architecture.
+#
+# These are averages measured over the instruction mix this compiler emits: loads and stores dominate, and
+# they are the wide ones on both architectures. The figure is used to answer "is this function unusually
+# large", not "will the image be exactly this size" — the linker knows the latter.
+func average_instruction_bytes(arch: &str) -> u32 {
+    if (equals(arch, "armv6m") == true) { return 3; }     # Thumb: 2-byte common, 4-byte wide
+    if (equals(arch, "armv7m") == true) { return 3; }
+    if (equals(arch, "riscv32") == true) { return 4; }    # RV32I with compressed disabled
+    if (equals(arch, "riscv64") == true) { return 4; }
+    if (equals(arch, "avr8") == true) { return 2; }
+    return 4;
+}
+
+# Measure a module against a target architecture.
+#
+# `stack_report` comes from `nux_analysis/stack`; it is passed in rather than recomputed because the call-graph
+# walk is the expensive part and it has already been done.
+func measure(module, arch: &str, stack_report) -> Footprint {
+    var footprint = Footprint.init();
+    var per_instruction = average_instruction_bytes(arch);
+
+    footprint.stack_bytes = stack_report.max_depth;
+
+    # Statics: every global in the module, plus any declared pools.
+    var i: usize = 0;
+    while (i < module.globals.length()) {
+        var global = module.globals.get(i);
+        footprint.globals = footprint.globals + 1;
+        footprint.static_ram = footprint.static_ram + global.size;
+        i = i + 1;
+    }
+
+    # Pools are static regions an allocation can come from: RAM reserved at link time.
+    if (module.has_static_pools() == true) {
+        footprint.pools = module.pool_bytes();
+        footprint.static_ram = footprint.static_ram + footprint.pools;
+    }
+
+    # Per-function code and frames.
+    i = 0;
+    while (i < module.functions.length()) {
+        var function = module.functions.get(i);
+
+        var instructions: u32 = 0;
+        var b: usize = 0;
+        while (b < function.blocks.length()) {
+            instructions = instructions + (function.blocks.get(b).insts.length() as u32);
+            b = b + 1;
+        }
+
+        # Calls and returns add a few instructions the selector emits but the MIR does not contain: the frame
+        # setup, the epilogue and the call sequence.
+        var overhead: u32 = 8;
+        var estimated = (instructions + overhead) * per_instruction;
+
+        footprint.code_bytes = footprint.code_bytes + estimated;
+
+        var depth = 0;
+        if (stack_report != 0) { depth = stack_report.depth_of(function.name); }
+
+        var ignored = footprint.functions.push(
+            FunctionCost.init(function.name, function.stack_bytes, instructions, estimated, depth));
+
+        i = i + 1;
+    }
+
+    return footprint;
+}
+
+# ─── Checking ──────────────────────────────────────────────────────────────
+
+class Verdict {
+    var ok: bool;
+    var ram_over: u32;
+    var flash_over: u32;
+    var stack_over: u32;
+    var message: &str;
+
+    func init() {
+        return Verdict { ok: true, ram_over: 0, flash_over: 0, stack_over: 0, message: "" };
+    }
+}
+
+# Compare a measurement against a budget.
+#
+# Three separate comparisons, because the fixes differ: RAM over means fewer globals or a smaller pool, flash
+# over means less code, and stack over means a shallower call chain. One combined "does not fit" would tell a
+# developer nothing about which of the three to change.
+func check(footprint, budget) -> Verdict {
+    var verdict = Verdict.init();
+    if (budget.is_declared == false) { return verdict; }
+
+    if (budget.ram_bytes > 0 && footprint.total_ram() > budget.ram_bytes) {
+        verdict.ok = false;
+        verdict.ram_over = footprint.total_ram() - budget.ram_bytes;
+    }
+
+    if (budget.flash_bytes > 0 && footprint.code_bytes > budget.flash_bytes) {
+        verdict.ok = false;
+        verdict.flash_over = footprint.code_bytes - budget.flash_bytes;
+    }
+
+    if (budget.stack_bytes > 0 && footprint.stack_bytes > budget.stack_bytes) {
+        verdict.ok = false;
+        verdict.stack_over = footprint.stack_bytes - budget.stack_bytes;
+    }
+
+    if (verdict.ok == false) {
+        verdict.message = describe_overage(verdict);
+    }
+    return verdict;
+}
+
+func describe_overage(verdict) -> &str {
+    var text = "";
+
+    if (verdict.ram_over > 0) {
+        text = text + "RAM over by " + u32_text(verdict.ram_over) + " bytes; ";
+    }
+    if (verdict.flash_over > 0) {
+        text = text + "flash over by " + u32_text(verdict.flash_over) + " bytes; ";
+    }
+    if (verdict.stack_over > 0) {
+        text = text + "stack over by " + u32_text(verdict.stack_over) + " bytes; ";
+    }
+    return text;
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+# The size report. Totals first, then the worst offenders, because a total tells you whether there is a
+# problem and the list tells you what to do about it.
+func report(footprint, budget) {
+    print("footprint:\n");
+    print("  static RAM: ", u32_text(footprint.static_ram), " bytes (",
+          u32_text(footprint.globals), " globals, ", u32_text(footprint.pools), " pool bytes)\n");
+    print("  stack:      ", u32_text(footprint.stack_bytes), " bytes worst case\n");
+    print("  total RAM:  ", u32_text(footprint.total_ram()), " bytes\n");
+    print("  code:       ", u32_text(footprint.code_bytes), " bytes estimated\n");
+    print("  functions:  ", u32_text(footprint.function_count() as u32), "\n");
+
+    if (budget.is_declared == true) {
+        print("  budget:     ", u32_text(budget.ram_bytes), " bytes RAM, ",
+              u32_text(budget.flash_bytes), " bytes flash\n");
+    }
+
+    print("\nlargest frames:\n");
+    var worst = footprint.largest_frames(8);
+    var i: usize = 0;
+    while (i < worst.length()) {
+        var cost = worst.get(i);
+        print("  ", cost.name, ": ", u32_text(cost.frame_bytes), " bytes, ",
+              u32_text(cost.estimated_code_bytes), " bytes of code, depth ",
+              u32_text(cost.call_depth), "\n");
+        i = i + 1;
+    }
+    return;
+}
+
+# A one-line summary for the build log. The full report is for a person; this is for CI, where a line per
+# build is all anyone reads.
+func summary_line(footprint, budget) -> &str {
+    var verdict = check(footprint, budget);
+    var text = "footprint: " + u32_text(footprint.total_ram()) + " B RAM, "
+        + u32_text(footprint.code_bytes) + " B code";
+
+    if (verdict.ok == false) {
+        text = text + " — OVER BUDGET: " + verdict.message;
+    }
+    return text;
+}
+
+# ─── Advice ────────────────────────────────────────────────────────────────
+
+# What to do about a footprint that does not fit. Returned as a list because the useful answer depends on
+# which of the three budgets was blown, and a generic suggestion is a suggestion nobody follows.
+func suggestions(footprint, budget) -> Vec[&str] {
+    var advice = Vec[&str].new();
+    var verdict = check(footprint, budget);
+
+    if (verdict.ram_over > 0) {
+        if (footprint.pools > 0) {
+            var ignored = advice.push("a static pool accounts for some RAM; a profile that forbids the heap removes it entirely");
+        }
+        if (footprint.globals > 8) {
+            var ignored_globals = advice.push("many globals: move per-module state into a function's frame or a smaller struct");
+        }
+        var ignored_stack = advice.push("check the largest frames below: one oversized frame is usually the whole overage");
+    }
+
+    if (verdict.flash_over > 0) {
+        var ignored_flash = advice.push("drop the modules the program does not call: a linker section-gc pass removes uncalled functions");
+        var ignored_inline = advice.push("avoid generic instantiation on a flash-constrained part: each instantiation is separate code");
+    }
+
+    if (verdict.stack_over > 0) {
+        var ignored_depth = advice.push("flatten the deepest call chain; the worst case is the chain, not the sum");
+    }
+
+    return advice;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

@@ -1,0 +1,336 @@
+# encode_test.nux — machine code, checked against the specification by hand
+#
+# Every expected value below was computed from the architecture manual, not from this encoder. That is the only
+# kind of test that catches a field in the wrong place: an encoder tested against its own output is a test that
+# passes for a wrong encoder.
+#
+#   nux run nux/compiler/tests/encode_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_hw/encode";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_word(actual: u32, expected: u32, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected 0x");
+    print_hex(expected);
+    print(", got 0x");
+    print_hex(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("encoder suite\n");
+
+    test_riscv_r_type();
+    test_riscv_i_type();
+    test_riscv_loads_stores();
+    test_riscv_branches();
+    test_riscv_system();
+    test_thumb_alu();
+    test_thumb_loads_stores();
+    test_thumb_control();
+    test_dispatch();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. R-type: add, sub, and, or, xor ────────────────────────────────────
+func test_riscv_r_type() {
+    # add x1, x2, x3  =  funct7 0 | rs2 3 | rs1 2 | funct3 0 | rd 1 | opcode 0x33
+    #                 =  0x003100B3
+    check_word(rv_add(1, 2, 3), 0x003100B3, "add x1, x2, x3");
+
+    # sub differs only in funct7 = 0x20, so the top bit of the word changes.
+    check_word(rv_sub(1, 2, 3), 0x403100B3, "sub x1, x2, x3");
+
+    # and x5, x6, x7 = funct3 7, so 0x007302B3... check the fields independently below.
+    var and_word = rv_and(5, 6, 7);
+    check_word((and_word >> 12) & 0x07, 7, "and uses funct3 7");
+    check_word((and_word >> 7) & 0x1F, 5, "and places rd in bits 11:7");
+    check_word((and_word >> 15) & 0x1F, 6, "and places rs1 in bits 19:15");
+    check_word((and_word >> 20) & 0x1F, 7, "and places rs2 in bits 24:20");
+    check_word(and_word & 0x7F, 0x33, "and uses the register opcode");
+
+    # xor uses funct3 4, or uses 6.
+    check_word((rv_xor(1, 2, 3) >> 12) & 0x07, 4, "xor uses funct3 4");
+    check_word((rv_or(1, 2, 3) >> 12) & 0x07, 6, "or uses funct3 6");
+
+    # sll uses funct3 1, srl uses 5.
+    check_word((rv_sll(1, 2, 3) >> 12) & 0x07, 1, "sll uses funct3 1");
+    check_word((rv_srl(1, 2, 3) >> 12) & 0x07, 5, "srl uses funct3 5");
+
+    # The M extension: mul is funct7 1, funct3 0; div is funct7 1, funct3 4.
+    check_word((rv_mul(1, 2, 3) >> 25) & 0x7F, 1, "mul uses funct7 1");
+    check_word((rv_div(1, 2, 3) >> 12) & 0x07, 4, "div uses funct3 4");
+}
+
+# ── 2. I-type: the twelve-bit immediate ──────────────────────────────────
+func test_riscv_i_type() {
+    # addi x1, x2, 5 = imm 5 | rs1 2 | funct3 0 | rd 1 | opcode 0x13 = 0x00510093
+    check_word(rv_addi(1, 2, 5), 0x00510093, "addi x1, x2, 5");
+
+    # A negative immediate is sign-extended into the twelve-bit field.
+    var negative = rv_addi(1, 2, -1);
+    check_word((negative >> 20) & 0xFFF, 0xFFF, "addi with -1 encodes 0xFFF in the immediate");
+
+    # The largest positive twelve-bit immediate.
+    var largest = rv_addi(1, 2, 2047);
+    check_word((largest >> 20) & 0xFFF, 2047, "addi with 2047 keeps the whole field");
+
+    # andi uses funct3 7.
+    check_word((rv_andi(1, 2, 255) >> 12) & 0x07, 7, "andi uses funct3 7");
+}
+
+# ── 3. loads and stores, where the formats differ ────────────────────────
+func test_riscv_loads_stores() {
+    # lw x5, 8(x6) = 0x00832283
+    check_word(rv_lw(5, 6, 8), 0x00832283, "lw x5, 8(x6)");
+
+    # lb and lh differ in funct3: 0 and 1.
+    check_word((rv_lb(5, 6, 8) >> 12) & 0x07, 0, "lb uses funct3 0");
+    check_word((rv_lh(5, 6, 8) >> 12) & 0x07, 1, "lh uses funct3 1");
+
+    # sw x5, 8(x6) = 0x00532423. The S-type splits the immediate: low five bits in 11:7, the rest in 31:25.
+    check_word(rv_sw(5, 6, 8), 0x00532423, "sw x5, 8(x6)");
+
+    # That split is the classic encoding bug, so check the halves of a larger offset directly.
+    var offset = 100;   # 0b1100100 -> low five bits 0b00100 = 4, high bits 0b11 = 3
+    var store_word = rv_sw(1, 2, offset);
+    check_word((store_word >> 7) & 0x1F, 4, "the low five immediate bits go to 11:7");
+    check_word((store_word >> 25) & 0x7F, 3, "the upper bits go to 31:25");
+}
+
+# ── 4. branches and jumps, where the immediate is scrambled ──────────────
+func test_riscv_branches() {
+    # beq x1, x2, 0 with no offset: only rs2, rs1, funct3 and the opcode are set.
+    check_word(rv_beq(1, 2, 0), 0x00208063, "beq x1, x2, 0");
+
+    # bne differs in funct3 = 1.
+    check_word((rv_bne(1, 2, 0) >> 12) & 0x07, 1, "bne uses funct3 1");
+
+    # A branch offset of 8 (0b1000): imm[4:1] = 0b100 = 4, placed in bits 11:8.
+    var branch = rv_beq(1, 2, 8);
+    check_word((branch >> 8) & 0x0F, 4, "imm[4:1] lands in bits 11:8");
+
+    # jal x1, 0: only rd and the opcode.
+    check_word(rv_jal(1, 0), 0x000000EF, "jal x1, 0");
+
+    # ret is jalr x0, 0(x1) = 0x00008067.
+    check_word(rv_jalr(0, 1, 0), 0x00008067, "ret (jalr x0, 0(x1))");
+}
+
+# ── 5. the system instructions ───────────────────────────────────────────
+func test_riscv_system() {
+    check_word(rv_ebreak(), 0x00100073, "ebreak");
+    check_word(rv_ecall(), 0x00000073, "ecall");
+    check_word(rv_mret(), 0x30200073, "mret");
+    check_word(rv_wfi(), 0x10500073, "wfi");
+}
+
+# ── 6. Thumb-1 arithmetic ────────────────────────────────────────────────
+func test_thumb_alu() {
+    # movs r0, #1 = 0x2001
+    check_word(thumb_movs_imm(0, 1) as u32, 0x2001, "movs r0, #1");
+
+    # adds r0, r1 = 0x1840
+    check_word(thumb_adds_reg(0, 1) as u32, 0x1840, "adds r0, r1");
+
+    # subs r0, r1 = 0x1A40
+    check_word(thumb_subs_reg(0, 1) as u32, 0x1A40, "subs r0, r1");
+
+    # cmp r0, r1 = 0x4288
+    check_word(thumb_cmp_reg(0, 1) as u32, 0x4288, "cmp r0, r1");
+
+    # adds r0, #5 = 0x3005
+    check_word(thumb_adds_imm8(0, 5) as u32, 0x3005, "adds r0, #5");
+
+    # subs r0, #5 = 0x3805
+    check_word(thumb_subs_imm8(0, 5) as u32, 0x3805, "subs r0, #5");
+
+    # lsls r0, r1, #2 = 0x0088
+    check_word(thumb_lsls_imm(0, 1, 2) as u32, 0x0088, "lsls r0, r1, #2");
+}
+
+# ── 7. Thumb-1 loads and stores ──────────────────────────────────────────
+func test_thumb_loads_stores() {
+    # ldr r0, [r1, #4]: the offset is in words, so imm5 = 1.
+    check_word(thumb_ldr_imm(0, 1, 1) as u32, 0x6848, "ldr r0, [r1, #4]");
+
+    # str r0, [r1, #4] = 0x6048
+    check_word(thumb_str_imm(0, 1, 1) as u32, 0x6048, "str r0, [r1, #4]");
+
+    # The byte forms are not scaled.
+    check_word(thumb_ldrb_imm(0, 1, 1) as u32, 0x7848, "ldrb r0, [r1, #1]");
+    check_word(thumb_strb_imm(0, 1, 1) as u32, 0x7048, "strb r0, [r1, #1]");
+}
+
+# ── 8. Thumb-1 control and system ────────────────────────────────────────
+func test_thumb_control() {
+    check_word(thumb_bx_lr() as u32, 0x4770, "bx lr");
+    check_word(thumb_push_lr() as u32, 0xB5F0, "push {r4-r7, lr}");
+    check_word(thumb_pop_pc() as u32, 0xBDF0, "pop {r4-r7, pc}");
+    check_word(thumb_nop() as u32, 0xBF00, "nop");
+    check_word(thumb_wfi() as u32, 0xBF30, "wfi");
+    check_word(thumb_udf() as u32, 0xDE00, "udf");
+    check_word(thumb_cpsid() as u32, 0xB672, "cpsid i");
+    check_word(thumb_cpsie() as u32, 0xB662, "cpsie i");
+
+    # A forward branch of two halfwords: 0xE002.
+    check_word(thumb_b(2) as u32, 0xE002, "b +2 halfwords");
+
+    # A backward branch is a negative offset in the same eleven-bit field.
+    var backward = thumb_b(-2);
+    check_word((backward as u32) & 0x7FF, 0x7FE, "a backward branch encodes two's complement");
+}
+
+# ── 9. the dispatch layer ────────────────────────────────────────────────
+func test_dispatch() {
+    # An operation the encoder covers.
+    var add = encode("riscv32", "add", 1, 2, 3, 0);
+    check(add.is_ok() == true, "riscv32 add encodes");
+    if (add.is_ok() == true) {
+        check_word(add.unwrap().words.get(0), 0x003100B3, "and produces the right word");
+        check_word(add.unwrap().size_bytes, 4, "and is four bytes");
+    }
+
+    # Thumb is two bytes, which is why the size differs per architecture.
+    var thumb_add = encode("armv6m", "add", 0, 1, 0, 0);
+    check(thumb_add.is_ok() == true, "armv6m add encodes");
+    if (thumb_add.is_ok() == true) {
+        check_word(thumb_add.unwrap().size_bytes, 2, "and is two bytes");
+    }
+
+    # An operation outside the covered set is refused by name, not guessed.
+    var unsupported = encode("riscv32", "atomic_cas", 1, 2, 3, 0);
+    check(unsupported.is_err() == true, "an uncovered operation is refused");
+    if (unsupported.is_err() == true) {
+        check(contains(unsupported.unwrap_err(), "atomic_cas") == true,
+            "the error names the operation");
+        check(contains(unsupported.unwrap_err(), "assembler") == true,
+            "and says what to use instead");
+    }
+
+    # An architecture with no encoder at all.
+    check(encode("avr8", "add", 0, 0, 0, 0).is_err() == true, "an unencoded architecture is refused");
+
+    # can_encode answers the question a build driver asks before deciding to need an assembler.
+    check(can_encode("riscv32", "add") == true, "can_encode agrees for a covered operation");
+    check(can_encode("riscv32", "atomic_cas") == false, "and disagrees for an uncovered one");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func print_hex(value: u32) {
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        print_char(digits[nibble]);
+        i = i + 1;
+    }
+    return;
+}
+
+func print_char(byte: u8) {
+    var buffer: [u8; 1];
+    buffer[0] = byte;
+    print(str_from_raw(&buffer, 1));
+    return;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

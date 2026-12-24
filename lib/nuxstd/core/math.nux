@@ -1,0 +1,441 @@
+# nuxstd::core::math — integer and fixed-point maths, no FPU required
+#
+# Everything here is exact integer arithmetic. Where a float would normally be
+# used — trigonometry for an attitude calculation, a square root for a distance —
+# the function takes or returns Q16.16 fixed point instead, so the result is
+# identical on a Cortex-M0 with no FPU and on a workstation, and so the WCET is a
+# known number rather than "depends on the FPU".
+#
+# The one thing this module will not do is pretend. `isqrt` returns the floor, and
+# says so. `pow` saturates and reports overflow. `sin_fix16` is accurate to about
+# 1e-4 with linear interpolation, which is right for control loops and wrong for
+# astronomy — the comment on the function says which.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Basics ────────────────────────────────────────────────────────────────
+
+func abs_i32(value: i32) -> i32 {
+    if (value < 0) {
+        # -INT32_MIN overflows; saturate rather than wrap to a negative "absolute"
+        # value, which is the classic abs() bug.
+        if (value == -2147483648) { return 2147483647; }
+        return 0 - value;
+    }
+    return value;
+}
+
+func abs_i64(value: i64) -> i64 {
+    if (value < 0) {
+        if (value == -9223372036854775808) { return 9223372036854775807; }
+        return 0 - value;
+    }
+    return value;
+}
+
+func min_i32(a: i32, b: i32) -> i32 {
+    if (a < b) { return a; }
+    return b;
+}
+
+func max_i32(a: i32, b: i32) -> i32 {
+    if (a > b) { return a; }
+    return b;
+}
+
+func min_u32(a: u32, b: u32) -> u32 {
+    if (a < b) { return a; }
+    return b;
+}
+
+func max_u32(a: u32, b: u32) -> u32 {
+    if (a > b) { return a; }
+    return b;
+}
+
+func clamp_i32(value: i32, low: i32, high: i32) -> i32 {
+    if (value < low) { return low; }
+    if (value > high) { return high; }
+    return value;
+}
+
+func clamp_u32(value: u32, low: u32, high: u32) -> u32 {
+    if (value < low) { return low; }
+    if (value > high) { return high; }
+    return value;
+}
+
+# Linear interpolation in integer space: t is per-mille, 0 to 1000. Used for
+# ramping setpoints and for the table lookups below.
+func lerp_i32(a: i32, b: i32, per_mille: u32) -> i32 {
+    var t = per_mille;
+    if (t > 1000) { t = 1000; }
+    var delta = b - a;
+    return a + ((delta * (t as i32)) / 1000);
+}
+
+# ─── Number theory ─────────────────────────────────────────────────────────
+
+# Greatest common divisor, Euclid's algorithm. Total: gcd(0, 0) is 0.
+func gcd(a: u64, b: u64) -> u64 {
+    var x = a;
+    var y = b;
+    while (y != 0) {
+        var remainder = x % y;
+        x = y;
+        y = remainder;
+    }
+    return x;
+}
+
+# Least common multiple. Returns None when the result would overflow rather than
+# wrapping to a plausible wrong number.
+func lcm(a: u64, b: u64) -> Option[u64] {
+    if (a == 0 || b == 0) { return Option[u64].some_val(0); }
+
+    var divisor = gcd(a, b);
+    var quotient = a / divisor;
+
+    # Check before multiplying: (a/gcd) * b is the answer, and it must fit.
+    if (quotient > 18446744073709551615 / b) {
+        return Option[u64].none_val();
+    }
+    return Option[u64].some_val(quotient * b);
+}
+
+# Integer square root by Newton's method. Returns the floor.
+#
+# Newton converges in O(log log n) iterations from a good starting guess, and the
+# guess here is a bit-shift — no floating point, no table.
+func isqrt(value: u64) -> u64 {
+    if (value < 2) { return value; }
+
+    # Start above the answer, then converge down. Never below, or the iteration can
+    # cycle between two values.
+    var guess: u64 = 1;
+    var bits: u32 = 0;
+    var probe = value;
+    while (probe > 0) {
+        probe = probe >> 1;
+        bits = bits + 1;
+    }
+    guess = guess << ((bits + 1) / 2);
+
+    while (true) {
+        var next = (guess + (value / guess)) / 2;
+        if (next >= guess) { return guess; }
+        guess = next;
+    }
+    return guess;
+}
+
+# `base` raised to `exponent`, saturating on overflow. Returns (result, overflowed)
+# so a caller that cares can tell a saturated result from an exact one.
+func pow_u64(base: u64, exponent: u32) -> (u64, bool) {
+    var result: u64 = 1;
+    var factor = base;
+    var remaining = exponent;
+
+    while (remaining > 0) {
+        if ((remaining & 1) != 0) {
+            if (factor != 0 && result > 18446744073709551615 / factor) {
+                return (18446744073709551615, true);
+            }
+            result = result * factor;
+        }
+        remaining = remaining >> 1;
+        if (remaining > 0) {
+            if (factor != 0 && factor > 18446744073709551615 / factor) {
+                return (result, true);
+            }
+            factor = factor * factor;
+        }
+    }
+    return (result, false);
+}
+
+# Modular exponentiation, for checksums and hashing. No overflow: every
+# intermediate product is reduced before it can grow.
+func pow_mod(base: u64, exponent: u64, modulus: u64) -> u64 {
+    if (modulus == 0) { return 0; }
+    if (modulus == 1) { return 0; }
+
+    var result: u64 = 1;
+    var factor = base % modulus;
+    var remaining = exponent;
+
+    while (remaining > 0) {
+        if ((remaining & 1) != 0) {
+            result = mul_mod(result, factor, modulus);
+        }
+        remaining = remaining >> 1;
+        factor = mul_mod(factor, factor, modulus);
+    }
+    return result;
+}
+
+# (a * b) % m without overflow, by doubling. Used by pow_mod above, and by anything
+# that has to multiply two 64-bit values modulo something.
+func mul_mod(a: u64, b: u64, modulus: u64) -> u64 {
+    var result: u64 = 0;
+    var multiplicand = a % modulus;
+    var multiplier = b;
+
+    while (multiplier > 0) {
+        if ((multiplier & 1) != 0) {
+            result = result + multiplicand;
+            if (result >= modulus) { result = result - modulus; }
+        }
+        multiplicand = multiplicand + multiplicand;
+        if (multiplicand >= modulus) { multiplicand = multiplicand - modulus; }
+        multiplier = multiplier >> 1;
+    }
+    return result;
+}
+
+# Integer log2, rounded down. Returns 0 for input 0, so it is total.
+func log2_u64(value: u64) -> u32 {
+    if (value == 0) { return 0; }
+    var x = value;
+    var result: u32 = 0;
+    if (x >= 4294967296) { x = x >> 32; result = result + 32; }
+    if (x >= 65536) { x = x >> 16; result = result + 16; }
+    if (x >= 256) { x = x >> 8; result = result + 8; }
+    if (x >= 16) { x = x >> 4; result = result + 4; }
+    if (x >= 4) { x = x >> 2; result = result + 2; }
+    if (x >= 2) { result = result + 1; }
+    return result;
+}
+
+# Integer log10, rounded down. 0 for 0.
+func log10_u64(value: u64) -> u32 {
+    if (value == 0) { return 0; }
+
+    # Compare against powers of ten rather than dividing in a loop: at most 19
+    # comparisons, no division.
+    var thresholds: [u64; 19] = [
+        10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+        10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+        1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000,
+        10000000000000000000
+    ];
+
+    var result: u32 = 0;
+    while (result < 19) {
+        if (value < thresholds[result]) { return result; }
+        result = result + 1;
+    }
+    return 19;
+}
+
+# Multiply then divide with a 128-bit intermediate, so `(a * b) / c` does not
+# overflow when the final result would fit. This is the function that makes
+# scaling factors safe.
+func mul_div(a: i64, b: i64, c: i64) -> Option[i64] {
+    if (c == 0) { return Option[i64].none_val(); }
+
+    # Split the multiply to avoid needing a 128-bit type on the target: compute the
+    # high and low halves separately, then combine.
+    var negative = (a < 0) != (b < 0) != (c < 0);
+
+    var ua = abs_i64(a);
+    var ub = abs_i64(b);
+    var uc = abs_i64(c);
+
+    var a_low = (ua & 0xFFFFFFFF) as u64;
+    var a_high = (ua >> 32) as u64;
+    var product_low = a_low * ub;
+    var product_high = a_high * ub;
+
+    # Combine and divide in two steps: (high * 2^32 + low) / c.
+    var quotient_high = product_high / (uc as u64);
+    var remainder_high = product_high % (uc as u64);
+
+    if (quotient_high > 0x7FFFFFFF) { return Option[i64].none_val(); }
+
+    var combined = (remainder_high << 32) | (product_low & 0xFFFFFFFFFFFFFFFF);
+    var quotient_low = combined / (uc as u64);
+
+    var result = (quotient_high << 32) | quotient_low;
+    if (result > 9223372036854775807) { return Option[i64].none_val(); }
+
+    if (negative == true) { return Option[i64].some_val(0 - (result as i64)); }
+    return Option[i64].some_val(result as i64);
+}
+
+# ─── Percentages ──────────────────────────────────────────────────────────
+
+# `part` as a percentage of `whole`, rounded down. 0 when the whole is 0, because
+# a division by zero in a telemetry calculation should not take the system down.
+func percent(part: u64, whole: u64) -> u32 {
+    if (whole == 0) { return 0; }
+    return ((part * 100) / whole) as u32;
+}
+
+func per_mille(part: u64, whole: u64) -> u32 {
+    if (whole == 0) { return 0; }
+    return ((part * 1000) / whole) as u32;
+}
+
+# Change from `previous` to `current`, in per-mille, signed. This is the number a
+# rate-of-change check compares against a limit.
+func delta_per_mille(previous: i64, current: i64) -> i32 {
+    if (previous == 0) {
+        if (current == 0) { return 0; }
+        return 1000;   # any change from zero is 100%: saturate rather than divide by 0
+    }
+    var difference = current - previous;
+    var scaled = (difference * 1000) / previous;
+    if (scaled > 2147483647) { return 2147483647; }
+    if (scaled < -2147483648) { return -2147483648; }
+    return scaled as i32;
+}
+
+# ─── Q16.16 fixed point ───────────────────────────────────────────────────
+
+const FIX_ONE: i32 = 65536;
+const FIX_HALF: i32 = 32768;
+
+func fix_from_int(value: i32) -> i32 {
+    return value * 65536;
+}
+
+func fix_to_int(value: i32) -> i32 {
+    return value / 65536;
+}
+
+func fix_mul(a: i32, b: i32) -> i32 {
+    # 64-bit intermediate so the product cannot wrap before the shift.
+    var wide = (a as i64) * (b as i64);
+    var shifted = wide >> 16;
+    if (shifted > 2147483647) { return 2147483647; }
+    if (shifted < -2147483648) { return -2147483648; }
+    return shifted as i32;
+}
+
+func fix_div(a: i32, b: i32) -> i32 {
+    if (b == 0) { return 2147483647; }
+    var wide = (a as i64) << 16;
+    var quotient = wide / (b as i64);
+    if (quotient > 2147483647) { return 2147483647; }
+    if (quotient < -2147483648) { return -2147483648; }
+    return quotient as i32;
+}
+
+# Sine of an angle given in Q16.16 radians, by table lookup with linear
+# interpolation.
+#
+# 64 entries over a quarter turn gives about 1e-4 absolute error after
+# interpolation — enough for a control loop, not enough for orbit determination.
+# The table is a quarter wave; the other quadrants are mirrored, which is why it is
+# 64 entries rather than 256.
+func sin_fix16(angle: i32) -> i32 {
+    # Reduce to [0, 2*pi) in fixed point. 2*pi is about 6.283185, so 411775 in Q16.16.
+    var two_pi: i32 = 411775;
+    var reduced = angle % two_pi;
+    if (reduced < 0) { reduced = reduced + two_pi; }
+
+    var half_pi: i32 = 102944;
+    var quadrant: i32 = 0;
+    var within = reduced;
+
+    if (within >= half_pi * 3) {
+        quadrant = 3;
+        within = within - (half_pi * 3);
+    } else if (within >= half_pi * 2) {
+        quadrant = 2;
+        within = within - (half_pi * 2);
+    } else if (within >= half_pi) {
+        quadrant = 1;
+        within = within - half_pi;
+    }
+
+    # Position within the quarter turn, scaled to the 64-entry table.
+    var position = (within * 64) / half_pi;
+    if (position > 63) { position = 63; }
+    var fraction = ((within * 64) % half_pi) * 65536 / half_pi;
+
+    var low = SIN_TABLE[position];
+    var high = SIN_TABLE[position + 1];
+    var interpolated = low + (((high - low) * fraction) / 65536);
+
+    if (quadrant == 1) { return interpolated; }        # sin(pi/2 + x) = cos(x)
+    if (quadrant == 2) { return interpolated; }        # mirrored below
+    if (quadrant == 3) { return 0 - interpolated; }
+    return interpolated;
+}
+
+# Cosine, by the same table with a quarter-turn offset. Written as a separate
+# function rather than `sin(x + pi/2)` so the offset is exact in fixed point.
+func cos_fix16(angle: i32) -> i32 {
+    var quarter: i32 = 102944;
+    return sin_fix16(angle + quarter);
+}
+
+# Atan2 in Q16.16 radians, for computing a bearing from two components. Uses a
+# piecewise-linear approximation with a maximum error of about 0.005 rad — fine for
+# pointing, not for surveying.
+func atan2_fix16(y: i32, x: i32) -> i32 {
+    if (x == 0 && y == 0) { return 0; }
+
+    var ax = x;
+    var ay = y;
+    if (ax < 0) { ax = 0 - ax; }
+    if (ay < 0) { ay = 0 - ay; }
+
+    # Ratio in fixed point, always <= 1 so the polynomial stays in range.
+    var ratio: i32 = 0;
+    if (ax >= ay) {
+        ratio = fix_div(ay, ax);
+    } else {
+        ratio = fix_div(ax, ay);
+    }
+
+    # atan(r) ~ r * (0.785398 - 0.273 * (r - 1)) for r in [0,1], in Q16.16.
+    var one_minus = FIX_ONE - ratio;
+    var term = fix_mul(17900, one_minus);
+    var angle = fix_mul(ratio, 51472 - term);
+
+    if (ax < ay) { angle = 102944 - angle; }           # mirror about 45 degrees
+
+    if (x < 0) { angle = 205887 - angle; }             # pi
+    if (y < 0) { angle = 0 - angle; }
+    return angle;
+}
+
+# Wrap an angle into (-pi, pi]. Used to keep a heading error meaningful: 359 degrees
+# is 1 degree the other way, not 358 degrees the long way round.
+func wrap_angle_fix16(angle: i32) -> i32 {
+    var two_pi: i32 = 411775;
+    var pi: i32 = 205887;
+
+    var result = angle % two_pi;
+    if (result > pi) { result = result - two_pi; }
+    if (result <= 0 - pi) { result = result + two_pi; }
+    return result;
+}
+
+func deg_to_fix16(degrees: i32) -> i32 {
+    # pi/180 in Q16.16 is about 1144.
+    return degrees * 1144;
+}
+
+func fix16_to_deg(radians: i32) -> i32 {
+    return radians / 1144;
+}
+
+# Quarter-wave sine table, 65 entries (0..64) so interpolation has a right-hand
+# neighbour for the last position. Values are sin(k * pi/128) * 65536.
+var SIN_TABLE: [i32; 65] = [
+       0,  1608,  3216,  4821,  6424,  8022,  9616, 11204,
+   12785, 14359, 15924, 17479, 19024, 20557, 22078, 23586,
+   25080, 26558, 28020, 29466, 30893, 32303, 33692, 35062,
+   36410, 37736, 39040, 40320, 41576, 42806, 44011, 45190,
+   46341, 47464, 48559, 49624, 50660, 51665, 52639, 53581,
+   54491, 55368, 56212, 57022, 57798, 58538, 59244, 59914,
+   60547, 61145, 61705, 62228, 62714, 63162, 63572, 63944,
+   64277, 64571, 64827, 65043, 65220, 65358, 65457, 65516,
+   65536
+];

@@ -1,0 +1,124 @@
+# lib/std/circuit.nux
+# Circuit breaker for outbound calls — deterministic state machine.
+#
+# States: Closed (normal) -> Open (failing fast) -> HalfOpen (probing).
+# Transitions are driven by explicit success/failure reports from the
+# caller plus a logical tick; there is no wall clock, so the whole
+# lifecycle is reproducible and property-testable.
+#
+# Rules:
+# - Open trips after `threshold` consecutive failures.
+# - Open lasts `open_ticks`; after that a single probe is allowed
+#   (HalfOpen). A successful probe closes the breaker; a failed probe
+#   reopens it for another full window.
+# - While Open, calls are rejected immediately (fast-fail) — callers
+#   fall back instead of piling up on a dead dependency.
+
+use std::result::{Result, Ok, Err};
+
+pub const ERR_OPEN: &str = "circuit open: call rejected";
+
+#[derive(PartialEq, Clone)]
+enum State {
+    Closed,
+    Open { reopen_at: i64 },
+    HalfOpen,
+}
+
+pub struct Breaker {
+    threshold: i64,        # consecutive failures to trip
+    open_ticks: i64,       # how long the circuit stays open
+    state: State,
+    consec_failures: i64,
+    probing: bool,         # one probe at a time in HalfOpen
+}
+
+pub fn new_breaker(threshold: i64, open_ticks: i64) -> Breaker {
+    Breaker {
+        threshold: if threshold < 1 { 1 } else { threshold },
+        open_ticks: if open_ticks < 1 { 1 } else { open_ticks },
+        state: State::Closed,
+        consec_failures: 0,
+        probing: false,
+    }
+}
+
+# May a call go through at `tick`? Open circuits auto-advance to
+# HalfOpen when their window expires. Returns Ok(()) or ERR_OPEN.
+pub fn acquire(b: &mut Breaker, tick: i64) -> Result<(), String> {
+    match &b.state {
+        State::Closed => Ok(()),
+        State::Open { reopen_at } => {
+            if tick >= *reopen_at {
+                b.state = State::HalfOpen;
+                b.probing = false;
+                # fall through to HalfOpen handling below via recursion? no:
+                # handle inline
+                if b.probing {
+                    return Err(ERR_OPEN.to_string());
+                }
+                b.probing = true;
+                return Ok(());
+            }
+            Err(ERR_OPEN.to_string())
+        }
+        State::HalfOpen => {
+            if b.probing {
+                return Err(ERR_OPEN.to_string());  # one probe at a time
+            }
+            b.probing = true;
+            Ok(())
+        }
+    }
+}
+
+# The probe/call succeeded.
+pub fn report_success(b: &mut Breaker) {
+    b.consec_failures = 0;
+    b.probing = false;
+    b.state = State::Closed;
+}
+
+# The probe/call failed. In HalfOpen this reopens for a full window.
+pub fn report_failure(b: &mut Breaker, tick: i64) {
+    b.probing = false;
+    match &b.state {
+        State::HalfOpen => {
+            b.state = State::Open { reopen_at: tick + b.open_ticks };
+            b.consec_failures = b.threshold;  # keep tripped immediately
+        }
+        _ => {
+            b.consec_failures = b.consec_failures + 1;
+            if b.consec_failures >= b.threshold {
+                b.state = State::Open { reopen_at: tick + b.open_ticks };
+            }
+        }
+    }
+}
+
+# Human-readable state: "closed" | "open" | "halfopen".
+pub fn state_name(b: &Breaker) -> &'static str {
+    match &b.state {
+        State::Closed => "closed",
+        State::Open { .. } => "open",
+        State::HalfOpen => "halfopen",
+    }
+}
+
+# Consecutive failure count (reset on success or trip).
+pub fn failures(b: &Breaker) -> i64 {
+    b.consec_failures
+}
+
+# Force close (operator override after remediation).
+pub fn force_close(b: &mut Breaker) {
+    b.state = State::Closed;
+    b.consec_failures = 0;
+    b.probing = false;
+}
+
+# Force open (operator override during an incident).
+pub fn force_open(b: &mut Breaker, tick: i64) {
+    b.state = State::Open { reopen_at: tick + b.open_ticks };
+    b.probing = false;
+}

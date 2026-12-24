@@ -73,6 +73,29 @@ class DiagnosticEngine {
         }
     }
 
+    # Counts, for the driver's exit codes and for the support bundle. Errors and
+    # warnings are counted separately because `--deny warnings` needs to tell them
+    # apart, and a build that fails on a warning should say which kind it was.
+    func error_count() -> u32 {
+        var count: u32 = 0;
+        var i: usize = 0;
+        while (i < this.diagnostics.length()) {
+            if (this.diagnostics.get(i).severity == 0) { count = count + 1; }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    func warning_count() -> u32 {
+        var count: u32 = 0;
+        var i: usize = 0;
+        while (i < this.diagnostics.length()) {
+            if (this.diagnostics.get(i).severity == 1) { count = count + 1; }
+            i = i + 1;
+        }
+        return count;
+    }
+
     func print_all() {
         var i = 0;
         while (i < this.diagnostics.length()) {

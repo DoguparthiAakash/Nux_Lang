@@ -1,0 +1,217 @@
+# nux_hw/portability — will this program run on that part, and what will it cost there
+#
+# A program's requirements are a set of operations: it needs `DIV`, it needs `ATOMIC_CAS`, it needs a barrier.
+# A machine's capabilities are the same set, answered three ways — native, emulated, or absent. Portability is
+# the intersection, and this module computes it *before* a build, so "runs on almost any hardware" is a report
+# rather than a hope.
+#
+# The three answers matter because they are three different situations:
+#
+#   * **native** — the part executes it, at the cost the table gives;
+#   * **emulated** — the part lacks the instruction and there is a documented substitute, with a real cost and
+#     a stated limitation (a critical-section CAS is not atomic across cores);
+#   * **absent** — the program cannot be built for this part, and it should say so rather than link and fail.
+#
+# The score is deliberately not a single "portability percentage": a program that is 95% portable and needs one
+# absent operation is 0% portable for that part. So the report carries the score *and* the gaps, and the gaps
+# are what decide.
+#
+# This is the mechanism behind the claim that a new part is a description rather than a port: if the operations
+# a program uses are all native or emulated on the new part, the program builds for it unchanged.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_hw/descriptor";
+import "nux_hw/primitive";
+
+# ─── Requirements ──────────────────────────────────────────────────────────
+
+# The operations a program needs. Built by the lowering pass from the MIR, or declared by hand for a library.
+class Requirements {
+    var operations: Vec[u8];
+    var names: Vec[&str>;
+
+    func init() -> Requirements {
+        return Requirements { operations: Vec[u8].new(), names: Vec<&str].new() };
+    }
+
+    func add(op: u8) -> Result[usize, &str> {
+        if (contains_op(this.operations, op) == true) {
+            return Result[usize, &str].ok_val(this.operations.length());
+        }
+        if (op == 0 || op > P_TRAP) {
+            return Result<usize, &str].err_val("unknown operation code");
+        }
+
+        var ignored = this.operations.push(op);
+        var ignored_name = this.names.push(operation_name(op));
+        return Result<usize, &str].ok_val(this.operations.length() - 1);
+    }
+
+    func count(&self) -> usize {
+        return this.operations.length();
+    }
+
+    func has(&self, op: u8) -> bool {
+        return contains_op(this.operations, op);
+    }
+
+    # The baseline every program has: loads, stores, arithmetic, branches, calls. Added in one call so a caller
+    # cannot forget one and get a report that flatters the program.
+    func add_baseline(&mut self) {
+        var ignored_1 = this.add(P_LOAD8);
+        ignored_1 = this.add(P_LOAD32);
+        ignored_1 = this.add(P_STORE8);
+        ignored_1 = this.add(P_STORE32);
+        ignored_1 = this.add(P_ADD);
+        ignored_1 = this.add(P_SUB);
+        ignored_1 = this.add(P_CMP);
+        ignored_1 = this.add(P_BRANCH);
+        ignored_1 = this.add(P_CALL);
+        ignored_1 = this.add(P_RET);
+        return;
+    }
+}
+
+func contains_op(operations, op: u8) -> bool {
+    var i: usize = 0;
+    while (i < operations.length()) {
+        if (operations.get(i) == op) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# ─── Report ────────────────────────────────────────────────────────────────
+
+class PortabilityReport {
+    var machine_name: &str;
+    var native_count: u32;
+    var emulated_count: u32;
+    var unsupported_count: u32;
+    var total_cycles: u32;
+    var gaps: Vec[&str];        # the operations that are absent
+    var caveats: Vec[&str];     # the emulations and what they cost
+
+    func init(name: &str) {
+        return PortabilityReport {
+            machine_name: name,
+            native_count: 0,
+            emulated_count: 0,
+            unsupported_count: 0,
+            total_cycles: 0,
+            gaps: Vec<&str].new(),
+            caveats: Vec<&str].new()
+        };
+    }
+
+    # Portable means "builds and runs", which means no gaps. Emulations are a caveat, not a gap: a program that
+    # uses a critical-section CAS runs on a Cortex-M0, it just is not atomic across cores.
+    func is_portable(&self) -> bool {
+        return this.unsupported_count == 0;
+    }
+
+    # The share of required operations that the part executes natively, in per-mille. Reported, never used as a
+    # pass criterion — a program at 95% with one absent operation does not run.
+    func native_score(&self) -> u32 {
+        var total = this.native_count + this.emulated_count + this.unsupported_count;
+        if (total == 0) { return 0; }
+        return (this.native_count * 1000) / total;
+    }
+}
+
+# Analyse a program's requirements against a machine.
+func analyse(machine, requirements) -> PortabilityReport {
+    var report = PortabilityReport.init(machine.name);
+
+    var i: usize = 0;
+    while (i < requirements.count()) {
+        var op = requirements.operations.get(i);
+        var capability = capability_of(machine, op);
+
+        if (capability.available == false) {
+            report.unsupported_count = report.unsupported_count + 1;
+            var ignored = report.gaps.push(operation_name(op));
+        } else if (capability.is_native == true) {
+            report.native_count = report.native_count + 1;
+            report.total_cycles = report.total_cycles + (capability.cycles as u32);
+        } else {
+            report.emulated_count = report.emulated_count + 1;
+            report.total_cycles = report.total_cycles + (capability.cycles as u32);
+
+            var caveat = operation_name(op) + ": " + capability.note
+                + " (" + u32_text(capability.cycles as u32) + " cycles)";
+            var ignored_caveat = report.caveats.push(caveat);
+        }
+
+        i = i + 1;
+    }
+
+    return report;
+}
+
+# The report: verdict first, then what is missing, then what is emulated.
+#
+# In that order because that is the order of consequence. A gap stops the build; a caveat changes what the
+# program can claim.
+func report(report) {
+    print(report.machine_name, ": ");
+
+    if (report.is_portable() == true) {
+        print("portable\n");
+    } else {
+        print("NOT portable\n");
+    }
+
+    print("  ", u32_text(report.native_count), " native, ",
+          u32_text(report.emulated_count), " emulated, ",
+          u32_text(report.unsupported_count), " unsupported (",
+          u32_text(report.native_score()), " per-mille native)\n");
+
+    var i: usize = 0;
+    while (i < report.gaps.length()) {
+        print("  missing: ", report.gaps.get(i), "\n");
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < report.caveats.length()) {
+        print("  caveat: ", report.caveats.get(i), "\n");
+        i = i + 1;
+    }
+    return;
+}
+
+# Compare one program across several machines. This is the function that answers "runs on almost any hardware"
+# with a table instead of an adjective.
+func compare(machines, requirements) {
+    print("portability across ", u32_text(machines.length() as u32), " machines:\n");
+
+    var i: usize = 0;
+    while (i < machines.length()) {
+        var machine = machines.get(i);
+        var result = analyse(machine, requirements);
+
+        print("  ", machine.name, ": ");
+        if (result.is_portable() == true) { print("yes"); }
+        else { print("no"); }
+
+        print(" (", u32_text(result.native_count), "/",
+              u32_text(result.native_count + result.emulated_count + result.unsupported_count),
+              " native, ", u32_text(result.unsupported_count), " missing)\n");
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

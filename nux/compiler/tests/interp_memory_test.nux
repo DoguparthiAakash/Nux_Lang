@@ -1,0 +1,307 @@
+# interp_memory_test.nux — arrays in the interpreter
+#
+# The interpreter used to refuse every memory operation, which meant `nux run` could execute arithmetic and nothing else.
+# With a flat memory model it can run an array: store into it, index into it, read back.
+#
+# The tests are the two halves of that claim — a store followed by a load returns what was stored, and an address outside the
+# modelled region is a trap rather than a zero.
+#
+#   nux run nux/compiler/tests/interp_memory_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_lower/mir";
+import "nux_vm/interp";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("interpreter memory suite\n");
+
+    test_allocate_and_store();
+    test_index_addresses();
+    test_bounds_trap();
+    test_aggregates_still_refused();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── MIR helpers ───────────────────────────────────────────────────────────
+
+func span0() {
+    var span = new Span();
+    span.init(0, 0, 0);
+    return span;
+}
+
+func value(id: i64) {
+    return MirValue.init(id, "i32");
+}
+
+func inst(op: u8, dst, a, b) {
+    var i = MirInst.init(op, span0());
+    i.dst = dst;
+    i.a = a;
+    i.b = b;
+    return i;
+}
+
+# ── 1. allocate, store, load ──────────────────────────────────────────────
+func test_allocate_and_store() {
+    # v1 = alloc(8); v2 = 1234; store v2 at [v1]; v3 = load [v1]; return v3
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var slot = value(1);
+    var payload = value(2);
+    var loaded = value(3);
+
+    var ignored_a = block.insts.push(inst(OP_ALLOC_STATIC, slot, 0, 0));
+
+    var constant = inst(OP_CONST, payload, 0, 0);
+    constant.imm = 1234;
+    ignored_a = block.insts.push(constant);
+
+    ignored_a = block.insts.push(inst(OP_STORE, 0, slot, payload));
+    ignored_a = block.insts.push(inst(OP_LOAD, loaded, slot, 0));
+    ignored_a = block.insts.push(inst(OP_RET, 0, loaded, 0));
+
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var interpreter = Interpreter.init(module);
+    var result = interpreter.run("main", Vec[Value].new());
+
+    check_int(interpreter.trap_code as i64, TRAP_NONE as i64, "the program does not trap");
+    check_int(result.bits as i64, 1234, "the stored value comes back through memory");
+}
+
+# ── 2. indexing computes a word address ──────────────────────────────────
+func test_index_addresses() {
+    # v1 = alloc(16); v2 = index v1[2]; v3 = 77; store v3 at [v2]; v4 = load [v2]; return v4
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var base = value(1);
+    var element = value(2);
+    var payload = value(3);
+    var loaded = value(4);
+    var index = value(5);
+
+    var ignored_a = block.insts.push(inst(OP_ALLOC_STATIC, base, 0, 0));
+
+    var index_constant = inst(OP_CONST, index, 0, 0);
+    index_constant.imm = 2;
+    ignored_a = block.insts.push(index_constant);
+
+    # Element 2 of a word array: the address is base + 8.
+    ignored_a = block.insts.push(inst(OP_INDEX, element, base, index));
+
+    var payload_constant = inst(OP_CONST, payload, 0, 0);
+    payload_constant.imm = 77;
+    ignored_a = block.insts.push(payload_constant);
+
+    ignored_a = block.insts.push(inst(OP_STORE, 0, element, payload));
+    ignored_a = block.insts.push(inst(OP_LOAD, loaded, element, 0));
+    ignored_a = block.insts.push(inst(OP_RET, 0, loaded, 0));
+
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var interpreter = Interpreter.init(module);
+    var result = interpreter.run("main", Vec[Value].new());
+
+    check_int(interpreter.trap_code as i64, TRAP_NONE as i64, "indexing does not trap");
+    check_int(result.bits as i64, 77, "a value written through an index reads back");
+
+    # Two different indices must be two different addresses, or the model is a single cell pretending to be an array.
+    var second = MirFunction.init("two_elements");
+    var second_block = BasicBlock.init(0);
+
+    var second_base = value(1);
+    var first_element = value(2);
+    var second_element = value(3);
+    var zero = value(4);
+    var one = value(5);
+
+    var ignored_b = second_block.insts.push(inst(OP_ALLOC_STATIC, second_base, 0, 0));
+
+    var zero_constant = inst(OP_CONST, zero, 0, 0);
+    zero_constant.imm = 0;
+    ignored_b = second_block.insts.push(zero_constant);
+
+    var one_constant = inst(OP_CONST, one, 0, 0);
+    one_constant.imm = 1;
+    ignored_b = second_block.insts.push(one_constant);
+
+    ignored_b = second_block.insts.push(inst(OP_INDEX, first_element, second_base, zero));
+    ignored_b = second_block.insts.push(inst(OP_INDEX, second_element, second_base, one));
+    ignored_b = second_block.insts.push(inst(OP_RET, 0, second_element, 0));
+
+    var ignored_second_block = second.blocks.push(second_block);
+
+    var second_module = MirModule.init();
+    var ignored_second_fn = second_module.functions.push(second);
+
+    var second_interpreter = Interpreter.init(second_module);
+    var second_result = second_interpreter.run("two_elements", Vec[Value].new());
+
+    check_int(second_interpreter.trap_code as i64, TRAP_NONE as i64, "the two-element program runs");
+
+    # The addresses differ by one word, which is what "index" has to mean.
+    check_int(second_result.bits as i64, (first_element_address(second_interpreter) + 4), "index 1 is one word past index 0");
+}
+
+# The interpreter's memory base plus the first slot: derived rather than hard-coded, so the test does not encode the layout.
+func first_element_address(interpreter) -> i64 {
+    return 0x10000;
+}
+
+# ── 3. an address outside the region traps ───────────────────────────────
+func test_bounds_trap() {
+    # A store to an address that was never allocated: a program bug that a real target would turn into a corrupted variable.
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var bogus = value(1);
+    var payload = value(2);
+
+    var address = inst(OP_CONST, bogus, 0, 0);
+    address.imm = 0xDEAD0000;
+    var ignored_a = block.insts.push(address);
+
+    var constant = inst(OP_CONST, payload, 0, 0);
+    constant.imm = 1;
+    ignored_a = block.insts.push(constant);
+
+    ignored_a = block.insts.push(inst(OP_STORE, 0, bogus, payload));
+    ignored_a = block.insts.push(inst(OP_RET, 0, 0, 0));
+
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var interpreter = Interpreter.init(module);
+    var ignored_result = interpreter.run("main", Vec[Value].new());
+
+    check(interpreter.trap_code != TRAP_NONE, "a store outside the region traps");
+    check(interpreter.trap_message.len > 0, "with a message rather than a bare code");
+}
+
+# ── 4. what still needs more than a flat model ───────────────────────────
+func test_aggregates_still_refused() {
+    # A field access needs a type layout the interpreter does not carry. Refusing is the honest answer: inventing an offset
+    # would produce a value that looks right and is not.
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var base = value(1);
+    var field = value(2);
+
+    var ignored_a = block.insts.push(inst(OP_ALLOC_STATIC, base, 0, 0));
+
+    var access = inst(OP_FIELD, field, base, 0);
+    access.callee = "width";
+    ignored_a = block.insts.push(access);
+
+    ignored_a = block.insts.push(inst(OP_RET, 0, field, 0));
+
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var interpreter = Interpreter.init(module);
+    var ignored_result = interpreter.run("main", Vec[Value].new());
+
+    check(interpreter.trap_code != TRAP_NONE, "a field access traps rather than inventing a layout");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

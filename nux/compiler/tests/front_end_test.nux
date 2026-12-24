@@ -1,0 +1,306 @@
+# front_end_test.nux — the lexer and parser, checked against real source
+#
+# Each case is a source snippet plus what the tree must contain. The point is not
+# coverage for its own sake: these are the shapes the compiler itself is written
+# in, so a regression here breaks the bootstrap before it breaks anything else.
+#
+#   nux run nux/compiler/tests/front_end_test.nux
+#   nux check nux/compiler/tests/front_end_test.nux --profile P0
+
+@[profile(P0)]
+
+import "nux_diagnostics/diagnostics";
+import "nux_lex/token";
+import "nux_parse/ast";
+import "nux_parse/parser";
+import "nux_lower/mir";
+import "nux_lower/lower";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_eq(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func print_int(value: i64) {
+    var buffer: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    while (magnitude > 0) {
+        digits[count] = 48 + ((magnitude % 10) as u8);
+        magnitude = magnitude / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        buffer[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        buffer[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&buffer, position));
+    return;
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+# Parse a snippet and return the module, with a fresh diagnostic engine so one
+# case's errors do not leak into the next.
+func parse(text: &str) {
+    var engine = DiagnosticEngine.init();
+    return parse_source(text, "test.nux", engine);
+}
+
+func errors_in(text: &str) -> u32 {
+    var engine = DiagnosticEngine.init();
+    var ignored = parse_source(text, "test.nux", engine);
+    return engine.error_count();
+}
+
+func main() -> i32 {
+    print("front end suite\n");
+
+    test_empty_module();
+    test_function_shape();
+    test_parameters();
+    test_contracts();
+    test_attributes();
+    test_control_flow();
+    test_expressions();
+    test_precedence();
+    test_unsafe_assumption();
+    test_types();
+    test_error_recovery();
+    test_lowering();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. an empty module is a module, not an error ───────────────────────────
+func test_empty_module() {
+    var module = parse("");
+    check(module.kind == ND_MODULE, "empty source parses to a module");
+    check_eq(module.child_count() as i64, 0, "empty module has no declarations");
+    check_eq(errors_in("") as i64, 0, "empty source has no errors");
+}
+
+# ── 2. a function with a body and a return type ────────────────────────────
+func test_function_shape() {
+    var module = parse("func add(a: i32, b: i32) -> i32 { return a + b; }");
+
+    check_eq(module.child_count() as i64, 1, "one declaration");
+    var fn = module.child(0);
+    check(fn.kind == ND_FUNC, "declaration is a function");
+    check_eq(fn.child_count() as i64, 2, "two parameters");
+    check(fn.body != 0, "function has a body");
+    check_eq(fn.body.child_count() as i64, 1, "body has one statement");
+    check(fn.body.child(0).kind == ND_RETURN, "statement is a return");
+}
+
+# ── 3. parameters keep their names and types ───────────────────────────────
+func test_parameters() {
+    var module = parse("func f(first: u8, second: &mut [u8; 16]) { }");
+    var fn = module.child(0);
+
+    check_eq(fn.child(0).name.len as i64, 5, "first parameter is named 'first'");
+    check(fn.child(0).type_ref != 0, "first parameter has a type");
+    check(fn.child(1).type_ref != 0, "second parameter has a type");
+    check(fn.child(1).type_ref.kind == ND_TYPE_REF, "second parameter is a reference");
+    check(has_flag(fn.child(1).type_ref, F_MUTABLE) == true, "reference is mutable");
+}
+
+# ── 4. contracts attach to the function, not the body ──────────────────────
+func test_contracts() {
+    var source = "func at(d: &[i32], n: usize) -> i32 requires { n < d.len } ensures { result == 1 } { return 0; }";
+    var module = parse(source);
+    var fn = module.child(0);
+
+    check_eq(fn.contracts.length() as i64, 2, "two contract clauses");
+    check(fn.contract("requires") != 0, "requires clause found");
+    check(fn.contract("ensures") != 0, "ensures clause found");
+    check_eq(errors_in(source) as i64, 0, "contract syntax has no errors");
+}
+
+# ── 5. attributes are collected before the declaration ─────────────────────
+func test_attributes() {
+    var module = parse("@[entry]\n@[stack(512)]\nfunc main() -> never { }");
+    var fn = module.child(0);
+
+    check_eq(fn.attributes.length() as i64, 2, "two attributes");
+    check(fn.has_attribute("entry") == true, "entry attribute present");
+    check(fn.has_attribute("stack") == true, "stack attribute present");
+
+    var stack = fn.attribute("stack");
+    check_eq(stack.children.length() as i64, 1, "stack attribute has one argument");
+}
+
+# ── 6. every control-flow form lowers to something ─────────────────────────
+func test_control_flow() {
+    check_eq(errors_in("func f() { if (1) { } else { } }") as i64, 0, "if/else parses");
+    check_eq(errors_in("func f() { while (1) { break; } }") as i64, 0, "while parses");
+    check_eq(errors_in("func f() { for (var i = 0; i < 3; i += 1) { } }") as i64, 0, "C-style for parses");
+    check_eq(errors_in("func f() { for (x in data) { } }") as i64, 0, "for-in parses");
+    check_eq(errors_in("func f() { loop { break; } }") as i64, 0, "loop parses");
+    check_eq(errors_in("func f() { match (x) { 0 => { }, _ => { } } }") as i64, 0, "match parses");
+}
+
+# ── 7. expression forms, including the overflow operators ──────────────────
+func test_expressions() {
+    check_eq(errors_in("func f() { var a = 1 +| 2; }") as i64, 0, "saturating add parses");
+    check_eq(errors_in("func f() { var a = 1 +% 2; }") as i64, 0, "wrapping add parses");
+    check_eq(errors_in("func f() { var a = x?.field; }") as i64, 0, "try and field access parse");
+    check_eq(errors_in("func f() { var a = g(1, 2).h(3); }") as i64, 0, "chained calls parse");
+    check_eq(errors_in("func f() { var a = xs[0] as u8; }") as i64, 0, "index and cast parse");
+    check_eq(errors_in("func f() { var p = Point { x: 1, y: 2 }; }") as i64, 0, "struct literal parses");
+    check_eq(errors_in("func f() { var t = (1, 2); }") as i64, 0, "tuple parses");
+    check_eq(errors_in("func f() { var r = 0..10; }") as i64, 0, "range parses");
+}
+
+# ── 8. precedence: 1 + 2 * 3 must not be (1 + 2) * 3 ───────────────────────
+func test_precedence() {
+    var module = parse("func f() { var a = 1 + 2 * 3; }");
+    var fn = module.child(0);
+    var statement = fn.body.child(0);
+
+    check(statement.init != 0, "let has an initialiser");
+    var expression = statement.init;
+
+    check(expression.kind == ND_BINARY, "top of the expression is a binary operator");
+    check(str_is(expression.text, "+") == true, "top operator is +");
+    check(expression.child(1).kind == ND_BINARY, "right operand is a binary expression");
+    check(str_is(expression.child(1).text, "*") == true, "right operator is *");
+}
+
+# ── 9. unsafe must carry an assumption, and the parser records it ──────────
+func test_unsafe_assumption() {
+    var source = "func f() { unsafe assumes \"HW-014: gpio mapped\" { var p = 1; } }";
+    var module = parse(source);
+    var fn = module.child(0);
+    var block = fn.body.child(0);
+
+    check(block.kind == ND_UNSAFE, "unsafe block parsed");
+    check_eq(block.contracts.length() as i64, 1, "unsafe block has one assumption");
+    check(block.contracts.get(0).children.length() > 0, "assumption carries its text");
+    check_eq(errors_in(source) as i64, 0, "assumes syntax has no errors");
+}
+
+# ── 10. types, including the awkward ones ─────────────────────────────────
+func test_types() {
+    check_eq(errors_in("func f(a: *u8) { }") as i64, 0, "raw pointer type parses");
+    check_eq(errors_in("func f(a: [u8; 64]) { }") as i64, 0, "fixed array type parses");
+    check_eq(errors_in("func f(a: &[u8]) { }") as i64, 0, "slice type parses");
+    check_eq(errors_in("func f(a: Vec[i32]) { }") as i64, 0, "generic type parses");
+    check_eq(errors_in("func f(a: Result[i32, &str]) { }") as i64, 0, "nested generic parses");
+    check_eq(errors_in("func f(a: (i32, f32)) { }") as i64, 0, "tuple type parses");
+    check_eq(errors_in("type Velocity = f32;") as i64, 0, "type alias parses");
+}
+
+# ── 11. one bad declaration must not destroy the rest of the file ──────────
+func test_error_recovery() {
+    # A missing brace on the first function; the second must still be found.
+    var source = "func broken( { }\nfunc good() { return; }";
+    var module = parse(source);
+
+    check(errors_in(source) > 0, "broken source reports an error");
+    check(module.child_count() > 0, "recovery still produces declarations");
+}
+
+# ── 12. lowering: overflow policy survives, control flow becomes blocks ───
+func test_lowering() {
+    var engine = DiagnosticEngine.init();
+    var module = parse_source("func f(a: i32, b: i32) -> i32 { return a + b; }", "t.nux", engine);
+    var mir = lower_to_mir(module, engine);
+
+    check_eq(mir.functions.length() as i64, 1, "one MIR function");
+    var fn = mir.functions.get(0);
+    check_eq(fn.params.length() as i64, 2, "two MIR parameters");
+    check(fn.blocks.length() > 0, "function has at least one block");
+    check(fn.blocks.get(0).terminator() != 0, "entry block is terminated");
+
+    # The checked form must survive lowering: `+` is not a plain add.
+    var found_checked = false;
+    var i: usize = 0;
+    while (i < fn.blocks.length()) {
+        var block = fn.blocks.get(i);
+        var j: usize = 0;
+        while (j < block.insts.length()) {
+            if (block.insts.get(j).op == OP_ADD_CHECKED) { found_checked = true; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    check(found_checked == true, "'+' lowers to OP_ADD_CHECKED, not OP_ADD");
+
+    # An if statement must produce more than one block.
+    var engine2 = DiagnosticEngine.init();
+    var module2 = parse_source("func g(x: bool) { if (x) { return; } }", "t.nux", engine2);
+    var mir2 = lower_to_mir(module2, engine2);
+    check(mir2.functions.get(0).blocks.length() >= 3, "if produces then/else/join blocks");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func str_is(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

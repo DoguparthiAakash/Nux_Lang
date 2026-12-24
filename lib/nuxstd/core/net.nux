@@ -1,0 +1,393 @@
+# nuxstd::core::net — TCP, for the hosted path
+#
+# The compiler does not need the network. The tooling around it does: fetching a
+# dependency, posting a build result, checking a registry. So this module exists, and it
+# exists with the same discipline as the rest — bounded waits, explicit results, no
+# allocation hidden behind a friendly name.
+#
+# The design decisions worth knowing:
+#
+#   * **IPv4 only, numeric only.** No DNS: a resolver is a protocol implementation and
+#     a cache, and neither belongs in the first version of a socket layer.
+#   * **Timeouts are deadlines, not options.** Every blocking call takes a deadline
+#     built from the monotonic clock, so a hung server cannot hang a build.
+#   * **Retries are bounded and only for the retryable errors.** `EINTR` and `EAGAIN`
+#     are normal; anything else is reported immediately.
+#
+# Nothing here is available on bare metal, and `is_supported` says so.
+
+@[no_std]
+
+import "core/result";
+import "core/sys";
+import "core/time";
+import "core/string";
+
+# ─── Syscall numbers ───────────────────────────────────────────────────────
+
+# Linux, x86_64
+const X64_SOCKET: u32      = 41;
+const X64_CONNECT: u32     = 42;
+const X64_ACCEPT: u32      = 43;
+const X64_SENDTO: u32      = 44;
+const X64_RECVFROM: u32    = 45;
+const X64_BIND: u32        = 49;
+const X64_LISTEN: u32      = 50;
+const X64_SETSOCKOPT: u32  = 54;
+
+# Linux, aarch64
+const A64_SOCKET: u32      = 198;
+const A64_CONNECT: u32     = 203;
+const A64_ACCEPT: u32      = 202;
+const A64_SENDTO: u32      = 206;
+const A64_RECVFROM: u32    = 207;
+const A64_BIND: u32        = 200;
+const A64_LISTEN: u32      = 201;
+const A64_SETSOCKOPT: u32  = 208;
+
+const AF_INET: u32         = 2;
+const SOCK_STREAM: u32     = 1;
+const SOCK_CLOEXEC: u32    = 0x80000;
+const SOL_SOCKET: u32      = 1;
+const SO_RCVTIMEO: u32     = 20;
+const SO_SNDTIMEO: u32     = 21;
+
+const EINPROGRESS: i32     = 115;
+
+func is_supported() -> bool {
+    return sys.is_baremetal() == false;
+}
+
+func syscall_number(x86_number: u32, arm_number: u32) -> u32 {
+    if (sys.target_arch() == sys.ARCH_AARCH64) { return arm_number; }
+    return x86_number;
+}
+
+# ─── Addresses ─────────────────────────────────────────────────────────────
+
+# An IPv4 endpoint. Stored in network byte order, because that is what the kernel takes
+# and converting twice is how a port ends up byte-swapped.
+class Address {
+    var address: u32;    # network byte order
+    var port: u16;       # host byte order, converted at the syscall
+
+    func init(a: u32, p: u16) -> Address {
+        return Address { address: a, port: p };
+    }
+
+    # Parse "10.0.0.1:8080". Refuses anything else rather than guessing: a hostname here
+    # would silently become 0.0.0.0, which is a connection to the wrong place.
+    func parse(text: &str) -> Result[Address, &str> {
+        var colon = last_index_of(text, 58);   # ':'
+        if (colon < 0) {
+            return Result[Address, &str].err_val("expected host:port");
+        }
+
+        var host = substring(text, 0, colon as usize);
+        var port_text = substring(text, (colon as usize) + 1, text.len);
+        if (port_text.len == 0) {
+            return Result[Address, &str].err_val("missing port");
+        }
+
+        var port: u32 = 0;
+        var i: usize = 0;
+        while (i < port_text.len) {
+            var byte = port_text.byte_at(i);
+            if (byte < 48 || byte > 57) {
+                return Result[Address, &str].err_val("port is not a number");
+            }
+            port = (port * 10) + ((byte - 48) as u32);
+            if (port > 65535) {
+                return Result[Address, &str].err_val("port out of range");
+            }
+            i = i + 1;
+        }
+
+        var octets: [u8; 4];
+        var count: usize = 0;
+        var value: u32 = 0;
+        var digits: u32 = 0;
+
+        i = 0;
+        while (i < host.len) {
+            var byte = host.byte_at(i);
+            if (byte == 46) {   # '.'
+                if (digits == 0 || count >= 3) {
+                    return Result[Address, &str].err_val("invalid IPv4 address");
+                }
+                octets[count] = value as u8;
+                count = count + 1;
+                value = 0;
+                digits = 0;
+            } else if (byte >= 48 && byte <= 57) {
+                value = (value * 10) + ((byte - 48) as u32);
+                if (value > 255) {
+                    return Result[Address, &str].err_val("octet out of range");
+                }
+                digits = digits + 1;
+            } else {
+                return Result[Address, &str].err_val("invalid IPv4 address");
+            }
+            i = i + 1;
+        }
+
+        if (count != 3 || digits == 0) {
+            return Result[Address, &str].err_val("invalid IPv4 address");
+        }
+        octets[3] = value as u8;
+
+        # Pack into network byte order: first octet in the most significant byte.
+        var packed: u32 = ((octets[0] as u32) << 24)
+            | ((octets[1] as u32) << 16)
+            | ((octets[2] as u32) << 8)
+            | (octets[3] as u32);
+
+        return Result[Address, &str].ok_val(Address.init(packed, port as u16));
+    }
+
+    # "10.0.0.1:8080", into a caller buffer.
+    func format(&self, buffer: *u8, capacity: usize) -> usize {
+        if (capacity < 22) { return 0; }
+
+        var position: usize = 0;
+        position = append_octet(buffer, position, ((this.address >> 24) & 0xFF) as u8);
+        *(buffer + position) = 46; position = position + 1;
+        position = append_octet(buffer, position, ((this.address >> 16) & 0xFF) as u8);
+        *(buffer + position) = 46; position = position + 1;
+        position = append_octet(buffer, position, ((this.address >> 8) & 0xFF) as u8);
+        *(buffer + position) = 46; position = position + 1;
+        position = append_octet(buffer, position, (this.address & 0xFF) as u8);
+        *(buffer + position) = 58; position = position + 1;
+
+        var port = this.port;
+        var digits: [u8; 5];
+        var count: usize = 0;
+        if (port == 0) {
+            digits[0] = 48;
+            count = 1;
+        }
+        while (port > 0) {
+            digits[count] = 48 + ((port % 10) as u8);
+            port = port / 10;
+            count = count + 1;
+        }
+        while (count > 0) {
+            count = count - 1;
+            *(buffer + position) = digits[count];
+            position = position + 1;
+        }
+        return position;
+    }
+}
+
+func append_octet(buffer: *u8, position: usize, value: u8) -> usize {
+    if (value >= 100) {
+        *(buffer + position) = 48 + (value / 100);
+        *(buffer + position + 1) = 48 + ((value / 10) % 10);
+        *(buffer + position + 2) = 48 + (value % 10);
+        return position + 3;
+    }
+    if (value >= 10) {
+        *(buffer + position) = 48 + (value / 10);
+        *(buffer + position + 1) = 48 + (value % 10);
+        return position + 2;
+    }
+    *(buffer + position) = 48 + value;
+    return position + 1;
+}
+
+# ─── Sockets ───────────────────────────────────────────────────────────────
+
+class Socket {
+    var fd: i32;
+    var is_open: bool;
+
+    func init(descriptor: i32) -> Socket {
+        return Socket { fd: descriptor, is_open: true };
+    }
+
+    func close(&mut self) -> Result[void, SysError] {
+        if (this.is_open == false) { return Result[void, SysError].ok_val(void); }
+
+        var raw = sys.syscall1(syscall_number(3, 57), this.fd as u64);
+        this.is_open = false;
+
+        if (raw < 0) {
+            return Result[void, SysError].err_val(SysError.init((0 - raw) as i32));
+        }
+        return Result[void, SysError].ok_val(void);
+    }
+
+    # Send every byte, retrying on the two retryable errors until the deadline. A short
+    # send is normal on a socket, so this loops; a send that makes no progress is a
+    # failure, not something to spin on.
+    func send_all(&mut self, data: *u8, length: usize, deadline: Deadline) -> Result[usize, SysError] {
+        var sent: usize = 0;
+        var stalls: u32 = 0;
+
+        while (sent < length) {
+            if (deadline.expired() == true) {
+                return Result[usize, SysError].err_val(SysError.init(sys.E_AGAIN));
+            }
+
+            var raw = sys.syscall3(syscall_number(X64_SENDTO, A64_SENDTO),
+                this.fd as u64, (data + sent) as u64, (length - sent) as u64);
+
+            if (raw < 0) {
+                var error = SysError.init((0 - raw) as i32);
+                if (error.is_retryable() == true) {
+                    stalls = stalls + 1;
+                    if (stalls > 1024) {
+                        return Result[usize, SysError].err_val(error);
+                    }
+                    continue;
+                }
+                return Result[usize, SysError].err_val(error);
+            }
+
+            if (raw == 0) {
+                return Result[usize, SysError].err_val(SysError.init(sys.E_PIPE));
+            }
+
+            sent = sent + (raw as usize);
+            stalls = 0;
+        }
+        return Result[usize, SysError].ok_val(sent);
+    }
+
+    # Receive up to `capacity` bytes. Returns the count, which is 0 at end of stream —
+    # the caller must treat 0 as "closed", not as "nothing yet".
+    func receive(&mut self, buffer: *u8, capacity: usize, deadline: Deadline) -> Result[usize, SysError> {
+        var stalls: u32 = 0;
+
+        while (true) {
+            if (deadline.expired() == true) {
+                return Result[usize, SysError].err_val(SysError.init(sys.E_AGAIN));
+            }
+
+            var raw = sys.syscall3(syscall_number(X64_RECVFROM, A64_RECVFROM),
+                this.fd as u64, buffer as u64, capacity as u64);
+
+            if (raw < 0) {
+                var error = SysError.init((0 - raw) as i32);
+                if (error.is_retryable() == true) {
+                    stalls = stalls + 1;
+                    if (stalls > 1024) {
+                        return Result[usize, SysError].err_val(error);
+                    }
+                    continue;
+                }
+                return Result[usize, SysError].err_val(error);
+            }
+            return Result[usize, SysError].ok_val(raw as usize);
+        }
+        return Result[usize, SysError].err_val(SysError.init(sys.E_IO));
+    }
+}
+
+# ─── Connecting ────────────────────────────────────────────────────────────
+
+# Open a TCP connection with a timeout. The sockaddr_in is built on the stack: 16 bytes,
+# laid out as the kernel expects, no allocation and no unsafe pointer games beyond the
+# buffer the language already gives us.
+func connect(address: Address, timeout_ms: u64) -> Result[Socket, SysError> {
+    if (is_supported() == false) {
+        return Result[Socket, SysError].err_val(SysError.init(sys.E_INVAL));
+    }
+
+    var raw_socket = sys.syscall3(syscall_number(X64_SOCKET, A64_SOCKET),
+        AF_INET as u64, (SOCK_STREAM | SOCK_CLOEXEC) as u64, 0);
+
+    if (raw_socket < 0) {
+        return Result[Socket, SysError].err_val(SysError.init((0 - raw_socket) as i32));
+    }
+
+    var fd = raw_socket as i32;
+
+    # struct sockaddr_in {
+    #   u16 sin_family; u16 sin_port (network order); u32 sin_addr (network order);
+    #   u8 sin_zero[8];
+    # }
+    var sockaddr: [u8; 16];
+    sockaddr[0] = (AF_INET & 0xFF) as u8;
+    sockaddr[1] = ((AF_INET >> 8) & 0xFF) as u8;
+
+    # Port in network byte order: high byte first.
+    sockaddr[2] = ((address.port >> 8) & 0xFF) as u8;
+    sockaddr[3] = (address.port & 0xFF) as u8;
+
+    sockaddr[4] = ((address.address >> 24) & 0xFF) as u8;
+    sockaddr[5] = ((address.address >> 16) & 0xFF) as u8;
+    sockaddr[6] = ((address.address >> 8) & 0xFF) as u8;
+    sockaddr[7] = (address.address & 0xFF) as u8;
+
+    var i: usize = 8;
+    while (i < 16) {
+        sockaddr[i] = 0;
+        i = i + 1;
+    }
+
+    var result = sys.syscall3(syscall_number(X64_CONNECT, A64_CONNECT),
+        fd as u64, &sockaddr as u64, 16);
+
+    if (result < 0) {
+        var error = SysError.init((0 - result) as i32);
+        # A non-blocking connect returns EINPROGRESS; this socket is blocking, so anything
+        # negative here is a real failure.
+        var ignored = sys.syscall1(syscall_number(3, 57), fd as u64);
+        return Result[Socket, SysError].err_val(error);
+    }
+
+    return Result[Socket, SysError].ok_val(Socket.init(fd));
+}
+
+# Read a whole response into a buffer, bounded by both the capacity and the deadline.
+# Returns the length; a response larger than the buffer is an error rather than a
+# truncated body, because a truncated JSON document is worse than no document.
+func receive_all(socket, buffer: *u8, capacity: usize, deadline: Deadline) -> Result[usize, SysError> {
+    var total: usize = 0;
+    var guard: u32 = 0;
+
+    while (true) {
+        if (total >= capacity) {
+            return Result[usize, SysError].err_val(SysError.init(sys.E_NOSPC));
+        }
+
+        var chunk = socket.receive(buffer + total, capacity - total, deadline);
+        if (chunk.is_err()) {
+            return Result[usize, SysError].err_val(chunk.unwrap_err());
+        }
+
+        var count = chunk.unwrap();
+        if (count == 0) { break; }   # stream closed
+        total = total + count;
+
+        guard = guard + 1;
+        if (guard > 65536) {
+            return Result[usize, SysError].err_val(SysError.init(sys.E_IO));
+        }
+    }
+    return Result[usize, SysError].ok_val(total);
+}
+
+# ─── String helpers ────────────────────────────────────────────────────────
+
+func last_index_of(text: &str, byte: u8) -> i32 {
+    var i = text.len;
+    while (i > 0) {
+        i = i - 1;
+        if (text.byte_at(i) == byte) { return i as i32; }
+    }
+    return -1;
+}
+
+func substring(s: &str, start: usize, end: usize) -> &str {
+    if (start >= s.len) { return ""; }
+    var stop = end;
+    if (stop > s.len) { stop = s.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(s.ptr_at(start), stop - start);
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

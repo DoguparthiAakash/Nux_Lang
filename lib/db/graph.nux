@@ -1,0 +1,192 @@
+# db/graph — property graph database on the db/kv foundation
+# Nodes and edges with JSON properties, adjacency stored as KV records.
+# Traversals (BFS/DFS) and PageRank run deterministically: neighbours are
+# visited in ascending id order, scores use fixed iteration counts.
+
+import "db/kv";
+import "std/json";
+import "std/collections";
+import "std/string";
+
+# Key layout:
+#   "graph/node/<id padded 20>" -> node json {"id":..,"label":..,"props":{..}}
+#   "graph/edge/<src padded 20>/<dst padded 20>" -> edge json
+#   "graph/meta/next_id"         -> next node id (u64 decimal)
+
+class GraphDb {
+    var kv: @own KvStore;
+
+    func open(wal_path: &str) -> Result[@own GraphDb, String] {
+        var g = GraphDb { };
+        g.kv = KvStore.open(wal_path)?;
+        return Result.ok_val(g);
+    }
+
+    func node_key(id: u64) -> String {
+        return String.from("graph/node/") + str_from_u64_padded(id, 20);
+    }
+
+    func edge_key(src: u64, dst: u64) -> String {
+        return String.from("graph/edge/") + str_from_u64_padded(src, 20)
+             + String.from("/") + str_from_u64_padded(dst, 20);
+    }
+
+    # Create a node. ensures: Ok(id) means the node is durably in the WAL.
+    func add_node(&mut self, label: &str, props_json: &str) -> Result[u64, String]
+        ensures result.is_ok() ==> self.kv.contains(node_key(result.ok_val()).as_str())
+    {
+        var id = self.next_id();
+        var j = Json.object();
+        j.set("id", Json.number(id as f32));
+        j.set("label", Json.string(label));
+        j.set("props_raw", Json.string(props_json));
+        var put = self.kv.put(self.node_key(id).as_str(), j.to_string().as_bytes());
+        if (put.is_err()) { return put.cast_err(); }
+        var bump = self.kv.put("graph/meta/next_id", str_from_u64(id + 1).as_bytes());
+        if (bump.is_err()) { return bump.cast_err(); }
+        return Result.ok_val(id);
+    }
+
+    func add_edge(&mut self, src: u64, dst: u64, label: &str, weight: f32) -> Result[usize, String]
+        requires src != dst
+        ensures  result.is_ok() ==> self.kv.contains(edge_key(src, dst).as_str())
+    {
+        if (!self.kv.contains(self.node_key(src).as_str())) {
+            return Result.err_val(String.from("graph: missing source node"));
+        }
+        if (!self.kv.contains(self.node_key(dst).as_str())) {
+            return Result.err_val(String.from("graph: missing destination node"));
+        }
+        var j = Json.object();
+        j.set("src", Json.number(src as f32));
+        j.set("dst", Json.number(dst as f32));
+        j.set("label", Json.string(label));
+        j.set("weight", Json.number(weight));
+        var put = self.kv.put(self.edge_key(src, dst).as_str(), j.to_string().as_bytes());
+        if (put.is_err()) { return put.cast_err(); }
+        return Result.ok_val(put.ok_val());
+    }
+
+    func next_id(&self) -> u64 {
+        var v = self.kv.get("graph/meta/next_id");
+        if (v.is_none()) { return 1; }
+        var raw = v.unwrap();
+        return str_to_u64(String.from_bytes(raw.as_u8()).as_str()).unwrap_or(1);
+    }
+
+    func node_exists(&self, id: u64) -> bool {
+        return self.kv.contains(self.node_key(id).as_str());
+    }
+
+    # Outgoing neighbours in ascending id order (KV keys are sorted).
+    func neighbours(&self, id: u64) -> Vec {
+        var prefix = String.from("graph/edge/") + str_from_u64_padded(id, 20) + String.from("/");
+        var keys = self.kv.keys_with_prefix(prefix.as_str());
+        var out = Vec.new();
+        var i: usize = 0;
+        while (i < keys.len) {
+            var key = keys.get_string(i);
+            var dst_str = key.slice_str(prefix.len, key.len());
+            out.push_u64(str_to_u64(dst_str).unwrap_or(0));
+            i += 1;
+        }
+        return out;
+    }
+
+    # ---------- BFS: shortest hop count from src to every reachable node ----------
+    # ensures: returned distances are exact hop counts; unreachable nodes absent.
+    func bfs(&self, src: u64) -> HashMap
+        requires self.node_exists(src)
+    {
+        var dist = HashMap.new();
+        var queue = Vec.new();
+        queue.push_u64(src);
+        dist.insert_u64_u64(src, 0);
+        var head: usize = 0;
+        while (head < queue.len) {
+            var cur = queue.get_u64(head);
+            head += 1;
+            var d = dist.get_u64_u64(cur).unwrap_or(0);
+            var nbrs = self.neighbours(cur);
+            var i: usize = 0;
+            while (i < nbrs.len) {
+                var nxt = nbrs.get_u64(i);
+                if (dist.get_u64_u64(nxt).is_none()) {
+                    dist.insert_u64_u64(nxt, d + 1);
+                    queue.push_u64(nxt);
+                }
+                i += 1;
+            }
+        }
+        return dist;
+    }
+
+    # ---------- PageRank: fixed iterations, damping 0.85 ----------
+    # Deterministic: scores accumulate in ascending id order every round.
+    func pagerank(&self, iterations: usize, damping: f32) -> HashMap
+        requires iterations > 0
+    {
+        # collect all node ids in order
+        var node_keys = self.kv.keys_with_prefix("graph/node/");
+        var n = node_keys.len;
+        var scores = HashMap.new();
+        var i: usize = 0;
+        while (i < n) {
+            var key = node_keys.get_string(i);
+            var id = str_to_u64(key.slice_str(11, key.len())).unwrap_or(0);
+            scores.insert_u64_f32(id, 1.0);
+            i += 1;
+        }
+        if (n == 0) { return scores; }
+
+        var it: usize = 0;
+        while (it < iterations) {
+            var next = HashMap.new();
+            i = 0;
+            while (i < n) {
+                next.insert_u64_f32(str_to_u64(node_keys.get_string(i).slice_str(11, node_keys.get_string(i).len())).unwrap_or(0), (1.0 - damping) / (n as f32));
+                i += 1;
+            }
+            # distribute score along out-edges
+            i = 0;
+            while (i < n) {
+                var key = node_keys.get_string(i);
+                var id = str_to_u64(key.slice_str(11, key.len())).unwrap_or(0);
+                var nbrs = self.neighbours(id);
+                if (nbrs.len == 0) {
+                    # dangling node: spread uniformly
+                    var share = damping * scores.get_u64_f32(id).unwrap_or(0.0) / (n as f32);
+                    var j: usize = 0;
+                    while (j < n) {
+                        var rid = str_to_u64(node_keys.get_string(j).slice_str(11, node_keys.get_string(j).len())).unwrap_or(0);
+                        next.add_u64_f32(rid, share);
+                        j += 1;
+                    }
+                } else {
+                    var share = damping * scores.get_u64_f32(id).unwrap_or(0.0) / (nbrs.len as f32);
+                    var j: usize = 0;
+                    while (j < nbrs.len) {
+                        next.add_u64_f32(nbrs.get_u64(j), share);
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+            scores = next;
+            it += 1;
+        }
+        return scores;
+    }
+
+    # ---------- connected components via BFS flood (label propagation) ----------
+    func component_of(&self, src: u64) -> Vec
+        requires self.node_exists(src)
+    {
+        var reach = self.bfs(src);
+        var out = Vec.new();
+        for (entry in reach.entries_u64()) {
+            out.push_u64(entry.key());
+        }
+        return out;   # ids arrive in ascending order from the sorted map
+    }
+}

@@ -1,0 +1,207 @@
+# nuxstd::bare::clock — bringing up the clock tree without bricking the part
+#
+# Clock configuration is the first thing every firmware does and the first thing that can leave a board
+# unrecoverable. Two failure modes dominate:
+#
+#   1. **Switching to a source that is not ready.** The PLL has not locked, the oscillator has not
+#      stabilised, and the core stops because its clock stopped. The fix is a bounded wait with a
+#      fallback, not a `while (!(reg & LOCK));`.
+#   2. **Recomputing frequencies in your head.** A clock tree is a chain of dividers and multipliers, and
+#      every derived value — baud rate, timer reload, SPI divider — depends on the final number. So the
+#      number is computed here, in integer arithmetic, and everything downstream reads it.
+#
+# The policy this module implements: **a failed switch leaves the old clock running.** If the PLL does not
+# lock within its budget, the source stays as it was and the caller gets an error it can act on. A part
+# that keeps running slowly is diagnosable; a part that stopped is not.
+
+@[no_std]
+
+import "core/result";
+import "core/mmio";
+
+# ─── Clock tree description ────────────────────────────────────────────────
+
+const SOURCE_HSI: u8 = 0;      # internal RC
+const SOURCE_HSE: u8 = 1;      # external crystal
+const SOURCE_PLL: u8 = 2;      # phase-locked loop off one of the above
+
+# One node in the tree: where the clock comes from, how it is divided before the PLL, and how it is
+# multiplied. Values are the register fields, not abstractions, because the register is what the hardware
+# reads.
+class ClockNode {
+    var source: u8;
+    var input_hz: u32;        # the source frequency
+    var divider: u32;         # pre-PLL divider (M)
+    var multiplier: u32;      # PLL multiplier (N)
+    var post_divider: u32;    # output divider (P)
+
+    func init(s: u8, hz: u32, m: u32, n: u32, p: u32) -> ClockNode {
+        return ClockNode {
+            source: s,
+            input_hz: hz,
+            divider: m,
+            multiplier: n,
+            post_divider: p
+        };
+    }
+
+    # The resulting frequency, in hertz, by integer arithmetic.
+    #
+    # Truncating division, deliberately: a frequency that is 7999999 instead of 8000000 is a baud rate that
+    # is 0.01% off, which every UART tolerates; the alternative — rounding — hides which way the error
+    # went, and the direction is what a timing budget cares about.
+    func frequency_hz(&self) -> u32 {
+        if (this.source != SOURCE_PLL) { return this.input_hz; }
+        if (this.divider == 0 || this.post_divider == 0) { return 0; }
+
+        var vco = (this.input_hz / this.divider) * this.multiplier;
+        return vco / this.post_divider;
+    }
+
+    # Is this configuration inside the part's limits? The numbers come from the descriptor; a PLL asked to
+    # run outside its VCO range locks on some parts and not others, which is the worst kind of bug.
+    func is_valid(&self, max_hz: u32) -> bool {
+        if (this.divider == 0 || this.post_divider == 0) { return false; }
+        var frequency = this.frequency_hz();
+        if (frequency == 0) { return false; }
+        return frequency <= max_hz;
+    }
+}
+
+# ─── Registers ─────────────────────────────────────────────────────────────
+
+# A generic PLL control block. Real parts differ in the field positions, which is what the descriptor is for;
+# the *shape* — a control register, a status register with a lock bit, and a source-select field — is common
+# to all of them.
+const PLL_CTRL: usize = 0x00;
+const PLL_STATUS: usize = 0x04;
+const PLL_LOCK_BIT: u32 = 0x01;
+
+const RCC_CFGR: usize = 0x08;      # source select
+const RCC_SOURCE_MASK: u32 = 0x03;
+const RCC_SOURCE_SHIFT: u32 = 0;
+const RCC_READY_MASK: u32 = 0x0C;  # which sources report ready
+const RCC_READY_SHIFT: u32 = 2;
+
+# ─── Configuration ─────────────────────────────────────────────────────────
+
+# Configure and enable the PLL, waiting a bounded time for it to lock.
+#
+# The bound is a loop count rather than a time, because the clock is exactly what is not yet trustworthy
+# when this runs. A count calibrated for the slowest supported source is the honest choice: too generous
+# costs a few hundred microseconds at boot, too tight is a board that works on the bench and not in the
+# cold.
+func enable_pll(base: usize, node, lock_budget: u32) -> Result[u32, &str> {
+    var control = register_at(base + PLL_CTRL, "PLL_CTRL");
+
+    # Program the dividers first, then enable: enabling before the fields are written is how a PLL briefly
+    # runs at an unintended frequency.
+    var configured: u32 = (node.divider & 0x3F) | ((node.multiplier & 0x1FF) << 6) | ((node.post_divider & 0x03) << 16);
+    control.write(configured);
+
+    # Enable.
+    control.write(configured | (1 << 24));
+
+    # Wait for lock, bounded.
+    var status = register_at(base + PLL_STATUS, "PLL_STATUS");
+    var attempts: u32 = 0;
+    while ((status.read() & PLL_LOCK_BIT) == 0) {
+        attempts = attempts + 1;
+        if (attempts >= lock_budget) {
+            # Disable and report. Leaving a half-configured PLL enabled is worse than not trying.
+            control.write(configured);
+            return Result[u32, &str].err_val("PLL did not lock within the budget");
+        }
+    }
+
+    return Result[u32, &str].ok_val(node.frequency_hz());
+}
+
+# Switch the system clock to a source, and verify the switch actually happened.
+#
+# Verification matters because a source-select field that did not take leaves the part running on the old
+# clock while the firmware believes it is running on the new one — and every derived timing value is then
+# wrong by the ratio between them. That is a bug that looks like "the UART is garbled on this board".
+func switch_source(base: usize, source: u8, budget: u32) -> Result[void, &str> {
+    var config = register_at(base + RCC_CFGR, "RCC_CFGR");
+    var current = config.read();
+
+    var updated = (current & ~RCC_SOURCE_MASK) | ((source as u32) << RCC_SOURCE_SHIFT);
+    config.write(updated);
+
+    # The status register reports which sources are ready; the requested one must come up.
+    var status = register_at(base + PLL_STATUS, "RCC_STATUS");
+    var ready_mask: u32 = 1 << ((source as u32) + RCC_READY_SHIFT);
+
+    var attempts: u32 = 0;
+    while ((status.read() & ready_mask) == 0) {
+        attempts = attempts + 1;
+        if (attempts >= budget) {
+            # Put the old selection back. The old clock is still running, which is the entire reason this
+            # path is recoverable.
+            config.write(current);
+            return Result[void, &str].err_val("clock source did not become ready; reverted");
+        }
+    }
+
+    return Result[void, &str].ok_val(void);
+}
+
+# ─── Derived timings ───────────────────────────────────────────────────────
+
+# A UART divider for a target baud rate, or Err when the clock cannot produce it within tolerance.
+#
+# The tolerance is not decoration: a divider that is 3% off produces a link that works at room temperature
+# and fails when the part warms up, and the failure looks like a bad cable.
+func uart_divider(clock_hz: u32, baud: u32, tolerance_per_mille: u32) -> Result[u32, &str> {
+    if (baud == 0 || clock_hz == 0) {
+        return Result[u32, &str].err_val("invalid clock or baud");
+    }
+
+    var divider = clock_hz / baud;
+    if (divider == 0) {
+        return Result[u32, &str].err_val("clock is too slow for this baud rate");
+    }
+
+    # Check the actual rate against the requested one.
+    var actual = clock_hz / divider;
+    var difference = actual - baud;
+    if (difference < 0) { difference = baud - actual; }
+
+    var error_per_mille = (difference * 1000) / baud;
+    if (error_per_mille > tolerance_per_mille) {
+        return Result[u32, &str].err_val("divider is outside the baud tolerance");
+    }
+
+    return Result[u32, &str].ok_val(divider);
+}
+
+# A timer reload value for a desired tick period, or Err when the period is longer than the timer can hold.
+func timer_reload(timer_clock_hz: u32, period_us: u32) -> Result[u32, &str> {
+    if (timer_clock_hz == 0 || period_us == 0) {
+        return Result[u32, &str].err_val("invalid clock or period");
+    }
+
+    # ticks = clock * period / 1e6, in an order that does not overflow for the values a timer takes.
+    var ticks = (timer_clock_hz / 1000) * (period_us / 1000);
+    if (ticks == 0) {
+        ticks = (timer_clock_hz * period_us) / 1000000;
+    }
+    if (ticks == 0) {
+        return Result[u32, &str].err_val("period is shorter than one clock tick");
+    }
+    if (ticks > 0x00FFFFFF) {
+        return Result[u32, &str].err_val("period does not fit a 24-bit reload value");
+    }
+
+    return Result<u32, &str].ok_val(ticks);
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

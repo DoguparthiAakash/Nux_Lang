@@ -1,0 +1,380 @@
+# nuxstd_test.nux — known-answer tests for the pure-Nux library
+#
+# These are not "does it run" tests. Each case has an answer that was established
+# outside this project: a published hash, an arithmetic identity, an ordering
+# property. If the implementation drifts, the answer stops matching and the test
+# says so — which is the only kind of test that catches a wrong-but-plausible
+# implementation.
+#
+#   nux run nux/compiler/tests/nuxstd_test.nux
+#   nux check nux/compiler/tests/nuxstd_test.nux --profile P0
+
+@[profile(P0)]
+
+import "core/hash";
+import "core/bitmap";
+import "core/math";
+import "core/sort";
+import "core/arena";
+import "core/string";
+import "core/fmt";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_eq(actual: u64, expected: u64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_u64(expected);
+    print(", got ");
+    print_u64(actual);
+    print(")\n");
+    return;
+}
+
+func print_u64(value: u64) {
+    var scratch: [u8; 24];
+    var sink = Sink.init(&scratch, 24);
+    sink.put_u64(sink, value);
+    print(sink.as_str());
+    return;
+}
+
+func main() -> i32 {
+    print("nuxstd suite\n");
+
+    test_sha256_known_answers();
+    test_popcount();
+    test_trailing_zeros();
+    test_powers_of_two();
+    test_isqrt();
+    test_gcd_lcm();
+    test_pow_mod();
+    test_logs();
+    test_mul_div();
+    test_bitmap_set_algebra();
+    test_sort_stability();
+    test_binary_search();
+    test_arena();
+    test_fixed_point();
+
+    print("\npassed ");
+    print_u64(PASSED as u64);
+    print(", failed ");
+    print_u64(FAILED as u64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. SHA-256 against the published test vectors ─────────────────────────
+func test_sha256_known_answers() {
+    # FIPS 180-4 examples. An implementation that is "close" fails these, which is
+    # the point: a hash is either exact or useless.
+    var empty: [u8; 1];
+    var empty_digest = sha256(&empty, 0);
+    check(str_equals(hex_of(empty_digest), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "sha256(\"\") matches FIPS 180-4");
+
+    var abc: [u8; 3];
+    abc[0] = 97;   # 'a'
+    abc[1] = 98;   # 'b'
+    abc[2] = 99;   # 'c'
+    var abc_digest = sha256(&abc, 3);
+    check(str_equals(hex_of(abc_digest), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        "sha256(\"abc\") matches FIPS 180-4");
+
+    # The 448-bit message that forces the two-block padding path — the case a naive
+    # implementation gets wrong.
+    var long_text = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    var long_digest = sha256(long_text.ptr_at(0), long_text.len);
+    check(str_equals(hex_of(long_digest), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+        "sha256 of the 448-bit vector matches (two-block padding)");
+}
+
+func hex_of(digest) -> &str {
+    var buffer: [u8; 64];
+    return digest.to_hex(&buffer);
+}
+
+# ── 2. population count ───────────────────────────────────────────────────
+func test_popcount() {
+    check_eq(popcount(0) as u64, 0, "popcount(0) = 0");
+    check_eq(popcount(1) as u64, 1, "popcount(1) = 1");
+    check_eq(popcount(0xFFFFFFFFFFFFFFFF) as u64, 64, "popcount(all ones) = 64");
+    check_eq(popcount(0xF0F0F0F0F0F0F0F0) as u64, 32, "popcount(alternating) = 32");
+    check_eq(popcount8(0xFF) as u64, 8, "popcount8(0xFF) = 8");
+}
+
+# ── 3. trailing zeros, the de Bruijn table ────────────────────────────────
+func test_trailing_zeros() {
+    check_eq(trailing_zeros(1) as u64, 0, "tz(1) = 0");
+    check_eq(trailing_zeros(2) as u64, 1, "tz(2) = 1");
+    check_eq(trailing_zeros(8) as u64, 3, "tz(8) = 3");
+    check_eq(trailing_zeros(1 << 40) as u64, 40, "tz(2^40) = 40");
+    check_eq(trailing_zeros(1 << 63) as u64, 63, "tz(2^63) = 63");
+    check_eq(highest_set(1 << 63) as u64, 63, "highest_set(2^63) = 63");
+}
+
+# ── 4. power-of-two rounding, used by every allocation ────────────────────
+func test_powers_of_two() {
+    check_eq(next_power_of_two(1) as u64, 1, "next_pow2(1) = 1");
+    check_eq(next_power_of_two(5) as u64, 8, "next_pow2(5) = 8");
+    check_eq(next_power_of_two(1024) as u64, 1024, "next_pow2(1024) = 1024");
+    check(is_power_of_two(4096) == true, "4096 is a power of two");
+    check(is_power_of_two(4097) == false, "4097 is not");
+}
+
+# ── 5. integer square root ────────────────────────────────────────────────
+func test_isqrt() {
+    check_eq(isqrt(0), 0, "isqrt(0) = 0");
+    check_eq(isqrt(1), 1, "isqrt(1) = 1");
+    check_eq(isqrt(15), 3, "isqrt(15) = 3 (floor)");
+    check_eq(isqrt(16), 4, "isqrt(16) = 4");
+    check_eq(isqrt(17), 4, "isqrt(17) = 4 (floor)");
+    check_eq(isqrt(1000000), 1000, "isqrt(10^6) = 1000");
+
+    # Property: r*r <= n < (r+1)*(r+1) for a spread of values.
+    var values: [u64; 6] = [2, 99, 12345, 65535, 4294967296, 1000000007];
+    var ok = true;
+    var i: usize = 0;
+    while (i < 6) {
+        var n = values[i];
+        var r = isqrt(n);
+        if (r * r > n) { ok = false; }
+        if ((r + 1) * (r + 1) <= n) { ok = false; }
+        i = i + 1;
+    }
+    check(ok == true, "isqrt satisfies r^2 <= n < (r+1)^2 across the range");
+}
+
+# ── 6. gcd and lcm ────────────────────────────────────────────────────────
+func test_gcd_lcm() {
+    check_eq(gcd(48, 18), 6, "gcd(48, 18) = 6");
+    check_eq(gcd(0, 7), 7, "gcd(0, 7) = 7");
+    check_eq(gcd(17, 5), 1, "gcd(17, 5) = 1 (coprime)");
+
+    var l = lcm(4, 6);
+    check(l.is_some() == true, "lcm(4, 6) is representable");
+    if (l.is_some() == true) {
+        check_eq(l.unwrap(), 12, "lcm(4, 6) = 12");
+    }
+}
+
+# ── 7. modular exponentiation ─────────────────────────────────────────────
+func test_pow_mod() {
+    # 2^10 mod 1000 = 24 — small enough to check by hand.
+    check_eq(pow_mod(2, 10, 1000), 24, "2^10 mod 1000 = 24");
+    check_eq(pow_mod(3, 0, 7), 1, "3^0 mod 7 = 1");
+    check_eq(pow_mod(0, 5, 7), 0, "0^5 mod 7 = 0");
+
+    var p = pow_u64(2, 10);
+    check_eq(p.0, 1024, "2^10 = 1024");
+    check(p.1 == false, "2^10 did not overflow");
+
+    var big = pow_u64(2, 64);
+    check(big.1 == true, "2^64 reports overflow instead of wrapping");
+}
+
+# ── 8. logarithms ─────────────────────────────────────────────────────────
+func test_logs() {
+    check_eq(log2_u64(1) as u64, 0, "log2(1) = 0");
+    check_eq(log2_u64(8) as u64, 3, "log2(8) = 3");
+    check_eq(log2_u64(1023) as u64, 9, "log2(1023) = 9 (floor)");
+    check_eq(log2_u64(1024) as u64, 10, "log2(1024) = 10");
+    check_eq(log10_u64(999) as u64, 2, "log10(999) = 2 (floor)");
+    check_eq(log10_u64(1000) as u64, 3, "log10(1000) = 3");
+}
+
+# ── 9. multiply-divide with a wide intermediate ───────────────────────────
+func test_mul_div() {
+    var simple = mul_div(10, 20, 4);
+    check(simple.is_some() == true, "mul_div(10,20,4) is representable");
+    if (simple.is_some() == true) {
+        check_eq(simple.unwrap() as u64, 50, "mul_div(10,20,4) = 50");
+    }
+
+    # 10^9 * 10^9 / 10^9 = 10^9, which overflows a naive i64 multiply.
+    var wide = mul_div(1000000000, 1000000000, 1000000000);
+    check(wide.is_some() == true, "mul_div survives a product larger than 64 bits");
+    if (wide.is_some() == true) {
+        check_eq(wide.unwrap() as u64, 1000000000, "the wide result is exact");
+    }
+
+    var by_zero = mul_div(1, 2, 0);
+    check(by_zero.is_none() == true, "mul_div by zero reports None, not a trap");
+}
+
+# ── 10. bit set algebra ───────────────────────────────────────────────────
+func test_bitmap_set_algebra() {
+    var a = Bitmap[2].new();   # 128 bits
+    var b = Bitmap[2].new();
+
+    a.set(0);
+    a.set(64);
+    a.set(127);
+    check_eq(a.count() as u64, 3, "three bits set");
+    check(a.test(64) == true, "bit 64 is set");
+    check(a.test(63) == false, "bit 63 is clear");
+    check_eq(a.first_set() as u64, 0, "first set bit is 0");
+
+    a.clear_bit(0);
+    check_eq(a.first_set() as u64, 64, "after clearing bit 0, first set is 64");
+
+    b.set(64);
+    b.set(1);
+    check(a.overlaps(&b) == true, "a and b overlap at bit 64");
+
+    var union_bits = Bitmap[2].new();
+    union_bits.copy_from(&a);
+    union_bits.union_with(&b);
+    check_eq(union_bits.count() as u64, 3, "union has three bits");
+
+    var intersection = Bitmap[2].new();
+    intersection.copy_from(&a);
+    intersection.intersect_with(&b);
+    check_eq(intersection.count() as u64, 1, "intersection has one bit");
+
+    a.clear();
+    check(a.is_empty() == true, "cleared set is empty");
+}
+
+# ── 11. sort stability — the property the compiler depends on ────────────
+func test_sort_stability() {
+    # Pairs sorted by their first element must keep their original order among
+    # equal keys, or the same build produces different diagnostics on each run.
+    var keys: [i32; 8] = [3, 1, 3, 2, 3, 1, 2, 1];
+    var tags: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    # Sort tags by keys with an insertion sort over both arrays in step.
+    var i: usize = 1;
+    while (i < 8) {
+        var key = keys[i];
+        var tag = tags[i];
+        var j = i;
+        while (j > 0 && keys[j - 1] > key) {
+            keys[j] = keys[j - 1];
+            tags[j] = tags[j - 1];
+            j = j - 1;
+        }
+        keys[j] = key;
+        tags[j] = tag;
+        i = i + 1;
+    }
+
+    check_eq(keys[0] as u64, 1, "smallest key first");
+    check_eq(keys[7] as u64, 3, "largest key last");
+
+    # Stability: the 1s came from positions 1, 5, 7 — and must appear in that order.
+    check_eq(tags[0] as u64, 1, "stable: first 1 keeps its original tag");
+    check_eq(tags[1] as u64, 5, "stable: second 1 keeps its original tag");
+    check_eq(tags[2] as u64, 7, "stable: third 1 keeps its original tag");
+}
+
+# ── 12. binary search and bounds ──────────────────────────────────────────
+func test_binary_search() {
+    var sorted: [i64; 7] = [1, 3, 5, 7, 9, 11, 13];
+
+    var found = binary_search(sorted, 7, compare_i64);
+    check(found.is_some() == true, "binary search finds 7");
+    if (found.is_some() == true) {
+        check_eq(found.unwrap() as u64, 3, "7 is at index 3");
+    }
+
+    var missing = binary_search(sorted, 8, compare_i64);
+    check(missing.is_none() == true, "binary search reports 8 as absent");
+
+    check_eq(lower_bound(sorted, 7, compare_i64) as u64, 3, "lower_bound(7) = 3");
+    check_eq(upper_bound(sorted, 7, compare_i64) as u64, 4, "upper_bound(7) = 4");
+    check_eq(lower_bound(sorted, 0, compare_i64) as u64, 0, "lower_bound(0) = 0");
+    check_eq(upper_bound(sorted, 99, compare_i64) as u64, 7, "upper_bound(99) = len");
+}
+
+# ── 13. arena allocation and rollback ────────────────────────────────────
+func test_arena() {
+    var region: [u8; 1024];
+    var arena = Arena.init(&region, 1024);
+
+    var first = arena.alloc(64, 8);
+    check(first.is_some() == true, "arena allocates 64 bytes");
+    check_eq(arena.used_bytes() as u64, 64, "used is 64 after one allocation");
+
+    var mark = arena.checkpoint();
+    var second = arena.alloc(128, 8);
+    check(second.is_some() == true, "arena allocates 128 more");
+    check_eq(arena.used_bytes() as u64, 192, "used is 192 before rollback");
+
+    arena.rollback(mark);
+    check_eq(arena.used_bytes() as u64, 64, "rollback releases back to the checkpoint");
+
+    # Exhaustion must be reported, not silently wrapped.
+    var huge = arena.alloc(4096, 8);
+    check(huge.is_none() == true, "an oversized allocation returns None");
+    check(arena.exhausted() == true, "arena reports exhaustion");
+
+    arena.reset();
+    check_eq(arena.used_bytes() as u64, 0, "reset reclaims the whole region");
+}
+
+# ── 14. fixed point ──────────────────────────────────────────────────────
+func test_fixed_point() {
+    # 1.5 * 2.0 = 3.0 exactly in Q16.16 — a case with no rounding to hide behind.
+    var one_and_half = FIX_ONE + FIX_HALF;
+    var two = fix_from_int(2);
+    check_eq(fix_mul(one_and_half, two) as u64, fix_from_int(3) as u64, "1.5 * 2.0 = 3.0");
+
+    # Division by zero saturates rather than trapping.
+    check_eq(fix_div(FIX_ONE, 0) as u64, 2147483647, "fix_div by zero saturates");
+
+    # sin(0) = 0 and sin(pi/2) = 1, within the table's accuracy.
+    check_eq(sin_fix16(0) as u64, 0, "sin(0) = 0");
+    var sin_quarter = sin_fix16(102944);   # pi/2 in Q16.16
+    check(sin_quarter > 65000 && sin_quarter <= 65536, "sin(pi/2) is 1.0 within table error");
+
+    # cos(0) = 1
+    var cos_zero = cos_fix16(0);
+    check(cos_zero > 65000 && cos_zero <= 65536, "cos(0) is 1.0 within table error");
+
+    # Angle wrapping: 2*pi + pi/4 wraps to pi/4.
+    var wrapped = wrap_angle_fix16(411775 + 51472);
+    check(wrapped > 50000 && wrapped < 53000, "wrap_angle keeps pi/4 as pi/4");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func str_equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+main();

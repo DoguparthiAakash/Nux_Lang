@@ -1,0 +1,45 @@
+# riscv32-virt.nuxg — QEMU virt machine, RISC-V 32-bit
+#
+# The first target anyone should port Nux to: QEMU is free, the UART is a single
+# register, and a wrong image costs nothing. Get this booting before touching a
+# real board.
+#
+#   nux build examples/baremetal_blink.nux --target nux/targets/riscv32-virt.nuxg --emit elf
+#   qemu-system-riscv32 -machine virt -bios none -kernel out/blink.elf
+
+@hardware("riscv32-virt")
+@target(arch = "riscv32", entry = 0x80000000, flash_base = 0x80000000, flash_size = 0x400000,
+        ram_base = 0x80000000, ram_size = 0x1000000, stack_top = 0x81000000)
+
+# ─── UART0 (NS16550) ────────────────────────────────────────────────────────
+register(0x10000000) as UART0_BASE
+register(0x10000000) as UART0_RBR      # receive buffer / transmit holding
+register(0x10000005) as UART0_LSR      # line status
+register(0x10000000) as UART0_THR      # transmit holding
+
+# ─── CLINT (timer and software interrupts) ──────────────────────────────────
+register(0x02000000) as CLINT_MSIP     # software interrupt
+register(0x02004000) as CLINT_MTIMECMP # timer compare
+register(0x0200BFF8) as CLINT_MTIME    # free-running counter
+
+# ─── PLIC (external interrupts) ─────────────────────────────────────────────
+register(0x0C000000) as PLIC_PRIORITY
+register(0x0C001000) as PLIC_PENDING
+register(0x0C002000) as PLIC_ENABLE
+register(0x0C201000) as PLIC_CLAIM
+
+# ─── Vector layout ──────────────────────────────────────────────────────────
+# RISC-V mtvec: entry 0 is the reset handler, the rest are trap causes.
+vector(0) as reset
+vector(3) as software_interrupt
+vector(7) as timer_interrupt
+vector(11) as external_interrupt
+vector(255) as nux_default_fault
+
+# ─── Safety notes ───────────────────────────────────────────────────────────
+# There is no MMU and no cache to invalidate on this machine, which is why it is
+# a good first target: what you write is what executes.
+#
+# The UART is polled, not interrupt-driven, so a print cannot re-enter itself
+# from an ISR. On a real board with a FIFO, use std/hw::write_verify so a lost
+# character is detected rather than silently dropped.

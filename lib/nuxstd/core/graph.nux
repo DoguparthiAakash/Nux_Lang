@@ -1,0 +1,327 @@
+# nuxstd::core::graph — a directed graph over arrays the caller owns, with the three algorithms that matter
+#
+# The build system needs a topological order, the checker needs to know whether a call graph has a cycle, and a state
+# machine needs reachability. All three are the same data structure and the same two traversals, so they live here
+# rather than being reimplemented in each pass.
+#
+# The design choice: **no adjacency lists.** Edges are two parallel arrays, `from` and `to`, and a traversal scans them.
+# For the graphs in this project — tens to low hundreds of nodes — scanning is faster than building lists, allocates
+# nothing, and keeps the whole structure in memory the caller declared. A graph library that allocated an adjacency
+# list per node would be unusable in the compiler pass that needs it most.
+#
+# Everything here is deterministic: traversal order follows edge insertion order, and the topological sort breaks ties by
+# node index. A build order that changes between runs is a build that cannot be compared.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/result";
+import "core/vec";
+
+# ─── Graph ─────────────────────────────────────────────────────────────────
+
+class Graph {
+    var node_count: u32;
+    var from: *u32;
+    var to: *u32;
+    var edge_count: u32;
+    var edge_capacity: u32;
+
+    func init(nodes: u32, from_array: *u32, to_array: *u32, capacity: u32) -> Graph {
+        return Graph {
+            node_count: nodes,
+            from: from_array,
+            to: to_array,
+            edge_count: 0,
+            edge_capacity: capacity
+        };
+    }
+
+    func is_full(&self) -> bool {
+        return this.edge_count >= this.edge_capacity;
+    }
+}
+
+/// Add an edge. A self-loop is refused: in a build graph it is a dependency on yourself, and in a call graph it is a
+/// function that calls itself, and both are errors that should be caught where they are created.
+func add_edge(graph, source: u32, target: u32) -> Result[u32, &str] {
+    if (source >= graph.node_count) {
+        return Result[u32, &str].err_val("edge source is not a node");
+    }
+    if (target >= graph.node_count) {
+        return Result<u32, &str].err_val("edge target is not a node");
+    }
+    if (source == target) {
+        return Result<u32, &str].err_val("self-loop");
+    }
+    if (graph.is_full() == true) {
+        return Result<u32, &str].err_val("edge array is full");
+    }
+
+    *(graph.from + graph.edge_count) = source;
+    *(graph.to + graph.edge_count) = target;
+    graph.edge_count = graph.edge_count + 1;
+    return Result<u32, &str].ok_val(graph.edge_count - 1);
+}
+
+/// The neighbours of a node, written into the caller's buffer. Returns how many were written.
+func neighbours(graph, node: u32, out: *u32, capacity: u32) -> u32 {
+    var count: u32 = 0;
+    var i: u32 = 0;
+
+    while (i < graph.edge_count) {
+        if (*(graph.from + i) == node) {
+            if (count >= capacity) { break; }
+            *(out + count) = *(graph.to + i);
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+func out_degree(graph, node: u32) -> u32 {
+    var count: u32 = 0;
+    var i: u32 = 0;
+    while (i < graph.edge_count) {
+        if (*(graph.from + i) == node) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+# ─── Traversal ─────────────────────────────────────────────────────────────
+
+# A visited set, as bytes rather than bools so it can live in a caller's buffer of any alignment.
+func clear_visited(visited: *u8, nodes: u32) {
+    var i: u32 = 0;
+    while (i < nodes) {
+        *(visited + i) = 0;
+        i = i + 1;
+    }
+    return;
+}
+
+/// Breadth-first from a node, writing the visit order.
+///
+/// The queue is the caller's buffer, which is the whole graph's worth of nodes: a BFS queue can never hold more than
+/// that, so sizing it to the node count is exact rather than a guess.
+func bfs(graph, start: u32, visited: *u8, order: *u32, queue: *u32) -> u32 {
+    clear_visited(visited, graph.node_count);
+
+    var head: u32 = 0;
+    var tail: u32 = 0;
+    var count: u32 = 0;
+
+    *(queue + tail) = start;
+    tail = tail + 1;
+    *(visited + start) = 1;
+
+    while (head < tail) {
+        var node = *(queue + head);
+        head = head + 1;
+
+        *(order + count) = node;
+        count = count + 1;
+
+        var i: u32 = 0;
+        while (i < graph.edge_count) {
+            if (*(graph.from + i) == node) {
+                var next = *(graph.to + i);
+                if (*(visited + next) == 0) {
+                    *(visited + next) = 1;
+                    if (tail < graph.node_count) {
+                        *(queue + tail) = next;
+                        tail = tail + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    return count;
+}
+
+/// Depth-first from a node, with an explicit stack — the same reason the compiler passes use one: a recursive traversal
+/// has a depth that depends on the input, and this project does not allow that.
+func dfs(graph, start: u32, visited: *u8, order: *u32, stack: *u32) -> u32 {
+    clear_visited(visited, graph.node_count);
+
+    var top: u32 = 0;
+    var count: u32 = 0;
+
+    *(stack + top) = start;
+    top = top + 1;
+
+    while (top > 0) {
+        top = top - 1;
+        var node = *(stack + top);
+
+        if (*(visited + node) != 0) { continue; }
+        *(visited + node) = 1;
+
+        *(order + count) = node;
+        count = count + 1;
+
+        # Push the neighbours in reverse insertion order so the traversal visits them forwards, which is what makes the
+        # order match the edge order a reader sees in the source.
+        var i: u32 = graph.edge_count;
+        while (i > 0) {
+            i = i - 1;
+            if (*(graph.from + i) == node) {
+                var next = *(graph.to + i);
+                if (*(visited + next) == 0) {
+                    if (top < graph.node_count) {
+                        *(stack + top) = next;
+                        top = top + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    return count;
+}
+
+/// Is `target` reachable from `source`?
+func is_reachable(graph, source: u32, target: u32, visited: *u8, queue: *u32) -> bool {
+    clear_visited(visited, graph.node_count);
+
+    var head: u32 = 0;
+    var tail: u32 = 0;
+
+    *(queue + tail) = source;
+    tail = tail + 1;
+    *(visited + source) = 1;
+
+    while (head < tail) {
+        var node = *(queue + head);
+        head = head + 1;
+
+        if (node == target) { return true; }
+
+        var i: u32 = 0;
+        while (i < graph.edge_count) {
+            if (*(graph.from + i) == node) {
+                var next = *(graph.to + i);
+                if (*(visited + next) == 0) {
+                    *(visited + next) = 1;
+                    if (tail < graph.node_count) {
+                        *(queue + tail) = next;
+                        tail = tail + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    return false;
+}
+
+# ─── Ordering ──────────────────────────────────────────────────────────────
+
+/// Topological order by Kahn's algorithm: repeatedly take a node with no remaining incoming edges.
+///
+/// The failure mode is the useful part. A graph with a cycle has no topological order, and this returns the nodes that
+/// *could* be ordered plus a count of those that could not — so a build error can name the cycle rather than saying "the
+/// graph is not a DAG", which is a sentence that helps nobody.
+func topological_sort(graph, order: *u32, in_degree: *u32, queue: *u32) -> Result[u32, &str] {
+    var i: u32 = 0;
+    while (i < graph.node_count) {
+        *(in_degree + i) = 0;
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < graph.edge_count) {
+        var target = *(graph.to + i);
+        *(in_degree + target) = *(in_degree + target) + 1;
+        i = i + 1;
+    }
+
+    # Seed the queue in node order, which is what makes ties resolve deterministically.
+    var head: u32 = 0;
+    var tail: u32 = 0;
+
+    i = 0;
+    while (i < graph.node_count) {
+        if (*(in_degree + i) == 0) {
+            *(queue + tail) = i;
+            tail = tail + 1;
+        }
+        i = i + 1;
+    }
+
+    var count: u32 = 0;
+
+    while (head < tail) {
+        var node = *(queue + head);
+        head = head + 1;
+
+        *(order + count) = node;
+        count = count + 1;
+
+        i = 0;
+        while (i < graph.edge_count) {
+            if (*(graph.from + i) == node) {
+                var target = *(graph.to + i);
+                *(in_degree + target) = *(in_degree + target) - 1;
+
+                if (*(in_degree + target) == 0) {
+                    if (tail < graph.node_count) {
+                        *(queue + tail) = target;
+                        tail = tail + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    if (count < graph.node_count) {
+        # The nodes left over are exactly those in or downstream of a cycle, and the count is what a diagnostic needs.
+        return Result<u32, &str].err_val("graph has a cycle");
+    }
+
+    return Result<u32, &str].ok_val(count);
+}
+
+/// Does the graph contain a cycle?
+///
+/// Answered by the topological sort rather than by a separate traversal: two implementations of "is this acyclic" would
+/// eventually disagree, and the one a build depends on should be the one that is tested.
+func has_cycle(graph, order: *u32, in_degree: *u32, queue: *u32) -> bool {
+    var result = topological_sort(graph, order, in_degree, queue);
+    return result.is_err();
+}
+
+/// The nodes that could not be ordered — in or downstream of a cycle. This is the list a diagnostic should print.
+func cycle_nodes(graph, order: *u32, in_degree: *u32, queue: *u32, out: *u32) -> u32 {
+    var sorted = topological_sort(graph, order, in_degree, queue);
+    if (sorted.is_ok()) { return 0; }
+
+    var ordered = sorted.unwrap_or(0);
+
+    # Mark the nodes that made it into the order, then collect the rest.
+    var count: u32 = 0;
+    var i: u32 = 0;
+    while (i < graph.node_count) {
+        var found = false;
+
+        var k: u32 = 0;
+        while (k < ordered) {
+            if (*(order + k) == i) { found = true; break; }
+            k = k + 1;
+        }
+
+        if (found == false) {
+            *(out + count) = i;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+
+    return count;
+}

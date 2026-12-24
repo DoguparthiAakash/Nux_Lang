@@ -1,0 +1,278 @@
+# nux_compat/loader — reading an image that may be years old
+#
+# The loader is where binary compatibility is either real or a claim. It reads the header,
+# upgrades an old format to the current one, then walks the sections and the symbol table
+# with the same code for every version — because after `upgrade_to_current` there is only
+# one shape of image in the rest of the program.
+#
+# Every read is bounds-checked against the file length before it happens. A truncated
+# image is the normal case for a build that was interrupted, and "the file ended in the
+# middle of the symbol table" is a far better diagnostic than a read of adjacent memory.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_compat/abi";
+
+# ─── Symbols ───────────────────────────────────────────────────────────────
+
+class SymbolEntry {
+    var name: &str;
+    var value: u32;
+    var size: u32;
+    var section: u16;
+    var is_defined: bool;
+
+    func init(n: &str, v: u32, sz: u32, sec: u16) {
+        return SymbolEntry {
+            name: n,
+            value: v,
+            size: sz,
+            section: sec,
+            is_defined: sec != 0
+        };
+    }
+}
+
+# ─── Loaded image ──────────────────────────────────────────────────────────
+
+class LoadedImage {
+    var header;
+    var text: *u8;
+    var text_size: usize;
+    var rodata: *u8;
+    var rodata_size: usize;
+    var data: *u8;
+    var data_size: usize;
+    var bss_size: u32;
+    var symbols: Vec[SymbolEntry];
+    var strings: *u8;
+    var strings_size: usize;
+    var upgraded_from: u32;      # 0 when the image was already current
+    var warnings: Vec[&str];
+
+    func init() {
+        return LoadedImage {
+            header: 0,
+            text: 0,
+            text_size: 0,
+            rodata: 0,
+            rodata_size: 0,
+            data: 0,
+            data_size: 0,
+            bss_size: 0,
+            symbols: Vec[SymbolEntry].new(),
+            strings: 0,
+            strings_size: 0,
+            upgraded_from: 0,
+            warnings: Vec[&str].new()
+        };
+    }
+
+    func find(name: &str) -> SymbolEntry {
+        var i: usize = 0;
+        while (i < this.symbols.length()) {
+            var symbol = this.symbols.get(i);
+            if (equals(symbol.name, name) == true) { return symbol; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func symbol_count(&self) -> usize {
+        return this.symbols.length();
+    }
+
+    # Everything a `nux compat --image` report needs, in three lines.
+    func describe(&self) -> &str {
+        var text = self.header.describe();
+        text = text + ", " + u32_text(self.text_size as u32) + " B text, "
+            + u32_text(self.rodata_size as u32) + " B rodata, "
+            + u32_text(self.data_size as u32) + " B data, "
+            + u32_text(self.bss_size) + " B bss, "
+            + u32_text(self.symbol_count() as u32) + " symbols";
+        return text;
+    }
+}
+
+# ─── Loading ───────────────────────────────────────────────────────────────
+
+# Load an image from memory. Accepts every format this compiler can read, upgrades older
+# ones, and refuses newer ones with a message that names both versions.
+func load(buffer: *u8, length: usize) -> Result[LoadedImage, &str] {
+    var read = read_header(buffer, length);
+    if (read.ok == false) {
+        return Result[LoadedImage, &str].err_val(read.message);
+    }
+
+    var header = read.header;
+    var image = LoadedImage.init();
+
+    if (read.needs_upgrade == true) {
+        image.upgraded_from = header.format_version;
+        header = upgrade_to_current(header);
+        var ignored = image.warnings.push(
+            "upgraded from format " + u32_text(image.upgraded_from) + " to " + u32_text(FORMAT_VERSION));
+    }
+    image.header = header;
+
+    # Section layout, after the fixed 64-byte header, in the order the writer emits them:
+    # text, rodata, data, string table, symbol table. Every size is checked before it is
+    # trusted, so a corrupt length cannot walk the loader off the end of the buffer.
+    var offset: usize = HEADER_BYTES;
+
+    if (offset + (header.text_size as usize) > length) {
+        return Result[LoadedImage, &str].err_val("image is truncated: text section");
+    }
+    image.text = buffer + offset;
+    image.text_size = header.text_size as usize;
+    offset = offset + image.text_size;
+
+    if (offset + (header.rodata_size as usize) > length) {
+        return Result[LoadedImage, &str].err_val("image is truncated: rodata section");
+    }
+    image.rodata = buffer + offset;
+    image.rodata_size = header.rodata_size as usize;
+    offset = offset + image.rodata_size;
+
+    if (offset + (header.data_size as usize) > length) {
+        return Result[LoadedImage, &str].err_val("image is truncated: data section");
+    }
+    image.data = buffer + offset;
+    image.data_size = header.data_size as usize;
+    offset = offset + image.data_size;
+
+    image.bss_size = header.bss_size;
+
+    # The symbol table is a count followed by fixed-size entries, each naming an offset into
+    # the string table. Absent when the flag is clear — an image stripped for size.
+    var has_symbols = (header.flags & 2) != 0;
+    if (has_symbols == false || header.symbol_count == 0) {
+        return Result[LoadedImage, &str].ok_val(image);
+    }
+
+    if (offset + 4 > length) {
+        return Result[LoadedImage, &str].err_val("image is truncated: symbol count");
+    }
+    var declared = get_u32(buffer, offset);
+    offset = offset + 4;
+
+    var strings_offset = offset;
+    var symbol_bytes = (declared as usize) * 20;   # 5 words per entry
+    if (offset + symbol_bytes > length) {
+        return Result[LoadedImage, &str].err_val("image is truncated: symbol table");
+    }
+
+    # String table follows the symbols; its size is whatever is left.
+    var strings_start = offset + symbol_bytes;
+    if (strings_start < length) {
+        image.strings = buffer + strings_start;
+        image.strings_size = length - strings_start;
+    }
+
+    var index: usize = 0;
+    while (index < (declared as usize)) {
+        var entry_offset = offset + (index * 20);
+        var name_offset = get_u32(buffer, entry_offset);
+        var value = get_u32(buffer, entry_offset + 4);
+        var size = get_u32(buffer, entry_offset + 8);
+        var section = (get_u32(buffer, entry_offset + 16) & 0xFFFF) as u16;
+
+        var name = read_string(image.strings, image.strings_size, name_offset);
+        var ignored = image.symbols.push(SymbolEntry.init(name, value, size, section));
+
+        index = index + 1;
+    }
+
+    return Result[LoadedImage, &str].ok_val(image);
+}
+
+# Read a NUL-terminated string out of the string table. A missing terminator returns the
+# rest of the table rather than reading past it — the loader must not be the component
+# that corrupts memory while reporting that a file is corrupt.
+func read_string(table: *u8, table_size: usize, offset: u32) -> &str {
+    if (table == 0) { return ""; }
+    if (offset >= table_size) { return ""; }
+
+    var start = offset as usize;
+    var end = start;
+    while (end < table_size && *(table + end) != 0) {
+        end = end + 1;
+    }
+    return str_from_raw(table + start, end - start);
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+# A full compatibility report for one image: what built it, what it contains, and whether
+# this compiler can still run it. This is what `nux compat --image build/main.elf` prints.
+func report(buffer: *u8, length: usize) {
+    var loaded = load(buffer, length);
+
+    if (loaded.is_err()) {
+        print("image: not loadable\n");
+        print("  reason: ");
+        print(loaded.unwrap_err());
+        print("\n");
+        return;
+    }
+
+    var image = loaded.unwrap();
+
+    print("image: ");
+    print(image.describe());
+    print("\n");
+
+    if (image.upgraded_from != 0) {
+        print("  upgraded from format ");
+        print(u32_text(image.upgraded_from));
+        print(" — it will run unchanged\n");
+    }
+
+    print("  entry 0x");
+    print(hex_text(image.header.entry_address));
+    print("\n");
+
+    var i: usize = 0;
+    while (i < image.warnings.length()) {
+        print("  note: ");
+        print(image.warnings.get(i));
+        print("\n");
+        i = i + 1;
+    }
+    return;
+}
+
+func hex_text(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

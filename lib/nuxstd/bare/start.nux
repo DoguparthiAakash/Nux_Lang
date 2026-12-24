@@ -1,0 +1,159 @@
+# nuxstd::bare::start — the code that ran in crt0.S, written in Nux
+#
+# Every C program on bare metal begins with a few hundred bytes of assembly that nobody reads: zero the
+# bss, copy the data section from flash to RAM, set the stack pointer, call main, and halt if main
+# returns. It is written in assembly because C cannot express it, and it is wrong more often than anyone
+# admits — a missed bss range is an uninitialised global, and an uninitialised global is a bug that only
+# appears on the second boot.
+#
+# Nux can express it, so here it is in Nux:
+#
+#   * the **stack pointer** is the one thing that must be assembly, and the backend emits it before this
+#     function runs — `@[entry]` marks where control arrives, with the stack already valid;
+#   * **.bss** is zeroed by walking the linker-provided bounds;
+#   * **.data** is copied from its load address to its run address;
+#   * **main** is called, and a return from main halts instead of running into whatever follows.
+#
+# The two linker symbols this depends on (`__bss_start`, `__bss_end`, `__data_load`, `__data_start`,
+# `__data_end`) are the same names every C toolchain uses, so an existing linker script works unchanged.
+# That matters: a language that requires a new linker script is a language nobody adopts on an existing
+# board.
+
+@[no_std]
+
+import "core/result";
+import "core/string";
+import "core/panic";
+
+# ─── Linker-provided bounds ────────────────────────────────────────────────
+
+# These are not variables: they are addresses, placed by the linker script. Declaring them as extern
+# pointers and taking their address is the standard trick, and it is the same one crt0.S uses.
+
+@[extern_name = "__bss_start"]
+var BSS_START: *u8;
+
+@[extern_name = "__bss_end"]
+var BSS_END: *u8;
+
+@[extern_name = "__data_load"]
+var DATA_LOAD: *u8;
+
+@[extern_name = "__data_start"]
+var DATA_START: *u8;
+
+@[extern_name = "__data_end"]
+var DATA_END: *u8;
+
+# ─── Startup ───────────────────────────────────────────────────────────────
+
+# What startup did, for the blackbox and for the boot report. A boot that says "zeroed 4096 bytes" is a
+# boot whose linker script has been checked by the program itself.
+class StartupReport {
+    var bss_bytes: u32;
+    var data_bytes: u32;
+    var is_cold_boot: bool;
+
+    func init() -> StartupReport {
+        return StartupReport { bss_bytes: 0, data_bytes: 0, is_cold_boot: true };
+    }
+}
+
+var STARTUP: StartupReport;
+
+# Zero the bss range.
+#
+# Byte at a time, deliberately: a word-at-a-time version is faster and requires the bounds to be
+# word-aligned, and a linker script that is one byte off produces a crash inside the startup code with no
+# evidence. Four kilobytes of byte stores is a few microseconds on any part this runs on, and the
+# startup is the one place where being obviously correct beats being fast.
+func zero_bss() -> u32 {
+    var start = BSS_START as usize;
+    var end = BSS_END as usize;
+    if (end <= start) { return 0; }
+
+    var address = start;
+    while (address < end) {
+        *(address as *u8) = 0;
+        address = address + 1;
+    }
+    return (end - start) as u32;
+}
+
+# Copy the initialised data section from its load address in flash to its run address in RAM.
+#
+# Forward copy, because the two ranges never overlap in a sane linker script: `.data` is loaded from
+# flash and runs from RAM. A backward-capable copy would hide a script that overlaps them, and an
+# overlapping script is a bug worth seeing.
+func copy_data() -> u32 {
+    var load = DATA_LOAD as usize;
+    var start = DATA_START as usize;
+    var end = DATA_END as usize;
+    if (end <= start) { return 0; }
+
+    var offset: usize = 0;
+    var length = end - start;
+
+    while (offset < length) {
+        *(start as *u8 + offset) = *(load as *u8 + offset);
+        offset = offset + 1;
+    }
+    return length as u32;
+}
+
+# The entry point the backend jumps to. `main` is called once; if it returns, the system halts rather
+# than running into the next section — which is what a C program does when `main` returns on bare metal,
+# and why so many embedded bugs end as a silent reset loop.
+@[entry]
+func _start() {
+    STARTUP.bss_bytes = zero_bss();
+    STARTUP.data_bytes = copy_data();
+
+    var code = main();
+
+    # A return from main is a design error in a flight program, so it is reported as one rather than
+    # ignored. The halt is deliberate: a reset loop would hide the fact that main returned.
+    print("fatal: main returned ");
+    print(int_to_str(code as i64));
+    print(" at startup\n");
+    halt_forever();
+}
+
+# Stop the core, with interrupts disabled, forever. The last line of defence: every path that cannot
+# continue ends here, so there is exactly one place a hung system can be found.
+func halt_forever() {
+    disable_interrupts();
+    while (true) {
+        wait_for_interrupt();
+    }
+}
+
+# ─── Intrinsics ────────────────────────────────────────────────────────────
+
+# These are the only instructions in this module that are not expressible in Nux, and each is one
+# instruction. They are declared here rather than in `core/sys` because they are startup concerns: the
+# backend maps each to a single mnemonic, and `nux check` requires the calling context to be justified
+# like any other unsafe block.
+
+@[builtin = "cpu_wfi"]
+func wait_for_interrupt();
+
+@[builtin = "cpu_disable_interrupts"]
+func disable_interrupts() -> u32;      # returns the previous mask, for restore
+
+@[builtin = "cpu_enable_interrupts"]
+func enable_interrupts(mask: u32);
+
+@[builtin = "cpu_data_barrier"]
+func data_barrier();
+
+@[builtin = "cpu_instruction_barrier"]
+func instruction_barrier();
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+# `main` is the program's own entry point. Declared here so the startup module can call it without the
+# program having to export anything special.
+@[extern_name = "main"]
+func main() -> i32;

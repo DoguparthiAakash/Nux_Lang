@@ -1,0 +1,247 @@
+# lowlevel_test.nux — register fields, vector tables, and the arithmetic drivers get wrong
+#
+# This suite covers the parts of the low-level layer that are pure logic: field extraction and encoding,
+# register offsets, vector registration and dispatch accounting. The parts that need real hardware — a
+# barrier, a critical section, a compare-and-swap — are asserted structurally here and proven on a board by
+# the fault-injection suite, because a test that pretends to have an interrupt controller is a test that
+# passes for the wrong reason.
+#
+#   nux run nux/compiler/tests/lowlevel_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "core/mmio";
+import "bare/vectors";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("low-level suite\n");
+
+    test_field_extract();
+    test_field_encode();
+    test_field_range();
+    test_register_block();
+    test_vector_registration();
+    test_vector_dispatch();
+    test_vector_names();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. extracting a field ─────────────────────────────────────────────────
+func test_field_extract() {
+    # A 3-bit field at bit 4: mask 0b1110000 = 0x70.
+    var mode = field_of(0x70, 4, "MODE");
+
+    # Register value 0b1010_0111 = 0xA7: bits 4..6 are 0b010 = 2.
+    check_int(mode.extract(0xA7) as i64, 2, "bits 4..6 of 0xA7 are 2");
+    check_int(mode.extract(0x00) as i64, 0, "a zero register has a zero field");
+    check_int(mode.extract(0x70) as i64, 7, "an all-ones field is the maximum");
+    check(mode.is_set(0x70) == true, "a set field reports set");
+    check(mode.is_set(0x0F) == false, "bits outside the mask do not count");
+
+    # A one-bit field: the enable bit.
+    var enable = field_of(0x01, 0, "EN");
+    check_int(enable.extract(0x01) as i64, 1, "the low bit extracts as 1");
+    check(enable.is_set(0x02) == false, "a neighbouring bit does not set it");
+}
+
+# ── 2. encoding a field ───────────────────────────────────────────────────
+func test_field_encode() {
+    var mode = field_of(0x70, 4, "MODE");
+
+    check_int(mode.encode(2) as i64, 0x20, "encoding 2 into bits 4..6 gives 0x20");
+    check_int(mode.encode(7) as i64, 0x70, "encoding the maximum fills the field");
+
+    # Encoding must not spill into a neighbouring field: 2 << 4 masked is 0x20, not 0x2 shifted anywhere.
+    check_int(mode.encode(2) & 0x0F, 0, "encoding never touches the bits below the field");
+    check_int(mode.encode(2) & 0x80, 0, "nor the bits above it");
+
+    # The read-modify-write that drivers write by hand, done once correctly.
+    var current: u32 = 0xA7;
+    var updated = (current & ~mode.mask) | mode.encode(5);
+    check_int(updated as i64, 0x57, "replacing the field keeps every other bit");
+    check_int(mode.extract(updated) as i64, 5, "and the new value is in place");
+}
+
+# ── 3. out-of-range values are refused, not truncated ─────────────────────
+func test_field_range() {
+    var mode = field_of(0x70, 4, "MODE");
+
+    # A 3-bit field holds 0..7. Encoding 8 would silently set the next field's low bit.
+    check(mode.encode_checked(7).is_ok() == true, "the maximum is accepted");
+    check(mode.encode_checked(8).is_err() == true, "one past the maximum is refused");
+    check(mode.encode_checked(255).is_err() == true, "a byte value is refused");
+
+    # The derived maximum must match the mask width, not be guessed.
+    var wide = field_of(0xFF00, 8, "WIDE");
+    check_int(wide.maximum as i64, 255, "an 8-bit field has a maximum of 255");
+    check(wide.encode_checked(256).is_err() == true, "and refuses 256");
+}
+
+# ── 4. register block offsets ─────────────────────────────────────────────
+func test_register_block() {
+    # A peripheral at 0x40020000 with registers at documented offsets.
+    var block = RegisterBlock.init(0x40020000);
+
+    var control = block.at(0x00);
+    var status = block.at(0x04);
+    var data = block.at(0x08);
+
+    check_int(control.address as i64, 0x40020000, "offset 0 is the base address");
+    check_int(status.address as i64, 0x40020004, "offset 4 is four bytes on");
+    check_int(data.address as i64, 0x40020008, "offset 8 is eight bytes on");
+
+    # A register declared directly must agree with the block.
+    var direct = register_at(0x40020004, "STATUS");
+    check_int(direct.address as i64, status.address as i64, "both ways of naming a register agree");
+}
+
+# ── 5. vector registration ────────────────────────────────────────────────
+func test_vector_registration() {
+    var table = VectorTable.init();
+
+    check_int(table.entries.length() as i64, TOTAL_VECTORS as i64,
+        "the table has every vector");
+
+    check(table.is_registered(VEC_SYSTICK) == false, "nothing is registered at first");
+
+    # Register a systick handler at an arbitrary address.
+    var registered = table.register(VEC_SYSTICK, 0x1000);
+    check(registered.is_ok() == true, "a handler registers");
+    check(table.is_registered(VEC_SYSTICK) == true, "and is reported as registered");
+    check_int(table.handler_of(VEC_SYSTICK) as i64, 0x1000, "the address is recorded");
+
+    # Out-of-range and null are refused rather than ignored.
+    check(table.register(TOTAL_VECTORS + 1, 0x1000).is_err() == true,
+        "an out-of-range vector is refused");
+    check(table.register(VEC_SYSTICK, 0).is_err() == true, "a null handler is refused");
+
+    # A peripheral interrupt can be registered too, and does not disturb the system vectors.
+    check(table.register(SYSTEM_VECTORS + 3, 0x2000).is_ok() == true, "a peripheral IRQ registers");
+    check(table.is_registered(VEC_SYSTICK) == true, "the system vector is still registered");
+}
+
+# ── 6. dispatch accounting ────────────────────────────────────────────────
+func test_vector_dispatch() {
+    var table = VectorTable.init();
+    var ignored = table.register(VEC_SYSTICK, 0x1000);
+
+    # Dispatch on a registered vector: counts the call and tracks nesting, without entering the handler
+    # (the trampoline does that).
+    table.dispatch(VEC_SYSTICK);
+    check_int(table.entries.get(VEC_SYSTICK).calls as i64, 1, "one call is counted");
+
+    table.dispatch(VEC_SYSTICK);
+    table.dispatch(VEC_SYSTICK);
+    check_int(table.entries.get(VEC_SYSTICK).calls as i64, 3, "three calls are counted");
+
+    # Nesting returns to zero after each dispatch: a dispatcher that leaves it raised makes the maximum
+    # depth meaningless.
+    check_int(table.nesting as i64, 0, "nesting returns to zero");
+    check_int(table.unhandled as i64, 0, "a handled vector is not counted as unhandled");
+}
+
+# ── 7. vector names ───────────────────────────────────────────────────────
+func test_vector_names() {
+    check(equals(vector_name(VEC_RESET), "Reset") == true, "vector 1 is Reset");
+    check(equals(vector_name(VEC_HARD_FAULT), "HardFault") == true, "vector 3 is HardFault");
+    check(equals(vector_name(VEC_SYSTICK), "SysTick") == true, "vector 15 is SysTick");
+    check(equals(vector_name(SYSTEM_VECTORS + 2), "IRQ") == true,
+        "a peripheral vector has a generic name");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

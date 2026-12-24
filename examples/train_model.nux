@@ -1,0 +1,187 @@
+# train_model.nux — the whole data stack, end to end, in one readable file
+#
+# This is the example to read if you want to know what `lib/nuxml` is for: a table of readings, a decision
+# tree trained on it, the rules the tree learned printed out, and the metrics that say whether to trust it.
+#
+#     nux run examples/train_model.nux
+#
+# The data is synthetic and small on purpose. The point is the shape of the code — validate, split, train,
+# evaluate, print — which is the same shape for a real flight-data set, only longer.
+
+@[profile(P1)]
+
+import "nuxml/dataframe";
+import "nuxml/stats";
+import "nuxml/features";
+import "nuxml/tree";
+import "nuxml/evaluate";
+
+# ─── Data ──────────────────────────────────────────────────────────────────
+
+# Sixteen housekeeping samples: bus voltage (mV) and temperature (tenths of a degree), labelled 1 when the
+# unit was in a fault state. The pattern is deliberately learnable: low voltage or high temperature.
+var VOLTAGE: [i64; 16];
+var TEMPERATURE: [i64; 16];
+var LABEL: [i64; 16];
+
+func load_data() {
+    # Normal operation.
+    VOLTAGE[0] = 28000; TEMPERATURE[0] = 210; LABEL[0] = 0;
+    VOLTAGE[1] = 27500; TEMPERATURE[1] = 220; LABEL[1] = 0;
+    VOLTAGE[2] = 28200; TEMPERATURE[2] = 200; LABEL[2] = 0;
+    VOLTAGE[3] = 27800; TEMPERATURE[3] = 230; LABEL[3] = 0;
+    VOLTAGE[4] = 27900; TEMPERATURE[4] = 215; LABEL[4] = 0;
+    VOLTAGE[5] = 28100; TEMPERATURE[5] = 225; LABEL[5] = 0;
+
+    # Low voltage faults.
+    VOLTAGE[6] = 22000; TEMPERATURE[6] = 240; LABEL[6] = 1;
+    VOLTAGE[7] = 21500; TEMPERATURE[7] = 250; LABEL[7] = 1;
+    VOLTAGE[8] = 22500; TEMPERATURE[8] = 235; LABEL[8] = 1;
+
+    # High temperature faults.
+    VOLTAGE[9] = 27900; TEMPERATURE[9] = 610; LABEL[9] = 1;
+    VOLTAGE[10] = 27600; TEMPERATURE[10] = 640; LABEL[10] = 1;
+    VOLTAGE[11] = 28000; TEMPERATURE[11] = 590; LABEL[11] = 1;
+
+    # More normal operation, so the classes are not balanced in an obvious way.
+    VOLTAGE[12] = 27700; TEMPERATURE[12] = 205; LABEL[12] = 0;
+    VOLTAGE[13] = 28300; TEMPERATURE[13] = 212; LABEL[13] = 0;
+    VOLTAGE[14] = 27900; TEMPERATURE[14] = 228; LABEL[14] = 0;
+    VOLTAGE[15] = 27600; TEMPERATURE[15] = 219; LABEL[15] = 0;
+    return;
+}
+
+# ─── Pipeline ──────────────────────────────────────────────────────────────
+
+func main() -> i32 {
+    load_data();
+
+    var table = Table.init(16);
+    var voltage_column = table.add_column("voltage", COL_FIX, &VOLTAGE);
+    var temperature_column = table.add_column("temperature", COL_FIX, &TEMPERATURE);
+    var label_column = table.add_column("fault", COL_INT, &LABEL);
+
+    if (voltage_column.is_err() || temperature_column.is_err() || label_column.is_err()) {
+        print("could not build the table\n");
+        return 1;
+    }
+
+    # 1. Describe first. A constant column cannot help a model, and finding that out from a training run
+    #    that refuses to converge is the expensive way.
+    print("columns:\n");
+    describe_column(table, 0);
+    describe_column(table, 1);
+    describe_column(table, 2);
+
+    # 2. Split. Every fourth row goes to the test set, which is enough here and deterministic.
+    var train_rows: [i64; 16];
+    var test_rows: [i64; 16];
+    var train_count = split_indices(16, 4, 0, &train_rows, &test_rows);
+
+    if (train_count.is_err()) {
+        print("the split failed\n");
+        return 1;
+    }
+    var train_size = train_count.unwrap();
+    var test_size = test_count_for(16, 4, 0);
+
+    print("\nsplit: ");
+    print_int(train_size as i64);
+    print(" training rows, ");
+    print_int(test_size as i64);
+    print(" test rows\n");
+
+    # 3. Train. Depth 3, at least 2 samples per side, 2 classes.
+    var trained = train(table, 2, &train_rows, train_size, 3, 2, 2, 32);
+    if (trained.is_err()) {
+        print("training failed: ");
+        print(trained.unwrap_err());
+        print("\n");
+        return 1;
+    }
+    var tree = trained.unwrap();
+
+    # 4. Print the model. A tree is worth using because this line is possible.
+    print("\nlearned rules:\n");
+    print_rule(tree, 0, 0, 0);
+
+    # 5. Evaluate on the rows the tree never saw.
+    var accuracy = accuracy_per_mille(tree, table, 2, &test_rows, test_size);
+    print("\naccuracy on held-out rows (per-mille): ");
+    print_int(accuracy as i64);
+    print("\n");
+
+    # 6. And on the training rows, so the gap between the two is visible. A model that is perfect on one
+    #    and poor on the other is a model that memorised.
+    var training_accuracy = accuracy_per_mille(tree, table, 2, &train_rows, train_size);
+    print("accuracy on training rows (per-mille): ");
+    print_int(training_accuracy as i64);
+    print("\n");
+
+    if (accuracy > 800 && training_accuracy > 800) {
+        print("\nverdict: the model generalises well enough to be worth a longer look\n");
+        return 0;
+    }
+
+    print("\nverdict: the model does not generalise; collect more data before trusting it\n");
+    return 1;
+}
+
+# ─── Reporting helpers ────────────────────────────────────────────────────
+
+func describe_column(table, index: usize) {
+    var summary = summarize(table, index, -1);
+
+    print("  ");
+    print(summary.name);
+    print(": min ");
+    print_int(summary.minimum);
+    print(", max ");
+    print_int(summary.maximum);
+    print(", mean ");
+    print_int(summary.mean);
+    print(", missing ");
+    print_int(summary.missing as i64);
+
+    if (is_constant(table, index) == true) {
+        print("  (CONSTANT — drop this column)");
+    }
+    print("\n");
+    return;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

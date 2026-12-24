@@ -1,0 +1,184 @@
+# nuxstd::bare::watchdog — the last line of defence, and why it reset
+#
+# A watchdog is only useful if two things are true: it is refreshed from exactly one place, and the reason
+# for the last reset is recorded. Most firmware gets the first wrong (refreshed from a timer interrupt, so
+# it never detects a hung task) and ignores the second (so a reset loop has no explanation).
+#
+# This module addresses both:
+#
+#   1. **A window watchdog, not a simple one.** Refreshing *too early* is also a fault: it means the loop
+#      is running faster than the design allows, which is as wrong as running slower. A window catches
+#      both, and the counter of early refreshes is the evidence.
+#   2. **The reset cause is decoded, not printed as a bitmask.** `WDT` and `BROWNOUT` and `LOCKUP` mean
+#      different things to whoever reads the log at 3am, and a bitmask does not say which.
+#
+# The refresh function returns a result rather than being infallible: a refresh outside the window is
+# refused, and the refusal is counted. Silently refreshing outside the window would defeat the whole point
+# of having a window.
+
+@[no_std]
+
+import "core/result";
+import "core/mmio";
+
+# ─── Reset cause ───────────────────────────────────────────────────────────
+
+const CAUSE_POWER_ON: u32 = 0x01;
+const CAUSE_PIN: u32 = 0x02;
+const CAUSE_WATCHDOG: u32 = 0x04;
+const CAUSE_SOFTWARE: u32 = 0x08;
+const CAUSE_BROWNOUT: u32 = 0x10;
+const CAUSE_LOCKUP: u32 = 0x20;
+const CAUSE_UNKNOWN: u32 = 0x40;
+
+# What caused the last reset, decoded.
+#
+# Several flags can be set at once — a brownout that then trips the watchdog sets both — which is why this is
+# a set rather than an enum. Reporting only the first would lose the story.
+class ResetCause {
+    var flags: u32;
+    var is_cold: bool;         # power-on or brownout: the state was not preserved
+    var is_fault: bool;        # watchdog, lockup: the software failed
+
+    func init(bits: u32) -> ResetCause {
+        var cause = ResetCause {
+            flags: bits,
+            is_cold: false,
+            is_fault: false
+        };
+
+        if ((bits & CAUSE_POWER_ON) != 0 || (bits & CAUSE_BROWNOUT) != 0) { cause.is_cold = true; }
+        if ((bits & CAUSE_WATCHDOG) != 0 || (bits & CAUSE_LOCKUP) != 0) { cause.is_fault = true; }
+        return cause;
+    }
+
+    func has(&self, flag: u32) -> bool {
+        return (this.flags & flag) != 0;
+    }
+
+    # A one-line description for the boot log. Names every flag that is set, because a reset caused by a
+    # brownout *and* a watchdog needs both facts to be understood.
+    func describe(&self) -> &str {
+        var text = "";
+        if (this.has(CAUSE_POWER_ON) == true) { text = text + "power-on "; }
+        if (this.has(CAUSE_BROWNOUT) == true) { text = text + "brownout "; }
+        if (this.has(CAUSE_PIN) == true) { text = text + "reset-pin "; }
+        if (this.has(CAUSE_WATCHDOG) == true) { text = text + "watchdog "; }
+        if (this.has(CAUSE_LOCKUP) == true) { text = text + "lockup "; }
+        if (this.has(CAUSE_SOFTWARE) == true) { text = text + "software "; }
+        if (text.len == 0) { text = "unknown"; }
+        return text;
+    }
+}
+
+# Read and decode the reset cause register.
+func read_reset_cause(base: usize) -> ResetCause {
+    var status = register_at(base + 0x00, "RST_CAUSE");
+    var bits = status.read() & 0x7F;
+    if (bits == 0) { bits = CAUSE_UNKNOWN; }
+    return ResetCause.init(bits);
+}
+
+# Clear the reset cause flags so the next boot reports only its own cause. Called after the cause has been
+# recorded, never before — clearing first is how a reset loop becomes untraceable.
+func clear_reset_cause(base: usize) {
+    var status = register_at(base + 0x00, "RST_CAUSE");
+    status.write_one_to_clear(0x7F);
+    return;
+}
+
+# ─── Window watchdog ───────────────────────────────────────────────────────
+
+# A window watchdog: the refresh must land between `window_open` and `window_close`, measured in ticks since
+# the loop started.
+#
+# The window is what makes it a design check rather than a hang detector. A loop that refreshes before the
+# window opens is running faster than the design permits — usually because a step was skipped — and that is
+# a fault worth counting even though nothing has hung yet.
+class WindowWatchdog {
+    var base: usize;
+    var window_open: u32;
+    var window_close: u32;
+    var refreshes: u32;
+    var early: u32;
+    var late: u32;
+    var last_refresh_tick: u32;
+
+    func init(base_address: usize, open_at: u32, close_at: u32) -> WindowWatchdog {
+        return WindowWatchdog {
+            base: base_address,
+            window_open: open_at,
+            window_close: close_at,
+            refreshes: 0,
+            early: 0,
+            late: 0,
+            last_refresh_tick: 0
+        };
+    }
+
+    # Refresh, if the tick is inside the window.
+    #
+    # Returns Err for an early or late refresh and counts it. The caller decides what to do — usually enter
+    # the safe state — because the library must not make that decision for the system it is protecting.
+    func refresh(&mut self, tick: u32) -> Result[void, &str> {
+        var elapsed = tick -% this.last_refresh_tick;
+
+        if (elapsed < this.window_open) {
+            this.early = this.early + 1;
+            return Result[void, &str].err_val("watchdog refreshed before the window opened");
+        }
+
+        if (elapsed > this.window_close) {
+            this.late = this.late + 1;
+            # Refreshing late does not help — the watchdog may already have fired — but doing it keeps the
+            # loop consistent with the hardware rather than leaving it half-refreshed.
+            this.write_refresh();
+            this.last_refresh_tick = tick;
+            return Result[void, &str].err_val("watchdog refreshed after the window closed");
+        }
+
+        this.write_refresh();
+        this.last_refresh_tick = tick;
+        this.refreshes = this.refreshes + 1;
+        return Result[void, &str].ok_val(void);
+    }
+
+    func write_refresh(&mut self) {
+        # The magic value is part-specific and comes from the descriptor in a real build; the shape — write a
+        # key, not a bit — is what every window watchdog shares, and it is why a stray write cannot refresh it.
+        var refresh_register = register_at(this.base + 0x04, "WDT_REFRESH");
+        refresh_register.write(0x0000A5A5);
+        return;
+    }
+
+    # Start the watchdog with the given timeout in ticks. Called once, after the boot report, because a
+    # watchdog armed before the console works cannot explain what went wrong.
+    func start(&mut self, timeout: u32) {
+        var control = register_at(this.base + 0x08, "WDT_CTRL");
+        control.write(timeout & 0x00FFFFFF);
+        control.write((timeout & 0x00FFFFFF) | (1 << 24));   # enable
+        return;
+    }
+
+    # A summary for the boot report: how many refreshes were on time, and how many were early or late.
+    func report(&self) {
+        print("watchdog: ", int_to_str(this.refreshes as i64), " refreshes, ",
+              int_to_str(this.early as i64), " early, ",
+              int_to_str(this.late as i64), " late\n");
+        return;
+    }
+}
+
+# ─── Discipline helper ─────────────────────────────────────────────────────
+
+# The single place a loop should refresh from.
+#
+# One function, called from one place, is the entire discipline. A watchdog refreshed from a timer interrupt
+# detects a hung main loop only if the interrupt stops too — and an interrupt that keeps firing while the
+# main loop is stuck is exactly the case a watchdog is for.
+func refresh_from_main_loop(watchdog, tick: u32) -> Result[void, &str> {
+    return watchdog.refresh(tick);
+}
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;

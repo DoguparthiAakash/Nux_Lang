@@ -1,0 +1,381 @@
+# nuxstd::core::ini — configuration files, parsed the way people actually write them
+#
+# The format every embedded project ends up with: sections in brackets, `key = value`, comments, and a great deal of
+# whitespace that means nothing. It is used instead of JSON because a person edits it by hand at 2am, and used instead of
+# a binary format because a config that cannot be read in a text editor is a config nobody can fix in the field.
+#
+# The rules this parser implements, which are the ones that decide whether it works on a real file:
+#
+#   * `[section]` starts a section; keys before any section belong to the unnamed one;
+#   * `key = value`, `key: value` and `key value` are all accepted, because three tools in every project write three
+#     different things and the config has to be one file;
+#   * `#` and `;` start a comment, but only at the start of a line or after whitespace — a `#` inside a value is data;
+#   * a value may be quoted, and a quoted value keeps its surrounding whitespace and any comment characters in it;
+#   * trailing whitespace and trailing comments are stripped from unquoted values.
+#
+# What it does not do: nesting, arrays, includes, or type conversion. A config reader that decided `on` was a boolean
+# would break a key called `on`, and every such library has done it.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/string";
+import "core/result";
+
+# ─── Reading ───────────────────────────────────────────────────────────────
+
+class IniReader {
+    var source: *u8;
+    var length: usize;
+    var position: usize;
+    var line: u32;
+    var section: &str;         # the current section name, "" before any
+    var section_storage: *u8;
+    var section_capacity: usize;
+
+    func init(data: *u8, len: usize, section_buffer: *u8, section_size: usize) -> IniReader {
+        return IniReader {
+            source: data,
+            length: len,
+            position: 0,
+            line: 1,
+            section: "",
+            section_storage: section_buffer,
+            section_capacity: section_size
+        };
+    }
+}
+
+# One `key = value` pair, as views into the source.
+class Entry {
+    var key: *u8;
+    var key_length: usize;
+    var value: *u8;
+    var value_length: usize;
+    var section: &str;
+    var is_quoted: bool;
+    var line: u32;
+
+    func init() {
+        return Entry {
+            key: 0,
+            key_length: 0,
+            value: 0,
+            value_length: 0,
+            section: "",
+            is_quoted: false,
+            line: 0
+        };
+    }
+
+    func key_text(&self) -> &str {
+        return str_from_raw(this.key, this.key_length);
+    }
+
+    func value_text(&self) -> &str {
+        return str_from_raw(this.value, this.value_length);
+    }
+}
+
+func peek(reader) -> i32 {
+    if (reader.position >= reader.length) { return -1; }
+    return *(reader.source + reader.position) as i32;
+}
+
+func advance(reader) {
+    if (reader.position < reader.length) {
+        if (*(reader.source + reader.position) == 10) { reader.line = reader.line + 1; }
+        reader.position = reader.position + 1;
+    }
+    return;
+}
+
+func skip_to_end_of_line(reader) {
+    while (true) {
+        var byte = peek(reader);
+        if (byte < 0 || byte == 10) { return; }
+        advance(reader);
+    }
+}
+
+# Whitespace, in the four characters that appear in files people edit by hand.
+func is_space(byte: i32) -> bool {
+    if (byte == 32 || byte == 9 || byte == 13) { return true; }
+    return false;
+}
+
+func skip_spaces(reader) {
+    while (is_space(peek(reader)) == true) { advance(reader); }
+    return;
+}
+
+/// Read the next entry. Blank lines, comments and section headers are consumed on the way, so a caller sees only
+/// key/value pairs and can stop at the end of the file without understanding the format.
+func next_entry(reader) -> Result[Entry, &str] {
+    while (true) {
+        skip_spaces(reader);
+        var byte = peek(reader);
+
+        if (byte < 0) {
+            return Result<Entry, &str].err_val("end of file");
+        }
+
+        if (byte == 10) {
+            advance(reader);
+            continue;
+        }
+
+        # A comment line: `#` or `;` at the start of a line, after whitespace has been skipped.
+        if (byte == 35 || byte == 59) {
+            skip_to_end_of_line(reader);
+            continue;
+        }
+
+        # A section header.
+        if (byte == 91) {
+            advance(reader);
+
+            var start = reader.position;
+            while (peek(reader) >= 0 && peek(reader) != 93 && peek(reader) != 10) { advance(reader); }
+
+            if (peek(reader) != 93) {
+                return Result<Entry, &str].err_val("section header is missing its closing bracket");
+            }
+
+            var section_length = reader.position - start;
+            if (section_length >= reader.section_capacity) {
+                return Result<Entry, &str].err_val("section name is longer than the buffer");
+            }
+
+            var i: usize = 0;
+            while (i < section_length) {
+                *(reader.section_storage + i) = *(reader.source + start + i);
+                i = i + 1;
+            }
+            reader.section = str_from_raw(reader.section_storage, section_length);
+
+            advance(reader);      # the ']'
+            skip_to_end_of_line(reader);
+            continue;
+        }
+
+        # Otherwise: a key, a separator, and a value.
+        return parse_pair(reader);
+    }
+}
+
+func parse_pair(reader) -> Result[Entry, &str] {
+    var entry = Entry.init();
+    entry.section = reader.section;
+    entry.line = reader.line;
+
+    entry.key = reader.source + reader.position;
+
+    # The key runs to the separator. Any of '=', ':' or a space ends it, which covers the three spellings in use.
+    var key_start = reader.position;
+    while (true) {
+        var byte = peek(reader);
+        if (byte < 0 || byte == 10 || byte == 61 || byte == 58 || is_space(byte) == true) { break; }
+        advance(reader);
+    }
+
+    entry.key_length = reader.position - key_start;
+
+    if (entry.key_length == 0) {
+        return Result<Entry, &str].err_val("a line began with a separator instead of a key");
+    }
+
+    # The separator: one of '=', ':', or nothing at all (a key and a value separated by spaces).
+    skip_spaces(reader);
+    if (peek(reader) == 61 || peek(reader) == 58) {
+        advance(reader);
+        skip_spaces(reader);
+    }
+
+    # A quoted value keeps everything inside the quotes, including spaces and comment characters.
+    if (peek(reader) == 34) {
+        advance(reader);
+        entry.is_quoted = true;
+        entry.value = reader.source + reader.position;
+
+        while (peek(reader) >= 0 && peek(reader) != 34 && peek(reader) != 10) { advance(reader); }
+
+        if (peek(reader) != 34) {
+            return Result<Entry, &str].err_val("quoted value is not closed");
+        }
+
+        entry.value_length = reader.position - (entry.value as usize - reader.source as usize);
+        advance(reader);
+        skip_to_end_of_line(reader);
+        return Result<Entry, &str].ok_val(entry);
+    }
+
+    # An unquoted value runs to a comment or the end of the line, with trailing whitespace removed.
+    entry.value = reader.source + reader.position;
+    var value_start = reader.position;
+
+    while (true) {
+        var byte = peek(reader);
+        if (byte < 0 || byte == 10) { break; }
+
+        # A comment starts at '#' or ';' preceded by whitespace, so a value like `a#b` keeps its hash.
+        if (byte == 35 || byte == 59) {
+            var previous = 32;
+            if (reader.position > value_start) {
+                previous = *(reader.source + reader.position - 1) as i32;
+            }
+            if (is_space(previous) == true || reader.position == value_start) { break; }
+        }
+
+        advance(reader);
+    }
+
+    entry.value_length = reader.position - value_start;
+
+    # Trim trailing whitespace, which no caller wants and every hand-edited file has.
+    while (entry.value_length > 0) {
+        var last = *(entry.value + entry.value_length - 1);
+        if (last != 32 && last != 9 && last != 13) { break; }
+        entry.value_length = entry.value_length - 1;
+    }
+
+    skip_to_end_of_line(reader);
+    return Result[Entry, &str].ok_val(entry);
+}
+
+/// Find one value by section and key. The common case: a caller wants three settings and not a parse loop.
+///
+/// Returns Err when the key is absent rather than an empty string, because a missing setting and a setting that is
+/// deliberately empty are different, and a config reader that conflates them makes the second impossible to express.
+func lookup(data: *u8, length: usize, section: &str, key: &str, section_buffer: *u8, section_size: usize) -> Result[Entry, &str> {
+    var reader = IniReader.init(data, length, section_buffer, section_size);
+
+    while (true) {
+        var result = next_entry(reader);
+        if (result.is_err()) {
+            return Result<Entry, &str].err_val("key not found");
+        }
+
+        var entry = result.unwrap();
+        if (equals(entry.section, section) == true && equals(entry.key_text(), key) == true) {
+            return Result<Entry, &str].ok_val(entry);
+        }
+    }
+}
+
+# ─── Writing ───────────────────────────────────────────────────────────────
+
+class IniWriter {
+    var destination: *u8;
+    var capacity: usize;
+    var written: usize;
+    var overflowed: bool;
+    var has_section: bool;
+
+    func init(out: *u8, cap: usize) -> IniWriter {
+        return IniWriter {
+            destination: out,
+            capacity: cap,
+            written: 0,
+            overflowed: false,
+            has_section: false
+        };
+    }
+}
+
+func put(writer, byte: u8) {
+    if (writer.written >= writer.capacity) {
+        writer.overflowed = true;
+        return;
+    }
+    *(writer.destination + writer.written) = byte;
+    writer.written = writer.written + 1;
+    return;
+}
+
+func put_text(writer, text: &str) {
+    var i: usize = 0;
+    while (i < text.len) {
+        put(writer, text.byte_at(i));
+        i = i + 1;
+    }
+    return;
+}
+
+/// Write a section header. A blank line before it, unless it is the first thing in the file: a config that is one
+/// undifferentiated block of keys is a config nobody reads.
+func write_section(writer, name: &str) {
+    if (writer.has_section == true) { put(writer, 10); }
+
+    put(writer, 91);
+    put_text(writer, name);
+    put(writer, 93);
+    put(writer, 10);
+
+    writer.has_section = true;
+    return;
+}
+
+/// Write a key and a value, quoting the value when it needs it.
+func write_pair(writer, key: &str, value: &str) {
+    put_text(writer, key);
+    put_text(writer, " = ");
+
+    if (needs_quotes(value) == true) {
+        put(writer, 34);
+        put_text(writer, value);
+        put(writer, 34);
+    } else {
+        put_text(writer, value);
+    }
+
+    put(writer, 10);
+    return;
+}
+
+func write_comment(writer, text: &str) {
+    put(writer, 35);
+    put(writer, 32);
+    put_text(writer, text);
+    put(writer, 10);
+    return;
+}
+
+/// A value needs quoting when it would otherwise be read back differently: leading or trailing space, a comment
+/// character after a space, or a quote inside it.
+func needs_quotes(value: &str) -> bool {
+    if (value.len == 0) { return true; }
+
+    var first = value.byte_at(0);
+    var last = value.byte_at(value.len - 1);
+    if (first == 32 || first == 9 || last == 32 || last == 9) { return true; }
+
+    var i: usize = 0;
+    while (i < value.len) {
+        var byte = value.byte_at(i);
+        if (byte == 34 || byte == 10) { return true; }
+
+        # A comment character preceded by a space would truncate the value on the way back in.
+        if ((byte == 35 || byte == 59) && i > 0) {
+            var previous = value.byte_at(i - 1);
+            if (previous == 32 || previous == 9) { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

@@ -1,0 +1,202 @@
+# lib/db/merkle.nux
+# Append-only Merkle ledger — tamper-evident history over the KV store.
+#
+# Events are appended with monotonically increasing indexes; each leaf
+# carries the event payload plus the digest of the previous leaf, and
+# the tree root is recomputed after every append. Any mutation of a
+# past event (reorder, delete, edit) changes the root, so `audit`
+# detects history tampering with a single comparison. Digests use the
+# FNV-1a 64-bit avalanche (mirroring the lockfile chain); full sha256
+# hardening is layered by the CLI via std::crypto.
+#
+# Storage-neutral: append/audit take a Vec<Event>, so it can sit on
+# db::kv, a WAL, or in memory.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const LEDGER_PREFIX: &str = "ledger";
+
+# One immutable ledger event.
+pub struct Event {
+    pub index: u64,
+    pub key: String,        # logical subject, e.g. "chat:msg" or "kv:put"
+    pub payload: String,
+    pub prev_digest: String,  # digest of the previous leaf ("" for index 0)
+}
+
+# FNV-1a 64-bit, hex-encoded, matching tools::lockfile::digest_of.
+pub fn fnv64(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes().iter() {
+        hash = hash ^ (*b as u64);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+# Leaf digest: hash(index | key | payload | prev_digest).
+pub fn leaf_digest(e: &Event) -> String {
+    fnv64(&format!("{}|{}|{}|{}", e.index, e.key, e.payload, e.prev_digest))
+}
+
+# Append-only ledger with a maintained Merkle tree.
+pub struct Ledger {
+    events: Vec<Event>,
+    leaves: Vec<String>,   # per-event leaf digests
+}
+
+pub fn new_ledger() -> Ledger {
+    Ledger { events: Vec::new(), leaves: Vec::new() }
+}
+
+# Append an event. Enforces: index continuity (next after last), and
+# prev_digest linkage (must equal the digest of the last event, or be
+# empty when the ledger is empty).
+pub fn append(ledger: &mut Ledger, key: String, payload: String) -> Result<Event, String> {
+    let index = ledger.events.len() as u64;
+    let prev = if ledger.events.len() == 0 {
+        String::new()
+    } else {
+        ledger.leaves[ledger.events.len() - 1].clone()
+    };
+    let e = Event { index: index, key: key, payload: payload, prev_digest: prev };
+    let d = leaf_digest(&e);
+    ledger.events.push(e.clone());
+    ledger.leaves.push(d);
+    Ok(e)
+}
+
+# Compute the Merkle root over all leaves.
+# Odd node at a level is promoted unchanged (Bitcoin-style).
+pub fn root(ledger: &Ledger) -> String {
+    if ledger.leaves.len() == 0 {
+        return String::new();
+    }
+    let mut level = ledger.leaves.clone();
+    while level.len() > 1 {
+        let mut next: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < level.len() {
+            next.push(fnv64(&format!("{}+{}", level[i], level[i + 1])));
+            i = i + 2;
+        }
+        if i < level.len() {
+            next.push(level[i].clone());
+        }
+        level = next;
+    }
+    level[0].clone()
+}
+
+# Structural audit: verify every event chain-links to the previous one
+# and that the recomputed root matches the claimed root. Returns Ok(root)
+# on a clean ledger, Err with the first bad index otherwise.
+pub fn audit(ledger: &Ledger, claimed_root: &str) -> Result<String, String> {
+    let mut prev_digest = String::new();
+    for i in 0..ledger.events.len() {
+        let e = &ledger.events[i];
+        if e.index != i as u64 {
+            return Err(format!("index discontinuity at position {}", i));
+        }
+        if e.prev_digest != prev_digest {
+            return Err(format!("chain break at event {}", e.index));
+        }
+        let d = leaf_digest(e);
+        if i < ledger.leaves.len() && ledger.leaves[i] != d {
+            return Err(format!("digest mismatch at event {}", e.index));
+        }
+        prev_digest = d;
+    }
+    let r = root(ledger);
+    if r != claimed_root {
+        return Err("root mismatch".to_string());
+    }
+    Ok(r)
+}
+
+# Rebuild a snapshot digest of the whole ledger for off-chain checks.
+pub fn snapshot_digest(ledger: &Ledger) -> String {
+    fnv64(&format!("{}", root(ledger)))
+}
+
+# Events touching a key, oldest first (read-only view).
+pub fn events_for_key(ledger: &Ledger, key: &str) -> Vec<&Event> {
+    let mut out: Vec<&Event> = Vec::new();
+    for e in ledger.events.iter() {
+        if e.key == key {
+            out.push(e);
+        }
+    }
+    out
+}
+
+# Serialize the ledger to canonical text (for export / persistence).
+pub fn serialize(ledger: &Ledger) -> String {
+    let mut out = Vec::new();
+    out.push(format!("root = {}", root(ledger)));
+    for e in ledger.events.iter() {
+        out.push(format!(
+            "event {} {} {} {}",
+            e.index, e.prev_digest, e.key, e.payload
+        ));
+    }
+    out.join("\n")
+}
+
+# Rehydrate a ledger from canonical text, verifying the chain as we go.
+# Rejects on any tampering, gap, or unparsable line.
+pub fn deserialize(text: &str) -> Result<Ledger, String> {
+    let mut ledger = new_ledger();
+    let mut claimed_root = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.len() == 0 {
+            continue;
+        }
+        if line.starts_with("root = ") {
+            claimed_root = line[7..].to_string();
+            continue;
+        }
+        let rest = match line.strip_prefix("event ") {
+            Some(r) => r,
+            None => return Err(format!("bad line: {}", raw)),
+        };
+        let parts: Vec<&str> = rest.splitn(4, ' ').collect();
+        if parts.len() != 4 {
+            return Err(format!("bad event line: {}", raw));
+        }
+        let index: u64 = match parts[0].parse() {
+            Ok(v) => v,
+            Err(_) => return Err(format!("bad index: {}", raw)),
+        };
+        if index != ledger.events.len() as u64 {
+            return Err(format!("index out of order: {}", index));
+        }
+        let e = Event {
+            index: index,
+            key: parts[2].to_string(),
+            payload: parts[3].to_string(),
+            prev_digest: parts[1].to_string(),
+        };
+        let expected_prev = if ledger.events.len() == 0 {
+            String::new()
+        } else {
+            ledger.leaves[ledger.events.len() - 1].clone()
+        };
+        if e.prev_digest != expected_prev {
+            return Err(format!("chain break at event {}", index));
+        }
+        ledger.leaves.push(leaf_digest(&e));
+        ledger.events.push(e);
+    }
+    if claimed_root.len() > 0 && root(&ledger) != claimed_root {
+        return Err("root mismatch".to_string());
+    }
+    Ok(ledger)
+}
+
+# Current event count.
+pub fn len(ledger: &Ledger) -> usize {
+    ledger.events.len()
+}

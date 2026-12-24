@@ -1,0 +1,309 @@
+# nuxstd::core::sys — the entire hardware surface, in one file
+#
+# This is the bottom of the stack and the only place in nuxstd allowed to use a
+# compiler builtin. Everything above it — memory, strings, formatting, I/O,
+# containers, the test harness — is ordinary Nux that compiles with the same
+# code generator as user programs.
+#
+# The irreducible surface is small on purpose:
+#   * one `syscall` instruction wrapper (hosted)
+#   * one byte-out hook (bare metal)
+#   * one exit hook
+#
+# If a future port needs more, that is a signal the abstraction is wrong, not
+# that this file should grow.
+#
+# Hosted targets use Linux syscall numbers directly; bare-metal targets route the
+# same calls to the board's console and halt loop, so `io` and `fmt` work
+# unchanged on both.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Error numbers (Linux generic) ─────────────────────────────────────────
+
+const E_OK: i32        = 0;
+const E_PERM: i32      = 1;
+const E_NOENT: i32     = 2;
+const E_INTR: i32      = 4;
+const E_IO: i32        = 5;
+const E_BADF: i32      = 9;
+const E_AGAIN: i32     = 11;
+const E_NOMEM: i32     = 12;
+const E_ACCES: i32     = 13;
+const E_FAULT: i32     = 14;
+const E_BUSY: i32      = 16;
+const E_EXIST: i32     = 17;
+const E_INVAL: i32     = 22;
+const E_NOSPC: i32     = 28;
+const E_PIPE: i32      = 32;
+const E_RANGE: i32     = 34;
+const E_UNKNOWN: i32   = 255;
+
+# A syscall error, carrying the errno. Kept as its own type rather than a bare
+# i32 so a function returning `SysError` cannot be confused with one returning a
+# length or a file descriptor.
+class SysError {
+    var code: i32;
+
+    func init(c: i32) {
+        this.code = c;
+    }
+
+    # The errno as text, for a log line. No allocation: the string is static.
+    func name(&self) -> &str {
+        if (this.code == E_PERM) { return "EPERM"; }
+        if (this.code == E_NOENT) { return "ENOENT"; }
+        if (this.code == E_INTR) { return "EINTR"; }
+        if (this.code == E_IO) { return "EIO"; }
+        if (this.code == E_BADF) { return "EBADF"; }
+        if (this.code == E_AGAIN) { return "EAGAIN"; }
+        if (this.code == E_NOMEM) { return "ENOMEM"; }
+        if (this.code == E_ACCES) { return "EACCES"; }
+        if (this.code == E_FAULT) { return "EFAULT"; }
+        if (this.code == E_BUSY) { return "EBUSY"; }
+        if (this.code == E_EXIST) { return "EEXIST"; }
+        if (this.code == E_INVAL) { return "EINVAL"; }
+        if (this.code == E_NOSPC) { return "ENOSPC"; }
+        if (this.code == E_PIPE) { return "EPIPE"; }
+        if (this.code == E_RANGE) { return "ERANGE"; }
+        return "EUNKNOWN";
+    }
+
+    # Should the caller retry? EINTR and EAGAIN are the two that mean "nothing
+    # is wrong, try again" — and treating them as fatal is a classic bug in I/O
+    # code, so the answer is written down once, here.
+    func is_retryable(&self) -> bool {
+        return this.code == E_INTR || this.code == E_AGAIN;
+    }
+}
+
+# ─── File descriptors ──────────────────────────────────────────────────────
+
+const FD_STDIN: i32  = 0;
+const FD_STDOUT: i32 = 1;
+const FD_STDERR: i32 = 2;
+
+# ─── Raw syscall numbers ───────────────────────────────────────────────────
+
+# Linux syscall numbers differ per architecture, so the table is explicit rather
+# than computed. A wrong number here is a crash with no message, which is why
+# every entry is commented with the ABI it belongs to.
+
+# x86_64: read=0, write=1, open=2, close=3, mmap=9, brk=12, exit=60,
+#         clock_gettime=228, sched_yield=24
+const X86_64_READ: u32   = 0;
+const X86_64_WRITE: u32  = 1;
+const X86_64_OPEN: u32   = 2;
+const X86_64_CLOSE: u32  = 3;
+const X86_64_MMAP: u32   = 9;
+const X86_64_BRK: u32    = 12;
+const X86_64_EXIT: u32   = 60;
+const X86_64_CLOCK: u32  = 228;
+const X86_64_YIELD: u32  = 24;
+
+# aarch64: read=63, write=64, openat=56, close=57, mmap=222, brk=214, exit=93,
+#          clock_gettime=113, sched_yield=124
+const AARCH64_READ: u32   = 63;
+const AARCH64_WRITE: u32  = 64;
+const AARCH64_OPENAT: u32 = 56;
+const AARCH64_CLOSE: u32  = 57;
+const AARCH64_MMAP: u32   = 222;
+const AARCH64_BRK: u32    = 214;
+const AARCH64_EXIT: u32   = 93;
+const AARCH64_CLOCK: u32  = 113;
+const AARCH64_YIELD: u32  = 124;
+
+# ─── The single hardware builtin ───────────────────────────────────────────
+
+# The syscall instruction. Every hosted call in nuxstd goes through this one
+# function; there is no libc, no vDSO, no runtime shim.
+#
+# The compiler emits the right instruction per target:
+#   x86_64  syscall
+#   aarch64 svc #0
+#   riscv   ecall
+#
+# Returns the raw result: non-negative on success, -errno on failure.
+@[builtin = "nux_syscall"]
+func syscall3(number: u32, a: u64, b: u64, c: u64) -> i64;
+
+# Convenience wrappers for the arities actually used.
+func syscall1(number: u32, a: u64) -> i64 {
+    return syscall3(number, a, 0, 0);
+}
+
+func syscall2(number: u32, a: u64, b: u64) -> i64 {
+    return syscall3(number, a, b, 0);
+}
+
+# ─── Architecture selection ────────────────────────────────────────────────
+
+# The compiler defines exactly one of these at build time, so the branches below
+# fold away and no target carries the other architectures' numbers.
+@[builtin = "nux_target_arch"]
+func target_arch() -> u8;
+
+const ARCH_X86_64: u8  = 1;
+const ARCH_AARCH64: u8 = 2;
+const ARCH_RISCV64: u8 = 3;
+const ARCH_BAREMETAL: u8 = 4;
+
+func is_baremetal() -> bool {
+    return target_arch() == ARCH_BAREMETAL;
+}
+
+# ─── write / read ──────────────────────────────────────────────────────────
+
+# Write bytes to a file descriptor. Returns the count written, which may be
+# short — a caller that ignores the count loses data silently, so `write_all`
+# below is the function most code should call.
+func write(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
+    if (is_baremetal() == true) {
+        return console_write(fd, buffer, len);
+    }
+
+    var number = X86_64_WRITE;
+    if (target_arch() == ARCH_AARCH64) { number = AARCH64_WRITE; }
+
+    var raw = syscall3(number, fd as u64, buffer as u64, len as u64);
+    if (raw < 0) {
+        return Result[usize, SysError].err_val(SysError.init((0 - raw) as i32));
+    }
+    return Result[usize, SysError].ok_val(raw as usize);
+}
+
+# Write every byte or report why not. Retries on EINTR and on a short write,
+# which are the two cases that turn "mostly written" into corrupt output.
+func write_all(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
+    var written: usize = 0;
+    var guard = 0;
+
+    while (written < len) {
+        var chunk = len - written;
+        var result = write(fd, buffer + written, chunk);
+
+        if (result.is_err()) {
+            var error = result.unwrap_err();
+            if (error.is_retryable() == true && guard < 1024) {
+                guard = guard + 1;
+                continue;
+            }
+            return Result[usize, SysError].err_val(error);
+        }
+
+        var n = result.unwrap();
+        if (n == 0) {
+            # A zero-length write on a regular file or pipe means the other end is
+            # gone. Report it rather than spinning.
+            return Result[usize, SysError].err_val(SysError.init(E_PIPE));
+        }
+        written = written + n;
+        guard = 0;
+    }
+    return Result[usize, SysError].ok_val(written);
+}
+
+func read(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError] {
+    var number = X86_64_READ;
+    if (target_arch() == ARCH_AARCH64) { number = AARCH64_READ; }
+
+    var raw = syscall3(number, fd as u64, buffer as u64, len as u64);
+    if (raw < 0) {
+        return Result[usize, SysError].err_val(SysError.init((0 - raw) as i32));
+    }
+    return Result[usize, SysError].ok_val(raw as usize);
+}
+
+# ─── process ───────────────────────────────────────────────────────────────
+
+# Terminate with a status code. On bare metal this stops the core with
+# interrupts disabled, because there is nothing to return to.
+func exit(code: i32) -> never {
+    if (is_baremetal() == true) {
+        baremetal_halt(code);
+    }
+
+    var number = X86_64_EXIT;
+    if (target_arch() == ARCH_AARCH64) { number = AARCH64_EXIT; }
+
+    var ignored = syscall1(number, code as u64);
+    # exit does not return; if it did, halt anyway rather than run off the end.
+    baremetal_halt(code);
+}
+
+# Give the scheduler a chance to run something else. Used by the test harness
+# between cases and by the buffered writer when a pipe is full.
+func yield() {
+    if (is_baremetal() == true) { return; }
+    var number = X86_64_YIELD;
+    if (target_arch() == ARCH_AARCH64) { number = AARCH64_YIELD; }
+    var ignored = syscall1(number, 0);
+}
+
+# ─── memory ────────────────────────────────────────────────────────────────
+
+# Grow the data segment by `delta` bytes and return the previous break. This is
+# the only way nuxstd gets memory from the OS; the allocator in core/mem.nux
+# builds on top of it.
+func brk(delta: usize) -> Result[*u8, SysError> {
+    var number = X86_64_BRK;
+    if (target_arch() == ARCH_AARCH64) { number = AARCH64_BRK; }
+
+    var current = syscall1(number, 0);
+    if (current < 0) {
+        return Result[*u8, SysError].err_val(SysError.init((0 - current) as i32));
+    }
+
+    var requested = (current as usize) + delta;
+    var previous = syscall1(number, requested as u64);
+    if (previous < 0) {
+        return Result[*u8, SysError].err_val(SysError.init((0 - previous) as i32));
+    }
+    if (previous < current) {
+        # The kernel refused the growth (it returns the old break on failure).
+        return Result[*u8, SysError].err_val(SysError.init(E_NOMEM));
+    }
+    return Result[*u8, SysError].ok_val(current as *u8);
+}
+
+# ─── time ──────────────────────────────────────────────────────────────────
+
+# Monotonic nanoseconds since boot. Monotonic, not wall clock: a clock that can
+# step backwards breaks every timeout and every rate calculation built on it.
+func monotonic_ns() -> u64 {
+    if (is_baremetal() == true) {
+        return baremetal_ticks_ns();
+    }
+
+    # struct timespec { i64 tv_sec; i64 tv_nsec; } on a 64-bit hosted target.
+    var ts: [i64; 2];
+    var number = X86_64_CLOCK;
+    if (target_arch() == ARCH_AARCH64) { number = AARCH64_CLOCK; }
+
+    var ignored = syscall2(number, 1, &ts as u64);   # CLOCK_MONOTONIC = 1
+    return ((ts[0] as u64) * 1000000000) + (ts[1] as u64);
+}
+
+func monotonic_ms() -> u64 {
+    return monotonic_ns() / 1000000;
+}
+
+func monotonic_us() -> u64 {
+    return monotonic_ns() / 1000;
+}
+
+# ─── bare-metal hooks ──────────────────────────────────────────────────────
+
+# Provided by the target's board support. Keeping them as three hooks is what
+# makes the hosted and bare-metal paths share the same stdlib above this line.
+
+@[builtin = "nux_console_write"]
+func console_write(fd: i32, buffer: *u8, len: usize) -> Result[usize, SysError>;
+
+@[builtin = "nux_baremetal_halt"]
+func baremetal_halt(code: i32) -> never;
+
+@[builtin = "nux_baremetal_ticks_ns"]
+func baremetal_ticks_ns() -> u64;

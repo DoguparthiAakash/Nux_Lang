@@ -1,0 +1,460 @@
+# pkg_test.nux — versions, resolution, lockfiles and generated docs
+#
+# A package manager is judged by what it does when something is wrong, so most of these cases are failures
+# that must be reported precisely: a version conflict naming both requirements, an unknown package
+# distinguished from an unacceptable version, a lockfile whose bytes changed under the same version, a
+# generated document that silently dropped an undocumented function.
+#
+#   nux run nux/compiler/tests/pkg_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_pkg/semver";
+import "nux_pkg/resolver";
+import "nux_pkg/lockfile";
+import "nux_doc/docgen";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("package manager suite\n");
+
+    test_version_parsing();
+    test_version_ordering();
+    test_caret_ranges();
+    test_tilde_ranges();
+    test_resolution_success();
+    test_resolution_conflict();
+    test_resolution_unknown();
+    test_lockfile_roundtrip();
+    test_lockfile_verify();
+    test_docgen();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. parsing ────────────────────────────────────────────────────────────
+func test_version_parsing() {
+    var version = parse_version("1.2.3");
+    check(version.is_ok() == true, "1.2.3 parses");
+    if (version.is_ok() == true) {
+        var parsed = version.unwrap();
+        check_int(parsed.major as i64, 1, "major is 1");
+        check_int(parsed.minor as i64, 2, "minor is 2");
+        check_int(parsed.patch as i64, 3, "patch is 3");
+        check(equals(parsed.text(), "1.2.3") == true, "it renders back to the same text");
+    }
+
+    # A missing component is an error, not a zero: 1.2 could mean 1.2.0 or 1.2.x.
+    check(parse_version("1.2").is_err() == true, "1.2 is refused (ambiguous)");
+    check(parse_version("1").is_err() == true, "1 is refused");
+    check(parse_version("1.2.x").is_err() == true, "a non-numeric component is refused");
+    check(parse_version("").is_err() == true, "an empty version is refused");
+}
+
+# ── 2. ordering ───────────────────────────────────────────────────────────
+func test_version_ordering() {
+    var a = parse_version("1.2.3").unwrap();
+    var b = parse_version("1.2.4").unwrap();
+    var c = parse_version("1.3.0").unwrap();
+    var d = parse_version("2.0.0").unwrap();
+
+    check(a.compare(b) < 0, "1.2.3 < 1.2.4");
+    check(b.compare(c) < 0, "1.2.4 < 1.3.0");
+    check(c.compare(d) < 0, "1.3.0 < 2.0.0");
+    check(a.compare(a) == 0, "a version equals itself");
+    check(d.compare(a) > 0, "the comparison is antisymmetric");
+}
+
+# ── 3. caret ──────────────────────────────────────────────────────────────
+func test_caret_ranges() {
+    var range = parse_range("^1.2.3");
+    check(range.is_ok() == true, "^1.2.3 parses");
+
+    if (range.is_ok() == true) {
+        var r = range.unwrap();
+        check(r.accepts(parse_version("1.2.3").unwrap()) == true, "it accepts its own version");
+        check(r.accepts(parse_version("1.9.9").unwrap()) == true, "it accepts a later minor");
+        check(r.accepts(parse_version("1.2.2").unwrap()) == false, "it rejects an earlier patch");
+        check(r.accepts(parse_version("2.0.0").unwrap()) == false, "it rejects the next major");
+    }
+
+    # 0.x is special: the minor is the breaking component.
+    var zero = parse_range("^0.2.3").unwrap();
+    check(zero.accepts(parse_version("0.2.9").unwrap()) == true, "0.2.9 is compatible with ^0.2.3");
+    check(zero.accepts(parse_version("0.3.0").unwrap()) == false, "0.3.0 is not");
+}
+
+# ── 4. tilde ──────────────────────────────────────────────────────────────
+func test_tilde_ranges() {
+    var range = parse_range("~1.2.3").unwrap();
+
+    check(range.accepts(parse_version("1.2.9").unwrap()) == true, "~1.2.3 accepts 1.2.9");
+    check(range.accepts(parse_version("1.3.0").unwrap()) == false, "~1.2.3 rejects 1.3.0");
+    check(range.accepts(parse_version("1.2.2").unwrap()) == false, "~1.2.3 rejects 1.2.2");
+
+    # And the difference from caret is the whole point of having both.
+    var caret = parse_range("^1.2.3").unwrap();
+    check(caret.accepts(parse_version("1.3.0").unwrap()) == true,
+        "^ accepts what ~ rejects, which is why both exist");
+}
+
+# ── 5. a graph that resolves ──────────────────────────────────────────────
+func test_resolution_success() {
+    var registry = Vec[PackageEntry].new();
+    var ignored = registry.push(PackageEntry.init("app", parse_version("1.0.0").unwrap(), "aaa"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("1.0.0").unwrap(), "bbb"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("2.0.0").unwrap(), "ccc"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("2.1.0").unwrap(), "ddd"));
+
+    var dependencies = Vec[Vec[&str]].new();
+    var app_deps = Vec[&str].new();
+    var ignored_dep = app_deps.push("json ^2.0.0");
+    var ignored_index = dependencies.push(app_deps);
+
+    var resolution = resolve("app", "1.0.0", registry, dependencies);
+
+    check(resolution.ok() == true, "the graph resolves");
+    check_int(resolution.selections.length() as i64, 2, "the app and json are selected");
+
+    var json = resolution.find("json");
+    check(json != 0, "json is in the result");
+    if (json != 0) {
+        # The highest satisfying version, not the first found.
+        check(equals(json.version.text(), "2.1.0") == true, "the highest satisfying version is chosen");
+        check(equals(json.required_by, "app 1.0.0") == true, "the requirement is attributed to the app");
+    }
+}
+
+# ── 6. a conflict, named precisely ────────────────────────────────────────
+func test_resolution_conflict() {
+    var registry = Vec[PackageEntry].new();
+    var ignored = registry.push(PackageEntry.init("app", parse_version("1.0.0").unwrap(), "aaa"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("1.0.0").unwrap(), "bbb"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("2.0.0").unwrap(), "ccc"));
+
+    # app wants json ^2.0.0, and core (pulled by app) wants json ^1.0.0.
+    var dependencies = Vec[Vec[&str]].new();
+    var app_deps = Vec[&str].new();
+    var ignored_json_dep = app_deps.push("json ^2.0.0");
+    var ignored_core_dep = app_deps.push("core 1.0.0");
+    var ignored_app = dependencies.push(app_deps);
+
+    var core_deps = Vec[&str].new();
+    var ignored_core_json = core_deps.push("json ^1.0.0");
+    var ignored_core = dependencies.push(core_deps);
+
+    var ignored_core_entry = registry.push(PackageEntry.init("core", parse_version("1.0.0").unwrap(), "eee"));
+
+    var resolution = resolve("app", "1.0.0", registry, dependencies);
+
+    check(resolution.ok() == false, "the conflict is detected");
+    check(resolution.errors.length() > 0, "an error is reported");
+
+    # The message must name both sides, or it is not actionable.
+    if (resolution.errors.length() > 0) {
+        var message = resolution.errors.get(0);
+        check(contains(message, "json") == true, "the message names the package");
+        check(contains(message, "2.0.0") == true, "it names the selected version");
+        check(contains(message, "core") == true, "it names the other requirement");
+    }
+}
+
+# ── 7. unknown package versus unacceptable version ────────────────────────
+func test_resolution_unknown() {
+    var registry = Vec[PackageEntry].new();
+    var ignored = registry.push(PackageEntry.init("app", parse_version("1.0.0").unwrap(), "aaa"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("1.0.0").unwrap(), "bbb"));
+
+    var dependencies = Vec[Vec[&str]].new();
+    var app_deps = Vec[&str].new();
+    var ignored_dep = app_deps.push("nosuch 1.0.0");
+    var ignored_index = dependencies.push(app_deps);
+
+    var missing = resolve("app", "1.0.0", registry, dependencies);
+    check(missing.ok() == false, "an unknown package fails resolution");
+    if (missing.errors.length() > 0) {
+        check(contains(missing.errors.get(0), "unknown package") == true,
+            "the message says the package is unknown");
+    }
+
+    # A known package with no acceptable version is a different message, because it is a different fix.
+    var dependencies2 = Vec[Vec[&str]].new();
+    var app_deps2 = Vec[&str].new();
+    var ignored_dep2 = app_deps2.push("json ^3.0.0");
+    var ignored_index2 = dependencies2.push(app_deps2);
+
+    var unsatisfied = resolve("app", "1.0.0", registry, dependencies2);
+    check(unsatisfied.ok() == false, "an unsatisfiable range fails resolution");
+    if (unsatisfied.errors.length() > 0) {
+        check(contains(unsatisfied.errors.get(0), "no version") == true,
+            "the message says no version satisfies it");
+    }
+}
+
+# ── 8. lockfile round trip ────────────────────────────────────────────────
+func test_lockfile_roundtrip() {
+    var registry = Vec[PackageEntry].new();
+    var ignored = registry.push(PackageEntry.init("app", parse_version("1.0.0").unwrap(), "aaa"));
+    ignored = registry.push(PackageEntry.init("json", parse_version("2.1.0").unwrap(), "ddd"));
+    ignored = registry.push(PackageEntry.init("text", parse_version("1.4.0").unwrap(), "ttt"));
+
+    var dependencies = Vec[Vec[&str]].new();
+    var app_deps = Vec[&str].new();
+    var ignored_json = app_deps.push("json ^2.0.0");
+    var ignored_text = app_deps.push("text 1.4.0");
+    var ignored_app = dependencies.push(app_deps);
+
+    var resolution = resolve("app", "1.0.0", registry, dependencies);
+    check(resolution.ok() == true, "the graph resolves for the lockfile test");
+
+    var buffer: [u8; 4096];
+    var written = write_lock(resolution, 2026, &buffer, 4096);
+    check(written.is_ok() == true, "the lockfile writes");
+
+    var text = buffer_to_text(&buffer, written.unwrap());
+    check(contains(text, "lock-version = 1") == true, "the lockfile records its version");
+    check(contains(text, "json 2.1.0 ddd") == true, "a package is recorded with its checksum");
+
+    # Sorted by name, so two resolves produce the same bytes.
+    var json_at = index_of_text(text, "json 2.1.0");
+    var text_at = index_of_text(text, "text 1.4.0");
+    check(json_at < text_at, "entries are sorted by name");
+
+    var parsed = parse_lock(text);
+    check(parsed.ok() == true, "the lockfile parses back");
+    check_int(parsed.entries.length() as i64, 3, "all three packages are read");
+
+    var entry = parsed.find("json");
+    check(entry != 0, "a package is findable in the parsed lockfile");
+    if (entry != 0) {
+        check(equals(entry.checksum, "ddd") == true, "the checksum survives the round trip");
+    }
+}
+
+# ── 9. verifying a lockfile ───────────────────────────────────────────────
+func test_lockfile_verify() {
+    var text = "lock-version = 1\njson 2.1.0 ddd\ntext 1.4.0 ttt\n";
+    var parsed = parse_lock(text);
+
+    # A registry that matches.
+    var registry = Vec[PackageEntry].new();
+    var ignored = registry.push(PackageEntry.init("json", parse_version("2.1.0").unwrap(), "ddd"));
+    ignored = registry.push(PackageEntry.init("text", parse_version("1.4.0").unwrap(), "ttt"));
+
+    var matched = verify(parsed, registry);
+    check(matched.ok == true, "a matching registry verifies");
+    check_int(matched.matched as i64, 2, "both packages matched");
+
+    # The same version, different bytes: the dangerous case.
+    var tampered = Vec[PackageEntry].new();
+    var ignored_json = tampered.push(PackageEntry.init("json", parse_version("2.1.0").unwrap(), "zzz"));
+    var ignored_text = tampered.push(PackageEntry.init("text", parse_version("1.4.0").unwrap(), "ttt"));
+
+    var changed = verify(parsed, tampered);
+    check(changed.ok == false, "changed bytes are caught");
+    check_int(changed.changed.length() as i64, 1, "one package is reported as changed");
+    check_int(changed.matched as i64, 1, "the other still matches");
+
+    # A version that is not available at all.
+    var empty = Vec[PackageEntry].new();
+    var missing = verify(parsed, empty);
+    check(missing.ok == false, "missing packages are caught");
+    check_int(missing.missing.length() as i64, 2, "both are reported missing");
+}
+
+# ── 10. generated documentation ───────────────────────────────────────────
+func test_docgen() {
+    var source = "# Adds two numbers.\n"
+        + "# Saturating, so it cannot overflow.\n"
+        + "func add(a: i32, b: i32) -> i32 {\n"
+        + "    return a +| b;\n"
+        + "}\n"
+        + "\n"
+        + "func undocumented(x: i32) -> i32 { return x; }\n"
+        + "\n"
+        + "# A point in two dimensions.\n"
+        + "class Point {\n"
+        + "    var x: f32;\n"
+        + "}\n";
+
+    var document = extract(source, "demo");
+
+    check_int(document.entries.length() as i64, 3, "three declarations are found");
+    check_int(document.undocumented.length() as i64, 1, "one has no doc comment");
+
+    var add = find_entry(document, "add");
+    check(add != 0, "the documented function is found");
+    if (add != 0) {
+        check(contains(add.doc, "Saturating") == true, "its doc comment is attached");
+        check(contains(add.signature, "func add(a: i32, b: i32) -> i32") == true,
+            "the signature is the source text");
+        check(add.kind == KIND_FUNCTION, "it is recorded as a function");
+    }
+
+    var point = find_entry(document, "Point");
+    check(point != 0, "the class is found");
+    if (point != 0) {
+        check(point.kind == KIND_CLASS, "it is recorded as a class");
+        check(contains(point.doc, "two dimensions") == true, "its doc comment is attached");
+    }
+
+    # The undocumented one must be listed rather than silently omitted.
+    check(contains(document.undocumented.get(0), "undocumented") == true,
+        "the undocumented function is named in the report");
+
+    # And the rendered Markdown must contain the pieces.
+    var buffer: [u8; 8192];
+    var written = render(document, &buffer, 8192);
+    check(written > 0, "the document renders");
+
+    var markdown = buffer_to_text(&buffer, written);
+    check(contains(markdown, "# demo") == true, "the module name is the title");
+    check(contains(markdown, "## add") == true, "each declaration gets a section");
+    check(contains(markdown, "_No documentation._") == true,
+        "an undocumented declaration says so in the document");
+    check(contains(markdown, "## Undocumented") == true, "the gap is listed at the end");
+
+    # Coverage: two of three documented is 666 per-mille.
+    check_int(coverage(document) as i64, 666, "coverage reflects the gap");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func find_entry(document, name: &str) {
+    var i: usize = 0;
+    while (i < document.entries.length()) {
+        if (equals(document.entries.get(i).name, name) == true) { return document.entries.get(i); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func buffer_to_text(buffer: *u8, length: usize) -> &str {
+    var copy: [u8; 8192];
+    var count = length;
+    if (count > 8192) { count = 8192; }
+
+    var i: usize = 0;
+    while (i < count) {
+        copy[i] = *(buffer + i);
+        i = i + 1;
+    }
+    return str_from_raw(&copy, count);
+}
+
+func index_of_text(haystack: &str, needle: &str) -> i64 {
+    if (needle.len > haystack.len) { return -1; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return i as i64; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    return index_of_text(haystack, needle) >= 0;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

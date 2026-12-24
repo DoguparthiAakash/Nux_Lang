@@ -1,0 +1,140 @@
+# std::contracts — the runtime half of requires / ensures / assumes
+#
+# A contract has two lives:
+#
+#   * P2/P3 builds: `nux verify` proves it statically and the check is deleted
+#     from the binary. Zero cost, and a runtime failure is impossible because
+#     the build would have failed first.
+#
+#   * P0/P1 builds: the proof may not be attempted (there is a heap, a
+#     scheduler, an OS), so the contract is checked at run time. This module is
+#     that check.
+#
+# The point of keeping both in one place: the same source line is a proof goal
+# or an assertion depending only on the profile, so moving a module from P1 to
+# P3 does not mean rewriting it.
+#
+# A failed runtime contract is a fault, not a panic: it is logged to the
+# blackbox, counted, and handed to the fault manager — because in a critical
+# system, "abort the process" is not an available option.
+
+@[no_std]
+@[deterministic]
+
+import "std/fault";
+import "std/blackbox";
+
+# ─── Counters ───────────────────────────────────────────────────────────────
+
+# How many times each kind of contract failed. A non-zero count here is the
+# single most useful number in a support bundle: it says the program's
+# assumptions were wrong somewhere specific.
+class ContractStats {
+    var requires_failed: u32;
+    var ensures_failed: u32;
+    var assumes_violated: u32;
+    var checks_run: u32;
+
+    func new() -> ContractStats {
+        return ContractStats {
+            requires_failed: 0,
+            ensures_failed: 0,
+            assumes_violated: 0,
+            checks_run: 0
+        };
+    }
+}
+
+var STATS: ContractStats = ContractStats.new();
+
+# ─── requires ───────────────────────────────────────────────────────────────
+
+# Check a precondition. `id` identifies the contract site, so a failure in the
+# field points at one line of source, not at "somewhere in the controller".
+#
+# Returns true when the contract holds. The caller decides what to do; in a
+# critical path that is usually `return Err(...)` rather than continuing.
+func requires(id: u16, holds: bool) -> bool {
+    STATS.checks_run = STATS.checks_run +| 1;
+    if (holds == true) { return true; }
+
+    STATS.requires_failed = STATS.requires_failed +| 1;
+    bb_event(now_tick(), EVT_FAULT, 0, id, 0);
+    return false;
+}
+
+# The common case: a precondition that must hold for a value to be usable.
+func require_range(id: u16, value: f32, lo: f32, hi: f32) -> bool {
+    # NaN fails every comparison, so an unusable value is rejected here without
+    # a separate check.
+    return requires(id, value >= lo && value <= hi);
+}
+
+# A precondition on an index, checked once at the boundary so the loop below
+# it can use proven access.
+func require_index(id: u16, index: usize, len: usize) -> bool {
+    return requires(id, index < len);
+}
+
+# ─── ensures ────────────────────────────────────────────────────────────────
+
+# Check a postcondition on the way out. Called immediately before `return`.
+func ensures(id: u16, holds: bool) -> bool {
+    STATS.checks_run = STATS.checks_run +| 1;
+    if (holds == true) { return true; }
+
+    STATS.ensures_failed = STATS.ensures_failed +| 1;
+    bb_event(now_tick(), EVT_FAULT, 1, id, 0);
+    return false;
+}
+
+# Postcondition for a computed value: it must be usable and inside the range
+# the caller was promised.
+func ensure_output(id: u16, value: f32, lo: f32, hi: f32) -> bool {
+    if (value != value) { return ensures(id, false); }    # NaN
+    return ensures(id, value >= lo && value <= hi);
+}
+
+# ─── assumes ────────────────────────────────────────────────────────────────
+
+# Check an unsafe assumption at run time. This is the belt to the unsafe
+# block's braces: the block documents what the code believes about the
+# hardware, and this verifies it still holds on this board, at this boot.
+#
+# A violation is not a programming error to crash on — it is a hardware
+# condition, so it goes to the fault manager.
+func assume_holds(id: u16, holds: bool) -> bool {
+    STATS.checks_run = STATS.checks_run +| 1;
+    if (holds == true) { return true; }
+
+    STATS.assumes_violated = STATS.assumes_violated +| 1;
+    bb_event(now_tick(), EVT_FAULT, 2, id, 0);
+    return false;
+}
+
+# ─── invariants ─────────────────────────────────────────────────────────────
+
+# Check a loop invariant. Kept cheap: one comparison, and the caller's loop is
+# expected to keep it true, so a failure means a logic bug rather than bad data.
+func invariant(id: u16, holds: bool) -> bool {
+    if (holds == true) { return true; }
+    bb_event(now_tick(), EVT_FAULT, 3, id, 0);
+    return false;
+}
+
+# ─── summary for telemetry ─────────────────────────────────────────────────
+
+# The contract health of this boot, as four numbers. Send this in housekeeping
+# and a contract that is quietly failing shows up before the crash does.
+func summary() -> (u32, u32, u32, u32) {
+    return (STATS.requires_failed, STATS.ensures_failed, STATS.assumes_violated, STATS.checks_run);
+}
+
+func all_contracts_held() -> bool {
+    return STATS.requires_failed == 0
+        && STATS.ensures_failed == 0
+        && STATS.assumes_violated == 0;
+}
+
+@[builtin = "now_tick"]
+func now_tick() -> u32;

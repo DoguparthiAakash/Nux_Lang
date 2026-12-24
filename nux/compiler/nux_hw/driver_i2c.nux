@@ -1,0 +1,331 @@
+# nux_hw/driver_i2c — a bit-banged I2C master that works against any described part
+#
+# I2C is two wires and a clock, which means it can be driven from GPIO on every part in the catalogue — including the ones with
+# no I2C peripheral at all. That is why this driver exists as a bit-banger rather than as a peripheral wrapper: a part with the
+# hardware can use it later, and a part without it is not excluded from talking to a sensor.
+#
+# The bus is behind an interface, and that interface is the whole reason this is testable:
+#
+#   * on a real part it is two GPIO pins from the descriptor;
+#   * in a test it is a simulated device that ACKs, NACKs, or holds the clock.
+#
+# Four rules that make bit-banged I2C correct rather than approximately correct:
+#
+#   1. **Open drain.** A high output is a released line, not a driven one. Writing 1 means "let the pull-up do it". A driver
+#      that drives high fights any device that pulls low, and the symptom is a bus that works until two devices talk.
+#   2. **The start condition is a low while the clock is high.** Not a low then a clock: the order is the protocol.
+#   3. **ACK is read, not assumed.** After eight bits the master releases SDA and clocks a ninth time; a device that did not
+#      hear its address leaves the line high. A driver that assumes ACK reports success for a device that is not there.
+#   4. **Every wait is bounded.** A device holding the clock low (clock stretching) must not hang the build or the board, so a
+#      stretch beyond the limit is an error with a name.
+
+@[profile(P1)]
+
+import "core/string";
+import "core/result";
+
+# ─── The bus interface ─────────────────────────────────────────────────────
+
+# What the driver needs from the machine, as methods on an object. Implemented twice: by two GPIO pins on a part, and by a
+# simulated device in the tests. The driver calls the methods and does not care which object it holds — that is the whole
+# reason the protocol below can be tested without a board.
+class I2cBus {
+    var name: &str;
+    var sda_pin: u8;
+    var scl_pin: u8;
+    var quarter_bit_us: u32;
+
+    func init(label: &str, sda: u8, scl: u8, delay_us: u32) -> I2cBus {
+        return I2cBus { name: label, sda_pin: sda, scl_pin: scl, quarter_bit_us: delay_us };
+    }
+
+    # Open drain: "high" releases the line and lets the pull-up do it. Driving high would fight any device pulling low, and
+    # the symptom is a bus that works until two devices talk.
+    func sda_high(&self) {
+        gpio_release(this.sda_pin);
+        return;
+    }
+
+    func sda_low(&self) {
+        gpio_drive_low(this.sda_pin);
+        return;
+    }
+
+    func sda_read(&self) -> bool {
+        return gpio_read(this.sda_pin);
+    }
+
+    func scl_high(&self) {
+        gpio_release(this.scl_pin);
+        return;
+    }
+
+    func scl_low(&self) {
+        gpio_drive_low(this.scl_pin);
+        return;
+    }
+
+    func scl_read(&self) -> bool {
+        return gpio_read(this.scl_pin);
+    }
+
+    func delay(&self) {
+        spin_us(this.quarter_bit_us);
+        return;
+    }
+}
+
+@[builtin = "gpio_release"]
+func gpio_release(pin: u8);
+
+@[builtin = "gpio_drive_low"]
+func gpio_drive_low(pin: u8);
+
+@[builtin = "gpio_read"]
+func gpio_read(pin: u8) -> bool;
+
+@[builtin = "spin_us"]
+func spin_us(microseconds: u32);
+
+# ─── Errors ────────────────────────────────────────────────────────────────
+
+# Named failures, because "I2C failed" is not something a person can act on.
+const I2C_OK: u8 = 0;
+const I2C_NACK: u8 = 1;
+const I2C_TIMEOUT: u8 = 2;
+const I2C_BUS_STUCK: u8 = 3;
+
+# How many quarter-bit waits to allow while a device holds the clock. At 100 kHz a quarter bit is 2.5 us, so 2000 waits is
+# 5 ms — longer than any real stretch, short enough that a stuck bus is a build error rather than a hung board.
+const STRETCH_LIMIT: u32 = 2000;
+
+# ─── Master ────────────────────────────────────────────────────────────────
+
+class I2cMaster {
+    var bus;
+    var address: u8;            # seven bits, in the low seven positions
+    var last_error: u8;
+    var transfers: u32;
+
+    func init(device_bus, device_address: u8) -> I2cMaster {
+        return I2cMaster {
+            bus: device_bus,
+            address: device_address & 0x7F,
+            last_error: I2C_OK,
+            transfers: 0
+        };
+    }
+}
+
+# ── clocking ───────────────────────────────────────────────────────────────
+
+# Raise the clock and wait for it. A device may hold it low; that is clock stretching, and it is legal — but not forever.
+func clock_high(master) -> bool {
+    master.bus.scl_high();
+
+    var waited: u32 = 0;
+    while (master.bus.scl_read() == false) {
+        if (waited >= STRETCH_LIMIT) {
+            master.last_error = I2C_TIMEOUT;
+            return false;
+        }
+        master.bus.delay();
+        waited = waited + 1;
+    }
+
+    master.bus.delay();
+    return true;
+}
+
+func clock_low(master) {
+    master.bus.scl_low();
+    master.bus.delay();
+    return;
+}
+
+# The clock is read back after being released, so a stretch is detected rather than assumed away.
+
+# ── conditions ─────────────────────────────────────────────────────────────
+
+# START: SDA falls while SCL is high. The order is the protocol, which is why it is written as three lines with the delays
+# between them rather than as a helper call.
+func start(master) -> bool {
+    master.bus.sda_high();
+    master.bus.delay();
+
+    if (clock_high(master) == false) { return false; }
+
+    master.bus.sda_low();
+    master.bus.delay();
+
+    clock_low(master);
+    return true;
+}
+
+# STOP: SDA rises while SCL is high, after the clock has been brought low.
+func stop(master) {
+    master.bus.sda_low();
+    master.bus.delay();
+
+    clock_high(master);
+    master.bus.sda_high();
+    master.bus.delay();
+
+    return;
+}
+
+# A repeated START, for a read after a write: the bus stays owned, which is what keeps another master from interleaving.
+func restart(master) -> bool {
+    master.bus.sda_high();
+    master.bus.delay();
+
+    if (clock_high(master) == false) { return false; }
+
+    master.bus.sda_low();
+    master.bus.delay();
+    clock_low(master);
+    return true;
+}
+
+# ── bytes ──────────────────────────────────────────────────────────────────
+
+# Send one byte, most significant bit first, and return true when the device acknowledged it.
+func write_byte(master, value: u8) -> bool {
+    var bit: u8 = 0;
+    while (bit < 8) {
+        var mask: u8 = 1 << (7 - bit);
+
+        if ((value & mask) != 0) {
+            master.bus.sda_high();       # release: the pull-up makes it a one
+        } else {
+            master.bus.sda_low();
+        }
+        master.bus.delay();
+
+        if (clock_high(master) == false) { return false; }
+        clock_low(master);
+
+        bit = bit + 1;
+    }
+
+    # The ninth clock: release SDA and read what the device does with it.
+    master.bus.sda_high();
+    master.bus.delay();
+
+    if (clock_high(master) == false) { return false; }
+    var acknowledged = master.bus.sda_read() == false;
+    clock_low(master);
+
+    if (acknowledged == false) {
+        master.last_error = I2C_NACK;
+        return false;
+    }
+    return true;
+}
+
+# Receive one byte, then send the acknowledge the caller asked for. The last byte of a read is NACKed, which is how a device
+# knows to stop sending.
+func read_byte(master, acknowledge: bool) -> u8 {
+    var value: u8 = 0;
+
+    master.bus.sda_high();       # release the line so the device can drive it
+
+    var bit: u8 = 0;
+    while (bit < 8) {
+        if (clock_high(master) == false) { return value; }
+
+        value = value << 1;
+        if (master.bus.sda_read() == true) { value = value | 1; }
+
+        clock_low(master);
+        bit = bit + 1;
+    }
+
+    if (acknowledge == true) {
+        master.bus.sda_low();        # ACK: pull the line down for the ninth clock
+    } else {
+        master.bus.sda_high();       # NACK
+    }
+    master.bus.delay();
+
+    if (clock_high(master) == true) { clock_low(master); }
+
+    return value;
+}
+
+# ── transactions ───────────────────────────────────────────────────────────
+
+/// Write one byte to a register: START, address+W, register, value, STOP.
+func write_register(master, register: u8, value: u8) -> Result[u8, &str] {
+    if (start(master) == false) { return Result[u8, &str].err_val(error_text(master.last_error)); }
+
+    if (write_byte(master, (master.address << 1) | 0) == false) {
+        stop(master);
+        return Result[u8, &str].err_val("the device did not acknowledge its address");
+    }
+
+    if (write_byte(master, register) == false) {
+        stop(master);
+        return Result[u8, &str].err_val("the device did not acknowledge the register");
+    }
+
+    if (write_byte(master, value) == false) {
+        stop(master);
+        return Result[u8, &str].err_val("the device did not acknowledge the data");
+    }
+
+    stop(master);
+    master.transfers = master.transfers + 1;
+    return Result[u8, &str].ok_val(I2C_OK);
+}
+
+/// Read one byte from a register: START, address+W, register, repeated START, address+R, read, NACK, STOP.
+///
+/// The repeated START is not decoration: it is what tells the device to switch direction without another master taking the
+/// bus in between.
+func read_register(master, register: u8) -> Result[u8, &str] {
+    if (start(master) == false) { return Result[u8, &str].err_val(error_text(master.last_error)); }
+
+    if (write_byte(master, (master.address << 1) | 0) == false) {
+        stop(master);
+        return Result[u8, &str].err_val("the device did not acknowledge its address");
+    }
+
+    if (write_byte(master, register) == false) {
+        stop(master);
+        return Result[u8, &str].err_val("the device did not acknowledge the register");
+    }
+
+    if (restart(master) == false) { return Result[u8, &str].err_val(error_text(master.last_error)); }
+
+    if (write_byte(master, (master.address << 1) | 1) == false) {
+        stop(master);
+        return Result[u8, &str].err_val("the device did not acknowledge the read address");
+    }
+
+    var value = read_byte(master, false);       # the only byte: NACK it
+    stop(master);
+
+    master.transfers = master.transfers + 1;
+    return Result[u8, &str].ok_val(value);
+}
+
+/// Is there a device at this address? The check a bring-up does before it trusts anything else.
+func probe(master) -> bool {
+    if (start(master) == false) { return false; }
+
+    var acknowledged = write_byte(master, (master.address << 1) | 0);
+    stop(master);
+
+    master.last_error = I2C_OK;
+    return acknowledged;
+}
+
+# ─── Errors as text ────────────────────────────────────────────────────────
+
+func error_text(code: u8) -> &str {
+    if (code == I2C_NACK) { return "the device did not acknowledge"; }
+    if (code == I2C_TIMEOUT) { return "the device held the clock past the limit"; }
+    if (code == I2C_BUS_STUCK) { return "the bus is stuck low"; }
+    return "no error";
+}

@@ -1,0 +1,459 @@
+# std::fault — surviving broken hardware
+#
+# The premise of this module: in flight, hardware fails in ways the datasheet
+# does not mention. A bit flips in RAM from a cosmic ray. A sensor sticks. The
+# watchdog fires because a task overran. Power sags for 3 ms during a burn.
+#
+# None of those are exceptions. There is nothing to throw to, nobody to catch.
+# So faults are values here: a fault is detected, classified, handled in a
+# fixed order, and if it cannot be handled the machine goes to a defined safe
+# state instead of continuing in an unknown one.
+#
+# Constraints this module obeys, enforced by nux check:
+#   * no allocation — the heap may be the thing that is broken;
+#   * no floating point — NaN in a fault handler is a hang;
+#   * every function is total;
+#   * no locks — a fault can arrive in an interrupt handler.
+
+@[no_std]
+@[deterministic]
+
+# ─── Fault kinds ────────────────────────────────────────────────────────────
+
+# The closed set of faults the system recognises. A fault that is not in this
+# list cannot be handled, which is why the wildcard arm always exists.
+const FAULT_NONE: u8          = 0;
+const FAULT_WATCHDOG: u8      = 1;   # a task missed its deadline
+const FAULT_MEMORY_PARITY: u8 = 2;   # RAM/ECC reported an upset
+const FAULT_MEMORY_SCRUB: u8  = 3;   # scrubber found and corrected a bit
+const FAULT_SENSOR_STUCK: u8  = 4;   # channel unchanged beyond its limit
+const FAULT_SENSOR_RANGE: u8  = 5;   # channel outside physical limits
+const FAULT_SENSOR_DISAGREE: u8 = 6; # redundant channels disagree
+const FAULT_BROWNOUT: u8      = 7;   # supply below threshold
+const FAULT_BUS_TIMEOUT: u8   = 8;   # peripheral did not answer
+const FAULT_BUS_PARITY: u8    = 9;   # bus reported a corrupted transfer
+const FAULT_STACK_GUARD: u8   = 10;  # stack came too close to its limit
+const FAULT_TMR_MISMATCH: u8  = 11;  # replicated state disagreed
+const FAULT_ASSERT: u8        = 12;  # a checked invariant failed
+
+class FaultRecord {
+    var kind: u8;
+    var code: u16;        # subsystem-specific detail
+    var count: u16;       # how many times this kind has fired
+    var first_tick: u32;
+    var last_tick: u32;
+
+    func init(k: u8, c: u16, tick: u32) {
+        this.kind = k;
+        this.code = c;
+        this.count = 1;
+        this.first_tick = tick;
+        this.last_tick = tick;
+    }
+
+    func note(&mut self, tick: u32) {
+        this.count = this.count +| 1;
+        this.last_tick = tick;
+    }
+}
+
+# ─── Fault registry ─────────────────────────────────────────────────────────
+
+# Counts faults per kind without allocating: a fixed table of 16 slots, one
+# per fault kind. This is what the blackbox logs and what the operator sees.
+class FaultRegistry {
+    var records: [FaultRecord; 16];
+    var used: [bool; 16];
+    var total: u32;
+
+    func new() -> FaultRegistry {
+        return FaultRegistry { total: 0 };
+    }
+
+    func record(&mut self, kind: u8, code: u16, tick: u32) {
+        this.total = this.total +| 1;
+        if (kind >= 16) { return; }
+        if (this.used[kind] == false) {
+            this.records[kind] = FaultRecord { kind: kind, code: code, count: 1, first_tick: tick, last_tick: tick };
+            this.used[kind] = true;
+            return;
+        }
+        this.records[kind].note(tick);
+    }
+
+    func count_of(&self, kind: u8) -> u16 {
+        if (kind >= 16 || this.used[kind] == false) { return 0; }
+        return this.records[kind].count;
+    }
+
+    # Is this a persistent fault (recurring) rather than a transient one?
+    # Transients get retried; persistent faults escalate. Getting this the
+    # wrong way round is how a system retries itself into a crash.
+    func is_persistent(&self, kind: u8, threshold: u16) -> bool {
+        return this.count_of(kind) >= threshold;
+    }
+}
+
+# ─── Watchdog ───────────────────────────────────────────────────────────────
+
+# A watchdog is only useful if it is kicked in exactly one place. The policy
+# here is deliberately restrictive: every supervised task must report, and the
+# kick happens only when all of them have. A watchdog kicked by a timer is a
+# watchdog that cannot notice a hung task.
+class Watchdog {
+    var deadline_ticks: u32;
+    var last_kick: u32;
+    var supervised_mask: u32;      # bit i set = task i must report
+    var reported_mask: u32;
+
+    func init(deadline: u32, supervised: u32) {
+        this.deadline_ticks = deadline;
+        this.last_kick = 0;
+        this.supervised_mask = supervised;
+        this.reported_mask = 0;
+    }
+
+    # A task says it completed this cycle.
+    func report(&mut self, task_id: u32) {
+        this.reported_mask = this.reported_mask | (1 << task_id);
+    }
+
+    # Called once per cycle, from the highest-priority task. Returns the fault
+    # kind to record, or FAULT_NONE. Never kicks when a task is missing.
+    func service(&mut self, now: u32) -> u8 {
+        var missing = this.supervised_mask & ~this.reported_mask;
+        if (missing != 0) {
+            # A supervised task did not run. Do not kick: let the hardware
+            # watchdog reset us, because we cannot tell what state we are in.
+            return FAULT_WATCHDOG;
+        }
+
+        var elapsed = now -% this.last_kick;
+        if (elapsed >= this.deadline_ticks) {
+            # The cycle itself overran. Same conclusion.
+            return FAULT_WATCHDOG;
+        }
+
+        this.last_kick = now;
+        this.reported_mask = 0;
+        hw_watchdog_kick();
+        return FAULT_NONE;
+    }
+}
+
+@[builtin = "hw_watchdog_kick"]
+func hw_watchdog_kick();
+
+# ─── Triple modular redundancy ──────────────────────────────────────────────
+
+# Critical state stored three times and majority-voted on every read. A single
+# bit flip in one copy is outvoted; a disagreement is itself a fault, because
+# it means an upset happened even though the vote succeeded.
+class Tmr[T] {
+    var a: T;
+    var b: T;
+    var c: T;
+    var mismatches: u32;
+
+    func new(value: T) -> Tmr[T] {
+        return Tmr[T] { a: value, b: value, c: value, mismatches: 0 };
+    }
+
+    func write(&mut self, value: T) {
+        this.a = value;
+        this.b = value;
+        this.c = value;
+    }
+
+    # Majority vote. Returns (value, agreed) — agreed is false when all three
+    # differ, in which case the caller must treat the state as lost.
+    func read(&mut self) -> (T, bool) {
+        if (this.a == this.b || this.a == this.c) {
+            # Repair the odd copy out while we are here, so a transient does not
+            # become permanent.
+            this.b = this.a;
+            this.c = this.a;
+            return (this.a, true);
+        }
+        if (this.b == this.c) {
+            this.a = this.b;
+            return (this.b, true);
+        }
+        this.mismatches = this.mismatches +| 1;
+        return (this.a, false);
+    }
+
+    # Bitwise majority over a block of memory, for state too large to copy
+    # into three fields (a whole struct, a control-law buffer).
+    func vote_bytes(dst: *u8, src_a: *u8, src_b: *u8, src_c: *u8, len: u32) {
+        var i: u32 = 0;
+        while (i < len) {
+            var x = mem_read8(src_a + i);
+            var y = mem_read8(src_b + i);
+            var z = mem_read8(src_c + i);
+            mem_write8(dst + i, majority_byte(x, y, z));
+            i = i + 1;
+        }
+    }
+}
+
+# Bit-by-bit majority of three bytes. A single flipped bit is outvoted at the
+# bit level, not just the byte level, so two copies agreeing is enough even
+# when the third differs in one bit.
+func majority_byte(x: u8, y: u8, z: u8) -> u8 {
+    var out: u8 = 0;
+    var bit = 0;
+    while (bit < 8) {
+        var mask: u8 = 1 << bit;
+        var ones = 0;
+        if ((x & mask) != 0) { ones = ones + 1; }
+        if ((y & mask) != 0) { ones = ones + 1; }
+        if ((z & mask) != 0) { ones = ones + 1; }
+        if (ones >= 2) { out = out | mask; }
+        bit = bit + 1;
+    }
+    return out;
+}
+
+# ─── Memory scrubbing ───────────────────────────────────────────────────────
+
+# Cosmic-ray upsets accumulate: a bit flipped in an unused cell today is a
+# wrong value next week. Scrubbing walks protected memory on a schedule and
+# corrects what it can before it is read.
+class Scrubber {
+    var start: *u8;
+    var len: u32;
+    var stride: u32;           # bytes per cycle, sized to fit the frame budget
+    var cursor: u32;
+    var corrected: u32;
+    var detected: u32;
+
+    func init(region_start: *u8, region_len: u32, bytes_per_cycle: u32) {
+        this.start = region_start;
+        this.len = region_len;
+        this.stride = bytes_per_cycle;
+        this.cursor = 0;
+        this.corrected = 0;
+        this.detected = 0;
+    }
+
+    # One slice of the region, sized so the call has a known worst case. The
+    # caller runs this from a low-priority task with a @[wcet] budget.
+    func step(&mut self) -> u8 {
+        if (this.len == 0) { return FAULT_NONE; }
+        var end = this.cursor + this.stride;
+        if (end > this.len) { end = this.len; }
+
+        var result = FAULT_NONE;
+        var offset = this.cursor;
+        while (offset < end) {
+            # A read-through of a protected word: the ECC hardware reports and
+            # corrects single-bit errors on access. Reading is the scrub.
+            var value = mem_read32(this.start + offset);
+            var again = mem_read32(this.start + offset);
+            if (value != again) {
+                this.detected = this.detected +| 1;
+                result = FAULT_MEMORY_PARITY;
+            }
+            offset = offset + 4;
+        }
+
+        this.cursor = end;
+        if (this.cursor >= this.len) { this.cursor = 0; }
+        return result;
+    }
+}
+
+# ─── Brownout-safe state store ─────────────────────────────────────────────
+
+# State that must survive a reset: the last known-good attitude, the cycle
+# counter, the reason we went down. Written to a two-slot region so a power
+# loss during the write cannot destroy both copies.
+#
+# Slot format: [sequence:u32][crc32:u32][payload...]. On boot the slot with the
+# valid CRC and the higher sequence wins.
+class PersistentStore {
+    var slot_a: *u8;
+    var slot_b: *u8;
+    var payload_len: u32;
+    var next_sequence: u32;
+
+    func init(a: *u8, b: *u8, len: u32) {
+        this.slot_a = a;
+        this.slot_b = b;
+        this.payload_len = len;
+        this.next_sequence = 1;
+    }
+
+    # Recover on boot. Returns (found, payload_ptr) — never assumes the region
+    # contains anything meaningful after a power cut.
+    func recover(&mut self) -> (bool, *u8) {
+        var seq_a = mem_read32(this.slot_a);
+        var crc_a = mem_read32(this.slot_a + 4);
+        var seq_b = mem_read32(this.slot_b);
+        var crc_b = mem_read32(this.slot_b + 4);
+
+        var ok_a = crc_a == crc32(this.slot_a + 8, this.payload_len);
+        var ok_b = crc_b == crc32(this.slot_b + 8, this.payload_len);
+
+        if (ok_a == true && ok_b == true) {
+            if (seq_a >= seq_b) {
+                this.next_sequence = seq_a + 1;
+                return (true, this.slot_a + 8);
+            }
+            this.next_sequence = seq_b + 1;
+            return (true, this.slot_b + 8);
+        }
+        if (ok_a == true) {
+            this.next_sequence = seq_a + 1;
+            return (true, this.slot_a + 8);
+        }
+        if (ok_b == true) {
+            this.next_sequence = seq_b + 1;
+            return (true, this.slot_b + 8);
+        }
+        return (false, 0);
+    }
+
+    # Write to the slot that is not currently newest, so a failure mid-write
+    # leaves the previous good copy intact.
+    func commit(&mut self, payload: *u8) -> bool {
+        var target = this.slot_a;
+        if (mem_read32(this.slot_a) > mem_read32(this.slot_b)) {
+            target = this.slot_b;
+        }
+
+        var i: u32 = 0;
+        while (i < this.payload_len) {
+            mem_write8(target + 8 + i, mem_read8(payload + i));
+            i = i + 1;
+        }
+
+        # Order matters: CRC first, then sequence. A torn write then fails the
+        # CRC and the old slot still wins.
+        var crc = crc32(target + 8, this.payload_len);
+        mem_write32(target + 4, crc);
+        mem_write32(target, this.next_sequence);
+        this.next_sequence = this.next_sequence + 1;
+
+        return crc32(target + 8, this.payload_len) == crc;
+    }
+}
+
+# ─── Recovery budget ────────────────────────────────────────────────────────
+
+# Recovery is allowed a fixed number of attempts. Beyond it the system goes to
+# safe state, because a fault that keeps coming back is not transient and
+# retrying it is just a slower way to fail.
+class RecoveryBudget {
+    var remaining: u16;
+    var exhausted: bool;
+
+    func init(attempts: u16) {
+        this.remaining = attempts;
+        this.exhausted = false;
+    }
+
+    func try_again(&mut self) -> bool {
+        if (this.remaining == 0) {
+            this.exhausted = true;
+            return false;
+        }
+        this.remaining = this.remaining - 1;
+        return true;
+    }
+
+    func reset(&mut self, attempts: u16) {
+        this.remaining = attempts;
+        this.exhausted = false;
+    }
+}
+
+# ─── Fault manager ──────────────────────────────────────────────────────────
+
+# The one place faults are dispatched. Order is fixed and visible: transient
+# faults are retried within budget, persistent ones escalate, and anything
+# unrecognised goes straight to safe state.
+#
+# `enter_safe_state` is supplied by the application and must be #[total] and
+# allocation-free — the checker enforces both.
+class FaultManager {
+    var registry: FaultRegistry;
+    var budget: RecoveryBudget;
+    var safe_state_entered: bool;
+
+    func new(max_recovery_attempts: u16) -> FaultManager {
+        return FaultManager {
+            registry: FaultRegistry { total: 0 },
+            budget: RecoveryBudget { remaining: max_recovery_attempts, exhausted: false },
+            safe_state_entered: false
+        };
+    }
+
+    # Returns true if the caller should continue, false if safe state was
+    # entered and normal execution must stop.
+    func handle(&mut self, kind: u8, code: u16, tick: u32) -> bool {
+        this.registry.record(kind, code, tick);
+
+        if (this.registry.is_persistent(kind, 3) == true) {
+            return this.escalate(kind);
+        }
+
+        if (kind == FAULT_MEMORY_SCRUB) {
+            # Corrected upsets are informational: log and carry on.
+            return true;
+        }
+
+        if (kind == FAULT_SENSOR_STUCK || kind == FAULT_SENSOR_RANGE
+            || kind == FAULT_SENSOR_DISAGREE) {
+            # A bad channel is survivable: mark it unhealthy and let the
+            # controller run on the remaining channels.
+            return true;
+        }
+
+        if (this.budget.try_again() == true) {
+            return true;   # transient; retry
+        }
+        return this.escalate(kind);
+    }
+
+    func escalate(kind: u8) -> bool {
+        if (this.safe_state_entered == false) {
+            this.safe_state_entered = true;
+            enter_safe_state(kind);
+        }
+        return false;
+    }
+}
+
+# Supplied by the application. Must be #[total]: it may loop forever, but it
+# may not fail, allocate, or return into unknown state.
+#[total]
+func enter_safe_state(kind: u8) {
+    # Default: zero the actuators, stop everything, and stay put. Applications
+    # override this with a version that also transmits a beacon.
+    hw_safe_outputs();
+    while (true) {
+        hw_watchdog_kick();
+    }
+}
+
+@[builtin = "hw_safe_outputs"]
+func hw_safe_outputs();
+
+# ─── Memory access intrinsics ──────────────────────────────────────────────
+
+@[builtin = "mem_read8"]
+func mem_read8(addr: *u8) -> u8;
+
+@[builtin = "mem_write8"]
+func mem_write8(addr: *u8, value: u8);
+
+@[builtin = "mem_read32"]
+func mem_read32(addr: *u8) -> u32;
+
+@[builtin = "mem_write32"]
+func mem_write32(addr: *u8, value: u32);
+
+@[builtin = "crc32"]
+func crc32(data: *u8, len: u32) -> u32;

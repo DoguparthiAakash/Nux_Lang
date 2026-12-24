@@ -1,0 +1,448 @@
+# crypto_ini_graph_test.nux — three fields, three kinds of checkable answer
+#
+# HMAC is checked against the RFC 4231 test vectors, which were published years before this file existed. The INI parser
+# is checked against the awkward cases real config files contain. The graph algorithms are checked against small graphs
+# whose answers can be counted by hand.
+#
+#   nux run nux/compiler/tests/crypto_ini_graph_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "core/hmac";
+import "core/hash";
+import "core/ini";
+import "core/graph";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("crypto, ini and graph suite\n");
+
+    test_hmac_rfc4231();
+    test_hmac_long_key();
+    test_frame_mac();
+    test_ini_parsing();
+    test_ini_quoting();
+    test_ini_writing();
+    test_graph_traversal();
+    test_topological_order();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. HMAC against the RFC vectors ───────────────────────────────────────
+func test_hmac_rfc4231() {
+    # RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+    # Expected: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+    var key: [u8; 4] = [74, 101, 102, 101];
+    var message = text_bytes("what do ya want for nothing?");
+
+    var mac = hmac_sha256(&key, 4, &message, message.length());
+    var expected = digest_from_hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+    check(mac_equals(&mac, &expected) == true, "RFC 4231 case 2 matches");
+
+    # Case 1: 20 bytes of 0x0b, data "Hi There" -> b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7
+    var long_key: [u8; 20];
+    var i: usize = 0;
+    while (i < 20) {
+        long_key[i] = 0x0b;
+        i = i + 1;
+    }
+
+    var short_message = text_bytes("Hi There");
+    var second = hmac_sha256(&long_key, 20, &short_message, short_message.length());
+    var second_expected = digest_from_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+
+    check(mac_equals(&second, &second_expected) == true, "RFC 4231 case 1 matches");
+
+    # One changed message byte must change the MAC, or it is not authenticating anything.
+    var tampered = text_bytes("Hi Therf");
+    var third = hmac_sha256(&long_key, 20, &tampered, tampered.length());
+    check(mac_equals(&third, &second_expected) == false, "a changed message changes the MAC");
+}
+
+func test_hmac_long_key() {
+    # A key longer than the 64-byte block is hashed first. 100 bytes of 0xaa is the shortest case that exercises the
+    # path, and the property to check is that it differs from the same key truncated.
+    var long_key: [u8; 100];
+    var i: usize = 0;
+    while (i < 100) {
+        long_key[i] = 0xaa;
+        i = i + 1;
+    }
+
+    var message = text_bytes("block boundary");
+
+    var hashed_key_mac = hmac_sha256(&long_key, 100, &message, message.length());
+    var truncated_mac = hmac_sha256(&long_key, 64, &message, message.length());
+
+    check(mac_equals(&hashed_key_mac, &truncated_mac) == false,
+        "a key longer than the block is hashed, not truncated");
+
+    # And a key of exactly the block size must work: it is the boundary the padding logic gets wrong.
+    var exact = hmac_sha256(&long_key, 64, &message, message.length());
+    check(exact.bytes[0] != 0 || exact.bytes[1] != 0, "a 64-byte key produces a MAC");
+}
+
+func test_frame_mac() {
+    var key: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    # A frame with room for a payload and a MAC.
+    var frame: [u8; 64];
+    var payload = text_bytes("telemetry frame payload");
+    var i: usize = 0;
+    while (i < payload.length()) {
+        frame[i] = payload.get(i);
+        i = i + 1;
+    }
+
+    var appended = append_frame_mac(&key, 8, &frame, payload.length(), 64);
+    check(appended.is_ok() == true, "a MAC is appended");
+
+    if (appended.is_ok() == true) {
+        var length = appended.unwrap();
+        check_int(length as i64, (payload.length() + 32) as i64, "the frame grows by 32 bytes");
+        check_int(verify_frame_mac(&key, 8, &frame, length) as i64, MAC_OK as i64,
+            "and verifies under the same key");
+
+        # A different key must fail: this is the entire point of a keyed MAC.
+        var other_key: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+        check_int(verify_frame_mac(&other_key, 8, &frame, length) as i64, MAC_MISMATCH as i64,
+            "a different key does not verify");
+
+        # A single flipped payload byte must fail, which is the corruption case.
+        frame[3] = frame[3] ^ 0x01;
+        check_int(verify_frame_mac(&key, 8, &frame, length) as i64, MAC_MISMATCH as i64,
+            "a flipped payload byte does not verify");
+    }
+
+    # A frame too short to hold a MAC is refused rather than read past its end.
+    var tiny: [u8; 8];
+    check_int(verify_frame_mac(&key, 8, &tiny, 8) as i64, MAC_TOO_SHORT as i64, "a short frame is refused");
+}
+
+# ── 2. INI parsing ────────────────────────────────────────────────────────
+var SECTION_BUFFER: [u8; 32];
+
+func test_ini_parsing() {
+    var text = "# a comment\n[link]\nbaud = 9600\nname: telemetry\nmode  fast\n\n[radio]\npower = 10 ; watts\n";
+    var bytes = text_bytes(text);
+    var reader = IniReader.init(&bytes, text.len, &SECTION_BUFFER, 32);
+
+    var first = next_entry(reader);
+    check(first.is_ok() == true, "the first entry parses");
+    if (first.is_ok() == true) {
+        check(equals(first.unwrap().section, "link") == true, "with its section");
+        check(equals(first.unwrap().key_text(), "baud") == true, "and its key");
+        check(equals(first.unwrap().value_text(), "9600") == true, "and its value");
+    }
+
+    # The other two separator spellings must both work, because three tools in every project write three things.
+    var second = next_entry(reader);
+    check(equals(second.unwrap().value_text(), "telemetry") == true, "a colon separator parses");
+
+    var third = next_entry(reader);
+    check(equals(third.unwrap().value_text(), "fast") == true, "a space separator parses");
+
+    var fourth = next_entry(reader);
+    check(equals(fourth.unwrap().section, "radio") == true, "the second section is entered");
+    check(equals(fourth.unwrap().value_text(), "10") == true, "a trailing comment is stripped from a value");
+
+    # A `#` inside a value with no space before it is data, not a comment.
+    var hash_text = "key = a#b\n";
+    var hash_bytes = text_bytes(hash_text);
+    var hash_reader = IniReader.init(&hash_bytes, hash_text.len, &SECTION_BUFFER, 32);
+    check(equals(next_entry(hash_reader).unwrap().value_text(), "a#b") == true,
+        "a hash inside a value is data");
+
+    # Lookup by section and key: the common case.
+    var found = lookup(&bytes, text.len, "link", "baud", &SECTION_BUFFER, 32);
+    check(found.is_ok() == true, "a value is found by section and key");
+
+    var missing = lookup(&bytes, text.len, "link", "absent", &SECTION_BUFFER, 32);
+    check(missing.is_err() == true, "a missing key is an error, not an empty string");
+}
+
+func test_ini_quoting() {
+    # A quoted value keeps its spaces and its comment characters.
+    var text = "greeting = \" hello # not a comment \"\n";
+    var bytes = text_bytes(text);
+    var reader = IniReader.init(&bytes, text.len, &SECTION_BUFFER, 32);
+
+    var entry = next_entry(reader);
+    check(entry.is_ok() == true, "a quoted value parses");
+    if (entry.is_ok() == true) {
+        check(entry.unwrap().is_quoted == true, "and is marked quoted");
+        check(equals(entry.unwrap().value_text(), " hello # not a comment ") == true,
+            "with its spaces and hash preserved");
+    }
+
+    # An unclosed quote is refused rather than guessed.
+    var broken_text = "key = \"unclosed\n";
+    var broken_bytes = text_bytes(broken_text);
+    var broken = next_entry(IniReader.init(&broken_bytes, broken_text.len, &SECTION_BUFFER, 32));
+    check(broken.is_err() == true, "an unclosed quote is refused");
+}
+
+func test_ini_writing() {
+    var out: [u8; 128];
+    var writer = IniWriter.init(&out, 128);
+
+    write_comment(writer, "generated");
+    write_section(writer, "link");
+    write_pair(writer, "baud", "9600");
+    write_pair(writer, "label", " has spaces ");
+
+    check(writer.overflowed == false, "the writer did not overflow");
+    var produced = str_from_raw(&out, writer.written);
+
+    check(contains(produced, "[link]") == true, "the section header is written");
+    check(contains(produced, "baud = 9600") == true, "a plain value is not quoted");
+    check(contains(produced, "\" has spaces \"") == true, "a value with edge spaces is quoted");
+
+    # Round trip: what the writer produced, the parser must read back identically.
+    var reader = IniReader.init(&out, writer.written, &SECTION_BUFFER, 32);
+    var entry = next_entry(reader);
+    check(equals(entry.unwrap().value_text(), "9600") == true, "the first pair round-trips");
+
+    var second = next_entry(reader);
+    check(equals(second.unwrap().value_text(), " has spaces ") == true,
+        "and the quoted one keeps its spaces");
+}
+
+# ── 3. graph algorithms ───────────────────────────────────────────────────
+var EDGE_FROM: [u32; 32];
+var EDGE_TO: [u32; 32];
+var VISITED: [u8; 16];
+var ORDER: [u32; 16];
+var QUEUE: [u32; 16];
+var IN_DEGREE: [u32; 16];
+
+# A chain 0 -> 1 -> 2 -> 3, plus 0 -> 3. Six nodes so the unreachable ones are visible.
+func build_chain() {
+    var graph = Graph.init(6, &EDGE_FROM, &EDGE_TO, 32);
+    var ignored = add_edge(graph, 0, 1);
+    ignored = add_edge(graph, 1, 2);
+    ignored = add_edge(graph, 2, 3);
+    ignored = add_edge(graph, 0, 3);
+
+    return graph;
+}
+
+func test_graph_traversal() {
+    var graph = build_chain();
+
+    check_int(graph.edge_count as i64, 4, "four edges were added");
+    check_int(out_degree(graph, 0) as i64, 2, "node 0 has two successors");
+
+    # BFS from 0 reaches four nodes: 0, 1, 3, 2 (3 is found through the direct edge before 2 through the chain).
+    var bfs_count = bfs(graph, 0, &VISITED, &ORDER, &QUEUE);
+    check_int(bfs_count as i64, 4, "BFS reaches four nodes");
+    check_int(ORDER[0] as i64, 0, "starting at the source");
+    check_int(ORDER[1] as i64, 1, "then its first successor");
+
+    # DFS reaches the same four, in a different order.
+    var dfs_count = dfs(graph, 0, &VISITED, &ORDER, &QUEUE);
+    check_int(dfs_count as i64, 4, "DFS reaches the same four nodes");
+
+    # Reachability.
+    check(is_reachable(graph, 0, 3, &VISITED, &QUEUE) == true, "3 is reachable from 0");
+    check(is_reachable(graph, 3, 0, &VISITED, &QUEUE) == false, "0 is not reachable from 3");
+    check(is_reachable(graph, 0, 5, &VISITED, &QUEUE) == false, "an isolated node is not reachable");
+
+    # A self-loop is refused where it is created, not discovered later.
+    check(add_edge(graph, 2, 2).is_err() == true, "a self-loop is refused");
+    check(add_edge(graph, 0, 99).is_err() == true, "an edge to a missing node is refused");
+}
+
+func test_topological_order() {
+    var graph = build_chain();
+    var sorted = topological_sort(graph, &ORDER, &IN_DEGREE, &QUEUE);
+
+    check(sorted.is_ok() == true, "a DAG sorts");
+    if (sorted.is_ok() == true) {
+        check_int(sorted.unwrap() as i64, 6, "all six nodes are ordered");
+
+        # Every edge must point forwards in the order: that is the definition, and checking it is the only way to know
+        # the sort is right rather than merely complete.
+        var forward = true;
+        var e: u32 = 0;
+        while (e < graph.edge_count) {
+            var source_position: i64 = -1;
+            var target_position: i64 = -1;
+
+            var i: u32 = 0;
+            while (i < 6) {
+                if (ORDER[i] == EDGE_FROM[e]) { source_position = i as i64; }
+                if (ORDER[i] == EDGE_TO[e]) { target_position = i as i64; }
+                i = i + 1;
+            }
+
+            if (source_position >= target_position) { forward = false; }
+            e = e + 1;
+        }
+        check(forward == true, "every edge points forwards in the order");
+    }
+
+    # A cycle must be refused, and the nodes in it identified.
+    var cyclic = Graph.init(3, &EDGE_FROM, &EDGE_TO, 32);
+    var ignored_a = add_edge(cyclic, 0, 1);
+    var ignored_b = add_edge(cyclic, 1, 2);
+    var ignored_c = add_edge(cyclic, 2, 0);
+
+    check(has_cycle(cyclic, &ORDER, &IN_DEGREE, &QUEUE) == true, "a cycle is detected");
+    check(topological_sort(cyclic, &ORDER, &IN_DEGREE, &QUEUE).is_err() == true,
+        "and cannot be sorted");
+
+    var cycle_buffer: [u32; 16];
+    var in_cycle = cycle_nodes(cyclic, &ORDER, &IN_DEGREE, &QUEUE, &cycle_buffer);
+    check_int(in_cycle as i64, 3, "all three nodes are reported as being in the cycle");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func text_bytes(text: &str) {
+    var bytes = Vec[u8].new();
+
+    var i: usize = 0;
+    while (i < text.len) {
+        var ignored = bytes.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return bytes;
+}
+
+# Parse a 64-character hex string into a digest, so the RFC's expected values can be written as the RFC writes them.
+func digest_from_hex(text: &str) -> Digest {
+    var digest = Digest { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+
+    var i: usize = 0;
+    while (i < 32 && (i * 2) + 1 < text.len) {
+        var high = hex_value(text.byte_at(i * 2));
+        var low = hex_value(text.byte_at((i * 2) + 1));
+        digest.bytes[i] = ((high << 4) | low) as u8;
+        i = i + 1;
+    }
+    return digest;
+}
+
+func hex_value(byte: u8) -> u8 {
+    if (byte >= 48 && byte <= 57) { return byte - 48; }        # '0'..'9'
+    if (byte >= 97 && byte <= 102) { return (byte - 97) + 10; }  # 'a'..'f'
+    if (byte >= 65 && byte <= 70) { return (byte - 65) + 10; }   # 'A'..'F'
+    return 0;
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

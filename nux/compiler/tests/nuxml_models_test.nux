@@ -1,0 +1,543 @@
+# nuxml_models_test.nux — training, evaluating and shipping a model
+#
+# The tests here are about decisions rather than arithmetic: does the tree split on the feature that
+# obviously separates the classes, does k-means find two clusters when there are two, does the
+# evaluation report catch a model that is right for the wrong reason, does a corrupted model file get
+# refused.
+#
+#   nux run nux/compiler/tests/nuxml_models_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nuxml/tensor";
+import "nuxml/stats";
+import "nuxml/dataframe";
+import "nuxml/features";
+import "nuxml/tree";
+import "nuxml/cluster";
+import "nuxml/evaluate";
+import "nuxml/model";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("nuxml models suite\n");
+
+    test_min_max();
+    test_zscore();
+    test_imputation();
+    test_categories();
+    test_split();
+    test_tree();
+    test_kmeans();
+    test_classification_metrics();
+    test_regression_metrics();
+    test_model_file();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. min-max scaling round trips ────────────────────────────────────────
+func test_min_max() {
+    var values: [i64; 4];
+    values[0] = fix_from_int(10);
+    values[1] = fix_from_int(20);
+    values[2] = fix_from_int(30);
+    values[3] = fix_from_int(40);
+
+    var scaled = fit_min_max(&values, 4);
+    check(scaled.is_ok() == true, "min-max fits");
+
+    if (scaled.is_ok() == true) {
+        var model = scaled.unwrap();
+        # 10 -> 0, 40 -> 1, 25 -> 0.5
+        check_fix(model.apply(fix_from_int(10)), 0, "the minimum maps to zero");
+        check_fix(model.apply(fix_from_int(40)), FIX_ONE, "the maximum maps to one");
+        check_fix(model.apply(fix_from_int(25)), FIX_HALF, "the midpoint maps to 0.5");
+        check_fix(model.invert(FIX_HALF), fix_from_int(25), "the scale inverts back");
+    }
+
+    # A constant column cannot be scaled, and must say so.
+    var constant: [i64; 3];
+    constant[0] = fix_from_int(5);
+    constant[1] = fix_from_int(5);
+    constant[2] = fix_from_int(5);
+    check(fit_min_max(&constant, 3).is_err() == true, "a constant column is refused");
+}
+
+# ── 2. z-score ────────────────────────────────────────────────────────────
+func test_zscore() {
+    var values: [i64; 4];
+    values[0] = fix_from_int(2);
+    values[1] = fix_from_int(4);
+    values[2] = fix_from_int(4);
+    values[3] = fix_from_int(6);
+
+    var fitted = fit_zscore(&values, 4);
+    check(fitted.is_ok() == true, "z-score fits");
+
+    if (fitted.is_ok() == true) {
+        var model = fitted.unwrap();
+        # Mean is 4, so a value of 4 is zero standard deviations away.
+        check_fix(model.apply(fix_from_int(4)), 0, "the mean maps to zero");
+        # A value above the mean maps positive, one below maps negative.
+        check(model.apply(fix_from_int(6)) > 0, "above the mean is positive");
+        check(model.apply(fix_from_int(2)) < 0, "below the mean is negative");
+    }
+}
+
+# ── 3. imputation ─────────────────────────────────────────────────────────
+func test_imputation() {
+    var values: [i64; 5];
+    values[0] = fix_from_int(10);
+    values[1] = -1;                    # missing
+    values[2] = fix_from_int(20);
+    values[3] = -1;
+    values[4] = fix_from_int(30);
+
+    var filled = impute_mean(&values, 5, -1);
+    check(filled.is_ok() == true, "mean imputation runs");
+    check_int(filled.unwrap() as i64, 2, "two values were filled");
+    check_fix(values[1], fix_from_int(20), "the mean of 10, 20, 30 fills the gap");
+
+    # Forward fill keeps the last real reading, which is the right guess for a sensor.
+    var stream: [i64; 5];
+    stream[0] = fix_from_int(7);
+    stream[1] = -1;
+    stream[2] = -1;
+    stream[3] = fix_from_int(9);
+    stream[4] = -1;
+
+    var forward = impute_forward(&stream, 5, -1);
+    check_int(forward as i64, 3, "forward fill replaces three gaps");
+    check_fix(stream[1], fix_from_int(7), "the gap takes the previous reading");
+    check_fix(stream[4], fix_from_int(9), "the trailing gap takes the last reading");
+}
+
+# ── 4. categories ─────────────────────────────────────────────────────────
+func test_categories() {
+    var values: [i64; 5];
+    values[0] = 7;      # sparse category ids, as a device might report them
+    values[1] = 42;
+    values[2] = 7;
+    values[3] = 1000;
+    values[4] = 42;
+
+    var mapping: [i64; 1024];
+    var distinct = fit_categories(&values, 5, &mapping, 1024);
+    check(distinct.is_ok() == true, "categories fit");
+    check_int(distinct.unwrap() as i64, 3, "three distinct categories");
+
+    check(apply_categories(&values, 5, &mapping, 1024).is_ok() == true, "categories apply");
+    check_int(values[0], 0, "the first category seen becomes 0");
+    check_int(values[1], 1, "the second becomes 1");
+    check_int(values[3], 2, "the third becomes 2");
+    check_int(values[2], 0, "a repeat maps to the same dense index");
+
+    # One-hot: three classes, five rows.
+    var dense: [i64; 5];
+    dense[0] = 0; dense[1] = 1; dense[2] = 0; dense[3] = 2; dense[4] = 1;
+
+    var one_hot: [i64; 15];
+    check(one_hot_into(&dense, 5, 3, &one_hot).is_ok() == true, "one-hot runs");
+    check_fix(one_hot[0], FIX_ONE, "row 0 is class 0");
+    check_fix(one_hot[5 + 1], FIX_ONE, "row 1 is class 1");
+    check_fix(one_hot[10 + 3], FIX_ONE, "row 3 is class 2");
+    check_fix(one_hot[1], 0, "the rest of a one-hot row is zero");
+}
+
+# ── 5. train/test split ───────────────────────────────────────────────────
+func test_split() {
+    var train: [i64; 10];
+    var test: [i64; 10];
+
+    var train_count = split_indices(10, 5, 0, &train, &test);
+    check(train_count.is_ok() == true, "the split runs");
+    check_int(train_count.unwrap() as i64, 8, "8 rows train");
+    check_int(test_count_for(10, 5, 0) as i64, 2, "2 rows test");
+
+    # Row 0 goes to the test fold, so training starts at row 1.
+    check_int(train[0], 1, "the first training row is row 1");
+    check_int(test[0], 0, "the first test row is row 0");
+
+    # Every row appears exactly once across the folds.
+    var seen: [i64; 10];
+    var i: usize = 0;
+    while (i < 10) { seen[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < 8) { seen[train[i] as usize] = seen[train[i] as usize] + 1; i = i + 1; }
+    i = 0;
+    while (i < 2) { seen[test[i] as usize] = seen[test[i] as usize] + 1; i = i + 1; }
+
+    var all_once = true;
+    i = 0;
+    while (i < 10) {
+        if (seen[i] != 1) { all_once = false; }
+        i = i + 1;
+    }
+    check(all_once == true, "every row appears exactly once");
+}
+
+# ── 6. a tree that must find the obvious split ────────────────────────────
+func test_tree() {
+    # Feature 0 perfectly separates the classes: below 5 is class 0, above is class 1. Feature 1 is
+    # noise, so a correct tree must split on feature 0.
+    var feature_a: [i64; 6];
+    var feature_b: [i64; 6];
+    var label: [i64; 6];
+
+    feature_a[0] = fix_from_int(1); feature_b[0] = fix_from_int(9); label[0] = 0;
+    feature_a[1] = fix_from_int(2); feature_b[1] = fix_from_int(1); label[1] = 0;
+    feature_a[2] = fix_from_int(3); feature_b[2] = fix_from_int(5); label[2] = 0;
+    feature_a[3] = fix_from_int(8); feature_b[3] = fix_from_int(2); label[3] = 1;
+    feature_a[4] = fix_from_int(9); feature_b[4] = fix_from_int(7); label[4] = 1;
+    feature_a[5] = fix_from_int(10); feature_b[5] = fix_from_int(3); label[5] = 1;
+
+    var table = Table.init(6);
+    var ignored_a = table.add_column("a", COL_FIX, &feature_a);
+    var ignored_b = table.add_column("b", COL_FIX, &feature_b);
+    var ignored_label = table.add_column("label", COL_INT, &label);
+
+    var rows: [i64; 6];
+    var i: usize = 0;
+    while (i < 6) { rows[i] = (i as i64); i = i + 1; }
+
+    var trained = train(table, 2, &rows, 6, 3, 1, 2, 16);
+    check(trained.is_ok() == true, "the tree trains");
+
+    if (trained.is_ok() == true) {
+        var tree = trained.unwrap();
+
+        check(tree.node_count() > 1, "the tree split rather than becoming a single leaf");
+
+        var root = tree.node(0);
+        check(root.kind == NODE_SPLIT, "the root is a split");
+        check_int(root.feature as i64, 0, "the split is on feature 0, the informative one");
+
+        # A perfect separation means perfect accuracy on the training rows.
+        check_int(accuracy_per_mille(tree, table, 2, &rows, 6) as i64, 1000,
+            "accuracy on the training data is perfect");
+
+        # And the predictions are the classes that were there.
+        check_int(tree.predict(table, 0), 0, "a low feature value predicts class 0");
+        check_int(tree.predict(table, 5), 1, "a high feature value predicts class 1");
+    }
+
+    # A tree limited to depth zero is a single leaf predicting the majority class.
+    var stumps = train(table, 2, &rows, 6, 0, 1, 2, 16);
+    check(stumps.is_ok() == true, "a depth-zero tree trains");
+    if (stumps.is_ok() == true) {
+        check_int(stumps.unwrap().node_count() as i64, 1, "depth zero is a single node");
+    }
+}
+
+# ── 7. k-means on two obvious groups ──────────────────────────────────────
+func test_kmeans() {
+    # Two groups: three points near 1, three near 10.
+    var values: [i64; 6];
+    values[0] = fix_from_int(1);
+    values[1] = fix_from_int(2);
+    values[2] = fix_from_int(1);
+    values[3] = fix_from_int(10);
+    values[4] = fix_from_int(11);
+    values[5] = fix_from_int(10);
+
+    var table = Table.init(6);
+    var ignored = table.add_column("x", COL_FIX, &values);
+
+    var rows: [i64; 6];
+    var i: usize = 0;
+    while (i < 6) { rows[i] = (i as i64); i = i + 1; }
+
+    var features: [i64; 1];
+    features[0] = 0;
+
+    var centroids: [i64; 16];
+    var assignments: [i64; 8];
+    var sizes: [i64; 8];
+    var model = KMeans.init(2, 1, &centroids, &assignments, &sizes);
+
+    var fitted = fit(table, &rows, 6, &features, 1, model, 20);
+    check(fitted.is_ok() == true, "k-means fits");
+    check(model.converged == true, "it converges within twenty passes");
+
+    # Both clusters must be non-empty, and together they must hold every row.
+    check_int(model.size_of(0) + model.size_of(1), 6, "every row is assigned");
+    check(model.size_of(0) > 0, "cluster 0 is not empty");
+    check(model.size_of(1) > 0, "cluster 1 is not empty");
+
+    # The three rows of the same group must share a cluster.
+    check_int(model.assignment_of(0), model.assignment_of(1), "the low group shares a cluster");
+    check_int(model.assignment_of(3), model.assignment_of(4), "the high group shares a cluster");
+    check(model.assignment_of(0) != model.assignment_of(3), "the two groups are separated");
+
+    # Inertia must be small: the points are within one unit of their centroids.
+    check(model.inertia < fix_from_int(4), "inertia is small for well-separated data");
+
+    # Fitting again from scratch must give the same answer, because the seeding is deterministic.
+    var centroids2: [i64; 16];
+    var assignments2: [i64; 8];
+    var sizes2: [i64; 8];
+    var model2 = KMeans.init(2, 1, &centroids2, &assignments2, &sizes2);
+    var ignored_fit = fit(table, &rows, 6, &features, 1, model2, 20);
+
+    check_int(model2.inertia, model.inertia, "a second fit gives the same inertia");
+    check_int(model2.assignment_of(0), model.assignment_of(0), "and the same assignment");
+}
+
+# ── 8. classification metrics on a known matrix ───────────────────────────
+func test_classification_metrics() {
+    # Truth:  0 0 0 1 1 1
+    # Predict:0 0 1 1 1 0
+    # So class 0: 3 real, 2 correct. class 1: 3 real, 2 correct.
+    var truth: [i64; 6];
+    var predictions: [i64; 6];
+
+    truth[0] = 0; truth[1] = 0; truth[2] = 0;
+    truth[3] = 1; truth[4] = 1; truth[5] = 1;
+
+    predictions[0] = 0; predictions[1] = 0; predictions[2] = 1;
+    predictions[3] = 1; predictions[4] = 1; predictions[5] = 0;
+
+    var matrix: [i64; 4];
+    var built = confusion_matrix(&predictions, &truth, 6, 2, &matrix);
+    check(built.is_ok() == true, "the confusion matrix builds");
+
+    check_int(matrix[0], 2, "two true negatives");
+    check_int(matrix[1], 1, "one false positive");
+    check_int(matrix[2], 1, "one false negative");
+    check_int(matrix[3], 2, "two true positives");
+
+    check_int(accuracy_per_mille(&matrix, 2) as i64, 666, "accuracy is 4 of 6, in per-mille");
+
+    var precision: [i64; 2];
+    var recall: [i64; 2];
+    var f1: [i64; 2];
+    precision_recall(&matrix, 2, &precision, &recall);
+    f1_scores(&precision, &recall, 2, &f1);
+
+    check_int(precision[0], 666, "precision for class 0 is 2 of 3");
+    check_int(recall[0], 666, "recall for class 0 is 2 of 3");
+    check_int(f1[0], 666, "F1 equals precision when they are equal");
+
+    # A model that always predicts the majority class: 4 of 6 correct, and it looks fine.
+    var lazy_truth: [i64; 6];
+    var lazy_predictions: [i64; 6];
+    var i: usize = 0;
+    while (i < 6) {
+        lazy_truth[i] = 0;
+        lazy_predictions[i] = 0;
+        i = i + 1;
+    }
+    lazy_truth[4] = 1;
+    lazy_truth[5] = 1;
+
+    var lazy_matrix: [i64; 4];
+    var ignored_lazy = confusion_matrix(&lazy_predictions, &lazy_truth, 6, 2, &lazy_matrix);
+
+    check_int(accuracy_per_mille(&lazy_matrix, 2) as i64, 666, "the lazy model also scores 666");
+
+    var lazy_precision: [i64; 2];
+    var lazy_recall: [i64; 2];
+    precision_recall(&lazy_matrix, 2, &lazy_precision, &lazy_recall);
+    check_int(lazy_recall[1], 0, "but its recall on the minority class is zero");
+
+    check_int(class_balance_per_mille(&lazy_truth, 6, 2) as i64, 666,
+        "the class balance exposes the imbalance");
+}
+
+# ── 9. regression metrics ─────────────────────────────────────────────────
+func test_regression_metrics() {
+    var truth: [i64; 4];
+    var predictions: [i64; 4];
+
+    truth[0] = fix_from_int(10);
+    truth[1] = fix_from_int(20);
+    truth[2] = fix_from_int(30);
+    truth[3] = fix_from_int(40);
+
+    predictions[0] = fix_from_int(12);
+    predictions[1] = fix_from_int(18);
+    predictions[2] = fix_from_int(32);
+    predictions[3] = fix_from_int(38);
+
+    # Absolute errors are all 2.
+    check_fix(mean_absolute_error(&predictions, &truth, 4), fix_from_int(2),
+        "mean absolute error is 2");
+
+    # Squared errors are all 4, so RMSE is 2.
+    check_fix(root_mean_squared_error(&predictions, &truth, 4), fix_from_int(2),
+        "root mean squared error is 2");
+
+    # A perfect prediction has R² = 1.
+    check_fix(r_squared(&truth, &truth, 4), FIX_ONE, "a perfect prediction has R squared 1");
+
+    # Predicting the mean every time gives R² = 0.
+    var means: [i64; 4];
+    var i: usize = 0;
+    while (i < 4) {
+        means[i] = fix_from_int(25);
+        i = i + 1;
+    }
+    check_fix(r_squared(&means, &truth, 4), 0, "predicting the mean gives R squared 0");
+
+    # And a bad model can score below zero, which is worth being able to see.
+    var bad: [i64; 4];
+    bad[0] = fix_from_int(40);
+    bad[1] = fix_from_int(30);
+    bad[2] = fix_from_int(20);
+    bad[3] = fix_from_int(10);
+    check(r_squared(&bad, &truth, 4) < 0, "a reversed prediction scores below zero");
+}
+
+# ── 10. saving and loading a model ────────────────────────────────────────
+func test_model_file() {
+    var parameters: [i64; 3];
+    parameters[0] = fix_from_int(1);
+    parameters[1] = fix_from_int(-2);
+    parameters[2] = fix_from_int(3);
+
+    var buffer: [u8; 256];
+    var written = save_model(&parameters, 3, MODEL_LINEAR, &buffer, 256);
+    check(written.is_ok() == true, "the model saves");
+    check_int(written.unwrap() as i64, 56, "32 header bytes plus 3 parameters");
+
+    var loaded = load_model(&buffer, written.unwrap());
+    check(loaded.is_ok() == true, "the model loads");
+
+    if (loaded.is_ok() == true) {
+        var model = loaded.unwrap();
+        check_int(model.count as i64, 3, "the parameter count survives");
+        check_int(model.kind as i64, MODEL_LINEAR, "the kind survives");
+        check_fix(model.at(0), fix_from_int(1), "parameter 0 survives exactly");
+        check_fix(model.at(1), fix_from_int(-2), "a negative parameter survives");
+        check_fix(model.at(2), fix_from_int(3), "parameter 2 survives");
+
+        check(expect_kind(model, MODEL_LINEAR).is_ok() == true, "the expected kind is accepted");
+        check(expect_kind(model, MODEL_TREE).is_err() == true, "the wrong kind is refused");
+    }
+
+    # A corrupted parameter must be caught by the checksum, not loaded.
+    var corrupt: [u8; 256];
+    var ignored_copy: usize = 0;
+    var i: usize = 0;
+    while (i < written.unwrap()) {
+        corrupt[i] = buffer[i];
+        i = i + 1;
+    }
+    corrupt[32] = 0xFF;      # flip a byte of the first parameter
+
+    check(load_model(&corrupt, written.unwrap()).is_err() == true,
+        "a corrupted model is refused by its checksum");
+
+    # A truncated file must be refused too.
+    check(load_model(&buffer, 20).is_err() == true, "a truncated model is refused");
+
+    # And a file with the wrong magic is not a model at all.
+    var not_a_model: [u8; 64];
+    not_a_model[0] = 66;
+    check(load_model(&not_a_model, 64).is_err() == true, "a foreign file is refused");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func check_fix(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(fix_to_int(expected));
+    print(", got ");
+    print_int(fix_to_int(actual));
+    print(")\n");
+    return;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

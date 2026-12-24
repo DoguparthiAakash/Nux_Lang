@@ -419,4 +419,260 @@ comptime func is_debug() -> bool { return DEBUG_MODE; }
 #   lowering step preserved the MIR's meaning, so what you verified
 #   at source level is what the CPU executes.
 
+# ========================================
+# 20. SAFETY PROFILES
+# ========================================
+# A profile is the complete answer to "what is this binary allowed to do?".
+# Declared per project in nux.toml, or per module with @[profile(P1)].
+#
+#   P0  pragmatic    Rust-level: no use-after-move, no data races, heap allowed
+#   P1  flight       no heap, no GC, no dynamic dispatch, bounded stack and loops
+#   P2  strict       MISRA-style: explicit arithmetic, no recursion, no float
+#   P3  verifiable   SPARK-like: contracts mandatory, every public fn #[total]
+#
+# Profiles compose downward: a P3 module may be a dependency of a P1 module,
+# never the other way round.
+
+@[profile(P2)]
+@[deterministic]
+@[no_std]
+
+# ========================================
+# 20a. ENUMS
+# ========================================
+# A named set of constants. Members are compile-time values, not objects,
+# so an enum costs nothing at run time: `Color.Green` lowers to a literal.
+#
+#   enum Color : u8 { Red, Green = 5, Blue }
+#
+#   func describe(c: Color) -> &str {
+#       if (c == Color.Red) { return "red"; }
+#       return "other";
+#   }
+#
+# The rules:
+#   * the underlying type is optional and defaults to i32;
+#   * a member without a discriminant continues from the previous one, from 0;
+#   * an explicit discriminant is honoured, which is what makes an enum usable
+#     for a register value or a wire protocol constant;
+#   * a trailing comma is accepted.
+#
+# Enums exist because the alternative is `const RED: u8 = 1;` repeated in a
+# header, which is a set of numbers nobody can check for completeness.
+
+# ========================================
+# 20c. RANGE LOOPS
+# ========================================
+#   for (i in 0..count) { ... }
+#
+# A counted loop, and the two properties that make it safe to write:
+#
+#   1. the range is half-open, so `0..count` runs exactly `count` times and
+#      `arr[i]` inside it can never be out of bounds by one;
+#   2. the bound is evaluated once, before the loop, so a body that changes
+#      `count` cannot change the trip count. That is the difference between a
+#      bounded loop and a surprise, and it is what the WCET analysis needs.
+#
+# `for (x in collection)` remains the walk over a collection, which needs a
+# length. The two forms are distinguished by the range expression, not by a
+# keyword, because both are "for each element" to a reader.
+
+# ========================================
+# 20d. THE PRELUDE
+# ========================================
+# Four functions every program assumes, provided by `core/prelude`:
+#
+#   assert(condition, message)   stops with a fault when false
+#   ensure(condition, message)   a postcondition the verifier could not prove
+#   unreachable()                a claim that control cannot arrive
+#   todo(what)                   a stub that says it is a stub
+#
+# They are library functions, not builtins, so the checker and the verifier do
+# not need a special case for them. Three rules they keep:
+#
+#   * `assert` stays in release builds. An assertion that vanishes in release
+#     is an assertion never tested where it matters.
+#   * `unreachable` treats success as a fault: arriving there means an earlier
+#     assumption was wrong, so it stops with evidence.
+#   * `todo` names itself. A stub returning zero is a stub nobody notices.
+
+# ========================================
+# 20b. DOCUMENTATION COMMENTS
+# ========================================
+# `#` is the language's only comment character, so a run of `#` lines
+# immediately above a declaration is that declaration's documentation:
+#
+#   # Adds two readings, saturating so the sum cannot overflow.
+#   # The result is clamped to the type's range.
+#   func add(a: i32, b: i32) -> i32 { return a +| b; }
+#
+# The rule the tooling implements: a `#` block belongs to the declaration
+# that follows it, and a blank line, a divider or any other code ends it.
+# `nux doc` reads exactly this association, which is why the documentation
+# cannot drift from the code it describes.
+#
+# There is no separate doc-comment marker. A language with two comment
+# characters has two ways to write the same thing, and one of them is always
+# the one nobody documents.
+
+# ========================================
+# 21. ARITHMETIC STATES ITS OVERFLOW POLICY
+# ========================================
+# The policy is part of the operator, so it can never be implicit.
+#
+#   a + b     checked    — overflow is an error (build error in P2/P3, fault in P0/P1)
+#   a +% b    wrapping   — legal, and visibly deliberate
+#   a +| b    saturating — stops at the type bound
+#   a +? b    checked    — returns Option[T], use with ?
+#
+# The same suffixes apply to - * / and <<. In P2 and above a bare + - * / on
+# integers is a build error (NX0301), which is what MISRA rule 12.2 exists to
+# enforce in C — except here the compiler enforces it.
+
+var a: i32 = x +| y;        # saturating: the default for counters and commands
+var b: u32 = c +% d;        # wrapping: checksums, hashes
+var e: i32 = (f +? g)?;     # checked: propagate the failure
+
+# ========================================
+# 22. UNSAFE MUST STATE ITS ASSUMPTION
+# ========================================
+# Every unsafe block carries an id and a sentence. The id is what a safety case
+# cites; the sentence is what a reviewer reads. `nux support bundle` lists every
+# id in the binary — that list is the audit appendix.
+
+unsafe assumes "HW-014: GPIO base 0x40020000 is mapped for the life of the boot"
+{
+    var reg: *u32 = 0x40020000;
+    *reg = 1;
+}
+
+# Missing assumption  -> NX0401 (build error in P1 and above)
+# Missing audit id    -> NX0402
+# Duplicate id        -> NX0402 (one id, one claim)
+# Una audited extern  -> NX0403 (mark it @[trusted] after review)
+
+# ========================================
+# 23. INDEXING HAS THREE FORMS
+# ========================================
+#
+#   data[i]        bounds-checked (P0/P1), proof obligation (P2/P3)
+#   data.at(i)     proven access — caller discharged i < len, no runtime check
+#   data.get(i)    Option[T], never traps
+
+func at(data: &[i32], i: usize) -> i32
+    requires { i < data.len }
+{
+    return data.at(i);      # zero cost: the proof replaced the branch
+}
+
+# ========================================
+# 24. FAULTS AND SAFE STATE
+# ========================================
+# A fault is not an exception: it cannot be ignored, it is matched in order, and
+# the wildcard arm is mandatory. `safe_state` is the terminal state and must be
+# #[total] and allocation-free — it runs when the heap may already be gone.
+
+on fault {
+    FaultKind.Watchdog      => { enter_safe_state(); },
+    FaultKind.MemoryParity  => { recover_from_tmr(); },
+    FaultKind.Brownout      => { persist_state(); hw::halt_forever(); },
+    _                       => { enter_safe_state(); }
+}
+
+safe_state {
+    actuators_zero();
+    radio_transmit_beacon();
+    while (true) { watchdog_kick(); }
+}
+
+# ========================================
+# 25. ATTRIBUTES THAT REACH CODEGEN AND THE CHECKER
+# ========================================
+# @[entry]                      reset handler / image entry point
+# @[interrupt(name = "TIM2")]   ISR, correct prologue and epilogue
+# @[no_std]                     freestanding: no hosted runtime
+# @[deterministic]              no heap, no unbounded loop, fixed stack
+# @[stack(512)]                 per-function stack budget, checked on the call graph
+# @[wcet(max_us = 40)]          worst-case budget, reported by `nux wcet`
+# @[tmr]                        state replicated three times, majority-voted
+# @[scrub(interval_ms = 1000)]  background memory scrub
+# @[static_pool(1024)]          the only legal heap in P1-P3: a fixed arena
+# @[no_init]                    section not zeroed at startup (survives reset)
+# @[trusted]                    audited FFI boundary, requires an unsafe id
+# @[pure]                       no side effects; required for contract helpers
+# @[total]                      terminates on all inputs, covers every case
+# @[unit("m/s")]                compile-time unit refinement on a numeric type
+
+# ========================================
+# 26. UNITS ARE CHECKED
+# ========================================
+# A unit mismatch is the most expensive bug in flight software, and in C it is
+# invisible. Here it is a type error, erased before code generation.
+
+@[unit("m/s")]
+type Velocity = f32;
+
+@[unit("Celsius")]
+type Temperature = f32;
+
+var v: Velocity = 3.0;
+# var t: Temperature = v;      # ERROR: m/s is not Celsius
+
+# ========================================
+# 27. FAULT-TOLERANT STANDARD LIBRARY
+# ========================================
+# std/checked     checked, saturating and wrapping arithmetic; NonZero; Fix16;
+#                 unit-tagged quantities; safe narrowing
+# std/validate    range, rate-of-change, stuck-value and cross-channel voting
+# std/bounded     StaticVec[T, N], RingBuffer[T, N], FixedMap[K, V, N],
+#                 BoundedStr[N] — the container set with no heap
+# std/contracts   runtime requires/ensures/assumes for P0/P1, compiled out in P3
+# std/fault       fault kinds, watchdog policy, TMR voting, scrubbing,
+#                 brownout-safe persistent state, recovery budget
+# std/blackbox    CRC-protected event log that survives a reset
+#
+# Constraints the checker enforces on all of them: no allocation, no floating
+# point in std/fault, every public function total or returning Result/Option.
+
+# ========================================
+# 28. NATIVE DIRECT-TO-METAL BUILD
+# ========================================
+# No engine, no bytecode, no interpreter, no GC on this path. Source becomes
+# machine code plus a vector table, a startup stub and sections — the same job a
+# C toolchain does, with the safety checks kept.
+#
+#   nux build main.nux --target nux/targets/cortex-m0.nuxg --emit elf|bin|hex
+#
+# A new chip is a new .nuxg descriptor, not a compiler change:
+#
+#   @hardware("cortex-m0")
+#   @target(arch = "armv6m", entry = 0x00000000, flash_base = 0x00000000,
+#           flash_size = 0x40000, ram_base = 0x20000000, ram_size = 0x8000,
+#           stack_top = 0x20008000)
+#
+#   vector(1) as reset
+#   vector(3) as hard_fault
+#   register(0xE000ED28) as SCB_CFSR
+#
+# `nux build` refuses to emit an image that links any VM, JIT, interpreter or GC
+# symbol: an engine in a flight image is the exact thing this path exists to
+# prevent.
+
+# ========================================
+# 29. SUPPORT SYSTEM
+# ========================================
+# Diagnostic codes are stable and grouped:
+#   NX01xx ownership   NX02xx determinism   NX03xx arithmetic  NX04xx unsafe
+#   NX05xx hardware    NX06xx contracts     NX07xx resources
+#
+#   nux check --profile P2 --deny warnings     the CI gate
+#   nux verify --strict                        no unproved obligations
+#   nux support explain NX0301                 what a code means, offline
+#   nux support bundle -o build.nxsb           everything needed to reproduce
+#   nux support unsafe-report                  every assumption in the binary
+#
+# A bundle carries the tool version, target, profile, rule set, diagnostics,
+# proof results, unsafe inventory, image footprint and the blackbox log. No
+# telemetry, no network.
+
 println("Nux v2.0 specification complete.");

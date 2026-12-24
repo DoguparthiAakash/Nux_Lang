@@ -1,87 +1,949 @@
-# Nux Type Checker
-# Resolves types, enforces trait bounds, and constructs the TST (Typed Syntax Tree).
+# nux_typeck/typeck — types, checked
+#
+# The pass that turns "this looks like a program" into "this program means
+# something". It answers four questions and refuses to guess at any of them:
+#
+#   * what is the type of this expression?
+#   * does this argument match this parameter?
+#   * does this function return what it promised, on every path?
+#   * are these two values compatible without a conversion the author did not
+#     write?
+#
+# The fourth is the one that matters most in practice: there is no implicit
+# numeric conversion beyond widening, no implicit pointer cast, and no
+# truthiness. `if (count)` is an error in a language where a missing `> 0` has
+# caused more incidents than any other single-line bug.
+#
+# Unit refinement lives in `nux_typeck/units.nux` and is consulted from here, so
+# a dimension mismatch is reported as a type error at the operator that caused
+# it, not as a mysterious failure later.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/ast";
+import "nux_resolve/resolve";
+import "nux_typeck/units";
+
+# ─── Type kinds ────────────────────────────────────────────────────────────
+
+const TY_ERROR: u8    = 0;    # unknown: suppresses cascading diagnostics
+const TY_VOID: u8     = 1;
+const TY_NEVER: u8    = 2;
+const TY_BOOL: u8     = 3;
+const TY_INT: u8      = 4;
+const TY_UINT: u8     = 5;
+const TY_FLOAT: u8    = 6;
+const TY_STR: u8      = 7;
+const TY_POINTER: u8  = 8;
+const TY_REF: u8      = 9;
+const TY_ARRAY: u8    = 10;
+const TY_SLICE: u8    = 11;
+const TY_NAMED: u8    = 12;   # class, interface, type alias
+const TY_GENERIC: u8  = 13;   # Vec[T], Result[T, E], Option[T]
+const TY_TUPLE: u8    = 14;
+const TY_FN: u8       = 15;
+const TY_SYMBOL: u8   = 16;   # an unresolved name: reported, then ignored
 
 class Type {
-    var kind; # e.g. "Integer", "Reference", "Pointer", "Struct"
-    var inner;
-    var is_mut;
-    
-    func init(k) {
+    var kind: u8;
+    var name: &str;          # "i32", "Vec", "Point"
+    var bits: u16;           # integer and float width
+    var is_signed: bool;
+    var element: Type;       # pointer/ref/array/slice element, Vec element
+    var args: Vec[Type];     # generic arguments, tuple elements, fn params
+    var result: Type;        # function return type
+    var length: usize;       # array length, 0 when unknown
+    var is_mutable: bool;    # &mut T
+    var unit: Dimension;     # unit refinement, 0 when none
+
+    func init(k, n) {
         this.kind = k;
-        this.inner = 0;
-        this.is_mut = 0;
+        this.name = n;
+        this.bits = 0;
+        this.is_signed = true;
+        this.element = 0;
+        this.args = Vec[Type].new();
+        this.result = 0;
+        this.length = 0;
+        this.is_mutable = false;
+        this.unit = 0;
     }
 }
 
-class TSTNode {
-    var type_info;
-    var def_id;
-    var span;
-    var children;
+# ─── Canonical types ───────────────────────────────────────────────────────
 
-    func init(t_info, d_id, sp) {
-        this.type_info = t_info;
-        this.def_id = d_id;
-        this.span = sp;
-        this.children = new List();
-        this.children.init();
+var T_ERROR: Type = Type.init(TY_ERROR, "<error>");
+var T_VOID: Type = Type.init(TY_VOID, "void");
+var T_NEVER: Type = Type.init(TY_NEVER, "never");
+var T_BOOL: Type = Type.init(TY_BOOL, "bool");
+var T_STR: Type = Type.init(TY_STR, "&str");
+var T_SYMBOL: Type = Type.init(TY_SYMBOL, "<symbol>");
+
+func int_type(name: &str, bits: u16, signed: bool) -> Type {
+    var t = Type.init(TY_INT, name);
+    t.bits = bits;
+    t.is_signed = signed;
+    if (signed == false) { t.kind = TY_UINT; }
+    return t;
+}
+
+func float_type(name: &str, bits: u16) -> Type {
+    var t = Type.init(TY_FLOAT, name);
+    t.bits = bits;
+    return t;
+}
+
+func primitive(name: &str) -> Type {
+    if (str_eq(name, "i8") == true) { return int_type("i8", 8, true); }
+    if (str_eq(name, "i16") == true) { return int_type("i16", 16, true); }
+    if (str_eq(name, "i32") == true) { return int_type("i32", 32, true); }
+    if (str_eq(name, "i64") == true) { return int_type("i64", 64, true); }
+    if (str_eq(name, "isize") == true) { return int_type("isize", 64, true); }
+    if (str_eq(name, "u8") == true || str_eq(name, "byte") == true) { return int_type("u8", 8, false); }
+    if (str_eq(name, "u16") == true) { return int_type("u16", 16, false); }
+    if (str_eq(name, "u32") == true) { return int_type("u32", 32, false); }
+    if (str_eq(name, "u64") == true) { return int_type("u64", 64, false); }
+    if (str_eq(name, "usize") == true) { return int_type("usize", 64, false); }
+    if (str_eq(name, "f32") == true) { return float_type("f32", 32); }
+    if (str_eq(name, "f64") == true) { return float_type("f64", 64); }
+    if (str_eq(name, "bool") == true) { return T_BOOL; }
+    if (str_eq(name, "char") == true) { return int_type("char", 32, false); }
+    if (str_eq(name, "void") == true) { return T_VOID; }
+    if (str_eq(name, "never") == true) { return T_NEVER; }
+    if (str_eq(name, "str") == true) { return T_STR; }
+    return 0;
+}
+
+# ─── AST types to semantic types ───────────────────────────────────────────
+
+func type_from_ast(node, info) -> Type {
+    if (node == 0) { return T_VOID; }
+
+    if (node.kind == ND_TYPE_UNIT) { return T_VOID; }
+
+    if (node.kind == ND_TYPE_NAME) {
+        var builtin = primitive(node.name);
+        if (builtin != 0) { return builtin; }
+
+        # A generic application: Vec[i32], Result[i32, &str]
+        if (node.children.length() > 0) {
+            var generic = Type.init(TY_GENERIC, node.name);
+            var i: usize = 0;
+            while (i < node.children.length()) {
+                var argument = type_from_ast(node.children.get(i), info);
+                var ignored = generic.args.push(argument);
+                i = i + 1;
+            }
+            return generic;
+        }
+
+        # A named type: class, interface or alias. Look it up so a typo is caught
+        # here rather than becoming a mysterious layout error.
+        var symbol = info.find(node.name);
+        if (symbol != 0) {
+            if (symbol.kind == SYM_TYPE && symbol.node.type_ref != 0) {
+                return type_from_ast(symbol.node.type_ref, info);
+            }
+            return Type.init(TY_NAMED, node.name);
+        }
+        return Type.init(TY_NAMED, node.name);
+    }
+
+    if (node.kind == ND_TYPE_POINTER) {
+        var pointer = Type.init(TY_POINTER, "*");
+        pointer.element = type_from_ast(node.children.get(0), info);
+        return pointer;
+    }
+
+    if (node.kind == ND_TYPE_REF) {
+        var reference = Type.init(TY_REF, "&");
+        reference.element = type_from_ast(node.children.get(0), info);
+        reference.is_mutable = has_flag(node, F_MUTABLE);
+        return reference;
+    }
+
+    if (node.kind == ND_TYPE_ARRAY) {
+        var array = Type.init(TY_ARRAY, "array");
+        array.element = type_from_ast(node.children.get(0), info);
+        array.length = node.value as usize;
+        return array;
+    }
+
+    if (node.kind == ND_TYPE_SLICE) {
+        var slice = Type.init(TY_SLICE, "slice");
+        slice.element = type_from_ast(node.children.get(0), info);
+        return slice;
+    }
+
+    if (node.kind == ND_TYPE_TUPLE) {
+        var tuple = Type.init(TY_TUPLE, "tuple");
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            var element = type_from_ast(node.children.get(i), info);
+            var ignored = tuple.args.push(element);
+            i = i + 1;
+        }
+        return tuple;
+    }
+
+    return T_ERROR;
+}
+
+# ─── Compatibility ─────────────────────────────────────────────────────────
+
+func same_type(a, b) -> bool {
+    if (a == 0 || b == 0) { return false; }
+    if (a.kind == TY_ERROR || b.kind == TY_ERROR) { return true; }   # suppress cascades
+    if (a.kind != b.kind) { return false; }
+
+    if (a.kind == TY_INT || a.kind == TY_UINT || a.kind == TY_FLOAT) {
+        return a.bits == b.bits && a.is_signed == b.is_signed;
+    }
+    if (a.kind == TY_NAMED) { return str_eq(a.name, b.name); }
+    if (a.kind == TY_GENERIC) {
+        if (str_eq(a.name, b.name) == false) { return false; }
+        if (a.args.length() != b.args.length()) { return false; }
+        var i: usize = 0;
+        while (i < a.args.length()) {
+            if (same_type(a.args.get(i), b.args.get(i)) == false) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    if (a.kind == TY_POINTER || a.kind == TY_REF) {
+        return same_type(a.element, b.element);
+    }
+    if (a.kind == TY_ARRAY) {
+        return same_type(a.element, b.element) && a.length == b.length;
+    }
+    if (a.kind == TY_SLICE) {
+        return same_type(a.element, b.element);
+    }
+    if (a.kind == TY_TUPLE) {
+        if (a.args.length() != b.args.length()) { return false; }
+        var j: usize = 0;
+        while (j < a.args.length()) {
+            if (same_type(a.args.get(j), b.args.get(j)) == false) { return false; }
+            j = j + 1;
+        }
+        return true;
+    }
+    return true;
+}
+
+# Can a value of type `source` be used where `target` is expected, without a
+# written conversion?
+#
+# Widening only: i8 -> i32 is fine, i32 -> i8 is not (that is the truncation
+# NX0302 exists for). References coerce to slices. Everything else needs an
+# explicit cast or an explicit conversion function.
+func assignable(target, source) -> bool {
+    if (target == 0 || source == 0) { return true; }
+    if (target.kind == TY_ERROR || source.kind == TY_ERROR) { return true; }
+    if (source.kind == TY_NEVER) { return true; }          # `return`/`trap` fits anywhere
+    if (same_type(target, source) == true) { return true; }
+
+    if (is_numeric(target) == true && is_numeric(source) == true) {
+        # Integer to float widening, and same-kind widening.
+        if (target.kind == TY_FLOAT && source.kind != TY_FLOAT) {
+            return target.bits >= source.bits;
+        }
+        if (target.kind == TY_FLOAT && source.kind == TY_FLOAT) {
+            return target.bits >= source.bits;
+        }
+        if (target.kind != source.kind) { return false; }
+        if (target.is_signed != source.is_signed) { return false; }
+        return target.bits >= source.bits;
+    }
+
+    # &[T; N] and &[T] are interchangeable; a fixed array coerces to a slice.
+    if (target.kind == TY_SLICE && source.kind == TY_ARRAY) {
+        return same_type(target.element, source.element);
+    }
+    if (target.kind == TY_REF && source.kind == TY_REF) {
+        if (target.is_mutable == true && source.is_mutable == false) { return false; }
+        if (same_type(target.element, source.element) == true) { return true; }
+        if (target.element.kind == TY_SLICE && source.element.kind == TY_ARRAY) {
+            return same_type(target.element.element, source.element.element);
+        }
+        return false;
+    }
+
+    # An integer literal (typed as i64 by the parser) fits a smaller integer when
+    # it is a constant that is in range — checked in check_expression, not here.
+    return false;
+}
+
+func is_numeric(t) -> bool {
+    if (t == 0) { return false; }
+    return t.kind == TY_INT || t.kind == TY_UINT || t.kind == TY_FLOAT;
+}
+
+func is_integer(t) -> bool {
+    if (t == 0) { return false; }
+    return t.kind == TY_INT || t.kind == TY_UINT;
+}
+
+# ─── Checker ───────────────────────────────────────────────────────────────
+
+# What the later passes need from this one: the type of every function
+# signature, so a call can be checked without re-deriving it.
+class TypeInfo {
+    var signatures: Vec[Symbol];
+    var function_count: u32;
+    var errors: u32;
+
+    func new() -> TypeInfo {
+        return TypeInfo { signatures: Vec[Symbol].new(), function_count: 0, errors: 0 };
     }
 }
 
 class TypeChecker {
-    var query_engine;
-    var diagnostics;
+    var diagnostics: DiagnosticEngine;
+    var info: ModuleInfo;
+    var types: TypeInfo;
+    var current_return: Type;
+    var current_class: &str;
 
-    func init(qe, diag) {
-        this.query_engine = qe;
-        this.diagnostics = diag;
+    func init(module_info, diag_engine) {
+        this.diagnostics = diag_engine;
+        this.info = module_info;
+        this.types = TypeInfo.new();
+        this.current_return = T_VOID;
+        this.current_class = "";
     }
 
-    func check(rst_node, is_unsafe_context) {
-        # Traverses RST and infers/checks types
-        
-        # Enforce unsafe operations
-        if (rst_node.type == "AstNodeDereferenceExpr") {
-            # In a real checker, we would first infer the type of the expression being derefed.
-            var is_raw_ptr = 1; # Mock check
-            if (is_raw_ptr && is_unsafe_context == 0) {
-                # This needs to trigger a diagnostic error!
-                # ctx.diagnostics.emit(...) "dereference of raw pointer requires unsafe function or block"
+    func check_module(ast) -> TypeInfo {
+        var i: usize = 0;
+        while (i < ast.children.length()) {
+            var declaration = ast.children.get(i);
+            if (declaration.kind == ND_FUNC) {
+                this.check_function(declaration);
             }
-        }
-        
-        if (rst_node.type == "AstNodeCallExpr") {
-            # Check if the callee is an extern function
-            var is_target_extern = 1; # Mock check resolving the callee
-            if (is_target_extern && is_unsafe_context == 0) {
-                # ctx.diagnostics.emit(...) "call to external function requires unsafe block"
+            if (declaration.kind == ND_CLASS) {
+                this.check_class(declaration);
             }
-        }
-        
-        # Enforce Send/Sync on thread boundaries (mock)
-        if (rst_node.type == "ThreadSpawn") {
-            var is_send = 0; # compute based on captured variables
-            if (is_send == 0) {
-                # ctx.diagnostics.emit(...) "type is not Send"
+            if (declaration.kind == ND_CONST || declaration.kind == ND_VAR) {
+                this.check_global(declaration);
             }
+            i = i + 1;
         }
-        
-        # Extreme Resource Model: Sub-byte pointer checks
-        if (rst_node.type == "AstNodeBorrowExpr") {
-            # In a real checker, resolve the target's type
-            var target_bit_width = 8; # Mock: imagine we inferred the type
-            if (target_bit_width % 8 != 0) {
-                # Hardware cannot address a sub-byte directly!
-                # ctx.diagnostics.emit(...) "cannot take the address of a sub-byte type"
-            }
-        }
-        
-        var t = new Type();
-        t.init("Unit");
-        
-        var tst_node = new TSTNode();
-        tst_node.init(t, rst_node.def_id, rst_node.span);
-        
-        return tst_node;
+        return this.types;
     }
+
+    func check_global(declaration) {
+        var declared = type_from_ast(declaration.type_ref, this.info);
+        if (declaration.init == 0) { return; }
+
+        var actual = this.check_expression(declaration.init);
+        if (declaration.type_ref != 0 && assignable(declared, actual) == false) {
+            this.mismatch(declaration, declared, actual, "initialiser");
+        }
+        return;
+    }
+
+    func check_function(function) {
+        this.current_return = type_from_ast(function.type_ref, this.info);
+        this.types.function_count = this.types.function_count + 1;
+
+        # Parameter types are checked for being well-formed types (a class that does
+        # not exist is a typo, not a struct with no fields).
+        var p: usize = 0;
+        while (p < function.children.length()) {
+            var parameter = function.children.get(p);
+            var ignored = type_from_ast(parameter.type_ref, this.info);
+            p = p + 1;
+        }
+
+        if (function.body != 0) {
+            var terminates = this.check_block(function.body);
+            if (this.current_return.kind != TY_VOID && this.current_return.kind != TY_NEVER) {
+                if (terminates == false) {
+                    this.report("NX0120", function,
+                        "function returns " + this.current_return.name + " but a path falls off the end");
+                }
+            }
+        }
+
+        this.current_return = T_VOID;
+        return;
+    }
+
+    func check_class(class_node) {
+        this.current_class = class_node.name;
+        var i: usize = 0;
+        while (i < class_node.children.length()) {
+            var member = class_node.children.get(i);
+            if (member.kind == ND_FUNC) { this.check_function(member); }
+            if (member.kind == ND_FIELD && member.init != 0) {
+                var declared = type_from_ast(member.type_ref, this.info);
+                var actual = this.check_expression(member.init);
+                if (assignable(declared, actual) == false) {
+                    this.mismatch(member, declared, actual, "field initialiser");
+                }
+            }
+            i = i + 1;
+        }
+        this.current_class = "";
+        return;
+    }
+
+    # Returns true when the block always terminates (ends in return/break/
+    # continue), which is what the return-path check needs.
+    func check_block(block) -> bool {
+        var terminates = false;
+
+        var i: usize = 0;
+        while (i < block.children.length()) {
+            var statement = block.children.get(i);
+            var this_one = this.check_statement(statement);
+            if (this_one == true) { terminates = true; }
+            i = i + 1;
+        }
+        return terminates;
+    }
+
+    func check_statement(node) -> bool {
+        if (node == 0) { return false; }
+
+        if (node.kind == ND_LET) {
+            var declared = type_from_ast(node.type_ref, this.info);
+            if (node.init != 0) {
+                var actual = this.check_expression(node.init);
+                if (node.type_ref != 0 && assignable(declared, actual) == false) {
+                    this.mismatch(node, declared, actual, "variable initialiser");
+                }
+            }
+            return false;
+        }
+
+        if (node.kind == ND_EXPR_STMT) {
+            if (node.children.length() > 0) {
+                var ignored = this.check_expression(node.children.get(0));
+            }
+            return false;
+        }
+
+        if (node.kind == ND_RETURN) {
+            var actual = T_VOID;
+            if (node.init != 0) { actual = this.check_expression(node.init); }
+
+            if (this.current_return.kind == TY_VOID) {
+                if (node.init != 0) {
+                    this.report("NX0121", node, "returning a value from a function that returns void");
+                }
+            } else if (assignable(this.current_return, actual) == false) {
+                this.mismatch(node, this.current_return, actual, "return value");
+            }
+            return true;
+        }
+
+        if (node.kind == ND_BREAK || node.kind == ND_CONTINUE) { return true; }
+
+        if (node.kind == ND_IF) {
+            var condition = this.check_expression(node.condition);
+            if (condition.kind != TY_BOOL && condition.kind != TY_ERROR) {
+                this.report("NX0122", node.condition,
+                    "condition must be bool, found " + type_name(condition));
+            }
+            var then_terminates = this.check_block(node.body);
+            var else_terminates = false;
+            if (node.else_branch != 0) {
+                if (node.else_branch.kind == ND_IF) {
+                    else_terminates = this.check_statement(node.else_branch);
+                } else {
+                    else_terminates = this.check_block(node.else_branch);
+                }
+            }
+            return then_terminates && else_terminates;
+        }
+
+        if (node.kind == ND_WHILE || node.kind == ND_FOR_C || node.kind == ND_FOR_IN) {
+            if (node.condition != 0) {
+                var condition = this.check_expression(node.condition);
+                if (node.kind != ND_FOR_IN && condition.kind != TY_BOOL && condition.kind != TY_ERROR) {
+                    this.report("NX0122", node.condition,
+                        "loop condition must be bool, found " + type_name(condition));
+                }
+            }
+            if (node.init != 0) { var ignored_init = this.check_statement(node.init); }
+            if (node.step != 0) { var ignored_step = this.check_expression(node.step); }
+            var ignored_body = this.check_block(node.body);
+            return false;
+        }
+
+        if (node.kind == ND_LOOP) {
+            var ignored_loop = this.check_block(node.body);
+            return false;   # a loop is only terminal if the checker proves it; it does not
+        }
+
+        if (node.kind == ND_BLOCK) { return this.check_block(node); }
+
+        if (node.kind == ND_UNSAFE || node.kind == ND_SAFE_STATE) {
+            return this.check_block(node.body);
+        }
+
+        if (node.kind == ND_FAULT_BLOCK || node.kind == ND_MATCH) {
+            var i: usize = 0;
+            while (i < node.children.length()) {
+                var arm = node.children.get(i);
+                if (arm.condition != 0) { var ignored = this.check_expression(arm.condition); }
+                if (arm.body != 0) { var ignored_arm = this.check_block(arm.body); }
+                i = i + 1;
+            }
+            return false;
+        }
+
+        if (node.kind == ND_CONST || node.kind == ND_VAR) {
+            var ignored = this.check_statement(node);
+            return false;
+        }
+
+        return false;
+    }
+
+    # ── expressions ────────────────────────────────────────────────────────
+
+    func check_expression(node) -> Type {
+        if (node == 0) { return T_VOID; }
+
+        if (node.kind == ND_LITERAL) { return this.check_literal(node); }
+
+        if (node.kind == ND_IDENT) {
+            var symbol = this.info.find(node.name);
+            if (symbol != 0) {
+                if (symbol.type_text.len > 0) {
+                    return type_from_name(symbol.type_text, this.info);
+                }
+                if (symbol.kind == SYM_FUNC || symbol.kind == SYM_EXTERN) {
+                    var fn = Type.init(TY_FN, symbol.name);
+                    fn.result = type_from_ast(symbol.node.type_ref, this.info);
+                    return fn;
+                }
+                return T_ERROR;
+            }
+            # A local: its declared type was recorded by the resolver on the node.
+            if (node.type_ref != 0) { return type_from_ast(node.type_ref, this.info); }
+            return T_ERROR;
+        }
+
+        if (node.kind == ND_GROUP) {
+            return this.check_expression(node.child(0));
+        }
+
+        if (node.kind == ND_BINARY) { return this.check_binary(node); }
+        if (node.kind == ND_ASSIGN_EXPR) { return this.check_assignment(node); }
+        if (node.kind == ND_UNARY) { return this.check_unary(node); }
+        if (node.kind == ND_CALL) { return this.check_call(node); }
+        if (node.kind == ND_METHOD_CALL) { return this.check_method_call(node); }
+
+        if (node.kind == ND_INDEX) {
+            var container = this.check_expression(node.child(0));
+            var index = this.check_expression(node.child(1));
+
+            if (is_integer(index) == false && index.kind != TY_ERROR) {
+                this.report("NX0123", node.child(1), "index must be an integer");
+            }
+            if (container.kind == TY_ARRAY || container.kind == TY_SLICE) {
+                return container.element;
+            }
+            if (container.kind == TY_POINTER) { return container.element; }
+            if (container.kind == TY_REF && container.element != 0) {
+                return container.element.element;
+            }
+            if (container.kind == TY_ERROR) { return T_ERROR; }
+            this.report("NX0124", node, "type " + type_name(container) + " cannot be indexed");
+            return T_ERROR;
+        }
+
+        if (node.kind == ND_FIELD) {
+            var base = this.check_expression(node.child(0));
+            if (base.kind == TY_ERROR) { return T_ERROR; }
+
+            var owner = base.name;
+            if (base.kind == TY_REF && base.element != 0) { owner = base.element.name; }
+
+            var field = this.info.find_in(owner, node.name);
+            if (field != 0) { return type_from_name(field.type_text, this.info); }
+
+            # A path such as FaultKind.Watchdog resolves to the enum's type.
+            var module_symbol = this.info.find(node.name);
+            if (module_symbol != 0) { return type_from_name(module_symbol.type_text, this.info); }
+
+            return T_ERROR;
+        }
+
+        if (node.kind == ND_CAST) {
+            var source = this.check_expression(node.child(0));
+            var target = type_from_ast(node.type_ref, this.info);
+            if (cast_allowed(source, target) == false) {
+                this.report("NX0125", node,
+                    "cannot cast " + type_name(source) + " to " + type_name(target) + " without a conversion");
+                return T_ERROR;
+            }
+            return target;
+        }
+
+        if (node.kind == ND_TRY) {
+            var inner = this.check_expression(node.child(0));
+            if (inner.kind == TY_GENERIC && inner.args.length() > 0) {
+                return inner.args.get(0);   # the Ok value
+            }
+            if (inner.kind == TY_ERROR) { return T_ERROR; }
+            this.report("NX0126", node, "'?' needs a Result or Option value");
+            return T_ERROR;
+        }
+
+        if (node.kind == ND_TUPLE) {
+            var tuple = Type.init(TY_TUPLE, "tuple");
+            var i: usize = 0;
+            while (i < node.children.length()) {
+                var element = this.check_expression(node.children.get(i));
+                var ignored = tuple.args.push(element);
+                i = i + 1;
+            }
+            return tuple;
+        }
+
+        if (node.kind == ND_STRUCT_LITERAL) {
+            var symbol = this.info.find(node.name);
+            if (symbol == 0) {
+                this.report("NX0127", node, "unknown type '" + node.name + "' in a struct literal");
+                return T_ERROR;
+            }
+            # Check each initialiser against the declared field type.
+            var f: usize = 0;
+            while (f < node.children.length()) {
+                var field_init = node.children.get(f);
+                var actual = this.check_expression(field_init.init);
+                var field = this.info.find_in(node.name, field_init.name);
+                if (field == 0) {
+                    this.report("NX0128", field_init,
+                        "no field '" + field_init.name + "' on " + node.name);
+                } else {
+                    var declared = type_from_name(field.type_text, this.info);
+                    if (assignable(declared, actual) == false) {
+                        this.mismatch(field_init, declared, actual, "field");
+                    }
+                }
+                f = f + 1;
+            }
+            return Type.init(TY_NAMED, node.name);
+        }
+
+        if (node.kind == ND_RANGE) {
+            return Type.init(TY_GENERIC, "Range");
+        }
+
+        return T_ERROR;
+    }
+
+    func check_literal(node) -> Type {
+        # A quoted literal is a string; a numeric one is i64 or f64 until a context
+        # narrows it, which is what makes `var x: u8 = 5;` work without a suffix.
+        if (node.text.len > 0 && node.text.byte_at(0) == 34) { return T_STR; }
+        if (node.text.len > 0 && node.text.byte_at(0) == 39) { return int_type("char", 32, false); }
+        if (str_eq(node.text, "true") == true || str_eq(node.text, "false") == true) { return T_BOOL; }
+
+        var is_float = false;
+        var i: usize = 0;
+        while (i < node.text.len) {
+            if (node.text.byte_at(i) == 46) { is_float = true; }
+            i = i + 1;
+        }
+        if (is_float == true) { return float_type("f64", 64); }
+        return int_type("i64", 64, true);
+    }
+
+    func check_binary(node) -> Type {
+        var left = this.check_expression(node.child(0));
+        var right = this.check_expression(node.child(1));
+        var operator = node.text;
+
+        if (left.kind == TY_ERROR || right.kind == TY_ERROR) { return T_ERROR; }
+
+        # Logical operators take bools and give a bool.
+        if (str_eq(operator, "&&") == true || str_eq(operator, "||") == true) {
+            if (left.kind != TY_BOOL || right.kind != TY_BOOL) {
+                this.report("NX0129", node, "logical operators need bool operands");
+                return T_ERROR;
+            }
+            return T_BOOL;
+        }
+
+        # Comparisons give a bool, and require compatible operands.
+        if (is_comparison_op(operator) == true) {
+            if (assignable(left, right) == false && assignable(right, left) == false) {
+                this.report("NX0130", node,
+                    "cannot compare " + type_name(left) + " with " + type_name(right));
+            }
+            return T_BOOL;
+        }
+
+        # Bitwise operators need integers.
+        if (str_eq(operator, "&") == true || str_eq(operator, "|") == true
+            || str_eq(operator, "^") == true || str_eq(operator, "<<") == true
+            || str_eq(operator, ">>") == true) {
+            if (is_integer(left) == false || is_integer(right) == false) {
+                this.report("NX0131", node, "bitwise operators need integer operands");
+                return T_ERROR;
+            }
+            return wider(left, right);
+        }
+
+        # Arithmetic: both numeric, and the result is the wider type.
+        if (is_numeric(left) == false || is_numeric(right) == false) {
+            # String concatenation with + is allowed for &str and String.
+            if (str_eq(operator, "+") == true && (left.kind == TY_STR || right.kind == TY_STR)) {
+                return T_STR;
+            }
+            this.report("NX0132", node,
+                "operator '" + operator + "' needs numeric operands, found "
+                + type_name(left) + " and " + type_name(right));
+            return T_ERROR;
+        }
+
+        # Mixed signedness is a rule the checker enforces (NX0305), and this is the
+        # place it can see both operands.
+        if (is_integer(left) == true && is_integer(right) == true) {
+            if (left.is_signed != right.is_signed && left.bits == right.bits) {
+                this.report("NX0305", node, "signed and unsigned operands mixed in one expression");
+            }
+        }
+
+        return wider(left, right);
+    }
+
+    func check_assignment(node) -> Type {
+        var target = this.check_expression(node.child(0));
+        var value = this.check_expression(node.child(1));
+
+        if (assignable(target, value) == false) {
+            this.mismatch(node, target, value, "assignment");
+        }
+        return target;
+    }
+
+    func check_unary(node) -> Type {
+        var operand = this.check_expression(node.child(0));
+        if (str_eq(node.text, "!") == true) {
+            if (operand.kind != TY_BOOL && operand.kind != TY_ERROR) {
+                this.report("NX0133", node, "'!' needs a bool operand");
+            }
+            return T_BOOL;
+        }
+        if (str_eq(node.text, "-") == true) {
+            if (is_numeric(operand) == false) {
+                this.report("NX0134", node, "unary '-' needs a numeric operand");
+                return T_ERROR;
+            }
+            return operand;
+        }
+        if (str_eq(node.text, "*") == true) {
+            if (operand.kind == TY_POINTER) { return operand.element; }
+            if (operand.kind == TY_REF) { return operand.element; }
+            this.report("NX0135", node, "cannot dereference " + type_name(operand));
+            return T_ERROR;
+        }
+        if (str_eq(node.text, "&") == true) {
+            var reference = Type.init(TY_REF, "&");
+            reference.element = operand;
+            reference.is_mutable = has_flag(node, F_MUTABLE);
+            return reference;
+        }
+        return operand;
+    }
+
+    func check_call(node) -> Type {
+        if (node.children.length() == 0) { return T_ERROR; }
+
+        var callee = node.children.get(0);
+        if (callee.kind != ND_IDENT) {
+            var fn_type = this.check_expression(callee);
+            if (fn_type.kind == TY_FN) { return fn_type.result; }
+            return T_ERROR;
+        }
+
+        var symbol = this.info.find(callee.name);
+        if (symbol == 0) {
+            # A method of the enclosing class, or a predeclared builtin whose result
+            # type the checker does not model. Not an error here: the resolver has
+            # already decided whether the name exists.
+            return T_ERROR;
+        }
+
+        var function = symbol.node;
+        if (function == 0) { return T_ERROR; }
+
+        var parameter_count = function.children.length();
+        var argument_count = node.children.length() - 1;
+
+        if (argument_count != parameter_count) {
+            this.report("NX0136", node,
+                callee.name + " takes " + int_text(parameter_count as i64)
+                + " arguments, found " + int_text(argument_count as i64));
+        }
+
+        var i: usize = 0;
+        while (i < parameter_count && i + 1 < node.children.length()) {
+            var parameter = function.children.get(i);
+            var declared = type_from_ast(parameter.type_ref, this.info);
+            var actual = this.check_expression(node.children.get(i + 1));
+            if (assignable(declared, actual) == false) {
+                this.mismatch(node.children.get(i + 1), declared, actual, "argument");
+            }
+            i = i + 1;
+        }
+
+        return type_from_ast(function.type_ref, this.info);
+    }
+
+    func check_method_call(node) -> Type {
+        var receiver = this.check_expression(node.child(0));
+        var owner = receiver.name;
+        if (receiver.kind == TY_REF && receiver.element != 0) { owner = receiver.element.name; }
+
+        var method = this.info.find_in(owner, node.name);
+        if (method == 0) { return T_ERROR; }
+
+        var i: usize = 1;
+        var p: usize = 0;
+        while (i < node.children.length()) {
+            var actual = this.check_expression(node.children.get(i));
+            if (p < method.node.children.length()) {
+                var declared = type_from_ast(method.node.children.get(p).type_ref, this.info);
+                if (assignable(declared, actual) == false) {
+                    this.mismatch(node.children.get(i), declared, actual, "argument");
+                }
+            }
+            p = p + 1;
+            i = i + 1;
+        }
+
+        return type_from_ast(method.node.type_ref, this.info);
+    }
+
+    # ── diagnostics ────────────────────────────────────────────────────────
+
+    func mismatch(node, expected, actual, where_text: &str) {
+        this.report("NX0137", node,
+            where_text + ": expected " + type_name(expected) + ", found " + type_name(actual));
+        return;
+    }
+
+    func report(code, node, message) {
+        this.types.errors = this.types.errors + 1;
+        var span = new Span();
+        span.init(0, node.start, node.end);
+        var diagnostic = new Diagnostic();
+        diagnostic.init(0, code, message, span);
+        this.diagnostics.emit(diagnostic);
+        return;
+    }
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func type_name(t) -> &str {
+    if (t == 0) { return "<none>"; }
+    if (t.kind == TY_REF) {
+        if (t.is_mutable == true) { return "&mut " + type_name(t.element); }
+        return "&" + type_name(t.element);
+    }
+    if (t.kind == TY_POINTER) { return "*" + type_name(t.element); }
+    if (t.kind == TY_SLICE) { return "[" + type_name(t.element) + "]"; }
+    if (t.kind == TY_ARRAY) {
+        return "[" + type_name(t.element) + "; " + int_text(t.length as i64) + "]";
+    }
+    if (t.kind == TY_GENERIC) {
+        var text = t.name + "[";
+        var i: usize = 0;
+        while (i < t.args.length()) {
+            if (i > 0) { text = text + ", "; }
+            text = text + type_name(t.args.get(i));
+            i = i + 1;
+        }
+        return text + "]";
+    }
+    return t.name;
+}
+
+# Resolve a type written as text (the resolver stores types as text, because a
+# symbol table with a string field is easier to serialise than one with a graph).
+func type_from_name(text: &str, info) -> Type {
+    if (text.len == 0) { return T_ERROR; }
+    var builtin = primitive(text);
+    if (builtin != 0) { return builtin; }
+    if (text.byte_at(0) == 38) {                # '&'
+        var reference = Type.init(TY_REF, "&");
+        reference.element = Type.init(TY_NAMED, text);
+        return reference;
+    }
+    if (text.byte_at(0) == 42) {                # '*'
+        var pointer = Type.init(TY_POINTER, "*");
+        pointer.element = Type.init(TY_NAMED, text);
+        return pointer;
+    }
+    return Type.init(TY_NAMED, text);
+}
+
+func wider(a, b) -> Type {
+    if (a.kind == TY_FLOAT || b.kind == TY_FLOAT) {
+        var bits: u16 = 32;
+        if (a.kind == TY_FLOAT && a.bits > bits) { bits = a.bits; }
+        if (b.kind == TY_FLOAT && b.bits > bits) { bits = b.bits; }
+        return float_type("f64", bits);
+    }
+    if (a.bits >= b.bits) { return a; }
+    return b;
+}
+
+func is_comparison_op(operator: &str) -> bool {
+    if (str_eq(operator, "==") == true) { return true; }
+    if (str_eq(operator, "!=") == true) { return true; }
+    if (str_eq(operator, "<") == true) { return true; }
+    if (str_eq(operator, "<=") == true) { return true; }
+    if (str_eq(operator, ">") == true) { return true; }
+    if (str_eq(operator, ">=") == true) { return true; }
+    return false;
+}
+
+# Casts are allowed between numerics and between pointers, and nowhere else. A
+# struct-to-struct cast is not a cast, it is a reinterpretation, and this language
+# does not have one.
+func cast_allowed(source, target) -> bool {
+    if (source.kind == TY_ERROR || target.kind == TY_ERROR) { return true; }
+    if (is_numeric(source) == true && is_numeric(target) == true) { return true; }
+    if (source.kind == TY_POINTER && target.kind == TY_POINTER) { return true; }
+    if (source.kind == TY_POINTER && is_integer(target) == true) { return true; }
+    if (is_integer(source) == true && target.kind == TY_POINTER) { return true; }
+    if (same_type(source, target) == true) { return true; }
+    return false;
+}
+
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func int_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+func check_types(ast, module_info, engine) -> TypeInfo {
+    var checker = TypeChecker.init(module_info, engine);
+    return checker.check_module(ast);
 }

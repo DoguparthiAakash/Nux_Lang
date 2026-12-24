@@ -1,0 +1,274 @@
+# footprint_test.nux — does the budget arithmetic say the right thing?
+#
+# A footprint check is only useful if it fails for the right reason. So the tests here are about the three
+# separate comparisons, the ranking that makes a failure actionable, and the advice that follows from which
+# budget was blown.
+#
+#   nux run nux/compiler/tests/footprint_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_analysis/footprint";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("footprint suite\n");
+
+    test_instruction_estimates();
+    test_totals();
+    test_budget_checks();
+    test_ranking();
+    test_advice();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# A footprint with known numbers, so the checks are about logic rather than about a build.
+func sample() {
+    var footprint = Footprint.init();
+    footprint.static_ram = 1024;
+    footprint.stack_bytes = 512;
+    footprint.code_bytes = 8192;
+    footprint.globals = 12;
+    footprint.pools = 256;
+
+    var ignored_a = footprint.functions.push(FunctionCost.init("control_loop", 256, 400, 1200, 3));
+    ignored_a = footprint.functions.push(FunctionCost.init("telemetry", 64, 120, 360, 2));
+    ignored_a = footprint.functions.push(FunctionCost.init("parse", 32, 80, 240, 4));
+    ignored_a = footprint.functions.push(FunctionCost.init("main", 512, 200, 600, 1));
+
+    return footprint;
+}
+
+# ── 1. the per-architecture estimate ──────────────────────────────────────
+func test_instruction_estimates() {
+    # Thumb instructions average three bytes because the common ones are 2 and the wide ones are 4.
+    check_int(average_instruction_bytes("armv6m") as i64, 3, "ARMv6-M averages three bytes");
+    check_int(average_instruction_bytes("riscv32") as i64, 4, "RV32I averages four bytes");
+    check_int(average_instruction_bytes("avr8") as i64, 2, "AVR averages two bytes");
+
+    # An unknown architecture gets the conservative figure, not zero: a size estimate that silently becomes
+    # free is worse than one that is slightly pessimistic.
+    check_int(average_instruction_bytes("unknown") as i64, 4, "an unknown architecture is conservative");
+}
+
+# ── 2. the totals ─────────────────────────────────────────────────────────
+func test_totals() {
+    var footprint = sample();
+
+    check_int(footprint.total_ram() as i64, 1536, "total RAM is statics plus stack");
+    check_int(footprint.function_count() as i64, 4, "four functions are measured");
+
+    # RAM is not the sum of the frames: the stack is the worst chain, which is why they are separate numbers.
+    check_int(footprint.stack_bytes as i64, 512, "the stack figure is the one measured, not a sum");
+}
+
+# ── 3. three separate comparisons ─────────────────────────────────────────
+func test_budget_checks() {
+    var footprint = sample();
+
+    # A budget that fits.
+    var roomy = Budget.init(8192, 65536, 1024);
+    var ok = check(footprint, roomy);
+    check(ok.ok == true, "a program inside its budget passes");
+    check_int(ok.ram_over as i64, 0, "with no overage");
+
+    # RAM over, everything else fine.
+    var tight_ram = Budget.init(1024, 65536, 1024);
+    var ram_verdict = check(footprint, tight_ram);
+    check(ram_verdict.ok == false, "RAM over budget fails");
+    check_int(ram_verdict.ram_over as i64, 512, "the overage is reported exactly");
+    check_int(ram_verdict.flash_over as i64, 0, "and flash is not blamed");
+
+    # Flash over, RAM fine.
+    var tight_flash = Budget.init(8192, 4096, 1024);
+    var flash_verdict = check(footprint, tight_flash);
+    check(flash_verdict.ok == false, "flash over budget fails");
+    check_int(flash_verdict.flash_over as i64, 4096, "the flash overage is exact");
+    check_int(flash_verdict.ram_over as i64, 0, "and RAM is not blamed");
+
+    # Stack over, both totals fine.
+    var tight_stack = Budget.init(8192, 65536, 256);
+    var stack_verdict = check(footprint, tight_stack);
+    check(stack_verdict.ok == false, "stack over budget fails");
+    check_int(stack_verdict.stack_over as i64, 256, "the stack overage is exact");
+
+    # No declared budget means no check, not a default one.
+    var undeclared = Budget.none();
+    var none_verdict = check(footprint, undeclared);
+    check(none_verdict.ok == true, "an undeclared budget passes rather than inventing one");
+
+    # The message names every dimension that failed, not just the first.
+    var all_tight = Budget.init(512, 1024, 128);
+    var all_verdict = check(footprint, all_tight);
+    check(contains(all_verdict.message, "RAM") == true, "the message names RAM");
+    check(contains(all_verdict.message, "flash") == true, "the message names flash");
+    check(contains(all_verdict.message, "stack") == true, "the message names stack");
+}
+
+# ── 4. the ranking that makes a failure actionable ────────────────────────
+func test_ranking() {
+    var footprint = sample();
+    var worst = footprint.largest_frames(3);
+
+    check_int(worst.length() as i64, 3, "the ranking is limited to the requested count");
+    check(equals(worst.get(0).name, "main") == true, "the largest frame comes first");
+    check_int(worst.get(0).frame_bytes as i64, 512, "with its size");
+
+    check(equals(worst.get(1).name, "control_loop") == true, "the second largest is next");
+    check(equals(worst.get(2).name, "telemetry") == true, "and the third");
+
+    # Asking for more than exists returns what exists, not a panic.
+    var all = footprint.largest_frames(100);
+    check_int(all.length() as i64, 4, "asking for more than there are returns all of them");
+
+    # A footprint with one function returns one.
+    var single = Footprint.init();
+    var ignored = single.functions.push(FunctionCost.init("only", 16, 4, 12, 1));
+    check_int(single.largest_frames(5).length() as i64, 1, "a single function ranks alone");
+}
+
+# ── 5. advice follows from which budget failed ────────────────────────────
+func test_advice() {
+    var footprint = sample();
+
+    # RAM over with a pool and many globals: both suggestions should appear.
+    var tight_ram = Budget.init(512, 65536, 1024);
+    var ram_advice = suggestions(footprint, tight_ram);
+    check(ram_advice.length() >= 2, "RAM overage produces advice");
+
+    var mentions_pool = false;
+    var mentions_globals = false;
+    var i: usize = 0;
+    while (i < ram_advice.length()) {
+        if (contains(ram_advice.get(i), "pool") == true) { mentions_pool = true; }
+        if (contains(ram_advice.get(i), "globals") == true) { mentions_globals = true; }
+        i = i + 1;
+    }
+    check(mentions_pool == true, "the advice mentions the pool");
+    check(mentions_globals == true, "the advice mentions the globals");
+
+    # Flash over: different advice entirely.
+    var tight_flash = Budget.init(8192, 1024, 1024);
+    var flash_advice = suggestions(footprint, tight_flash);
+    check(flash_advice.length() >= 1, "flash overage produces advice");
+
+    # A program inside its budget produces none.
+    var roomy = Budget.init(8192, 65536, 1024);
+    check_int(suggestions(footprint, roomy).length() as i64, 0, "no overage, no advice");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

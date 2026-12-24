@@ -1,0 +1,352 @@
+# nux_hw/primitive — the operation set below assembly
+#
+# Assembly is a list of mnemonics per CPU. This is a list of *operations* per operation: `LOAD32`, `ADD`,
+# `BRANCH`, `ATOMIC_CAS`, `BARRIER`. A machine description says which of them a part executes natively and
+# which it emulates, and the backend emits the lowering for the target.
+#
+# The reason this is deeper than assembly, and not just a different assembly:
+#
+#   * a new part with the same family does not need a new backend — it needs a description that lists the same
+#     native operations;
+#   * an operation a part lacks is *emulated by a documented rule*, not by a missing instruction: `ATOMIC_CAS`
+#     on a Cortex-M0 becomes a critical section, and that substitution is written down here rather than
+#     discovered by a data race;
+#   * every operation has a cost, so a program's timing is a sum over operations rather than a mystery
+#     multiplied by a clock speed;
+#   * the set is small enough to audit. Twenty-six operations is a page; the instruction set of a modern core
+#     is not.
+#
+# What this does *not* do: invent instructions the hardware lacks and pretend they are cheap. An emulated
+# operation carries its real cost and a note saying what it expands to.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_hw/descriptor";
+
+# ─── The operation set ─────────────────────────────────────────────────────
+
+const P_LOAD8: u8     = 1;
+const P_LOAD16: u8    = 2;
+const P_LOAD32: u8    = 3;
+const P_STORE8: u8    = 4;
+const P_STORE16: u8   = 5;
+const P_STORE32: u8   = 6;
+
+const P_ADD: u8       = 10;
+const P_SUB: u8       = 11;
+const P_MUL: u8       = 12;
+const P_DIV: u8       = 13;
+const P_AND: u8       = 14;
+const P_OR: u8        = 15;
+const P_XOR: u8       = 16;
+const P_SHL: u8       = 17;
+const P_SHR: u8       = 18;
+const P_CMP: u8       = 19;
+
+const P_BRANCH: u8    = 20;
+const P_CALL: u8      = 21;
+const P_RET: u8       = 22;
+
+const P_BARRIER: u8   = 30;
+const P_MMIO_R: u8    = 31;
+const P_MMIO_W: u8    = 32;
+const P_ATOMIC_CAS: u8 = 33;
+const P_ATOMIC_ADD: u8 = 34;
+const P_WFI: u8       = 35;
+const P_IRQ_OFF: u8   = 36;
+const P_IRQ_ON: u8    = 37;
+const P_TRAP: u8      = 38;
+
+const OPERATION_COUNT: u8 = 26;
+
+func operation_name(op: u8) -> &str {
+    if (op == P_LOAD8) { return "load8"; }
+    if (op == P_LOAD16) { return "load16"; }
+    if (op == P_LOAD32) { return "load32"; }
+    if (op == P_STORE8) { return "store8"; }
+    if (op == P_STORE16) { return "store16"; }
+    if (op == P_STORE32) { return "store32"; }
+    if (op == P_ADD) { return "add"; }
+    if (op == P_SUB) { return "sub"; }
+    if (op == P_MUL) { return "mul"; }
+    if (op == P_DIV) { return "div"; }
+    if (op == P_AND) { return "and"; }
+    if (op == P_OR) { return "or"; }
+    if (op == P_XOR) { return "xor"; }
+    if (op == P_SHL) { return "shl"; }
+    if (op == P_SHR) { return "shr"; }
+    if (op == P_CMP) { return "cmp"; }
+    if (op == P_BRANCH) { return "branch"; }
+    if (op == P_CALL) { return "call"; }
+    if (op == P_RET) { return "ret"; }
+    if (op == P_BARRIER) { return "barrier"; }
+    if (op == P_MMIO_R) { return "mmio_read"; }
+    if (op == P_MMIO_W) { return "mmio_write"; }
+    if (op == P_ATOMIC_CAS) { return "cas"; }
+    if (op == P_ATOMIC_ADD) { return "atomic_add"; }
+    if (op == P_WFI) { return "wfi"; }
+    if (op == P_IRQ_OFF) { return "irq_off"; }
+    if (op == P_IRQ_ON) { return "irq_on"; }
+    if (op == P_TRAP) { return "trap"; }
+    return "unknown";
+}
+
+# Which operations a machine description must list for the language to be usable at all. A part missing one of
+# these cannot run a Nux program, and saying so early beats a link error naming a builtin.
+func is_required(op: u8) -> bool {
+    if (op == P_LOAD8 || op == P_LOAD32 || op == P_STORE8 || op == P_STORE32) { return true; }
+    if (op == P_ADD || op == P_SUB || op == P_CMP) { return true; }
+    if (op == P_BRANCH || op == P_CALL || op == P_RET) { return true; }
+    return false;
+}
+
+# ─── Lowering ──────────────────────────────────────────────────────────────
+
+# How one operation becomes machine code on one architecture.
+class Lowering {
+    var op: u8;
+    var arch: &str;
+    var template: &str;      # the instruction pattern, with operands as `%d`, `%a`, `%b`
+    var is_native: bool;
+    var cycles: u16;         # nominal, for the WCET table
+    var note: &str;          # what an emulation expands to, or ""
+
+    func init(o: u8, a: &str, t: &str, native: bool, cost: u16, n: &str) -> Lowering {
+        return Lowering { op: o, arch: a, template: t, is_native: native, cycles: cost, note: n };
+    }
+}
+
+# The table. Adding an architecture means adding a column, which is the whole point: a new part is data, not a
+# new backend.
+#
+# The costs are nominal single-cycle figures for the common cores in each family. They are for relative
+# comparison and for the WCET analysis to have a starting point; a real timing budget on a specific core wants
+# the datasheet's cycle counts, which is a table swap rather than a code change.
+# The architectures covered, in the order a project meets them: 8-bit, 16-bit, 32-bit microcontroller, 64-bit application.
+# Each family is a column of this table, and a part within a family needs nothing here at all.
+func lowering_for(op: u8, arch: &str) -> Lowering {
+    # ARMv6-M: no divide, no CAS, no multi-register load-store tricks.
+    if (equals(arch, "armv6m") == true) {
+        if (op == P_LOAD8) { return Lowering.init(op, arch, "ldrb %d, [%a]", true, 2, ""); }
+        if (op == P_LOAD16) { return Lowering.init(op, arch, "ldrh %d, [%a]", true, 2, ""); }
+        if (op == P_LOAD32) { return Lowering.init(op, arch, "ldr %d, [%a]", true, 2, ""); }
+        if (op == P_STORE8) { return Lowering.init(op, arch, "strb %b, [%a]", true, 2, ""); }
+        if (op == P_STORE16) { return Lowering.init(op, arch, "strh %b, [%a]", true, 2, ""); }
+        if (op == P_STORE32) { return Lowering.init(op, arch, "str %b, [%a]", true, 2, ""); }
+        if (op == P_ADD) { return Lowering.init(op, arch, "adds %d, %a, %b", true, 1, ""); }
+        if (op == P_SUB) { return Lowering.init(op, arch, "subs %d, %a, %b", true, 1, ""); }
+        if (op == P_MUL) { return Lowering.init(op, arch, "muls %d, %a, %b", true, 1, ""); }
+        if (op == P_DIV) {
+            # No hardware divide on ARMv6-M: this is the emulation, and it costs what it costs.
+            return Lowering.init(op, arch, "bl nux_sdiv", false, 40, "software divide: 32 iterations");
+        }
+        if (op == P_AND) { return Lowering.init(op, arch, "ands %d, %a, %b", true, 1, ""); }
+        if (op == P_OR) { return Lowering.init(op, arch, "orrs %d, %a, %b", true, 1, ""); }
+        if (op == P_XOR) { return Lowering.init(op, arch, "eors %d, %a, %b", true, 1, ""); }
+        if (op == P_SHL) { return Lowering.init(op, arch, "lsls %d, %a, %b", true, 1, ""); }
+        if (op == P_SHR) { return Lowering.init(op, arch, "lsrs %d, %a, %b", true, 1, ""); }
+        if (op == P_CMP) { return Lowering.init(op, arch, "cmp %a, %b", true, 1, ""); }
+        if (op == P_BRANCH) { return Lowering.init(op, arch, "b %t", true, 3, ""); }
+        if (op == P_CALL) { return Lowering.init(op, arch, "bl %t", true, 4, ""); }
+        if (op == P_RET) { return Lowering.init(op, arch, "bx lr", true, 3, ""); }
+        if (op == P_BARRIER) { return Lowering.init(op, arch, "dsb", true, 1, ""); }
+        if (op == P_MMIO_R) { return Lowering.init(op, arch, "ldr %d, [%a]", true, 2, "volatile load"); }
+        if (op == P_MMIO_W) { return Lowering.init(op, arch, "str %b, [%a]", true, 2, "volatile store"); }
+        if (op == P_ATOMIC_CAS) {
+            return Lowering.init(op, arch, "cpsid i; ...; cpsie i", false, 12,
+                "no LDREX/STREX: critical section, single-core only");
+        }
+        if (op == P_ATOMIC_ADD) {
+            return Lowering.init(op, arch, "cpsid i; ...; cpsie i", false, 10,
+                "critical section");
+        }
+        if (op == P_WFI) { return Lowering.init(op, arch, "wfi", true, 1, ""); }
+        if (op == P_IRQ_OFF) { return Lowering.init(op, arch, "cpsid i", true, 1, ""); }
+        if (op == P_IRQ_ON) { return Lowering.init(op, arch, "cpsie i", true, 1, ""); }
+        if (op == P_TRAP) { return Lowering.init(op, arch, "udf #0", true, 1, ""); }
+    }
+
+    # ARMv7-M: divide, CAS and barriers are native.
+    if (equals(arch, "armv7m") == true) {
+        if (op == P_DIV) { return Lowering.init(op, arch, "sdiv %d, %a, %b", true, 2, ""); }
+        if (op == P_ATOMIC_CAS) {
+            return Lowering.init(op, arch, "ldrex %d, [%a]; strex %c, %d, [%a]", true, 6, "");
+        }
+        if (op == P_ATOMIC_ADD) {
+            return Lowering.init(op, arch, "ldrex %d, [%a]; adds %d, %d, %b; strex %c, %d, [%a]", true, 7, "");
+        }
+        if (op == P_TRAP) { return Lowering.init(op, arch, "udf #0", true, 1, ""); }
+
+        # The rest match ARMv6-M: same family, same encodings.
+        var base = lowering_for(op, "armv6m");
+        if (base != 0) { return Lowering.init(op, arch, base.template, base.is_native, base.cycles, base.note); }
+    }
+
+    # ARMv8-M: the same instructions as ARMv7-M for everything the selector emits. TrustZone adds secure and non-secure
+    # state, which is a memory-protection concern rather than an instruction-selection one — so the table is inherited, and
+    # the note says where the difference actually lives.
+    if (equals(arch, "armv8m") == true) {
+        var base7 = lowering_for(op, "armv7m");
+        if (base7 != 0) {
+            var note = base7.note;
+            if (op == P_ATOMIC_CAS || op == P_ATOMIC_ADD) {
+                note = "native, and TrustZone adds a secure variant";
+            }
+            return Lowering.init(op, arch, base7.template, base7.is_native, base7.cycles, note);
+        }
+    }
+
+    # RISC-V 64: the same instructions with 64-bit registers. Nothing the selector emits differs, so the 32-bit table is
+    # inherited — which is the point of an operation set rather than a mnemonic set.
+    if (equals(arch, "rv64") == true || equals(arch, "riscv64") == true) {
+        var base64 = lowering_for(op, "riscv32");
+        if (base64 != 0) {
+            return Lowering.init(op, arch, base64.template, base64.is_native, base64.cycles, base64.note);
+        }
+    }
+
+    # RISC-V: everything native except that atomics need the A extension, which small cores omit.
+    if (equals(arch, "riscv32") == true) {
+        if (op == P_LOAD8) { return Lowering.init(op, arch, "lb %d, 0(%a)", true, 2, ""); }
+        if (op == P_LOAD16) { return Lowering.init(op, arch, "lh %d, 0(%a)", true, 2, ""); }
+        if (op == P_LOAD32) { return Lowering.init(op, arch, "lw %d, 0(%a)", true, 2, ""); }
+        if (op == P_STORE8) { return Lowering.init(op, arch, "sb %b, 0(%a)", true, 2, ""); }
+        if (op == P_STORE16) { return Lowering.init(op, arch, "sh %b, 0(%a)", true, 2, ""); }
+        if (op == P_STORE32) { return Lowering.init(op, arch, "sw %b, 0(%a)", true, 2, ""); }
+        if (op == P_ADD) { return Lowering.init(op, arch, "add %d, %a, %b", true, 1, ""); }
+        if (op == P_SUB) { return Lowering.init(op, arch, "sub %d, %a, %b", true, 1, ""); }
+        if (op == P_MUL) { return Lowering.init(op, arch, "mul %d, %a, %b", true, 2, "M extension"); }
+        if (op == P_DIV) { return Lowering.init(op, arch, "div %d, %a, %b", true, 8, "M extension"); }
+        if (op == P_AND) { return Lowering.init(op, arch, "and %d, %a, %b", true, 1, ""); }
+        if (op == P_OR) { return Lowering.init(op, arch, "or %d, %a, %b", true, 1, ""); }
+        if (op == P_XOR) { return Lowering.init(op, arch, "xor %d, %a, %b", true, 1, ""); }
+        if (op == P_SHL) { return Lowering.init(op, arch, "sll %d, %a, %b", true, 1, ""); }
+        if (op == P_SHR) { return Lowering.init(op, arch, "srl %d, %a, %b", true, 1, ""); }
+        if (op == P_CMP) { return Lowering.init(op, arch, "slt %d, %a, %b", true, 1, ""); }
+        if (op == P_BRANCH) { return Lowering.init(op, arch, "beq %a, %b, %t", true, 3, ""); }
+        if (op == P_CALL) { return Lowering.init(op, arch, "jal ra, %t", true, 4, ""); }
+        if (op == P_RET) { return Lowering.init(op, arch, "jalr zero, 0(ra)", true, 3, ""); }
+        if (op == P_BARRIER) { return Lowering.init(op, arch, "fence rw, rw", true, 1, ""); }
+        if (op == P_MMIO_R) { return Lowering.init(op, arch, "lw %d, 0(%a)", true, 2, "volatile load"); }
+        if (op == P_MMIO_W) { return Lowering.init(op, arch, "sw %b, 0(%a)", true, 2, "volatile store"); }
+        if (op == P_ATOMIC_CAS) {
+            return Lowering.init(op, arch, "lr.w %d, (%a); sc.w %c, %b, (%a)", false, 8,
+                "requires the A extension; without it, a critical section");
+        }
+        if (op == P_ATOMIC_ADD) {
+            return Lowering.init(op, arch, "amoadd.w %d, %b, (%a)", false, 6, "requires the A extension");
+        }
+        if (op == P_WFI) { return Lowering.init(op, arch, "wfi", true, 1, ""); }
+        if (op == P_IRQ_OFF) { return Lowering.init(op, arch, "csrrc zero, mstatus, %a", true, 1, ""); }
+        if (op == P_IRQ_ON) { return Lowering.init(op, arch, "csrrs zero, mstatus, %a", true, 1, ""); }
+        if (op == P_TRAP) { return Lowering.init(op, arch, "ebreak", true, 1, ""); }
+    }
+
+    # AVR: 8-bit, no multiply or divide on the smallest parts.
+    if (equals(arch, "avr8") == true) {
+        if (op == P_LOAD8) { return Lowering.init(op, arch, "ld %d, %a", true, 2, ""); }
+        if (op == P_STORE8) { return Lowering.init(op, arch, "st %a, %b", true, 2, ""); }
+        if (op == P_ADD) { return Lowering.init(op, arch, "add %d, %a", true, 1, ""); }
+        if (op == P_SUB) { return Lowering.init(op, arch, "sub %d, %a", true, 1, ""); }
+        if (op == P_MUL) { return Lowering.init(op, arch, "bl nux_mul8", false, 20, "no multiply on the smallest parts"); }
+        if (op == P_DIV) { return Lowering.init(op, arch, "bl nux_sdiv", false, 60, "software divide"); }
+        if (op == P_CMP) { return Lowering.init(op, arch, "cp %a, %b", true, 1, ""); }
+        if (op == P_BRANCH) { return Lowering.init(op, arch, "rjmp %t", true, 2, ""); }
+        if (op == P_CALL) { return Lowering.init(op, arch, "rcall %t", true, 3, ""); }
+        if (op == P_RET) { return Lowering.init(op, arch, "ret", true, 4, ""); }
+        if (op == P_BARRIER) { return Lowering.init(op, arch, "", true, 0, "single core, no reordering"); }
+        if (op == P_WFI) { return Lowering.init(op, arch, "sleep", true, 1, ""); }
+        if (op == P_IRQ_OFF) { return Lowering.init(op, arch, "cli", true, 1, ""); }
+        if (op == P_IRQ_ON) { return Lowering.init(op, arch, "sei", true, 1, ""); }
+        if (op == P_TRAP) { return Lowering.init(op, arch, "break", true, 1, ""); }
+    }
+
+    return 0;
+}
+
+# Can this machine execute an operation, and at what cost?
+#
+# The three answers are deliberately distinct: native, emulated (with the note saying how), or absent. A
+# machine that cannot do an operation at all must not be silently treated as if it could.
+class Capability {
+    var op: u8;
+    var available: bool;
+    var is_native: bool;
+    var cycles: u16;
+    var note: &str;
+
+    func init(o: u8, avail: bool, native: bool, cost: u16, n: &str) -> Capability {
+        return Capability { op: o, available: avail, is_native: native, cycles: cost, note: n };
+    }
+
+    func describe(&self) -> &str {
+        var name = operation_name(this.op);
+
+        if (this.available == false) {
+            return name + ": unsupported";
+        }
+        if (this.is_native == true) {
+            return name + ": native, " + u16_text(this.cycles) + " cycles";
+        }
+        return name + ": emulated (" + this.note + "), " + u16_text(this.cycles) + " cycles";
+    }
+}
+
+func capability_of(machine, op: u8) -> Capability {
+    # The description is authoritative: it lists what the part executes natively.
+    if (machine.has_operation(operation_name(op)) == true) {
+        var lowering = lowering_for(op, machine.arch);
+        if (lowering != 0) {
+            return Capability.init(op, true, true, lowering.cycles, lowering.note);
+        }
+        return Capability.init(op, true, true, 1, "");
+    }
+
+    # Not listed as native: is there a documented emulation?
+    var fallback = lowering_for(op, machine.arch);
+    if (fallback != 0 && fallback.is_native == false) {
+        return Capability.init(op, true, false, fallback.cycles, fallback.note);
+    }
+
+    return Capability.init(op, false, false, 0, "");
+}
+
+# Ask for an operation, or get a reason. This is the function a driver calls before using an instruction the
+# part may not have — and the reason it exists is that the alternative is finding out on hardware.
+func require(machine, op: u8) -> Result[Capability, &str> {
+    var capability = capability_of(machine, op);
+
+    if (capability.available == true) {
+        return Result[Capability, &str].ok_val(capability);
+    }
+
+    var message = "this machine does not support " + operation_name(op)
+        + " and has no documented emulation";
+    return Result[Capability, &str].err_val(message);
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u16_text(value: u16) -> &str {
+    return u32_text(value as u32);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

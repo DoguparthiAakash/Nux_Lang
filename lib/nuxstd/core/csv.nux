@@ -1,0 +1,300 @@
+# nuxstd::core::csv — comma-separated values, with the quoting rules that people forget
+#
+# CSV looks trivial and is not. The rules that decide whether a parser works on real files:
+#
+#   * a field may be quoted, and a quoted field may contain commas, newlines and the quote character itself;
+#   * inside a quoted field, a doubled quote is one quote — `"a""b"` is `a"b`;
+#   * a quote inside an unquoted field is just a character, not the start of a quoted field;
+#   * line endings may be LF or CRLF, and a file that mixes them is still one file;
+#   * the last field of the last row may or may not be followed by a newline.
+#
+# A parser that handles the first two and not the rest works on the test file and fails on the customer's export. This
+# one handles all five, refuses a malformed quote rather than guessing, and allocates nothing: fields come back as
+# views into the source, and writing goes into a caller's buffer.
+#
+# What it does not do: type inference, headers, or numbers. Those are decisions for the caller — a CSV library that
+# decided `007` was the number 7 would break a column of part numbers, and every such library has done it.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/string";
+import "core/result";
+
+# ─── Reading ───────────────────────────────────────────────────────────────
+
+# One field: a view into the source, plus where it sat.
+class Field {
+    var data: *u8;
+    var length: usize;
+    var is_quoted: bool;
+    var is_last_in_row: bool;
+    var row: u32;
+    var column: u32;
+
+    func init() -> Field {
+        return Field {
+            data: 0,
+            length: 0,
+            is_quoted: false,
+            is_last_in_row: false,
+            row: 0,
+            column: 0
+        };
+    }
+
+    func text(&self) -> &str {
+        return str_from_raw(this.data, this.length);
+    }
+}
+
+class CsvReader {
+    var source: *u8;
+    var length: usize;
+    var position: usize;
+    var row: u32;
+    var column: u32;
+
+    func init(data: *u8, len: usize) -> CsvReader {
+        return CsvReader { source: data, length: len, position: 0, row: 0, column: 0 };
+    }
+
+    func at_end(&self) -> bool {
+        return this.position >= this.length;
+    }
+}
+
+# Read one byte at the cursor, or -1 at the end.
+func peek_byte(reader) -> i32 {
+    if (reader.position >= reader.length) { return -1; }
+    return *(reader.source + reader.position) as i32;
+}
+
+func advance(reader) {
+    reader.position = reader.position + 1;
+    return;
+}
+
+/// Read the next field.
+///
+/// The parse is a small state machine over the byte stream, and the states are the interesting part: outside a quoted
+/// field a comma ends the field, inside one it does not, and a quote inside an unquoted field is data.
+func next_field(reader, scratch: *u8, scratch_capacity: usize) -> Result[Field, &str] {
+    var field = Field.init();
+    field.row = reader.row;
+    field.column = reader.column;
+
+    if (reader.at_end() == true) {
+        return Result[Field, &str].err_val("end of input");
+    }
+
+    var written: usize = 0;
+    var is_quoted = false;
+
+    # A field that starts with a quote is quoted; a quote anywhere else is data.
+    if (peek_byte(reader) == 34) {
+        is_quoted = true;
+        field.is_quoted = true;
+        advance(reader);
+
+        while (true) {
+            var byte = peek_byte(reader);
+
+            if (byte < 0) {
+                # A quoted field that never closes is malformed. Guessing where it ended is how a parser silently
+                # shifts every subsequent column by one.
+                return Result<Field, &str].err_val("unterminated quoted field");
+            }
+
+            if (byte == 34) {
+                advance(reader);
+
+                # A doubled quote inside a quoted field is one quote character.
+                if (peek_byte(reader) == 34) {
+                    if (written >= scratch_capacity) {
+                        return Result<Field, &str].err_val("field is longer than the scratch buffer");
+                    }
+                    *(scratch + written) = 34;
+                    written = written + 1;
+                    advance(reader);
+                    continue;
+                }
+
+                break;      # the closing quote
+            }
+
+            if (written >= scratch_capacity) {
+                return Result<Field, &str].err_val("field is longer than the scratch buffer");
+            }
+            *(scratch + written) = byte as u8;
+            written = written + 1;
+            advance(reader);
+        }
+    } else {
+        while (true) {
+            var byte = peek_byte(reader);
+            if (byte < 0 || byte == 44 || byte == 10 || byte == 13) { break; }
+
+            if (written >= scratch_capacity) {
+                return Result<Field, &str].err_val("field is longer than the scratch buffer");
+            }
+            *(scratch + written) = byte as u8;
+            written = written + 1;
+            advance(reader);
+        }
+    }
+
+    # Whatever ended the field: a comma means the row continues, a newline means it does not.
+    var terminator = peek_byte(reader);
+
+    if (terminator == 44) {
+        advance(reader);
+        field.is_last_in_row = false;
+        reader.column = reader.column + 1;
+    } else {
+        # CRLF is one line ending, not two.
+        if (terminator == 13) {
+            advance(reader);
+            if (peek_byte(reader) == 10) { advance(reader); }
+        } else if (terminator == 10) {
+            advance(reader);
+        }
+
+        field.is_last_in_row = true;
+        reader.row = reader.row + 1;
+        reader.column = 0;
+    }
+
+    field.data = scratch;
+    field.length = written;
+    return Result[Field, &str].ok_val(field);
+}
+
+/// Count the rows and columns without materialising anything: what a caller checks before allocating a table.
+func measure(reader) {
+    var rows: u32 = 1;
+    var columns: u32 = 1;
+    var max_columns: u32 = 1;
+
+    var i: usize = 0;
+    var in_quotes = false;
+
+    while (i < reader.length) {
+        var byte = *(reader.source + i);
+
+        if (byte == 34) {
+            # A doubled quote inside a quoted field is data, so two quotes toggle nothing.
+            if (in_quotes == true && i + 1 < reader.length && *(reader.source + i + 1) == 34) {
+                i = i + 2;
+                continue;
+            }
+            in_quotes = in_quotes == false;
+        } else if (in_quotes == false) {
+            if (byte == 44) {
+                columns = columns + 1;
+            } else if (byte == 10) {
+                rows = rows + 1;
+                if (columns > max_columns) { max_columns = columns; }
+                columns = 1;
+            }
+        }
+
+        i = i + 1;
+    }
+
+    if (columns > max_columns) { max_columns = columns; }
+
+    return Measurement { rows: rows, columns: max_columns };
+}
+
+class Measurement {
+    var rows: u32;
+    var columns: u32;
+}
+
+# ─── Writing ───────────────────────────────────────────────────────────────
+
+class CsvWriter {
+    var destination: *u8;
+    var capacity: usize;
+    var written: usize;
+    var overflowed: bool;
+    var fields_in_row: u32;
+
+    func init(out: *u8, cap: usize) -> CsvWriter {
+        return CsvWriter {
+            destination: out,
+            capacity: cap,
+            written: 0,
+            overflowed: false,
+            fields_in_row: 0
+        };
+    }
+}
+
+func put_byte(writer, byte: u8) {
+    if (writer.written >= writer.capacity) {
+        # Overflow is recorded and writing stops, rather than truncating the middle of a field: a truncated CSV is
+        # worse than none, because it parses.
+        writer.overflowed = true;
+        return;
+    }
+
+    *(writer.destination + writer.written) = byte;
+    writer.written = writer.written + 1;
+    return;
+}
+
+/// Does this field need quoting? Only when it contains a character that would otherwise end it.
+func needs_quotes(text: &str) -> bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        var byte = text.byte_at(i);
+        if (byte == 44 || byte == 34 || byte == 10 || byte == 13) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Write one field, quoting it only when it has to be. Quoting everything is valid CSV and unreadable in a diff.
+func write_field(writer, text: &str) {
+    if (writer.fields_in_row > 0) { put_byte(writer, 44); }
+
+    if (needs_quotes(text) == true) {
+        put_byte(writer, 34);
+
+        var i: usize = 0;
+        while (i < text.len) {
+            var byte = text.byte_at(i);
+
+            # Every quote inside a quoted field is doubled.
+            if (byte == 34) { put_byte(writer, 34); }
+            put_byte(writer, byte);
+            i = i + 1;
+        }
+
+        put_byte(writer, 34);
+    } else {
+        var j: usize = 0;
+        while (j < text.len) {
+            put_byte(writer, text.byte_at(j));
+            j = j + 1;
+        }
+    }
+
+    writer.fields_in_row = writer.fields_in_row + 1;
+    return;
+}
+
+/// End the row. LF, always: a writer that emitted CRLF on one platform and LF on another produces files that diff
+/// differently depending on who wrote them.
+func end_row(writer) {
+    put_byte(writer, 10);
+    writer.fields_in_row = 0;
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

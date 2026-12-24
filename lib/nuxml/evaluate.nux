@@ -1,0 +1,383 @@
+# nuxml::evaluate — numbers that tell you whether the model is any good
+#
+# Accuracy is the metric everyone reports and the one that misleads most: a classifier that always
+# predicts the majority class scores 95% on data that is 95% one class, and it is useless. So this
+# module reports the confusion matrix first and everything else from it — precision, recall and F1
+# per class, and the macro averages — because those are the numbers that reveal a model that is
+# right for the wrong reason.
+#
+# For regression there is no confusion matrix, so the four error measures that matter are here: mean
+# absolute error, root mean squared error, mean absolute percentage error, and R².
+#
+# All integer, all per-mille or fixed point, all written into caller buffers.
+
+@[no_std]
+
+import "core/result";
+import "nuxml/tensor";
+import "nuxml/stats";
+
+const MAX_EVAL_CLASSES: usize = 8;
+
+# ─── Classification ────────────────────────────────────────────────────────
+
+# Build the confusion matrix: rows are the true class, columns the predicted class. `matrix` must
+# hold `classes * classes` entries.
+func confusion_matrix(predictions, truth, count: usize, classes: usize, matrix) -> Result[void, &str> {
+    if (classes == 0 || classes > MAX_EVAL_CLASSES) {
+        return Result[void, &str].err_val("class count must be between 1 and 8");
+    }
+
+    var i: usize = 0;
+    while (i < classes * classes) {
+        *(matrix + i) = 0;
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < count) {
+        var actual = *(truth + i);
+        var predicted = *(predictions + i);
+
+        if (actual < 0 || (actual as usize) >= classes) {
+            return Result[void, &str].err_val("true label out of range");
+        }
+        if (predicted < 0 || (predicted as usize) >= classes) {
+            return Result[void, &str].err_val("predicted label out of range");
+        }
+
+        var slot = ((actual as usize) * classes) + (predicted as usize);
+        *(matrix + slot) = *(matrix + slot) + 1;
+        i = i + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+# Overall accuracy in per-mille: the diagonal over the total. Reported, but never alone.
+func accuracy_per_mille(matrix, classes: usize) -> u32 {
+    var correct: i64 = 0;
+    var total: i64 = 0;
+
+    var row: usize = 0;
+    while (row < classes) {
+        var column: usize = 0;
+        while (column < classes) {
+            var value = *(matrix + (row * classes) + column);
+            total = total + value;
+            if (row == column) { correct = correct + value; }
+            column = column + 1;
+        }
+        row = row + 1;
+    }
+
+    if (total == 0) { return 0; }
+    return ((correct * 1000) / total) as u32;
+}
+
+# Per-class precision and recall, in per-mille.
+#
+# Precision answers "when it says class c, how often is it right"; recall answers "of the real class c,
+# how much did it find". They fail in opposite directions, which is why both are here: a model that
+# misses every positive has perfect precision and zero recall.
+func precision_recall(matrix, classes: usize, precision, recall) {
+    var c: usize = 0;
+    while (c < classes) {
+        # Predicted as c: the column.
+        var predicted_total: i64 = 0;
+        var row: usize = 0;
+        while (row < classes) {
+            predicted_total = predicted_total + *(matrix + (row * classes) + c);
+            row = row + 1;
+        }
+
+        # Actually c: the row.
+        var actual_total: i64 = 0;
+        var column: usize = 0;
+        while (column < classes) {
+            actual_total = actual_total + *(matrix + (c * classes) + column);
+            column = column + 1;
+        }
+
+        var true_positives = *(matrix + (c * classes) + c);
+
+        if (predicted_total > 0) {
+            *(precision + c) = (true_positives * 1000) / predicted_total;
+        } else {
+            *(precision + c) = 0;
+        }
+
+        if (actual_total > 0) {
+            *(recall + c) = (true_positives * 1000) / actual_total;
+        } else {
+            *(recall + c) = 0;
+        }
+
+        c = c + 1;
+    }
+    return;
+}
+
+# F1 per class, the harmonic mean of precision and recall: 2PR/(P+R). Zero when either is zero,
+# which is the property that makes F1 punish a model that trades one for the other.
+func f1_scores(precision, recall, classes: usize, f1) {
+    var c: usize = 0;
+    while (c < classes) {
+        var p = *(precision + c);
+        var r = *(recall + c);
+
+        if (p + r == 0) {
+            *(f1 + c) = 0;
+        } else {
+            *(f1 + c) = (2 * p * r) / (p + r);
+        }
+        c = c + 1;
+    }
+    return;
+}
+
+# Macro averages: the unweighted mean over classes. The right summary when every class matters equally,
+# which is usually true when a class is a failure mode.
+func macro_average(values, classes: usize) -> u32 {
+    if (classes == 0) { return 0; }
+
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < classes) {
+        total = total + *(values + i);
+        i = i + 1;
+    }
+    return (total / (classes as i64)) as u32;
+}
+
+# Class balance: the largest class as a fraction of everything, in per-mille. Above about 900 the
+# dataset is dominated by one class, and accuracy stops meaning anything.
+func class_balance_per_mille(truth, count: usize, classes: usize) -> u32 {
+    if (count == 0 || classes == 0) { return 0; }
+
+    var counts: [i64; 8];
+    var c: usize = 0;
+    while (c < classes) {
+        counts[c] = 0;
+        c = c + 1;
+    }
+
+    var i: usize = 0;
+    while (i < count) {
+        var label = *(truth + i);
+        if (label >= 0 && (label as usize) < classes) {
+            counts[label as usize] = counts[label as usize] + 1;
+        }
+        i = i + 1;
+    }
+
+    var largest: i64 = 0;
+    c = 0;
+    while (c < classes) {
+        if (counts[c] > largest) { largest = counts[c]; }
+        c = c + 1;
+    }
+
+    return ((largest * 1000) / (count as i64)) as u32;
+}
+
+# Print the whole classification report: the matrix, then per-class precision/recall/F1, then the
+# macro average and the class balance.
+func print_classification_report(matrix, classes: usize) {
+    print("confusion matrix (rows = truth, columns = prediction):\n");
+
+    var row: usize = 0;
+    while (row < classes) {
+        print("  ");
+        var column: usize = 0;
+        while (column < classes) {
+            print(i64_text(*(matrix + (row * classes) + column)));
+            if (column + 1 < classes) { print("  "); }
+            column = column + 1;
+        }
+        print("\n");
+        row = row + 1;
+    }
+
+    var precision: [i64; 8];
+    var recall: [i64; 8];
+    var f1: [i64; 8];
+    precision_recall(matrix, classes, &precision, &recall);
+    f1_scores(&precision, &recall, classes, &f1);
+
+    print("\nclass  precision  recall  f1\n");
+    var c: usize = 0;
+    while (c < classes) {
+        print("  ");
+        print(i64_text(c as i64));
+        print("      ");
+        print(i64_text(precision[c]));
+        print("       ");
+        print(i64_text(recall[c]));
+        print("     ");
+        print(i64_text(f1[c]));
+        print("\n");
+        c = c + 1;
+    }
+
+    print("\naccuracy (per-mille): ", u32_text(accuracy_per_mille(matrix, classes)));
+    print(", macro precision: ", u32_text(macro_average(&precision, classes)));
+    print(", macro recall: ", u32_text(macro_average(&recall, classes)));
+    print("\n");
+    return;
+}
+
+# ─── Regression ────────────────────────────────────────────────────────────
+
+# Mean absolute error, in the units of the data. The metric to quote first for a regression: it is in
+# the same units as the target, so it can be judged against the physics.
+func mean_absolute_error(predictions, truth, count: usize) -> i64 {
+    if (count == 0) { return 0; }
+
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < count) {
+        var difference = *(predictions + i) - *(truth + i);
+        if (difference < 0) { difference = 0 - difference; }
+        total = total + difference;
+        i = i + 1;
+    }
+    return total / (count as i64);
+}
+
+# Root mean squared error. Punishes large errors more than MAE, which is what you want when one bad
+# prediction is worse than several small ones.
+func root_mean_squared_error(predictions, truth, count: usize) -> i64 {
+    if (count == 0) { return 0; }
+
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < count) {
+        var difference = *(predictions + i) - *(truth + i);
+        total = fix_clamp(total + fix_mul(difference, difference));
+        i = i + 1;
+    }
+
+    return fix_sqrt(total / (count as i64));
+}
+
+# Mean absolute percentage error, in per-mille. Useful for comparing across scales, and misleading
+# whenever the truth is near zero — which is why the count of near-zero targets is returned too.
+func mean_absolute_percentage_error(predictions, truth, count: usize, tiny: i64) -> Result[u32, &str> {
+    if (count == 0) { return Result[u32, &str].err_val("no samples"); }
+
+    var total: i64 = 0;
+    var used: usize = 0;
+
+    var i: usize = 0;
+    while (i < count) {
+        var actual = *(truth + i);
+        if (actual > tiny || actual < (0 - tiny)) {
+            var difference = *(predictions + i) - actual;
+            if (difference < 0) { difference = 0 - difference; }
+            total = total + ((difference * 1000) / actual);
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+
+    if (used == 0) { return Result[u32, &str].err_val("every target is near zero"); }
+    return Result[u32, &str].ok_val((total / (used as i64)) as u32);
+}
+
+# R²: the fraction of the variance in the target that the model explains. One is perfect, zero is
+# "no better than predicting the mean", negative is worse than the mean — which is a result worth
+# being able to see.
+func r_squared(predictions, truth, count: usize) -> i64 {
+    if (count < 2) { return 0; }
+
+    var mean_truth = mean_of(truth, count);
+
+    var residual: i64 = 0;
+    var total: i64 = 0;
+
+    var i: usize = 0;
+    while (i < count) {
+        var difference = *(truth + i) - *(predictions + i);
+        residual = fix_clamp(residual + fix_mul(difference, difference));
+
+        var deviation = *(truth + i) - mean_truth;
+        total = fix_clamp(total + fix_mul(deviation, deviation));
+        i = i + 1;
+    }
+
+    if (total == 0) {
+        # A constant target: R² is undefined, and the convention is 1 when the prediction is exact.
+        if (residual == 0) { return FIX_ONE; }
+        return 0 - FIX_ONE;
+    }
+
+    return FIX_ONE - fix_div(residual, total);
+}
+
+# Print the regression report.
+func print_regression_report(predictions, truth, count: usize) {
+    print("regression report over ", i64_text(count as i64), " samples:\n");
+    print("  mean absolute error:  ", fix_text(mean_absolute_error(predictions, truth, count)), "\n");
+    print("  root mean sq. error:  ", fix_text(root_mean_squared_error(predictions, truth, count)), "\n");
+    print("  R squared:            ", fix_text(r_squared(predictions, truth, count)), "\n");
+    return;
+}
+
+# ─── Cross-validation ──────────────────────────────────────────────────────
+
+# Mean and spread of a fold score, so a reported accuracy comes with the variation between folds.
+# A single fold score is a number; a mean and a range is evidence.
+class FoldSummary {
+    var mean: u32;
+    var minimum: u32;
+    var maximum: u32;
+    var folds: usize;
+
+    func init() -> FoldSummary {
+        return FoldSummary { mean: 0, minimum: 0, maximum: 0, folds: 0 };
+    }
+}
+
+func summarise_folds(scores, fold_count: usize) -> FoldSummary {
+    var summary = FoldSummary.init();
+    if (fold_count == 0) { return summary; }
+
+    var total: i64 = 0;
+    var lowest: u32 = 4294967295;
+    var highest: u32 = 0;
+
+    var i: usize = 0;
+    while (i < fold_count) {
+        var score = *(scores + i);
+        total = total + (score as i64);
+        if (score < lowest) { lowest = score; }
+        if (score > highest) { highest = score; }
+        i = i + 1;
+    }
+
+    summary.mean = (total / (fold_count as i64)) as u32;
+    summary.minimum = lowest;
+    summary.maximum = highest;
+    summary.folds = fold_count;
+    return summary;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func i64_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+func fix_text(value: i64) -> &str {
+    return int_to_str(fix_to_int(value));
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;

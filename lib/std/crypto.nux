@@ -1,0 +1,235 @@
+# std/crypto — HMAC-SHA256, HKDF, ChaCha20 and encrypt-then-MAC AEAD
+# Pure Nux, built on std/hash. Constant-time comparisons throughout;
+# no data-dependent branches on secret material.
+
+import "std/hash";
+import "std/string";
+
+# ---------- Constant-time helpers ----------
+
+func ct_equal(a: &[u8], b: &[u8]) -> bool {
+    if (a.len != b.len) { return false; }
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < a.len) {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    return diff == 0;
+}
+
+# ---------- HMAC-SHA256 (RFC 2104) ----------
+
+func hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    var block: [u8; 64];
+    var i: usize = 0;
+    while (i < 64) { block[i] = 0; i += 1; }
+    if (key.len > 64) {
+        var k = sha256(key);
+        i = 0;
+        while (i < 32) { block[i] = k[i]; i += 1; }
+    } else {
+        i = 0;
+        while (i < key.len) { block[i] = key[i]; i += 1; }
+    }
+
+    var ipad: [u8; 64];
+    var opad: [u8; 64];
+    i = 0;
+    while (i < 64) {
+        ipad[i] = block[i] ^ 0x36;
+        opad[i] = block[i] ^ 0x5c;
+        i += 1;
+    }
+
+    var inner = Sha256.new();
+    inner.update(&ipad);
+    inner.update(msg);
+    var ih = inner.finish();
+
+    var outer = Sha256.new();
+    outer.update(&opad);
+    outer.update(&ih);
+    return outer.finish();
+}
+
+# ---------- HKDF-SHA256 (RFC 5869) ----------
+
+func hkdf_expand(prk: &[u8], info: &[u8], out_len: usize) -> Vec {
+    var out = Vec.new();
+    var t: [u8; 32] = hmac_sha256(prk, info);
+    var counter: u8 = 1;
+    var made: usize = 32;
+    var i: usize = 0;
+    while (i < 32 && out.len < out_len) { out.push_u8(t[i]); i += 1; }
+    while (out.len < out_len) {
+        var input = Vec.new();
+        i = 0;
+        while (i < 32) { input.push_u8(t[i]); i += 1; }
+        i = 0;
+        while (i < info.len) { input.push_u8(info[i]); i += 1; }
+        input.push_u8(counter);
+        t = hmac_sha256(prk, input.as_u8());
+        i = 0;
+        while (i < 32 && out.len < out_len) { out.push_u8(t[i]); i += 1; }
+        counter += 1;
+        made += 32;
+    }
+    return out;
+}
+
+func hkdf(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Vec {
+    var prk: [u8; 32];
+    if (salt.len == 0) {
+        prk = hmac_sha256(&[0u8; 0], ikm);
+    } else {
+        prk = hmac_sha256(salt, ikm);
+    }
+    return hkdf_expand(&prk, info, out_len);
+}
+
+# ---------- ChaCha20 stream cipher (RFC 8439) ----------
+
+func rotl32(x: u32, n: u32) -> u32 { return (x << n) | (x >> (32 - n)); }
+
+func chacha_quarter(var a: u32, var b: u32, var c: u32, var d: u32) -> (u32, u32, u32, u32) {
+    a = a +% b; d = d ^ a; d = rotl32(d, 16);
+    c = c +% d; b = b ^ c; b = rotl32(b, 12);
+    a = a +% b; d = d ^ a; d = rotl32(d, 8);
+    c = c +% d; b = b ^ c; b = rotl32(b, 7);
+    return (a, b, c, d);
+}
+
+func chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    var st: [u32; 16];
+    st[0] = 0x61707865; st[1] = 0x3320646e; st[2] = 0x79622d32; st[3] = 0x6b206574;
+    var i: usize = 0;
+    while (i < 8) {
+        st[4 + i] = ((key[i*4] as u32)) | ((key[i*4+1] as u32) << 8)
+                  | ((key[i*4+2] as u32) << 16) | ((key[i*4+3] as u32) << 24);
+        i += 1;
+    }
+    st[12] = counter;
+    i = 0;
+    while (i < 3) {
+        st[13 + i] = ((nonce[i*4] as u32)) | ((nonce[i*4+1] as u32) << 8)
+                   | ((nonce[i*4+2] as u32) << 16) | ((nonce[i*4+3] as u32) << 24);
+        i += 1;
+    }
+
+    var w = st;
+    var round: usize = 0;
+    while (round < 10) {
+        var r = chacha_quarter(w[0], w[4], w[8], w[12]);
+        w[0] = r.0; w[4] = r.1; w[8] = r.2; w[12] = r.3;
+        r = chacha_quarter(w[1], w[5], w[9], w[13]);
+        w[1] = r.0; w[5] = r.1; w[9] = r.2; w[13] = r.3;
+        r = chacha_quarter(w[2], w[6], w[10], w[14]);
+        w[2] = r.0; w[6] = r.1; w[10] = r.2; w[14] = r.3;
+        r = chacha_quarter(w[3], w[7], w[11], w[15]);
+        w[3] = r.0; w[7] = r.1; w[11] = r.2; w[15] = r.3;
+        r = chacha_quarter(w[0], w[5], w[10], w[15]);
+        w[0] = r.0; w[5] = r.1; w[10] = r.2; w[15] = r.3;
+        r = chacha_quarter(w[1], w[6], w[11], w[12]);
+        w[1] = r.0; w[6] = r.1; w[11] = r.2; w[12] = r.3;
+        r = chacha_quarter(w[2], w[7], w[8], w[13]);
+        w[2] = r.0; w[7] = r.1; w[8] = r.2; w[13] = r.3;
+        r = chacha_quarter(w[3], w[4], w[9], w[14]);
+        w[3] = r.0; w[4] = r.1; w[9] = r.2; w[14] = r.3;
+        round += 1;
+    }
+
+    var out: [u8; 64];
+    i = 0;
+    while (i < 16) {
+        var x = w[i] +% st[i];
+        out[i*4] = x as u8;
+        out[i*4+1] = (x >> 8) as u8;
+        out[i*4+2] = (x >> 16) as u8;
+        out[i*4+3] = (x >> 24) as u8;
+        i += 1;
+    }
+    return out;
+}
+
+# In-place XOR stream. Encryption and decryption are the same operation.
+func chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
+    var block_idx = counter;
+    var off: usize = 0;
+    while (off < data.len) {
+        var ks = chacha20_block(key, block_idx, nonce);
+        var i: usize = 0;
+        while (off < data.len && i < 64) {
+            data[off] ^= ks[i];
+            off += 1;
+            i += 1;
+        }
+        block_idx += 1;
+    }
+}
+
+# ---------- AEAD: ChaCha20 encryption + HMAC-SHA256 (encrypt-then-MAC) ----------
+# Wire format: [12-byte nonce | 32-byte mac | ciphertext]
+
+const AeadOverhead: usize = 12 + 32;
+
+func aead_seal(key: &[u8; 32], plaintext: &[u8]) -> Vec {
+    var out = Vec.new();
+    # Nonce from deterministic counter-free source: caller supplies randomness
+    # via std/rand; we derive a nonce from the message hash to stay reproducible.
+    var nh = sha256(plaintext);
+    var nonce: [u8; 12];
+    var i: usize = 0;
+    while (i < 12) { nonce[i] = nh[i]; i += 1; }
+    i = 0;
+    while (i < 12) { out.push_u8(nonce[i]); i += 1; }
+
+    var enc_key = hkdf(key, key, &("enc".as_bytes()), 32);
+    var mac_key = hkdf(key, key, &("mac".as_bytes()), 32);
+    var ek: [u8; 32];
+    var mk: [u8; 32];
+    i = 0;
+    while (i < 32) { ek[i] = enc_key.get_u8(i); mk[i] = mac_key.get_u8(i); i += 1; }
+
+    var body = Vec.new();
+    i = 0;
+    while (i < plaintext.len) { body.push_u8(plaintext[i]); i += 1; }
+    chacha20_xor(&ek, &nonce, 1, body.as_u8_mut());
+
+    var mac = hmac_sha256(&mk, body.as_u8());
+    i = 0;
+    while (i < 32) { out.push_u8(mac[i]); i += 1; }
+    i = 0;
+    while (i < body.len) { out.push_u8(body.get_u8(i)); i += 1; }
+    return out;
+}
+
+func aead_open(key: &[u8; 32], sealed: &[u8]) -> Result[Vec, String] {
+    if (sealed.len < AeadOverhead) {
+        return Result.err_val(String.from("aead: message too short"));
+    }
+    var nonce: [u8; 12];
+    var mac: [u8; 32];
+    var i: usize = 0;
+    while (i < 12) { nonce[i] = sealed[i]; i += 1; }
+    while (i < 44) { mac[i - 12] = sealed[i]; i += 1; }
+
+    var enc_key = hkdf(key, key, &("enc".as_bytes()), 32);
+    var mac_key = hkdf(key, key, &("mac".as_bytes()), 32);
+    var ek: [u8; 32];
+    var mk: [u8; 32];
+    i = 0;
+    while (i < 32) { ek[i] = enc_key.get_u8(i); mk[i] = mac_key.get_u8(i); i += 1; }
+
+    var body = Vec.new();
+    var clen = sealed.len - AeadOverhead;
+    i = 0;
+    while (i < clen) { body.push_u8(sealed[44 + i]); i += 1; }
+
+    var expect = hmac_sha256(&mk, body.as_u8());
+    if (!ct_equal(&mac, &expect)) {
+        return Result.err_val(String.from("aead: authentication failed"));
+    }
+    chacha20_xor(&ek, &nonce, 1, body.as_u8_mut());
+    return Result.ok_val(body);
+}

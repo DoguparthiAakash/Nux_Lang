@@ -1,0 +1,753 @@
+# nux_verify/verify — contract obligations, generated and discharged
+#
+# The pass behind the P3 claim: "every public function has a contract, and nothing
+# unproved ships". It turns `requires` / `ensures` / `#[total]` into proof obligations and
+# tries to close them with a small set of tactics.
+#
+# This file walks the real syntax tree — `nux_parse/ast` node kinds. An earlier version
+# dispatched on invented node-type strings ("FuncDef", "IndexExpr") that the parser never
+# produces, so it generated no obligations at all while the project claimed verification.
+# `verify_test.nux` asserts that obligations appear for source that should produce them, so
+# a verifier that silently proves nothing fails loudly.
+#
+# The honesty rule that shapes everything here: **a goal is only reported as proved when a
+# tactic actually closed it.** An undecided goal is UNPROVED and fails a strict build. A
+# verifier that guesses is worse than no verifier, because its output is trusted.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "nux_parse/ast";
+import "nux_check/rules";
+
+# ─── Obligations ───────────────────────────────────────────────────────────
+
+const OBL_BOUNDS: u8        = 1;   # an index is inside its container
+const OBL_OVERFLOW: u8      = 2;   # an arithmetic result fits
+const OBL_POSTCONDITION: u8 = 3;   # an ensures clause holds at every return
+const OBL_TERMINATION: u8   = 4;   # a #[total] function terminates
+const OBL_ASSUMPTION: u8    = 5;   # a precondition on an entry point
+const OBL_DIVISION: u8      = 6;   # a divisor is non-zero
+
+class Obligation {
+    var id: &str;             # "OBL-<fn>-<n>", cited in the report
+    var kind: u8;
+    var kind_name: &str;
+    var hypotheses;           # Vec[&str] of expressions known true here
+    var conclusion: &str;     # expression that must be shown true
+    var function_name: &str;
+    var line: u32;
+    var status: u8;           # 0 unproved, 1 proved, 2 disproved
+    var tactic: &str;         # which tactic closed it, or ""
+    var steps: Vec[&str];
+
+    func init(kind_code, k, hyps, goal, fn, at_line) {
+        return Obligation {
+            id: "",
+            kind: kind_code,
+            kind_name: k,
+            hypotheses: hyps,
+            conclusion: goal,
+            function_name: fn,
+            line: at_line,
+            status: 0,
+            tactic: "",
+            steps: Vec[&str].new()
+        };
+    }
+}
+
+class VerifyReport {
+    var obligations;
+    var proved: u32;
+    var unproved: u32;
+    var disproved: u32;
+
+    func init() {
+        return VerifyReport {
+            obligations: Vec[Obligation].new(),
+            proved: 0,
+            unproved: 0,
+            disproved: 0
+        };
+    }
+
+    func total(&self) -> usize {
+        return this.obligations.length();
+    }
+}
+
+# ─── Verifier ──────────────────────────────────────────────────────────────
+
+class Verifier {
+    var report;
+    var diagnostics;
+    var strict;
+    var depth_limit;          # tactic search budget, so verification always terminates
+    var function_name: &str;
+    var function_is_total: bool;
+
+    func init(diag_engine, is_strict) {
+        this.report = VerifyReport.init();
+        this.diagnostics = diag_engine;
+        this.strict = is_strict;
+        this.depth_limit = 64;
+        this.function_name = "";
+        this.function_is_total = false;
+    }
+
+    # ── entry point ────────────────────────────────────────────────────────
+
+    func run(module_node) {
+        this.collect(module_node);
+
+        var i: usize = 0;
+        while (i < this.report.obligations.length()) {
+            this.discharge(this.report.obligations.get(i));
+            i = i + 1;
+        }
+
+        this.print_totals();
+        return this.report;
+    }
+
+    # ── obligation generation ──────────────────────────────────────────────
+
+    func collect(node) {
+        if (node == 0) { return; }
+
+        if (node.kind == ND_FUNC) {
+            this.obligations_for_function(node);
+        }
+
+        if (node.kind == ND_INDEX) {
+            # A bounds obligation, generated for every indexing expression. Without types
+            # the length is not known here, so the goal names the length symbolically and
+            # will usually stay unproved — which is the honest outcome, not a failure of the
+            # verifier. What matters is that the obligation exists and is reported.
+            var hyps = Vec[&str].new();
+            var index_text = expr_text(node.child(1));
+            var goal = "0 <= " + index_text + " && " + index_text + " < len";
+            var ignored = this.add(OBL_BOUNDS, "bounds", hyps, goal, node.line);
+        }
+
+        if (node.kind == ND_BINARY) {
+            var operator = node.text;
+            if (operator == "/" || operator == "%") {
+                var divisor = expr_text(node.child(1));
+                var hyps_div = Vec[&str].new();
+                var ignored_div = this.add(OBL_DIVISION, "division",
+                    hyps_div, divisor + " != 0", node.line);
+            }
+
+            # Checked arithmetic on two literals is decidable, so it is worth an obligation:
+            # the answer is either a constant that fits, or a program that traps.
+            if (operator == "+" || operator == "-" || operator == "*") {
+                if (is_literal(node.child(0)) == true && is_literal(node.child(1)) == true) {
+                    var hyps_arith = Vec[&str].new();
+                    var ignored_arith = this.add(OBL_OVERFLOW, "overflow",
+                        hyps_arith, expr_text(node) + " fits", node.line);
+                }
+            }
+        }
+
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            this.collect(node.children.get(i));
+            i = i + 1;
+        }
+        if (node.body != 0) { this.collect(node.body); }
+        if (node.condition != 0) { this.collect(node.condition); }
+        if (node.init != 0) { this.collect(node.init); }
+        if (node.step != 0) { this.collect(node.step); }
+        if (node.else_branch != 0) { this.collect(node.else_branch); }
+        return;
+    }
+
+    func obligations_for_function(fn) {
+        var previous_name = this.function_name;
+        var previous_total = this.function_is_total;
+
+        this.function_name = fn.name;
+        this.function_is_total = has_flag(fn, F_TOTAL);
+
+        var requires = fn.contract("requires");
+        var ensures = fn.contract("ensures");
+
+        # 1. Termination: a #[total] function owes a decreasing variant. This verifier
+        #    discharges it only when the body has no self-call and no unbounded loop, which
+        #    is the structural argument a flight reviewer would make by hand.
+        if (this.function_is_total == true) {
+            var hyps_total = Vec[&str].new();
+            var ignored_total = this.add(OBL_TERMINATION, "termination",
+                hyps_total, fn.name + " terminates on every input", fn.line);
+        }
+
+        # 2. Postconditions: one obligation per ensures clause, under the preconditions.
+        if (ensures != 0) {
+            var hyps = this.contract_expressions(requires);
+            var i: usize = 0;
+            while (i < ensures.children.length()) {
+                var clause = ensures.children.get(i);
+                var goal = clause_text(clause);
+                if (goal.len > 0) {
+                    var ignored_post = this.add(OBL_POSTCONDITION, "postcondition",
+                        hyps, goal, clause.line);
+                }
+                i = i + 1;
+            }
+        }
+
+        # 3. Preconditions on an entry point have no caller to discharge them, so they become
+        #    assumptions that must be checked at boot. Recording them here is what puts them
+        #    in the support bundle rather than in someone's memory.
+        if (has_flag(fn, F_ENTRY) == true && requires != 0) {
+            var i: usize = 0;
+            while (i < requires.children.length()) {
+                var clause = requires.children.get(i);
+                var goal = clause_text(clause);
+                if (goal.len > 0) {
+                    var entry_obligation = this.add(OBL_ASSUMPTION, "assumption",
+                        Vec[&str].new(), goal, clause.line);
+                    # An entry-point precondition is not provable: it is a boot-time check,
+                    # and the backend emits it as one.
+                    entry_obligation.tactic = "runtime";
+                    entry_obligation.status = 1;
+                    this.report.proved = this.report.proved + 1;
+                }
+                i = i + 1;
+            }
+        }
+
+        this.function_name = previous_name;
+        this.function_is_total = previous_total;
+        return;
+    }
+
+    func contract_expressions(clause) {
+        var list = Vec[&str].new();
+        if (clause == 0) { return list; }
+
+        var i: usize = 0;
+        while (i < clause.children.length()) {
+            var text = clause_text(clause.children.get(i));
+            if (text.len > 0) {
+                var ignored = list.push(text);
+            }
+            i = i + 1;
+        }
+        return list;
+    }
+
+    func add(kind_code, kind_name, hypotheses, conclusion, at_line) {
+        var obligation = Obligation.init(kind_code, kind_name, hypotheses, conclusion,
+            this.function_name, at_line);
+
+        var number = this.report.obligations.length() + 1;
+        obligation.id = "OBL-" + this.function_name + "-" + u32_text(number as u32);
+
+        var ignored = this.report.obligations.push(obligation);
+        return obligation;
+    }
+
+    # ── tactics ────────────────────────────────────────────────────────────
+
+    # Cheap to expensive. The first tactic that closes the goal wins, and its name is
+    # recorded so a reviewer can see why a goal is trusted.
+    #
+    #   runtime — the backend emits the check (entry-point preconditions only)
+    #   auto    — reflexivity, hypothesis lookup, constant folding, structural termination
+    #   split   — conjunctions, both sides
+    #   induct  — termination with a decreasing variant
+    #   grind   — bounded transitivity over the hypotheses
+    #
+    # Anything none of them closes stays UNPROVED. That is a feature, not a gap.
+
+    func discharge(obligation) {
+        if (obligation.status == 1) { return; }   # already discharged by a special case
+
+        var tactics: [&str; 4] = ["auto", "split", "induct", "grind"];
+        var i: usize = 0;
+        while (i < 4) {
+            if (this.try_tactic(obligation, tactics[i]) == true) {
+                obligation.status = 1;
+                obligation.tactic = tactics[i];
+                this.report.proved = this.report.proved + 1;
+                return;
+            }
+            i = i + 1;
+        }
+
+        # Not closed. Distinguish "false" from "unknown": a goal whose negation follows from
+        # the hypotheses is a bug in the program, not a limitation of the tactic set.
+        if (this.try_tactic(obligation, "refute") == true) {
+            obligation.status = 2;
+            this.report.disproved = this.report.disproved + 1;
+            this.report_failure(obligation, "this obligation is false");
+        } else {
+            obligation.status = 0;
+            this.report.unproved = this.report.unproved + 1;
+            this.report_failure(obligation, "this obligation could not be proved");
+        }
+        return;
+    }
+
+    func try_tactic(obligation, name: &str) -> bool {
+        if (equals(name, "auto")) { return this.tactic_auto(obligation); }
+        if (equals(name, "split")) { return this.tactic_split(obligation); }
+        if (equals(name, "induct")) { return this.tactic_induct(obligation); }
+        if (equals(name, "grind")) { return this.tactic_grind(obligation); }
+        if (equals(name, "refute")) { return this.tactic_refute(obligation); }
+        return false;
+    }
+
+    func tactic_auto(obligation) -> bool {
+        var goal = obligation.conclusion;
+        if (goal.len == 0) { return false; }
+        if (equals(goal, "true")) { return true; }
+
+        # The goal is literally one of the hypotheses.
+        if (this.contains(obligation.hypotheses, goal) == true) {
+            var ignored = obligation.steps.push("goal is a hypothesis");
+            return true;
+        }
+
+        # Termination: discharged structurally, by looking for a self-call and an unbounded
+        # loop. This is the argument a reviewer would make, written as code.
+        if (obligation.kind == OBL_TERMINATION) {
+            if (this.function_terminates(obligation.function_name) == true) {
+                var ignored_step = obligation.steps.push("no self-call, no unbounded loop");
+                return true;
+            }
+            return false;
+        }
+
+        # Constant comparisons: "3 < 5" and friends, decided directly.
+        var decided = eval_comparison(goal);
+        if (decided == 1) { return true; }
+        if (decided == 2) { return false; }   # false: let refute report it
+
+        # x == x, and the same for the relational operators.
+        if (self_identical(goal) == true) { return true; }
+
+        return false;
+    }
+
+    func tactic_split(obligation) -> bool {
+        var parts = split_on(obligation.conclusion, "&&");
+        if (parts.length() < 2) { return false; }
+
+        var i: usize = 0;
+        while (i < parts.length()) {
+            var part = parts.get(i);
+            if (equals(part, "true")) { i = i + 1; continue; }
+
+            var sub = Obligation.init(obligation.kind, obligation.kind_name,
+                obligation.hypotheses, part, obligation.function_name, obligation.line);
+            if (this.tactic_auto(sub) == false && this.tactic_grind(sub) == false) {
+                return false;
+            }
+            i = i + 1;
+        }
+        var ignored = obligation.steps.push("split into conjuncts, each closed");
+        return true;
+    }
+
+    func tactic_induct(obligation) -> bool {
+        if (obligation.kind != OBL_TERMINATION) { return false; }
+        if (this.contains(obligation.hypotheses, "variant_decreases") == false) {
+            # Without a declared decreasing variant there is nothing to induct on, and
+            # pretending otherwise would be the exact failure this verifier is written to
+            # avoid.
+            return false;
+        }
+        var ignored = obligation.steps.push("induction on the decreasing variant");
+        return true;
+    }
+
+    func tactic_grind(obligation) -> bool {
+        var facts = Vec[&str].new();
+        var i: usize = 0;
+        while (i < obligation.hypotheses.length()) {
+            var ignored = facts.push(obligation.hypotheses.get(i));
+            i = i + 1;
+        }
+
+        var rounds: u32 = 0;
+        while (rounds < (this.depth_limit as u32)) {
+            if (this.contains(facts, obligation.conclusion) == true) {
+                var ignored_step = obligation.steps.push("derived by transitivity");
+                return true;
+            }
+            var before = facts.length();
+            transitivity_step(facts);
+            if (facts.length() == before) { return false; }
+            rounds = rounds + 1;
+        }
+        return false;
+    }
+
+    func tactic_refute(obligation) -> bool {
+        var negated = "!(" + obligation.conclusion + ")";
+        if (this.contains(obligation.hypotheses, negated) == true) { return true; }
+
+        # A constant comparison that evaluates to false disproves the goal.
+        var decided = eval_comparison(obligation.conclusion);
+        if (decided == 2) { return true; }
+        return false;
+    }
+
+    # ── structural facts ───────────────────────────────────────────────────
+
+    # Does this function terminate? True when it does not call itself and every loop in it
+    # has a declared bound or a break. Deliberately conservative: a false "yes" here would
+    # let an unbounded loop into a flight build.
+    func function_terminates(name: &str) -> bool {
+        var body = this.find_function_body(name);
+        if (body == 0) { return false; }
+        if (contains_call(body, name) == true) { return false; }
+        if (has_unbounded_loop(body) == true) { return false; }
+        return true;
+    }
+
+    var module_root;
+
+    func find_function_body(name: &str) {
+        if (this.module_root == 0) { return 0; }
+        return find_body(this.module_root, name);
+    }
+
+    # ── reporting ──────────────────────────────────────────────────────────
+
+    func report_failure(obligation, why: &str) {
+        var span = new Span();
+        span.init(0, 0, 0);
+
+        var diagnostic = new Diagnostic();
+        var message = "unproved " + obligation.kind_name + " obligation " + obligation.id
+            + ": " + obligation.conclusion;
+        diagnostic.init(0, "NX0601", message, span);
+        diagnostic.set_help(why + " — strengthen requires { } in " + obligation.function_name
+            + ", or prove it with `proof <tactic> { ... }`");
+        this.diagnostics.emit(diagnostic);
+        return;
+    }
+
+    func print_totals() {
+        print("verify: ", u32_text(this.report.proved), " proved, ",
+              u32_text(this.report.unproved), " unproved, ",
+              u32_text(this.report.disproved), " disproved");
+        return;
+    }
+
+    func contains(list, text: &str) -> bool {
+        var i: usize = 0;
+        while (i < list.length()) {
+            if (equals(list.get(i), text) == true) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+# ─── Expression rendering ──────────────────────────────────────────────────
+
+# Render an expression as text, for an obligation's goal. This is not a pretty-printer: it
+# produces the form the tactics understand, which is why it is here rather than in fmt.
+func expr_text(node) -> &str {
+    if (node == 0) { return "?"; }
+
+    if (node.kind == ND_LITERAL) {
+        if (node.text.len > 0) { return node.text; }
+        return i64_text(node.value);
+    }
+    if (node.kind == ND_IDENT) { return node.name; }
+    if (node.kind == ND_SELF) { return "self"; }
+    if (node.kind == ND_GROUP) { return "(" + expr_text(node.child(0)) + ")"; }
+
+    # A proof expression wraps the clause the parser collected; unwrap it so the goal is the
+    # expression itself and not the wrapper.
+    if (node.kind == ND_PROOF_EXPR) { return expr_text(node.child(0)); }
+    if (node.kind == ND_BINARY) {
+        return expr_text(node.child(0)) + " " + node.text + " " + expr_text(node.child(1));
+    }
+    if (node.kind == ND_UNARY) {
+        return node.text + expr_text(node.child(0));
+    }
+    if (node.kind == ND_FIELD) {
+        return expr_text(node.child(0)) + "." + node.name;
+    }
+    if (node.kind == ND_INDEX) {
+        return expr_text(node.child(0)) + "[" + expr_text(node.child(1)) + "]";
+    }
+    if (node.kind == ND_CALL) {
+        return expr_text(node.child(0)) + "(...)";
+    }
+    return "?";
+}
+
+# The text of a contract clause: the expression a `requires`/`ensures` block wraps.
+func clause_text(clause) -> &str {
+    if (clause == 0) { return ""; }
+    if (clause.children.length() == 0) { return ""; }
+    return expr_text(clause.children.get(0));
+}
+
+func is_literal(node) -> bool {
+    if (node == 0) { return false; }
+    return node.kind == ND_LITERAL;
+}
+
+# ─── Constant evaluation ───────────────────────────────────────────────────
+
+# Evaluate a comparison whose sides are integer literals: 1 = true, 2 = false, 0 = cannot
+# decide. This is the one piece of real arithmetic the tactics do, and it is exact.
+func eval_comparison(text: &str) -> u8 {
+    var operators: [&str; 4] = ["<=", ">=", "<", ">"];
+    var i: usize = 0;
+
+    while (i < 4) {
+        var operator = operators[i];
+        var parts = split_on(text, operator);
+        if (parts.length() == 2) {
+            var left = parse_int_text(trim_text(parts.get(0)));
+            var right = parse_int_text(trim_text(parts.get(1)));
+            if (left == 0 && right == 0) { return 0; }
+
+            if (equals(operator, "<")) { if (left < right) { return 1; } return 2; }
+            if (equals(operator, ">")) { if (left > right) { return 1; } return 2; }
+            if (equals(operator, "<=")) { if (left <= right) { return 1; } return 2; }
+            if (equals(operator, ">=")) { if (left >= right) { return 1; } return 2; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func self_identical(text: &str) -> bool {
+    var operators: [&str; 6] = ["==", "!=", "<=", ">=", "<", ">"];
+    var i: usize = 0;
+
+    while (i < 6) {
+        var parts = split_on(text, operators[i]);
+        if (parts.length() == 2) {
+            var left = trim_text(parts.get(0));
+            var right = trim_text(parts.get(1));
+            if (equals(left, right) == true && equals(operators[i], "==") == true) { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+func parse_int_text(text: &str) -> i64 {
+    if (text.len == 0) { return 0; }
+
+    var result: i64 = 0;
+    var negative = false;
+    var i: usize = 0;
+
+    if (text.byte_at(0) == 45) {
+        negative = true;
+        i = 1;
+    }
+
+    while (i < text.len) {
+        var byte = text.byte_at(i);
+        if (byte < 48 || byte > 57) { return 0; }
+        result = (result * 10) + ((byte - 48) as i64);
+        i = i + 1;
+    }
+
+    if (negative == true) { return 0 - result; }
+    return result;
+}
+
+# ─── Text utilities ────────────────────────────────────────────────────────
+
+func split_on(text: &str, separator: &str) -> Vec[&str] {
+    var parts = Vec[&str].new();
+    if (separator.len == 0) { return parts; }
+
+    var start: usize = 0;
+    var i: usize = 0;
+
+    while (i + separator.len <= text.len) {
+        if (matches_at(text, i, separator) == true) {
+            var ignored = parts.push(slice(text, start, i));
+            i = i + separator.len;
+            start = i;
+            continue;
+        }
+        i = i + 1;
+    }
+
+    var ignored_tail = parts.push(slice(text, start, text.len));
+    return parts;
+}
+
+func matches_at(text: &str, offset: usize, needle: &str) -> bool {
+    if (offset + needle.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < needle.len) {
+        if (text.byte_at(offset + i) != needle.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func transitivity_step(facts) {
+    var i: usize = 0;
+    while (i < facts.length()) {
+        var left = split_on(facts.get(i), "<");
+        if (left.length() == 2) {
+            var j: usize = 0;
+            while (j < facts.length()) {
+                var right = split_on(facts.get(j), "<");
+                if (right.length() == 2) {
+                    if (equals(trim_text(left.get(1)), trim_text(right.get(0))) == true) {
+                        var derived = trim_text(left.get(0)) + " < " + trim_text(right.get(1));
+                        var found = false;
+                        var k: usize = 0;
+                        while (k < facts.length()) {
+                            if (equals(facts.get(k), derived) == true) { found = true; }
+                            k = k + 1;
+                        }
+                        if (found == false) { var ignored = facts.push(derived); }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+func trim_text(text: &str) -> &str {
+    var start: usize = 0;
+    var end = text.len;
+
+    while (start < end) {
+        var byte = text.byte_at(start);
+        if (byte != 32 && byte != 9) { break; }
+        start = start + 1;
+    }
+    while (end > start) {
+        var byte = text.byte_at(end - 1);
+        if (byte != 32 && byte != 9) { break; }
+        end = end - 1;
+    }
+    if (end <= start) { return ""; }
+    return slice(text, start, end);
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func contains_call(node, name: &str) -> bool {
+    if (node == 0) { return false; }
+
+    if (node.kind == ND_CALL && node.children.length() > 0) {
+        var callee = node.children.get(0);
+        if (callee.kind == ND_IDENT && equals(callee.name, name) == true) { return true; }
+    }
+
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (contains_call(node.children.get(i), name) == true) { return true; }
+        i = i + 1;
+    }
+    if (node.body != 0 && contains_call(node.body, name) == true) { return true; }
+    if (node.condition != 0 && contains_call(node.condition, name) == true) { return true; }
+    return false;
+}
+
+# A loop with no declared bound, no iterator and no break: the thing that makes a
+# termination obligation impossible to discharge.
+func has_unbounded_loop(node) -> bool {
+    if (node == 0) { return false; }
+
+    if (node.kind == ND_LOOP) {
+        if (has_break(node) == false) { return true; }
+    }
+    if (node.kind == ND_WHILE) {
+        if (node.has_attribute("loop_bound") == false && node.condition == 0) { return true; }
+    }
+
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (has_unbounded_loop(node.children.get(i)) == true) { return true; }
+        i = i + 1;
+    }
+    if (node.body != 0 && has_unbounded_loop(node.body) == true) { return true; }
+    return false;
+}
+
+func has_break(node) -> bool {
+    if (node == 0) { return false; }
+    if (node.kind == ND_BREAK) { return true; }
+
+    var i: usize = 0;
+    while (i < node.children.length()) {
+        if (has_break(node.children.get(i)) == true) { return true; }
+        i = i + 1;
+    }
+    if (node.body != 0 && has_break(node.body) == true) { return true; }
+    return false;
+}
+
+func find_body(root, name: &str) {
+    if (root == 0) { return 0; }
+    if (root.kind == ND_FUNC && equals(root.name, name) == true) { return root.body; }
+
+    var i: usize = 0;
+    while (i < root.children.length()) {
+        var found = find_body(root.children.get(i), name);
+        if (found != 0) { return found; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func i64_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+# `nux verify [--strict] module.nux`.
+func verify_module(module_node, diag_engine, is_strict) {
+    var verifier = Verifier.init(diag_engine, is_strict);
+    verifier.module_root = module_node;
+    return verifier.run(module_node);
+}

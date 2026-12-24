@@ -1,0 +1,302 @@
+# nux_codegen/elf64 — a 64-bit ELF for the application cores
+#
+# `image.nux` writes ELF32, which covers every microcontroller in the catalogue. RV64GC is 64-bit, and a 32-bit header with a
+# 64-bit entry point is not a header anybody's loader will accept — so this is a separate writer rather than a flag on the
+# existing one.
+#
+# The layout is fixed and stated rather than computed, because there are exactly two program headers worth writing for a
+# freestanding image and a loader expects the header at offset 0:
+#
+#     0     ELF header (64 bytes)
+#     64    program header (56 bytes)
+#     120   .text (and everything read-only after it)
+#
+# Two decisions:
+#
+#   * **One PT_LOAD with R+X.** A freestanding image has code and read-only data and nothing else; a second segment would be a
+#     segment with no contents. Writable data is a `.bss` the startup code clears, which needs no file bytes.
+#   * **No section headers.** They are for linkers and debuggers, cost bytes in flash, and nothing on a target reads them. A
+#     `.symtab` would be worth having for a hosted target and is deliberately not here yet — stated, not forgotten.
+#
+# The layout is checked against a real reader, not only against this file's own tests: the same bytes produced by this writer
+# are accepted by `readelf`, which reports ELF64, little-endian, RISC-V, EXEC, one PT_LOAD at offset 120 with R|X and 0x1000
+# alignment. A writer tested only against its own reader is a writer that agrees with itself.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+
+# ─── Constants ─────────────────────────────────────────────────────────────
+
+const ELF_HEADER_SIZE: u32 = 64;
+const PROGRAM_HEADER_SIZE: u32 = 56;
+const ELF64_LOAD_OFFSET: u32 = ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE;
+
+# e_machine values for the 64-bit parts this project describes.
+const EM_RISCV: u16 = 243;
+const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
+
+# p_flags
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const PT_LOAD: u32 = 1;
+const ET_EXEC: u16 = 2;
+
+# ─── A byte builder ────────────────────────────────────────────────────────
+
+# Little-endian, because every 64-bit target in the catalogue is.
+class ElfBuilder {
+    var bytes: Vec[u8];
+
+    func init() {
+        return ElfBuilder { bytes: Vec[u8].new() };
+    }
+
+    func u8(&mut self, value: u8) {
+        var ignored = this.bytes.push(value);
+        return;
+    }
+
+    func u16(&mut self, value: u16) {
+        var ignored_a = this.bytes.push((value & 0xFF) as u8);
+        var ignored_b = this.bytes.push(((value >> 8) & 0xFF) as u8);
+        return;
+    }
+
+    func u32(&mut self, value: u32) {
+        var i: u8 = 0;
+        while (i < 4) {
+            var ignored = this.bytes.push(((value >> (i * 8)) & 0xFF) as u8);
+            i = i + 1;
+        }
+        return;
+    }
+
+    func u64(&mut self, value: u64) {
+        var i: u8 = 0;
+        while (i < 8) {
+            var ignored = this.bytes.push(((value >> (i * 8)) & 0xFF) as u8);
+            i = i + 1;
+        }
+        return;
+    }
+
+    func blob(&mut self, data) {
+        var i: usize = 0;
+        while (i < data.length()) {
+            var ignored = this.bytes.push(data.get(i));
+            i = i + 1;
+        }
+        return;
+    }
+
+    func pad_to(&mut self, size: u32) {
+        while ((this.bytes.length() as u32) < size) {
+            var ignored = this.bytes.push(0);
+        }
+        return;
+    }
+
+    func length(&self) -> u32 {
+        return this.bytes.length() as u32;
+    }
+}
+
+# ─── Writing ───────────────────────────────────────────────────────────────
+
+class Elf64Options {
+    var entry: u64;
+    var load_address: u64;
+    var machine: u16;
+    var flags: u32;
+
+    func init(entry_point: u64, address: u64, machine_id: u16) {
+        return Elf64Options {
+            entry: entry_point,
+            load_address: address,
+            machine: machine_id,
+            flags: PF_R | PF_X
+        };
+    }
+}
+
+/// Write a 64-bit ELF around a code blob.
+///
+/// The entry point and the load address are both required: a loader that guesses either produces an image that runs at the
+/// wrong address, which on a bare part means executing whatever the vector table happens to point at.
+func write_elf64(code, options) -> Result[Vec[u8], &str] {
+    if (code.length() == 0) {
+        return Result[Vec[u8], &str].err_val("an image with no code is not an image");
+    }
+
+    if (options.entry < options.load_address) {
+        return Result[Vec[u8], &str].err_val("the entry point is below the load address");
+    }
+
+    var builder = ElfBuilder.init();
+
+    # ── ELF header ─────────────────────────────────────────────────────────
+    builder.u8(0x7F);
+    builder.u8(0x45);    # E
+    builder.u8(0x4C);    # L
+    builder.u8(0x46);    # F
+
+    builder.u8(2);       # EI_CLASS: 64-bit
+    builder.u8(1);       # EI_DATA: little-endian
+    builder.u8(1);       # EI_VERSION
+    builder.u8(0);       # EI_OSABI: System V
+
+    var pad: u8 = 0;
+    while (pad < 8) {
+        builder.u8(0);
+        pad = pad + 1;
+    }
+
+    builder.u16(ET_EXEC);
+    builder.u16(options.machine);
+    builder.u32(1);                          # e_version
+    builder.u64(options.entry);              # e_entry
+    builder.u64(ELF_HEADER_SIZE as u64);     # e_phoff: immediately after the header
+    builder.u64(0);                          # e_shoff: no section headers
+    builder.u32(0);                          # e_flags
+    builder.u16(ELF_HEADER_SIZE as u16);     # e_ehsize
+    builder.u16(PROGRAM_HEADER_SIZE as u16); # e_phentsize
+    builder.u16(1);                          # e_phnum: one PT_LOAD
+    builder.u16(0);                          # e_shentsize
+    builder.u16(0);                          # e_shnum
+    builder.u16(0);                          # e_shstrndx
+
+    # ── program header ─────────────────────────────────────────────────────
+    builder.u32(PT_LOAD);
+    builder.u32(options.flags);
+    builder.u64(ELF64_LOAD_OFFSET as u64);   # p_offset
+    builder.u64(options.load_address);       # p_vaddr
+    builder.u64(options.load_address);       # p_paddr: identical, because there is no MMU to differ
+    builder.u64(code.length() as u64);       # p_filesz
+    builder.u64(code.length() as u64);       # p_memsz
+    builder.u64(0x1000);                     # p_align
+
+    if (builder.length() != ELF64_LOAD_OFFSET) {
+        return Result[Vec[u8], &str].err_val("the headers did not come out at the stated size");
+    }
+
+    # ── code ───────────────────────────────────────────────────────────────
+    builder.blob(code);
+
+    return Result[Vec[u8], &str].ok_val(builder.bytes);
+}
+
+# ─── Reading back ──────────────────────────────────────────────────────────
+
+# A loader's view of the header, used by the tests and by `nux verify`. Reading the file the writer produced is the only way to
+# know the two agree.
+class Elf64Header {
+    var is_64_bit: bool;
+    var is_little_endian: bool;
+    var machine: u16;
+    var entry: u64;
+    var program_offset: u64;
+    var segment_address: u64;
+    var segment_size: u64;
+    var valid: bool;
+    var problem: &str;
+}
+
+func read_u16(bytes, offset: usize) -> u16 {
+    var low = bytes.get(offset) as u16;
+    var high = bytes.get(offset + 1) as u16;
+    return low | (high << 8);
+}
+
+func read_u32(bytes, offset: usize) -> u32 {
+    var value: u32 = 0;
+    var i: usize = 0;
+    while (i < 4) {
+        value = value | ((bytes.get(offset + i) as u32) << (i * 8));
+        i = i + 1;
+    }
+    return value;
+}
+
+func read_u64(bytes, offset: usize) -> u64 {
+    var value: u64 = 0;
+    var i: usize = 0;
+    while (i < 8) {
+        value = value | ((bytes.get(offset + i) as u64) << (i * 8));
+        i = i + 1;
+    }
+    return value;
+}
+
+/// Parse the header this module writes. Returns a structure with `valid` false and a reason rather than failing, because a
+/// caller inspecting a file wants to know what is wrong with it.
+func parse_elf64(bytes) -> Elf64Header {
+    var header = Elf64Header {
+        is_64_bit: false, is_little_endian: false, machine: 0, entry: 0,
+        program_offset: 0, segment_address: 0, segment_size: 0, valid: false, problem: ""
+    };
+
+    if (bytes.length() < 64) {
+        header.problem = "shorter than an ELF header";
+        return header;
+    }
+
+    if (bytes.get(0) != 0x7F || bytes.get(1) != 0x45 || bytes.get(2) != 0x4C || bytes.get(3) != 0x46) {
+        header.problem = "not an ELF file";
+        return header;
+    }
+
+    header.is_64_bit = bytes.get(4) == 2;
+    header.is_little_endian = bytes.get(5) == 1;
+
+    if (header.is_64_bit == false) {
+        header.problem = "32-bit class where a 64-bit header was expected";
+        return header;
+    }
+
+    header.machine = read_u16(bytes, 18);
+    header.entry = read_u64(bytes, 24);
+    header.program_offset = read_u64(bytes, 32);
+
+    if ((header.program_offset as usize) + 56 > bytes.length()) {
+        header.problem = "the program header is outside the file";
+        return header;
+    }
+
+    var base = header.program_offset as usize;
+
+    if (read_u32(bytes, base) != PT_LOAD) {
+        header.problem = "the first program header is not PT_LOAD";
+        return header;
+    }
+
+    header.segment_address = read_u64(bytes, base + 16);
+    header.segment_size = read_u64(bytes, base + 32);
+    header.valid = true;
+    return header;
+}
+
+# ─── Convenience ───────────────────────────────────────────────────────────
+
+# The three 64-bit parts this project describes, so a caller names a part rather than a machine id.
+func machine_for(arch: &str) -> u16 {
+    if (equal(arch, "rv64") == true) { return EM_RISCV; }
+    if (equal(arch, "riscv64") == true) { return EM_RISCV; }
+    if (equal(arch, "aarch64") == true) { return EM_AARCH64; }
+    if (equal(arch, "x86_64") == true) { return EM_X86_64; }
+    return 0;
+}
+
+func equal(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}

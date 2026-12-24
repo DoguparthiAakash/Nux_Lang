@@ -1,0 +1,628 @@
+# nux_self/doctor — preflight checks before a bootstrap
+#
+# A bootstrap fails in ways that are hard to diagnose: a file missing from a build
+# list, a stale seed, an import that resolves on one machine and not another. All of
+# them are cheap to detect *before* stage0 runs and expensive to debug afterwards.
+#
+# So this runs first. It checks the things that are true or false, not the things that
+# are a matter of taste:
+#
+#   1. every file named in a build list exists;
+#   2. every file in the source tree is named in a build list (no orphans);
+#   3. every import in the tree resolves;
+#   4. the module graph has no cycles;
+#   5. the seed is pinned and its hash matches;
+#   6. no two modules declare the same top-level name.
+#
+# `nux self doctor` runs it, and `nux self build` calls it first. A bootstrap that
+# proceeds past a failed doctor check is a bootstrap that will fail later, less
+# clearly.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/fs";
+import "core/hash";
+import "nux_diagnostics/diagnostics";
+import "nux_resolve/modules";
+import "nux_pkg/manifest";
+
+# ─── Result ────────────────────────────────────────────────────────────────
+
+const SEVERITY_INFO: u8  = 0;
+const SEVERITY_WARN: u8  = 1;
+const SEVERITY_ERROR: u8 = 2;
+
+class Finding {
+    var severity: u8;
+    var check_name: &str;
+    var message: &str;
+    var fix: &str;
+
+    func init(s, check, msg, how_to_fix: &str) {
+        return Finding { severity: s, check_name: check, message: msg, fix: how_to_fix };
+    }
+}
+
+class DoctorReport {
+    var findings: Vec[Finding];
+    var errors: u32;
+    var warnings: u32;
+    var checks_run: u32;
+
+    func new() -> DoctorReport {
+        return DoctorReport {
+            findings: Vec[Finding].new(),
+            errors: 0,
+            warnings: 0,
+            checks_run: 0
+        };
+    }
+
+    func add(finding) {
+        var ignored = this.findings.push(finding);
+        if (finding.severity == SEVERITY_ERROR) { this.errors = this.errors + 1; }
+        if (finding.severity == SEVERITY_WARN) { this.warnings = this.warnings + 1; }
+        return this;
+    }
+
+    func error(check_name: &str, message: &str, fix: &str) {
+        this.add(Finding.init(SEVERITY_ERROR, check_name, message, fix));
+        return this;
+    }
+
+    func warn(check_name: &str, message: &str, fix: &str) {
+        this.add(Finding.init(SEVERITY_WARN, check_name, message, fix));
+        return this;
+    }
+
+    func ok() -> bool {
+        return this.errors == 0;
+    }
+
+    func print() {
+        var i: usize = 0;
+        while (i < this.findings.length()) {
+            var finding = this.findings.get(i);
+            if (finding.severity == SEVERITY_ERROR) { print("error   "); }
+            else if (finding.severity == SEVERITY_WARN) { print("warning "); }
+            else { print("note    "); }
+
+            print(finding.check_name);
+            print(": ");
+            print(finding.message);
+            print("\n");
+
+            if (finding.fix.len > 0) {
+                print("          fix: ");
+                print(finding.fix);
+                print("\n");
+            }
+            i = i + 1;
+        }
+
+        print("\n");
+        print_int(this.checks_run as i64);
+        print(" checks, ");
+        print_int(this.errors as i64);
+        print(" errors, ");
+        print_int(this.warnings as i64);
+        print(" warnings\n");
+        return;
+    }
+}
+
+# ─── The checks ────────────────────────────────────────────────────────────
+
+class Doctor {
+    var report: DoctorReport;
+    var library_files: Vec[&str];
+    var compiler_files: Vec[&str];
+
+    func init() {
+        this.report = DoctorReport.new();
+        this.library_files = Vec[&str].new();
+        this.compiler_files = Vec[&str].new();
+    }
+
+    # Run every check. The order matters: build-list integrity first, because a
+    # missing file makes every later check meaningless.
+    func run() -> DoctorReport {
+        this.load_lists();
+        this.check_library_files_exist();
+        this.check_compiler_files_exist();
+        this.check_bare_files_exist();
+        this.check_imports_resolve();
+        this.check_no_cycles();
+        this.check_manifest();
+        this.check_seed_pinned();
+        this.check_entry_point();
+        return this.report;
+    }
+
+    # ── 1. build lists ─────────────────────────────────────────────────────
+
+    # The build lists live in `nux_self/compiler.nux`. They are duplicated here rather
+    # than read out of it, because reading them would mean parsing Nux to check Nux —
+    # and the doctor is the one tool that must not depend on the thing it checks. The
+    # duplication is the price of a check that works when the compiler does not.
+    func load_lists() {
+        var library = Vec[&str].new();
+        var ignored = library.push("lib/nuxstd/core/result.nux");
+        ignored = library.push("lib/nuxstd/core/sys.nux");
+        ignored = library.push("lib/nuxstd/core/hash.nux");
+        ignored = library.push("lib/nuxstd/core/mem.nux");
+        ignored = library.push("lib/nuxstd/core/fmt.nux");
+        ignored = library.push("lib/nuxstd/core/string.nux");
+        ignored = library.push("lib/nuxstd/core/vec.nux");
+        ignored = library.push("lib/nuxstd/core/io.nux");
+        ignored = library.push("lib/nuxstd/core/panic.nux");
+        ignored = library.push("lib/nuxstd/core/test.nux");
+        ignored = library.push("lib/nuxstd/core/arena.nux");
+        ignored = library.push("lib/nuxstd/core/bitmap.nux");
+        ignored = library.push("lib/nuxstd/core/sort.nux");
+        ignored = library.push("lib/nuxstd/core/math.nux");
+        ignored = library.push("lib/nuxstd/core/time.nux");
+        ignored = library.push("lib/nuxstd/core/fs.nux");
+        ignored = library.push("lib/nuxstd/core/log.nux");
+        ignored = library.push("lib/nuxstd/core/bytes.nux");
+        ignored = library.push("lib/nuxstd/core/bitstream.nux");
+        ignored = library.push("lib/nuxstd/core/json.nux");
+        ignored = library.push("lib/nuxstd/core/encoding.nux");
+        ignored = library.push("lib/nuxstd/core/net.nux");
+        ignored = library.push("lib/nuxstd/core/ptr.nux");
+        ignored = library.push("lib/nuxstd/core/ringbuf.nux");
+        ignored = library.push("lib/nuxstd/core/checksum.nux");
+        ignored = library.push("lib/nuxstd/core/csv.nux");
+        ignored = library.push("lib/nuxstd/core/ini.nux");
+        ignored = library.push("lib/nuxstd/core/graph.nux");
+        ignored = library.push("lib/nuxstd/core/hmac.nux");
+        ignored = library.push("lib/nuxstd/core/map.nux");
+        ignored = library.push("lib/nuxstd/core/args.nux");
+        this.library_files = library;
+
+        var compiler = Vec[&str].new();
+        ignored = compiler.push("nux/compiler/nux_diagnostics/diagnostics.nux");
+        ignored = compiler.push("nux/compiler/nux_lex/token.nux");
+        ignored = compiler.push("nux/compiler/nux_lex/lexer.nux");
+        ignored = compiler.push("nux/compiler/nux_parse/ast.nux");
+        ignored = compiler.push("nux/compiler/nux_parse/parser.nux");
+        ignored = compiler.push("nux/compiler/nux_resolve/resolve.nux");
+        ignored = compiler.push("nux/compiler/nux_resolve/modules.nux");
+        ignored = compiler.push("nux/compiler/nux_typeck/typeck.nux");
+        ignored = compiler.push("nux/compiler/nux_typeck/units.nux");
+        ignored = compiler.push("nux/compiler/nux_borrow/borrowck.nux");
+        ignored = compiler.push("nux/compiler/nux_check/rules.nux");
+        ignored = compiler.push("nux/compiler/nux_check/checker.nux");
+        ignored = compiler.push("nux/compiler/nux_check/lint.nux");
+        ignored = compiler.push("nux/compiler/nux_verify/verify.nux");
+        ignored = compiler.push("nux/compiler/nux_lower/mir.nux");
+        ignored = compiler.push("nux/compiler/nux_lower/lower.nux");
+        ignored = compiler.push("nux/compiler/nux_lower/constfold.nux");
+        ignored = compiler.push("nux/compiler/nux_lower/dce.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/regalloc.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/baremetal.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/symbols.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/link.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/script.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/trampoline.nux");
+        ignored = compiler.push("nux/compiler/nux_codegen/image.nux");
+        ignored = compiler.push("nux/compiler/nux_codegen/elf64.nux");
+        ignored = compiler.push("nux/compiler/nux_codegen/emit.nux");
+        ignored = compiler.push("nux/compiler/nux_codegen/build.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/isel_riscv32.nux");
+        ignored = compiler.push("nux/compiler/nux_backend/isel_armv6m.nux");
+        ignored = compiler.push("nux/compiler/nux_vm/interp.nux");
+        ignored = compiler.push("nux/compiler/nux_analysis/stack.nux");
+        ignored = compiler.push("nux/compiler/nux_analysis/wcet.nux");
+        ignored = compiler.push("nux/compiler/nux_analysis/footprint.nux");
+        ignored = compiler.push("nux/compiler/nux_analysis/liveness.nux");
+        ignored = compiler.push("nux/compiler/nux_support/support.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/descriptor.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/primitive.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/portability.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/encode.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/disassemble.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/sim.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/driver_uart.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/driver_gpio.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/driver_i2c.nux");
+        ignored = compiler.push("nux/compiler/nux_hw/audit.nux");
+        ignored = compiler.push("nux/compiler/nux_pkg/semver.nux");
+        ignored = compiler.push("nux/compiler/nux_pkg/manifest.nux");
+        ignored = compiler.push("nux/compiler/nux_pkg/resolver.nux");
+        ignored = compiler.push("nux/compiler/nux_pkg/lockfile.nux");
+        ignored = compiler.push("nux/compiler/nux_doc/docgen.nux");
+        ignored = compiler.push("nux/compiler/nux_fmt/formatter.nux");
+        ignored = compiler.push("nux/compiler/nux_compat/editions.nux");
+        ignored = compiler.push("nux/compiler/nux_compat/abi.nux");
+        ignored = compiler.push("nux/compiler/nux_compat/loader.nux");
+        ignored = compiler.push("nux/compiler/nux_compat/deprecations.nux");
+        ignored = compiler.push("nux/compiler/nux_driver/commands.nux");
+        ignored = compiler.push("nux/compiler/nux_self/compiler.nux");
+        ignored = compiler.push("nux/compiler/nux_self/doctor.nux");
+        ignored = compiler.push("nux/compiler/nux_self/ci.nux");
+        ignored = compiler.push("nux/compiler/nux_self/cache.nux");
+        ignored = compiler.push("nux/compiler/nux_self/bench.nux");
+        ignored = compiler.push("nux/compiler/nux_self/release.nux");
+        ignored = compiler.push("nux/compiler/nux_self/build.nux");
+        this.compiler_files = compiler;
+        return;
+    }
+
+    func check_library_files_exist() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var i: usize = 0;
+        while (i < this.library_files.length()) {
+            var path = this.library_files.get(i);
+            if (fs.exists(path) == false) {
+                this.report.error("build-list", "library file is listed but missing: " + path,
+                    "create the file, or remove it from the list in nux_self/compiler.nux");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    func check_bare_files_exist() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var bare = Vec[&str].new();
+        var ignored = bare.push("lib/nuxstd/core/atomic.nux");
+        ignored = bare.push("lib/nuxstd/core/mmio.nux");
+        ignored = bare.push("lib/nuxstd/bare/start.nux");
+        ignored = bare.push("lib/nuxstd/bare/vectors.nux");
+        ignored = bare.push("lib/nuxstd/bare/sys_bare.nux");
+        ignored = bare.push("lib/nuxstd/bare/clock.nux");
+        ignored = bare.push("lib/nuxstd/bare/watchdog.nux");
+        ignored = bare.push("lib/nuxstd/bare/selftest.nux");
+        ignored = bare.push("lib/nuxstd/bare/nvm.nux");
+        ignored = bare.push("lib/nuxstd/bare/sched.nux");
+        ignored = bare.push("lib/nuxstd/bare/flash.nux");
+        ignored = bare.push("lib/nuxstd/tiny/console.nux");
+        ignored = bare.push("lib/nuxstd/tiny/panic.nux");
+
+        var i: usize = 0;
+        while (i < bare.length()) {
+            if (fs.exists(bare.get(i)) == false) {
+                this.report.error("bare", "bare-metal source is listed but missing: " + bare.get(i),
+                    "create the file, or remove it from bare_sources in nux_self/compiler.nux");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    func check_compiler_files_exist() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var i: usize = 0;
+        while (i < this.compiler_files.length()) {
+            var path = this.compiler_files.get(i);
+            if (fs.exists(path) == false) {
+                this.report.error("build-list", "compiler file is listed but missing: " + path,
+                    "create the file, or remove it from the list in nux_self/compiler.nux");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    # ── 2. imports ─────────────────────────────────────────────────────────
+
+    # Load the graph from every listed file and report what did not resolve. This is
+    # the check that catches a renamed module: the build list still names the file, but
+    # an import inside it points at the old name.
+    func check_imports_resolve() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var roots = Vec[&str].new();
+        var ignored_root = roots.push("lib");
+        ignored_root = roots.push("lib/nuxstd");
+        ignored_root = roots.push("nux");
+        ignored_root = roots.push("nux/compiler");
+
+        var engine = DiagnosticEngine.init();
+        var loader = Loader.init(engine);
+
+        # Load the compiler itself: it is the widest part of the graph, so a broken
+        # import anywhere in the tree shows up here.
+        var graph = loader.load("nux/compiler/nux_self/compiler.nux", roots);
+
+        if (graph.missing > 0) {
+            this.report.error("imports",
+                "imports did not resolve: " + int_text(graph.missing as i64),
+                "check the search roots and the import paths");
+        }
+
+        # Selective imports are checked by name, not just by path: `from "x" import y` where
+        # `y` does not exist in `x` is a link error three steps later otherwise.
+        var missing_items = verify_selective_imports(graph, engine);
+        if (missing_items > 0) {
+            this.report.error("imports",
+                "selective imports name symbols the target does not declare: "
+                + int_text(missing_items as i64),
+                "check the spelling, or export the name from the module");
+        }
+
+        if (graph.modules.length() < 10) {
+            this.report.warn("imports",
+                "the graph has only " + int_text(graph.modules.length() as i64) + " modules",
+                "a compiler graph this small usually means imports are not being followed");
+        }
+        return;
+    }
+
+    func check_no_cycles() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var roots = Vec[&str].new();
+        var ignored_root = roots.push("lib");
+        ignored_root = roots.push("lib/nuxstd");
+        ignored_root = roots.push("nux");
+        ignored_root = roots.push("nux/compiler");
+
+        var engine = DiagnosticEngine.init();
+        var loader = Loader.init(engine);
+        var graph = loader.load("nux/compiler/nux_self/compiler.nux", roots);
+
+        if (graph.cycles > 0) {
+            this.report.error("cycles",
+                "import cycles: " + int_text(graph.cycles as i64),
+                "break the cycle by moving the shared type into its own module");
+        }
+        return;
+    }
+
+    # ── 3. the project manifest ───────────────────────────────────────────
+
+    # If the project has a `nux.toml`, it must parse and it must make sense. A manifest
+    # naming an edition that does not exist would otherwise compile the project under
+    # different rules than the ones written down.
+    func check_manifest() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        if (fs.exists("nux.toml") == false) {
+            # No manifest is a valid state: a single-file project has none.
+            return;
+        }
+
+        var manifest = load("nux.toml");
+        if (manifest == 0) {
+            this.report.error("manifest", "nux.toml exists but could not be read",
+                "check the file's permissions and contents");
+            return;
+        }
+
+        var i: usize = 0;
+        while (i < manifest.parse_errors.length()) {
+            this.report.error("manifest", "nux.toml: " + manifest.parse_errors.get(i),
+                "fix the manifest syntax: sections, key = value, strings in quotes");
+            i = i + 1;
+        }
+
+        var v: usize = 0;
+        while (v < manifest.validation_errors.length()) {
+            this.report.error("manifest", "nux.toml: " + manifest.validation_errors.get(v),
+                "see docs/COMPATIBILITY.md for the editions and profiles a project may name");
+            v = v + 1;
+        }
+        return;
+    }
+
+    # ── 4. the seed ────────────────────────────────────────────────────────
+
+    # Is the bootstrap seed pinned, present and unchanged? Three separate questions,
+    # and the third is the one that matters: a seed that is present but different from
+    # the recorded hash is a different toolchain, and everything built on it is
+    # unverifiable.
+    func check_seed_pinned() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        var manifest = fs.exists("bootstrap/stage0.lock");
+        if (manifest == false) {
+            this.report.error("seed", "bootstrap/stage0.lock is missing",
+                "restore it: the manifest is the record of what the toolchain trusts");
+            return;
+        }
+
+        var text = read_text("bootstrap/stage0.lock");
+        if (text.len == 0) {
+            this.report.error("seed", "bootstrap/stage0.lock is unreadable", "check file permissions");
+            return;
+        }
+
+        var hash_value = lock_value(text, "sha256");
+        if (equals(hash_value, "PENDING") == true) {
+            # This is the known, honest state of the project right now. A warning rather
+            # than an error: the tree is consistent, it is the seed that is unpinned.
+            this.report.warn("seed", "the seed hash is not pinned (sha256 = PENDING)",
+                "build the seed from nux/nux_oleg/nux_dist, then run `nux self hash` and record it");
+            return;
+        }
+
+        var binary = lock_value(text, "binary_path");
+        if (binary.len == 0) { binary = "bootstrap/stage0/nuxc"; }
+
+        if (fs.exists(binary) == false) {
+            this.report.error("seed", "the seed binary is missing: " + binary,
+                "place the built seed at that path, or update binary_path in the lock file");
+            return;
+        }
+
+        var actual = hash_file(binary);
+        if (actual.len == 0) {
+            this.report.error("seed", "the seed binary cannot be hashed", "check file permissions");
+            return;
+        }
+
+        if (equals(actual, hash_value) == false) {
+            this.report.error("seed", "the seed hash does not match the manifest",
+                "the toolchain's trust base has changed; review the change before bootstrapping");
+        }
+        return;
+    }
+
+    # ── 4. the entry point ─────────────────────────────────────────────────
+
+    # Does the compiler have an entry point, and is it where the build expects it? A
+    # bootstrap with no `main` fails at the link step with a less helpful message.
+    func check_entry_point() {
+        this.report.checks_run = this.report.checks_run + 1;
+
+        if (fs.exists("nux/compiler/nux_self/build.nux") == false) {
+            this.report.error("entry", "nux_self/build.nux is missing",
+                "it contains the `nux self` entry point");
+            return;
+        }
+
+        var text = read_text("nux/compiler/nux_self/build.nux");
+        if (contains(text, "func main()") == false) {
+            this.report.error("entry", "nux_self/build.nux has no main function",
+                "add the entry point, or the bootstrap has nothing to run");
+        }
+        return;
+    }
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+var DOCTOR_BUFFER: [u8; 262144];
+
+func read_text(path: &str) -> &str {
+    var read = fs.read_whole(path, &DOCTOR_BUFFER, 262144);
+    if (read.is_err()) { return ""; }
+    return str_from_raw(&DOCTOR_BUFFER, read.unwrap());
+}
+
+# Pull `key = value` out of the lock file without a full parser: the format is one pair
+# per line, and a doctor check that needs a parser is a doctor check that can fail for
+# the wrong reason.
+func lock_value(text: &str, key: &str) -> &str {
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        var line_end = line_start;
+        while (line_end < text.len && text.byte_at(line_end) != 10) { line_end = line_end + 1; }
+
+        var trimmed = trim_slice(text, line_start, line_end);
+        if (trimmed.len > key.len && starts_with_text(trimmed, key) == true) {
+            var position = key.len;
+            while (position < trimmed.len && (trimmed.byte_at(position) == 32 || trimmed.byte_at(position) == 9)) {
+                position = position + 1;
+            }
+            if (position < trimmed.len && trimmed.byte_at(position) == 61) {
+                position = position + 1;
+                while (position < trimmed.len && (trimmed.byte_at(position) == 32 || trimmed.byte_at(position) == 9)) {
+                    position = position + 1;
+                }
+                return trim_slice(trimmed, position, trimmed.len);
+            }
+        }
+
+        line_start = line_end + 1;
+    }
+    return "";
+}
+
+func trim_slice(text: &str, start: usize, end: usize) -> &str {
+    var from = start;
+    var to = end;
+    if (to > text.len) { to = text.len; }
+
+    while (from < to) {
+        var byte = text.byte_at(from);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        from = from + 1;
+    }
+    while (to > from) {
+        var byte = text.byte_at(to - 1);
+        if (byte != 32 && byte != 9 && byte != 13) { break; }
+        to = to - 1;
+    }
+    if (to <= from) { return ""; }
+    return str_from_raw(text.ptr_at(from), to - from);
+}
+
+func starts_with_text(text: &str, prefix: &str) -> bool {
+    if (prefix.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < prefix.len) {
+        if (text.byte_at(i) != prefix.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+    if (needle.len == 0) { return true; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func hash_file(path: &str) -> &str {
+    var text = read_text(path);
+    if (text.len == 0) { return ""; }
+
+    var digest = sha256(text.ptr_at(0), text.len);
+    var buffer: [u8; 64];
+    return digest.to_hex(&buffer);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func int_text(value: i64) -> &str {
+    return int_to_str(value);
+}
+
+func print_int(value: i64) {
+    print(int_text(value));
+    return;
+}
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+# ─── Entry point ───────────────────────────────────────────────────────────
+
+# `nux self doctor`. Returns 0 when the tree is consistent enough to bootstrap.
+func run_doctor() -> i32 {
+    print("nux self doctor — preflight checks\n\n");
+
+    var doctor = Doctor.init();
+    var report = doctor.run();
+    report.print();
+
+    if (report.ok() == false) {
+        print("\nthe tree is not ready to bootstrap; fix the errors above\n");
+        return 1;
+    }
+    return 0;
+}

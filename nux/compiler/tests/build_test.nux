@@ -1,0 +1,311 @@
+# build_test.nux — does a module become an image that loads back
+#
+# The build path is the one place where every earlier module meets: allocation, encoding, symbols, section layout, the
+# image format, the checksum and the target's memory limits. So the test that matters is the round trip — build an
+# image, load it back with the real loader, and check that what came out is what went in.
+#
+#   nux run nux/compiler/tests/build_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_lower/mir";
+import "nux_codegen/build";
+import "nux_compat/loader";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("build suite\n");
+
+    test_builds_an_image();
+    test_refuses_unencodable();
+    test_refuses_missing_entry();
+    test_refuses_overflow();
+    test_checksum_is_stable();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── MIR helpers ───────────────────────────────────────────────────────────
+
+func make_value(id: i64, type_name: &str) {
+    return MirValue.init(id, type_name);
+}
+
+func make_inst(op: u8, dst, a, b, imm) {
+    var span = new Span();
+    span.init(0, 0, 0);
+
+    var inst = MirInst.init(op, span);
+    inst.dst = dst;
+    inst.a = a;
+    inst.b = b;
+    inst.imm = imm;
+    return inst;
+}
+
+# A function that adds two values and returns. Small enough to check by hand, real enough to exercise the path.
+func build_add_function(name: &str) {
+    var function = MirFunction.init(name);
+    var block = BasicBlock.init(0);
+
+    var a = make_value(1, "i32");
+    var b = make_value(2, "i32");
+    var sum = make_value(3, "i32");
+
+    var ignored_params = function.params.push(a);
+    ignored_params = function.params.push(b);
+
+    var ignored_add = block.insts.push(make_inst(OP_ADD, sum, a, b, 0));
+    var ignored_ret = block.insts.push(make_inst(OP_RET, 0, sum, 0, 0));
+
+    var ignored_block = function.blocks.push(block);
+    return function;
+}
+
+# A target with room for what these tests build, and the flash base the entry address is computed from.
+func small_target() {
+    return target_from_descriptor("test-part", "riscv32", 0x08000000, 0x08000000, 65536,
+        0x20000000, 8192);
+}
+
+# ── 1. a module becomes an image, and the image loads back ───────────────
+func test_builds_an_image() {
+    var module = MirModule.init();
+    var ignored = module.functions.push(build_add_function("main"));
+
+    var options = BuildOptions.init("riscv32", "main");
+    var target = small_target();
+
+    var result = build_module(module, options, target);
+
+    check(result.ok == true, "the module builds");
+    if (result.ok == false) {
+        print("    problem: ");
+        print(result.problem);
+        print("\n");
+        return;
+    }
+
+    check_int(result.function_count as i64, 1, "one function is emitted");
+    check_int(result.code_bytes as i64, 12, "three RISC-V instructions of code");
+
+    # The entry address is the flash base plus the entry symbol's offset, which for the first function is zero.
+    var image = result.image;
+    check_int(image.entry_address as i64, 0x08000000, "the entry address is the flash base");
+
+    # The image encodes to ELF, and the header is the one the loader expects.
+    var elf = to_elf(image);
+    check(elf.is_ok() == true, "the image encodes as ELF");
+
+    if (elf.is_ok() == true) {
+        var bytes = elf.unwrap();
+        check(bytes.length() > 64, "the ELF is longer than its header");
+
+        # Load it back with the real loader: writer and reader agreeing is the contract of the format.
+        var loaded = load(bytes, bytes.length());
+        check(loaded.is_ok() == true, "the loader accepts what the builder produced");
+
+        if (loaded.is_ok() == true) {
+            var reloaded = loaded.unwrap();
+            check_int(reloaded.header.format_version as i64, FORMAT_VERSION as i64,
+                "the format version round-trips");
+            check(reloaded.text_length > 0, "the text section comes back");
+        }
+    }
+}
+
+# ── 2. an operation with no encoding stops the build ─────────────────────
+func test_refuses_unencodable() {
+    var function = MirFunction.init("main");
+    var block = BasicBlock.init(0);
+
+    var a = make_value(1, "i32");
+    var b = make_value(2, "i32");
+    var sum = make_value(3, "i32");
+
+    # A checked add needs a trap path the emitter does not synthesise. Building anyway would ship an unchecked add and
+    # silently drop the check the language promises.
+    var ignored_add = block.insts.push(make_inst(OP_ADD_CHECKED, sum, a, b, 0));
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var result = build_module(module, BuildOptions.init("riscv32", "main"), small_target());
+
+    check(result.ok == false, "a module with an unencodable operation does not build");
+    if (result.ok == false) {
+        check(contains(result.problem, "add_checked") == true,
+            "and the failure names the operation");
+    }
+}
+
+# ── 3. an entry symbol the module does not define ────────────────────────
+func test_refuses_missing_entry() {
+    var module = MirModule.init();
+    var ignored = module.functions.push(build_add_function("helper"));
+
+    # The options ask for `main`, which nothing defines. An image with an undefined entry point is a file that
+    # programs fine and jumps to zero.
+    var options = BuildOptions.init("riscv32", "main");
+    var result = build_module(module, options, small_target());
+
+    check(result.ok == false, "a missing entry symbol stops the build");
+    if (result.ok == false) {
+        check(contains(result.problem, "main") == true, "and the failure names the symbol");
+    }
+}
+
+# ── 4. an image that does not fit the part ───────────────────────────────
+func test_refuses_overflow() {
+    var module = MirModule.init();
+
+    # Twelve functions of twelve bytes each is 144 bytes, which will not fit a 64-byte part.
+    var i: usize = 0;
+    while (i < 12) {
+        var ignored = module.functions.push(build_add_function("f" + int_text(i as i64)));
+        i = i + 1;
+    }
+
+    var tiny = target_from_descriptor("tiny", "riscv32", 0x08000000, 0x08000000, 64,
+        0x20000000, 256);
+
+    var result = build_module(module, BuildOptions.init("riscv32", "f0"), tiny);
+
+    check(result.ok == false, "an image larger than flash does not build");
+    if (result.ok == false) {
+        # The message has to say what overflowed, or the developer has to guess between flash, RAM and entry.
+        check(result.problem.len > 0, "and the failure explains itself");
+    }
+}
+
+# ── 5. the checksum describes the bytes, not the run ─────────────────────
+func test_checksum_is_stable() {
+    var module = MirModule.init();
+    var ignored = module.functions.push(build_add_function("main"));
+
+    var first = build_module(module, BuildOptions.init("riscv32", "main"), small_target());
+    var second = build_module(module, BuildOptions.init("riscv32", "main"), small_target());
+
+    check(first.ok == true && second.ok == true, "both builds succeed");
+    if (first.ok == true && second.ok == true) {
+        check_int(first.checksum as i64, second.checksum as i64,
+            "the same module produces the same checksum");
+
+        # A different architecture must produce a different checksum, or the checksum is not describing the bytes.
+        var thumb = build_module(module, BuildOptions.init("armv6m", "main"), small_target());
+        if (thumb.ok == true) {
+            check(thumb.checksum != first.checksum,
+                "a different architecture produces a different checksum");
+        }
+    }
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func int_text(value: i64) -> &str {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    return str_from_raw(&scratch, position);
+}
+
+func print_int(value: i64) {
+    print(int_text(value));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

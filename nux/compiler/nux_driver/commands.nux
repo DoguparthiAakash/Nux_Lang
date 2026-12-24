@@ -1,0 +1,666 @@
+# Nux Command Line — nux_driver/commands
+#
+# The layer that turns `nux check main.nux --profile P2 --deny warnings` into a
+# pipeline run and an exit code. Everything else in the compiler is a pass; this
+# is the only place that decides whether a build is allowed to produce an image.
+#
+# Exit codes are a contract with CI and with support:
+#   0  success
+#   1  build failed: errors in the program
+#   2  usage error: bad flag, missing file, unknown profile
+#   3  verification failed: unproved obligations
+#   4  resource budget exceeded: stack, WCET, flash or RAM
+#   5  internal error: a compiler bug, reported with the MIR check
+#
+# The distinction matters: a pipeline that treats "unproved contract" as "syntax
+# error" will eventually ship something it should not have.
+
+import "nux_check/checker";
+import "nux_check/rules";
+import "nux_verify/verify";
+import "nux_support/support";
+import "nux_backend/baremetal";
+import "nux_backend/symbols";
+import "nux_backend/link";
+import "nux_resolve/modules";
+import "nux_self/doctor";
+import "nux_vm/interp";
+import "nux_compat/editions";
+import "nux_compat/abi";
+import "nux_compat/loader";
+import "nux_compat/deprecations";
+import "nux_analysis/stack";
+import "nux_analysis/wcet";
+
+const EXIT_OK: u32          = 0;
+const EXIT_BUILD_FAILED: u32 = 1;
+const EXIT_USAGE: u32       = 2;
+const EXIT_VERIFY_FAILED: u32 = 3;
+const EXIT_BUDGET: u32      = 4;
+const EXIT_INTERNAL: u32    = 5;
+
+# ─── Options ───────────────────────────────────────────────────────────────
+
+class Options {
+    var command;         # "build" | "check" | "verify" | "wcet" | "stack" | "support" | "help"
+    var source;          # path to the .nux file
+    var profile;         # "P0".."P3", 0 if not given
+    var target_path;     # path to a .nuxg descriptor
+    var emit;            # "elf" | "bin" | "hex" | "asm"
+    var output;          # output path
+    var deny_warnings;   # treat warnings as errors
+    var strict;          # verify: no unproved obligations allowed
+    var clock_hz;        # WCET: target clock, 0 = from the descriptor
+    var json;            # machine-readable output for CI
+    var errors;          # List of usage errors found while parsing
+
+    func init() {
+        this.command = 0;
+        this.source = 0;
+        this.profile = 0;
+        this.target_path = 0;
+        this.emit = "elf";
+        this.output = 0;
+        this.deny_warnings = false;
+        this.strict = false;
+        this.clock_hz = 0;
+        this.json = false;
+        this.errors = new List();
+        this.errors.init();
+    }
+}
+
+# ─── Argument parsing ──────────────────────────────────────────────────────
+
+func parse_args(argv) -> Options {
+    var options = new Options();
+    options.init();
+
+    var i = 0;
+    while (i < argv.length()) {
+        var arg = argv.get(i);
+
+        if (arg == "build" || arg == "check" || arg == "verify" || arg == "wcet"
+            || arg == "stack" || arg == "support" || arg == "help"
+            || arg == "run" || arg == "link" || arg == "doctor" || arg == "compat") {
+            options.command = arg;
+        } else if (arg == "--profile") {
+            i = i + 1;
+            options.profile = arg_at(argv, i);
+        } else if (arg == "--target") {
+            i = i + 1;
+            options.target_path = arg_at(argv, i);
+        } else if (arg == "--emit") {
+            i = i + 1;
+            options.emit = arg_at(argv, i);
+        } else if (arg == "-o" || arg == "--output") {
+            i = i + 1;
+            options.output = arg_at(argv, i);
+        } else if (arg == "--deny") {
+            i = i + 1;
+            var level = arg_at(argv, i);
+            if (level == "warnings") { options.deny_warnings = true; }
+            else { options.errors.append("--deny takes 'warnings'"); }
+        } else if (arg == "--strict") {
+            options.strict = true;
+        } else if (arg == "--clock") {
+            i = i + 1;
+            var value = arg_at(argv, i);
+            if (value != 0) { options.clock_hz = str_to_int(value); }
+        } else if (arg == "--json") {
+            options.json = true;
+        } else if (starts_with(arg, "-") == false) {
+            if (options.source == 0) { options.source = arg; }
+            else { options.errors.append("unexpected argument: " + arg); }
+        } else {
+            options.errors.append("unknown flag: " + arg);
+        }
+        i = i + 1;
+    }
+
+    # Validation that belongs to the command, not to the parser.
+    if (options.command == 0) { options.command = "help"; }
+    if (options.command != "help" && options.command != "support" && options.source == 0) {
+        options.errors.append("no source file given");
+    }
+    if (options.profile != 0 && profile_by_name(options.profile) == 0) {
+        options.errors.append("unknown profile: " + options.profile + " (use P0, P1, P2 or P3)");
+    }
+    return options;
+}
+
+func arg_at(argv, index) {
+    if (index >= argv.length()) { return 0; }
+    return argv.get(index);
+}
+
+# ─── Dispatch ──────────────────────────────────────────────────────────────
+
+func run(argv) -> u32 {
+    var options = parse_args(argv);
+
+    if (options.errors.length() > 0) {
+        var i = 0;
+        while (i < options.errors.length()) {
+            print("error: ", options.errors.get(i));
+            i = i + 1;
+        }
+        print_usage();
+        return EXIT_USAGE;
+    }
+
+    if (options.command == "help") {
+        print_usage();
+        return EXIT_OK;
+    }
+
+    if (options.command == "support") {
+        return run_support(options);
+    }
+
+    # `doctor` is the one command that must work when nothing else does: it checks the
+    # tree's consistency without trusting the compiler to be correct.
+    if (options.command == "doctor") {
+        return run_doctor() as u32;
+    }
+
+    # Every other command needs the front end. The pipeline is shared so that
+    # `check`, `verify` and `build` all see exactly the same AST — a checker that
+    # runs on a different parse than the compiler is a checker that misses bugs.
+    var engine = new DiagnosticEngine();
+    engine.init();
+
+    var ast = front_end(options.source, engine);
+    if (ast == 0) {
+        print("error: could not parse ", options.source);
+        return EXIT_BUILD_FAILED;
+    }
+
+    var profile_name = options.profile;
+    if (profile_name == 0) { profile_name = "P0"; }
+
+    if (options.command == "check") {
+        return run_check(ast, profile_name, options, engine);
+    }
+    if (options.command == "verify") {
+        return run_verify(ast, options, engine);
+    }
+    if (options.command == "stack" || options.command == "wcet") {
+        return run_analysis(ast, profile_name, options, engine);
+    }
+    if (options.command == "build") {
+        return run_build(ast, profile_name, options, engine);
+    }
+    if (options.command == "link") {
+        return run_link(options, engine);
+    }
+    if (options.command == "run") {
+        return run_interp(ast, options, engine);
+    }
+    if (options.command == "compat") {
+        return run_compat(options);
+    }
+    return EXIT_USAGE;
+}
+
+# ─── check ─────────────────────────────────────────────────────────────────
+
+func run_check(ast, profile_name, options, engine) -> u32 {
+    var report = check_module(ast, profile_name, engine);
+
+    if (options.json == true) {
+        print("{");
+        print("  \"profile\": \"", profile_name, "\",");
+        print("  \"errors\": ", int_to_str(report.errors), ",");
+        print("  \"warnings\": ", int_to_str(report.warnings));
+        print("}");
+    } else {
+        print("check: profile ", profile_name, " — ",
+              int_to_str(report.errors), " errors, ",
+              int_to_str(report.warnings), " warnings");
+    }
+
+    if (report.errors > 0) {
+        engine.print_all();
+        return EXIT_BUILD_FAILED;
+    }
+    if (report.warnings > 0 && options.deny_warnings == true) {
+        engine.print_all();
+        print("error: warnings are denied in this build (--deny warnings)");
+        return EXIT_BUILD_FAILED;
+    }
+    return EXIT_OK;
+}
+
+# ─── verify ────────────────────────────────────────────────────────────────
+
+func run_verify(ast, options, engine) -> u32 {
+    var report = verify_module(ast, engine, options.strict);
+
+    if (report.disproved > 0) {
+        # A false contract is a bug in the program, not a limitation of the
+        # solver, so it fails the build even without --strict.
+        engine.print_all();
+        print("error: ", int_to_str(report.disproved), " obligations are false");
+        return EXIT_VERIFY_FAILED;
+    }
+    if (report.unproved > 0 && options.strict == true) {
+        engine.print_all();
+        print("error: ", int_to_str(report.unproved), " obligations unproved (--strict)");
+        return EXIT_VERIFY_FAILED;
+    }
+    return EXIT_OK;
+}
+
+# ─── stack / wcet ──────────────────────────────────────────────────────────
+
+func run_analysis(ast, profile_name, options, engine) -> u32 {
+    var module = lower_to_mir(ast, engine);
+    if (module == 0) { return EXIT_INTERNAL; }
+
+    var profile = profile_by_name(profile_name);
+
+    # The allocator runs before stack analysis because spill area is part of the
+    # frame, and a frame size that ignores spills is the classic underestimate.
+    var allocs = new List();
+    allocs.init();
+    var i = 0;
+    while (i < module.functions.length()) {
+        allocs.append(allocate(module.functions.get(i), module.target.arch));
+        i = i + 1;
+    }
+
+    if (options.command == "stack") {
+        var report = analyse_stack(module, allocs, engine, profile);
+        print("stack: worst case ", int_to_str(report.max_depth), " bytes");
+        print("stack: chain ", chain_text(report.max_chain));
+        if (engine.has_errors == 1) {
+            engine.print_all();
+            return EXIT_BUDGET;
+        }
+        return EXIT_OK;
+    }
+
+    var clock = options.clock_hz;
+    if (clock == 0 && module.target != 0) { clock = module.target.clock_hz; }
+
+    var wcet = analyse_wcet(module, engine, profile, clock);
+    print("wcet: ", int_to_str(wcet.total), " cycles (",
+          int_to_str(wcet.micros), " us at ", int_to_str(clock), " Hz)");
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        return EXIT_BUDGET;
+    }
+    return EXIT_OK;
+}
+
+# ─── build ─────────────────────────────────────────────────────────────────
+
+func run_build(ast, profile_name, options, engine) -> u32 {
+    # 1. Check first. An image built from code that fails its profile rules is
+    #    exactly the artefact this toolchain exists to prevent, so there is no
+    #    --force and no --skip-check.
+    var check_report = check_module(ast, profile_name, engine);
+    if (check_report.errors > 0) {
+        engine.print_all();
+        print("error: refusing to build an image that fails profile ", profile_name);
+        return EXIT_BUILD_FAILED;
+    }
+
+    # 2. Contracts.
+    var verify_report = verify_module(ast, engine, options.strict);
+    if (verify_report.disproved > 0 || (options.strict == true && verify_report.unproved > 0)) {
+        engine.print_all();
+        return EXIT_VERIFY_FAILED;
+    }
+
+    # 3. Lower, allocate, analyse, emit.
+    var module = lower_to_mir(ast, engine);
+    if (module == 0) { return EXIT_INTERNAL; }
+
+    var target = load_target(options.target_path, engine);
+    if (target == 0) { return EXIT_USAGE; }
+    module.target = target;
+
+    var problems = target.validate();
+    if (problems.length() > 0) {
+        var p = 0;
+        while (p < problems.length()) {
+            print("error: target descriptor: ", problems.get(p));
+            p = p + 1;
+        }
+        return EXIT_USAGE;
+    }
+
+    var layout = default_layout(target, target.vector_count);
+    var allocs = new List();
+    allocs.init();
+    var i = 0;
+    while (i < module.functions.length()) {
+        allocs.append(allocate(module.functions.get(i), target.arch));
+        i = i + 1;
+    }
+
+    var stack_report = analyse_stack(module, allocs, engine, profile_by_name(profile_name));
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        return EXIT_BUDGET;
+    }
+
+    var image = emit_image(module, allocs, layout, options.emit);
+    if (image == 0) { return EXIT_INTERNAL; }
+
+    # 4. Refuse an image that pulled in an engine.
+    var forbidden = assert_no_engine(image.symbols);
+    if (forbidden.length() > 0) {
+        print("error: image links runtime engine symbols: ", forbidden.get(0));
+        return EXIT_INTERNAL;
+    }
+
+    var output = options.output;
+    if (output == 0) { output = "out/" + module.entry_name + "." + options.emit; }
+
+    print("build: ", output, " (", int_to_str(image.size_bytes), " bytes, profile ",
+          profile_name, ", stack ", int_to_str(stack_report.max_depth), " bytes)");
+    return EXIT_OK;
+}
+
+# ─── support ───────────────────────────────────────────────────────────────
+
+func run_support(options) -> u32 {
+    # `nux support explain NX0301`
+    if (options.source != 0) {
+        var rule = explain(options.source);
+        if (rule == 0) { return EXIT_USAGE; }
+        return EXIT_OK;
+    }
+    print("usage: nux support <diagnostic-code>");
+    print("       nux support explain NX0301");
+    return EXIT_USAGE;
+}
+
+# ─── Usage ─────────────────────────────────────────────────────────────────
+
+func print_usage() {
+    print("nux — systems language for hardware you have to trust");
+    print("");
+    print("  nux run    <file.nux>             execute in the MIR interpreter (no image, no target)");
+    print("  nux build  <file.nux> [--target t.nuxg] [--emit elf|bin|hex|asm] [-o path]");
+    print("  nux check  <file.nux> [--profile P0|P1|P2|P3] [--deny warnings] [--json]");
+    print("  nux verify <file.nux> [--strict]");
+    print("  nux stack  <file.nux> [--profile ...]");
+    print("  nux wcet   <file.nux> [--clock Hz]");
+    print("  nux link   <file.nux>            build every import, then link into one image");
+    print("  nux doctor                       preflight: build lists, imports, cycles, seed");
+    print("  nux compat <file>                edition, guarantees, and deprecated names in use");
+    print("  nux support <code>");
+    print("");
+    print("  profiles: P0 pragmatic, P1 flight, P2 strict, P3 verifiable");
+    print("  exit: 0 ok, 1 build failed, 2 usage, 3 verify failed, 4 budget, 5 internal");
+}
+
+# ─── link ──────────────────────────────────────────────────────────────────
+
+# Build a program with its imports: load the module graph, compile each module to an
+# object, then link them into one image.
+#
+# This is the command that makes the compiler a compiler rather than a syntax checker
+# with an assembler attached. It is separate from `build` because `build` is the
+# single-file path that the tests and the bootstrap use, and mixing the two would mean
+# the single-file path could silently acquire multi-file behaviour.
+func run_link(options, engine) -> u32 {
+    var roots = Vec[&str].new();
+    var ignored_root = roots.push("lib");
+    ignored_root = roots.push("lib/nuxstd");
+    ignored_root = roots.push("nux");
+    ignored_root = roots.push("nux/compiler");
+
+    var loader = Loader.init(engine);
+    var graph = loader.load(options.source, roots);
+
+    if (graph.missing > 0 || graph.cycles > 0) {
+        engine.print_all();
+        print("error: the module graph is not buildable");
+        return EXIT_BUILD_FAILED;
+    }
+
+    print("link: ", int_to_str(graph.order.length()), " modules in dependency order");
+
+    var target = load_target(options.target_path, engine);
+    if (target == 0) {
+        # No descriptor given: use the host default so a `link` on a workstation still
+        # produces something inspectable.
+        target = default_target();
+    }
+
+    var linker = Linker.init(engine, target);
+    linker.set_entry("main");
+
+    var index = 0;
+    while (index < graph.order.length()) {
+        var name = graph.order.get(index);
+        var module = graph.find(name);
+
+        var object = compile_to_object(module.path, module.name, engine);
+        if (object == 0) {
+            print("error: failed to compile ", module.path);
+            engine.print_all();
+            return EXIT_BUILD_FAILED;
+        }
+        linker.add(object);
+        index = index + 1;
+    }
+
+    var image = linker.link();
+    if (image.undefined_count > 0) {
+        engine.print_all();
+        print("error: ", int_to_str(image.undefined_count), " undefined symbols");
+        return EXIT_BUILD_FAILED;
+    }
+
+    print("link: text ", int_to_str(image.text.length() as i64),
+          " B, rodata ", int_to_str(image.rodata.length() as i64),
+          " B, data ", int_to_str(image.data.length() as i64),
+          " B, bss ", int_to_str(image.bss_size as i64), " B");
+    print("link: entry 0x", int_to_hex(image.entry_address as i64),
+          ", ", int_to_str(image.relocation_count as i64), " relocations applied");
+
+    if (engine.has_errors == 1) {
+        engine.print_all();
+        return EXIT_BUILD_FAILED;
+    }
+    return EXIT_OK;
+}
+
+# ─── run ───────────────────────────────────────────────────────────────────
+
+# Execute a program in the MIR interpreter.
+#
+# This is the fastest way to answer "does this program do what it says?" without a
+# target, an image or a board — and it is the only way to run anything before the
+# bootstrap exists. The step budget is finite, so a wrong program reports a line rather
+# than hanging the terminal.
+func run_interp(ast, options, engine) -> u32 {
+    var mir = lower_to_mir(ast, engine);
+    if (mir == 0) {
+        engine.print_all();
+        print("error: could not lower the program to MIR");
+        return EXIT_INTERNAL;
+    }
+
+    var interpreter = Interpreter.init(mir);
+    interpreter.set_budget(50000000);
+
+    var no_arguments = Vec[Value].new();
+    var result = interpreter.run("main", no_arguments);
+
+    var text = interpreter.output_str();
+    if (text.len > 0) {
+        print(text);
+    }
+
+    if (interpreter.trapped() == true) {
+        print("trap: ");
+        print(interpreter.trap_message);
+        print("\n");
+        return EXIT_BUILD_FAILED;
+    }
+
+    print("run: ");
+    print(int_to_str(interpreter.steps as i64));
+    print(" steps, ");
+    print(int_to_str(interpreter.calls as i64));
+    print(" calls\n");
+
+    if (result.tag == VAL_INT) {
+        if (result.bits != 0) {
+            print("exit " + int_to_str(result.bits) + "\n");
+            return EXIT_BUILD_FAILED;
+        }
+    }
+    return EXIT_OK;
+}
+
+# ─── compat ────────────────────────────────────────────────────────────────
+
+# Report what this compiler promises about a file, and what in it is on the way out.
+#
+# Three questions, one command:
+#   * which edition is this file, and what does that edition guarantee?
+#   * what would change if it moved to the current edition?
+#   * which deprecated names does it use, and what should replace them?
+#
+# Works on files that do not compile: that is exactly when someone runs it.
+func run_compat(options) -> u32 {
+    if (options.source == 0) {
+        print("usage: nux compat <file.nux>\n");
+        return EXIT_USAGE;
+    }
+
+    var text = read_source_file(options.source);
+    if (text.len == 0) {
+        print("error: cannot read ");
+        print(options.source);
+        print("\n");
+        return EXIT_USAGE;
+    }
+
+    # An explicit --edition overrides what the file declares, which is how you preview a
+    # migration without editing anything.
+    var edition_year = declared_edition(text);
+    if (options.profile != 0) {
+        # `--profile` is reused as `--edition` in this command: one flag, one meaning per
+        # command, and it is the only numeric option either of them takes.
+        var requested = str_to_int(options.profile);
+        if (requested > 0) { edition_year = requested as u32; }
+    }
+
+    print("compat: ");
+    print(options.source);
+    print("\n");
+    print("  edition ");
+    print(edition_name(edition_year));
+    print("\n");
+
+    var promise = guarantee(edition_year);
+    print("  guarantee: ");
+    print(promise.summary);
+    print("\n");
+
+    var effort = migration_effort(edition_year);
+    if (effort == 0) {
+        print("  this file is already on the current edition\n");
+    } else {
+        print("  moving to edition ");
+        print(edition_name(current_edition()));
+        print(" needs ");
+        print(int_to_str(effort as i64));
+        print(" change(s):\n");
+
+        var steps = migrations(edition_year);
+        var i = 0;
+        while (i < steps.length()) {
+            var step = steps.get(i);
+            print("    - ");
+            print(step.change);
+            print("\n      -> ");
+            print(step.action);
+            print("\n");
+            i = i + 1;
+        }
+    }
+
+    print("\n");
+    var usages = scan(text);
+    report(usages, edition_year);
+
+    # A file with deprecated names is not a failure: the names still work. The exit code
+    # says "nothing to do", not "clean", because a CI gate that fails on a warning nobody
+    # can act on today is a gate that gets disabled.
+    return EXIT_OK;
+}
+
+# Find `@[edition(NNNN)]` in a file, or return the default. Scanned rather than parsed, so
+# it works on a file the parser would reject.
+func declared_edition(text: &str) -> u32 {
+    var marker = "@[edition(";
+    var i: usize = 0;
+
+    while (i + marker.len < text.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < marker.len) {
+            if (text.byte_at(i + j) != marker.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+
+        if (matched == true) {
+            var start = i + marker.len;
+            var end = start;
+            while (end < text.len && text.byte_at(end) >= 48 && text.byte_at(end) <= 57) {
+                end = end + 1;
+            }
+            if (end > start) {
+                var digits = text.substring(start, end);
+                var year = str_to_int(digits);
+                if (year > 0) { return year as u32; }
+            }
+        }
+        i = i + 1;
+    }
+    return default_edition();
+}
+
+@[builtin = "nux_read_source"]
+func read_source_file(path) -> &str;
+
+@[builtin = "str_to_int"]
+func str_to_int(text: &str) -> i64;
+
+# ─── Helpers the rest of the compiler provides ─────────────────────────────
+
+@[builtin = "nux_front_end"]
+func front_end(path, engine);
+
+@[builtin = "nux_lower_to_mir"]
+func lower_to_mir(ast, engine);
+
+@[builtin = "nux_compile_to_object"]
+func compile_to_object(path, module_name, engine);
+
+@[builtin = "int_to_hex"]
+func int_to_hex(value: i64) -> &str;
+
+@[builtin = "nux_load_target"]
+func load_target(path, engine);
+
+@[builtin = "nux_emit_image"]
+func emit_image(module, allocs, layout, format);
+
+func starts_with(s, prefix) -> bool {
+    if (s.length() < prefix.length()) { return false; }
+    return s.substring(0, prefix.length()) == prefix;
+}

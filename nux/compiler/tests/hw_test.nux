@@ -1,0 +1,343 @@
+# hw_test.nux — hardware described as data, and what that buys
+#
+# The claim under test: a new part is a description, not a port. That is only true if the description is checked,
+# if capabilities are queried rather than assumed, and if an emulation is stated rather than hidden. So the tests
+# are about the refusals and the caveats, not the happy path.
+#
+#   nux run nux/compiler/tests/hw_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_hw/descriptor";
+import "nux_hw/primitive";
+import "nux_hw/portability";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("hardware description suite\n");
+
+    test_region_overlap();
+    test_register_alignment();
+    test_field_overlap();
+    test_validation();
+    test_capabilities();
+    test_emulation_cost();
+    test_portability();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# A small but complete machine, so the tests are about logic rather than about a specific part.
+func sample_machine(name: &str, arch: &str, native_ops) {
+    var machine = MachineDescription.init(name, arch);
+    machine.word_bits = 32;
+    machine.clock_hz = 16000000;
+    machine.vector_count = 32;
+
+    var ignored_flash = machine.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x08000000, 262144, "flash", false, true));
+    var ignored_ram = machine.add_region(
+        MemoryRegion.init(REGION_RAM, 0x20000000, 32768, "ram", true, false));
+    var ignored_periph = machine.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x40000000, 65536, "peripherals", false, false));
+
+    var uart = PeripheralSpec.init("uart", 0x40004000, 5);
+    var status = RegisterSpec.init("STATUS", 0x00, 32, 0);
+    var ignored_ready = status.add_field("READY", 0x01, 0);
+    var ignored_added = uart.add(status);
+    var ignored_uart = machine.add_peripheral(uart);
+
+    var i: usize = 0;
+    while (i < native_ops.length()) {
+        var ignored_op = machine.operations.push(native_ops.get(i));
+        i = i + 1;
+    }
+    return machine;
+}
+
+# ── 1. overlapping regions are refused ────────────────────────────────────
+func test_region_overlap() {
+    var machine = MachineDescription.init("test", "armv6m");
+
+    var flash = MemoryRegion.init(REGION_FLASH, 0x00000000, 65536, "flash", false, true);
+    check(machine.add_region(flash).is_ok() == true, "the first region is accepted");
+
+    var ram = MemoryRegion.init(REGION_RAM, 0x20000000, 8192, "ram", true, false);
+    check(machine.add_region(ram).is_ok() == true, "a disjoint region is accepted");
+
+    # An address that is both flash and RAM is a description error the compiler cannot resolve.
+    var overlapping = MemoryRegion.init(REGION_RAM, 0x00001000, 4096, "overlap", true, false);
+    check(machine.add_region(overlapping).is_err() == true, "an overlapping region is refused");
+
+    # Adjacent is not overlapping: the end of one region is the start of the next.
+    var adjacent = MemoryRegion.init(REGION_RAM, 0x00010000, 4096, "adjacent", true, false);
+    check(machine.add_region(adjacent).is_ok() == true, "an adjacent region is accepted");
+}
+
+# ── 2. registers must be naturally aligned ────────────────────────────────
+func test_register_alignment() {
+    var peripheral = PeripheralSpec.init("uart", 0x40000000, 0);
+
+    # A 32-bit register at an odd offset is a bus fault on most cores.
+    var misaligned = RegisterSpec.init("BAD", 0x02, 32, 2);
+    check(peripheral.add(misaligned).is_err() == true, "a misaligned 32-bit register is refused");
+
+    var aligned = RegisterSpec.init("GOOD", 0x04, 32, 2);
+    check(peripheral.add(aligned).is_ok() == true, "an aligned 32-bit register is accepted");
+
+    # A byte register has no alignment requirement.
+    var byte_register = RegisterSpec.init("BYTE", 0x01, 8, 2);
+    check(peripheral.add(byte_register).is_ok() == true, "a byte register at any offset is accepted");
+
+    # Two registers at the same offset is a description that cannot be right.
+    var duplicate = RegisterSpec.init("DUP", 0x04, 32, 2);
+    check(peripheral.add(duplicate).is_err() == true, "a duplicate offset is refused");
+}
+
+# ── 3. fields must not overlap ────────────────────────────────────────────
+func test_field_overlap() {
+    var register = RegisterSpec.init("CTRL", 0x00, 32, 2);
+
+    check(register.add_field("MODE", 0x70, 4).is_ok() == true, "the first field is accepted");
+    check(register.add_field("ENABLE", 0x01, 0).is_ok() == true, "a disjoint field is accepted");
+
+    # Two fields sharing a bit means a driver writes one and silently changes the other.
+    check(register.add_field("OVERLAP", 0x0C, 2).is_err() == true, "an overlapping field is refused");
+
+    check_int(register.field_index("MODE") as i64, 0, "a field is findable by name");
+    check_int(register.field_index("MISSING") as i64, -1, "and a missing field reports -1");
+}
+
+# ── 4. whole-machine validation ───────────────────────────────────────────
+func test_validation() {
+    var good = sample_machine("good", "armv6m", Vec[&str].new());
+    var problems = validate(good);
+    check_int(problems.length() as i64, 0, "a complete description validates");
+
+    # No RAM region: the linker has nowhere to put .data.
+    var no_ram = MachineDescription.init("no_ram", "armv6m");
+    no_ram.clock_hz = 1000000;
+    var ignored_flash = no_ram.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x00000000, 65536, "flash", false, true));
+    var ram_problems = validate(no_ram);
+    check(ram_problems.length() > 0, "a description with no RAM is rejected");
+
+    # A peripheral outside every region is unmodelled memory.
+    var stray = sample_machine("stray", "armv6m", Vec[&str].new());
+    var lost = PeripheralSpec.init("lost", 0x90000000, 0);
+    var register = RegisterSpec.init("R", 0x00, 32, 2);
+    var ignored_add = lost.add(register);
+    var ignored_peripheral = stray.add_peripheral(lost);
+
+    var stray_problems = validate(stray);
+    check(stray_problems.length() > 0, "a peripheral outside every region is rejected");
+
+    # An interrupt beyond the vector table is a handler that is never called.
+    var irq = sample_machine("irq", "armv6m", Vec[&str].new());
+    var late = PeripheralSpec.init("late", 0x40004000, 40);     # table has 32 entries
+    var late_register = RegisterSpec.init("R", 0x00, 32, 2);
+    var ignored_late_add = late.add(late_register);
+    var ignored_late = irq.add_peripheral(late);
+
+    var irq_problems = validate(irq);
+    check(irq_problems.length() > 0, "an interrupt beyond the vector table is rejected");
+}
+
+# ── 5. capabilities: native, emulated, absent ─────────────────────────────
+func test_capabilities() {
+    var native_ops = Vec[&str].new();
+    var ignored_1 = native_ops.push("div");
+    var ignored_2 = native_ops.push("cas");
+    var ignored_3 = native_ops.push("add");
+
+    var strong = sample_machine("strong", "armv7m", native_ops);
+
+    var division = capability_of(strong, P_DIV);
+    check(division.available == true, "division is available on ARMv7-M");
+    check(division.is_native == true, "and native");
+
+    var cas = capability_of(strong, P_ATOMIC_CAS);
+    check(cas.is_native == true, "CAS is native where the part lists it");
+
+    # ARMv6-M does not list CAS, but has a documented emulation.
+    var weak = sample_machine("weak", "armv6m", Vec[&str].new());
+    var weak_cas = capability_of(weak, P_ATOMIC_CAS);
+    check(weak_cas.available == true, "CAS is still available on ARMv6-M");
+    check(weak_cas.is_native == false, "but emulated");
+    check(contains(weak_cas.note, "critical section") == true,
+        "and the note says what it expands to");
+
+    # An architecture with no lowering at all is absent, not silently assumed.
+    var unknown = sample_machine("unknown", "z80", Vec[&str].new());
+    var unknown_load = capability_of(unknown, P_LOAD32);
+    check(unknown_load.available == false, "an unlisted architecture has no capabilities");
+
+    # require() gives a reason rather than a bare failure.
+    check(require(unknown, P_LOAD32).is_err() == true, "require reports the absence");
+    check(require(strong, P_ADD).is_ok() == true, "require succeeds where the operation exists");
+}
+
+# ── 6. an emulation costs what it costs ───────────────────────────────────
+func test_emulation_cost() {
+    var v6 = lowering_for(P_DIV, "armv6m");
+    var v7 = lowering_for(P_DIV, "armv7m");
+
+    check(v6 != 0 && v7 != 0, "both architectures have a division lowering");
+    check(v6.is_native == false, "ARMv6-M emulates division");
+    check(v7.is_native == true, "ARMv7-M does it natively");
+
+    # The emulation is twenty times the cost, and the table says so rather than pretending they are equivalent.
+    check(v6.cycles > v7.cycles * 10, "the emulation is an order of magnitude slower");
+    check(contains(v6.note, "software divide") == true, "and the note names the expansion");
+
+    # An architecture with no lowering returns zero, not a plausible-looking default.
+    check(lowering_for(P_DIV, "z80") == 0, "an unknown architecture has no lowering");
+}
+
+# ── 7. portability across machines ────────────────────────────────────────
+func test_portability() {
+    # A program that only uses the baseline: portable everywhere.
+    var baseline = Requirements.init();
+    baseline.add_baseline();
+
+    var arm6_ops = Vec[&str].new();
+    var ignored_6 = arm6_ops.push("load8");
+    ignored_6 = arm6_ops.push("load32");
+    ignored_6 = arm6_ops.push("store8");
+    ignored_6 = arm6_ops.push("store32");
+    ignored_6 = arm6_ops.push("add");
+    ignored_6 = arm6_ops.push("sub");
+    ignored_6 = arm6_ops.push("cmp");
+    ignored_6 = arm6_ops.push("branch");
+    ignored_6 = arm6_ops.push("call");
+    ignored_6 = arm6_ops.push("ret");
+
+    var arm6 = sample_machine("cortex-m0", "armv6m", arm6_ops);
+    var baseline_report = analyse(arm6, baseline);
+
+    check(baseline_report.is_portable() == true, "a baseline program is portable");
+    check_int(baseline_report.unsupported_count as i64, 0, "with no gaps");
+    check_int(baseline_report.native_score() as i64, 1000, "and fully native");
+
+    # Add CAS: still portable on ARMv6-M, but emulated, and the caveat is recorded.
+    var with_cas = Requirements.init();
+    with_cas.add_baseline();
+    var ignored_cas = with_cas.add(P_ATOMIC_CAS);
+
+    var cas_report = analyse(arm6, with_cas);
+    check(cas_report.is_portable() == true, "CAS does not stop an ARMv6-M build");
+    check_int(cas_report.emulated_count as i64, 1, "it is counted as emulated");
+    check(cas_report.caveats.length() == 1, "and produces exactly one caveat");
+    check(cas_report.native_score() < 1000, "so the native score drops");
+
+    # The same program on an architecture with no lowering for anything: not portable at all.
+    var unknown = sample_machine("unknown", "z80", Vec[&str].new());
+    var unknown_report = analyse(unknown, baseline);
+    check(unknown_report.is_portable() == false, "a machine with no capabilities is not portable");
+    check(unknown_report.gaps.length() > 0, "and the gaps are listed");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

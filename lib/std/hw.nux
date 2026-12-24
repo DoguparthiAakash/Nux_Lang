@@ -1,77 +1,77 @@
-/// std::hw — Nux Hardware Abstraction Layer
-///
-/// Provides hardware-independent access to low-level CPU and I/O operations.
-/// This replaces raw `asm(...)` blocks throughout Nux programs.
-///
-/// The native compiler backend (native_backend.rs) maps these functions
-/// directly to the correct x86/ARM/RISC-V instructions — the programmer
-/// never writes architecture-specific code.
-///
-/// Usage:
-///   import std::hw;
-///   hw::outb(0x3F8, 65);    # write 'A' to COM1
-///   var c = hw::inb(0x60);  # read keyboard scancode
+# std::hw — Nux Hardware Abstraction Layer
+#
+# Provides hardware-independent access to low-level CPU and I/O operations.
+# This replaces raw `asm(...)` blocks throughout Nux programs.
+#
+# The native compiler backend (native_backend.rs) maps these functions
+# directly to the correct x86/ARM/RISC-V instructions — the programmer
+# never writes architecture-specific code.
+#
+# Usage:
+#   import std::hw;
+#   hw::outb(0x3F8, 65);    # write 'A' to COM1
+#   var c = hw::inb(0x60);  # read keyboard scancode
 
 @[no_std]
 
 # ─── I/O Port Access ──────────────────────────────────────────────────────────
 
-/// Write a byte to a hardware I/O port.
-/// Equivalent to x86 `out dx, al` instruction.
-/// port: the 16-bit I/O port address
-/// val:  the byte value to write
+# Write a byte to a hardware I/O port.
+# Equivalent to x86 `out dx, al` instruction.
+# port: the 16-bit I/O port address
+# val:  the byte value to write
 @[builtin = "hw_outb"]
 func outb(port: u16, val: u8);
 
-/// Read a byte from a hardware I/O port.
-/// Equivalent to x86 `in al, dx` instruction.
-/// port: the 16-bit I/O port address
-/// Returns the byte read from the port.
+# Read a byte from a hardware I/O port.
+# Equivalent to x86 `in al, dx` instruction.
+# port: the 16-bit I/O port address
+# Returns the byte read from the port.
 @[builtin = "hw_inb"]
 func inb(port: u16) -> u8;
 
-/// Write a 16-bit word to a hardware I/O port.
+# Write a 16-bit word to a hardware I/O port.
 @[builtin = "hw_outw"]
 func outw(port: u16, val: u16);
 
-/// Read a 16-bit word from a hardware I/O port.
+# Read a 16-bit word from a hardware I/O port.
 @[builtin = "hw_inw"]
 func inw(port: u16) -> u16;
 
-/// Write a 32-bit dword to a hardware I/O port.
+# Write a 32-bit dword to a hardware I/O port.
 @[builtin = "hw_outd"]
 func outd(port: u16, val: u32);
 
-/// Read a 32-bit dword from a hardware I/O port.
+# Read a 32-bit dword from a hardware I/O port.
 @[builtin = "hw_ind"]
 func ind(port: u16) -> u32;
 
 # ─── I/O Wait ─────────────────────────────────────────────────────────────────
 
-/// Insert an I/O delay (write to an unused port).
-/// Used after I/O port writes on older hardware to give the device time to respond.
+# Insert an I/O delay (write to an unused port).
+# Used after I/O port writes on older hardware to give the device time to respond.
 func io_wait() {
     outb(0x80, 0);
 }
 
 # ─── CPU Control ──────────────────────────────────────────────────────────────
 
-/// Disable hardware interrupts (cli).
-/// Use before critical sections that must not be interrupted.
+# Disable hardware interrupts (cli).
+# Use before critical sections that must not be interrupted.
 @[builtin = "hw_cli"]
 func cli();
 
-/// Enable hardware interrupts (sti).
+# Enable hardware interrupts (sti).
 @[builtin = "hw_sti"]
 func sti();
 
-/// Halt the CPU until the next interrupt (hlt).
-/// Used in idle loops: while(true) { hw::hlt(); }
+# Halt the CPU until the next interrupt (hlt).
+# Used in idle loops: while(true) { hw::hlt(); }
 @[builtin = "hw_hlt"]
 func hlt();
 
-/// Full CPU halt — disables interrupts then halts forever.
-/// Use for fatal kernel panics.
+# Full CPU halt — disables interrupts then halts forever.
+# Use for fatal kernel panics.
 func halt_forever() {
     cli();
     while (true) {
@@ -81,28 +81,101 @@ func halt_forever() {
 
 # ─── Memory-Mapped I/O ────────────────────────────────────────────────────────
 
-/// Write a byte to a memory-mapped hardware register.
-/// addr: the physical address of the register
-/// val:  the byte to write
+# Write a byte to a memory-mapped hardware register.
+# addr: the physical address of the register
+# val:  the byte to write
 @[builtin = "hw_mmio_write8"]
 func mmio_write8(addr: *u8, val: u8);
 
-/// Read a byte from a memory-mapped hardware register.
+# Read a byte from a memory-mapped hardware register.
 @[builtin = "hw_mmio_read8"]
 func mmio_read8(addr: *u8) -> u8;
 
-/// Write a 32-bit value to a memory-mapped hardware register.
+# Write a 32-bit value to a memory-mapped hardware register.
 @[builtin = "hw_mmio_write32"]
 func mmio_write32(addr: *u32, val: u32);
 
-/// Read a 32-bit value from a memory-mapped hardware register.
+# Read a 32-bit value from a memory-mapped hardware register.
 @[builtin = "hw_mmio_read32"]
 func mmio_read32(addr: *u32) -> u32;
 
+# ─── Verified MMIO (the form flight code should use) ─────────────────────────
+#
+# A register write that silently did not land is the first symptom of a dying
+# bus, and on a spacecraft it is the difference between a recoverable glitch and
+# a lost mission. These wrappers read the register back and report a failure
+# instead of assuming the write worked.
+#
+# NX0502 requires this form in profile P2 and above.
+
+# Write a register, read it back, and confirm the value took.
+# Returns Err when the read-back disagrees — a dead or corrupted bus.
+func write_verify(addr: *u32, val: u32) -> Result[void, &str] {
+    mmio_write32(addr, val);
+    var readback = mmio_read32(addr);
+    if (readback != val) {
+        return Result.err_val("register write did not take");
+    }
+    return Result.ok_val(void);
+}
+
+# Write a byte register and confirm it.
+func write_verify8(addr: *u8, val: u8) -> Result[void, &str] {
+    mmio_write8(addr, val);
+    var readback = mmio_read8(addr);
+    if (readback != val) {
+        return Result.err_val("register write did not take");
+    }
+    return Result.ok_val(void);
+}
+
+# Read a register twice and only accept the value if both reads agree.
+# Catches a bus that returns stale or floating data, which a single read
+# cannot distinguish from a good value.
+func read_stable(addr: *u32) -> Result[u32, &str] {
+    var first = mmio_read32(addr);
+    var second = mmio_read32(addr);
+    if (first != second) {
+        return Result.err_val("register read unstable");
+    }
+    return Result.ok_val(first);
+}
+
+# Set the bits in `mask`, preserving the rest, with a read-back check.
+# Read-modify-write on a shared register is where two drivers quietly fight.
+func set_bits(addr: *u32, mask: u32) -> Result[void, &str] {
+    var current = mmio_read32(addr);
+    return write_verify(addr, current | mask);
+}
+
+# Clear the bits in `mask`, preserving the rest, with a read-back check.
+func clear_bits(addr: *u32, mask: u32) -> Result[void, &str] {
+    var current = mmio_read32(addr);
+    return write_verify(addr, current & ~mask);
+}
+
+# ─── Time and reset ─────────────────────────────────────────────────────────
+
+# Block for a number of milliseconds. On bare metal this spins on the cycle
+# counter; on a hosted target it yields. Either way it is a *delay*, not a
+# timer: flight code should use the cyclic scheduler in std/sched instead.
+func delay_ms(ms: u32) {
+    var start = rdtsc();
+    while (rdtsc() -% start < ms * 1000) {
+        # spin
+    }
+}
+
+# Why the CPU reset. 0 = cold boot, non-zero = warm reset (watchdog, fault,
+# brownout). The value comes from the chip's reset-cause register; on targets
+# without one the startup stub passes 0.
+@[builtin = "hw_reset_reason"]
+func reset_reason() -> u8;
+
 # ─── CPU Information ──────────────────────────────────────────────────────────
 
-/// Returns the current CPU timestamp counter (rdtsc).
-/// Useful for performance measurements.
+# Returns the current CPU timestamp counter (rdtsc).
+# Useful for performance measurements.
 @[builtin = "hw_rdtsc"]
 func rdtsc() -> u32;
 
@@ -133,8 +206,8 @@ var PIT_COMMAND:  u16 = 0x43;
 
 # ─── PIC Helpers ─────────────────────────────────────────────────────────────
 
-/// Send End-of-Interrupt signal to PIC.
-/// irq: the interrupt number (0-15)
+# Send End-of-Interrupt signal to PIC.
+# irq: the interrupt number (0-15)
 func pic_send_eoi(irq: u8) {
     if (irq >= 8) {
         outb(PIC2_COMMAND, PIC_EOI);
@@ -142,9 +215,9 @@ func pic_send_eoi(irq: u8) {
     outb(PIC1_COMMAND, PIC_EOI);
 }
 
-/// Remap PIC IRQs to avoid conflict with CPU exception vectors.
-/// offset1: new base for master PIC (typically 0x20)
-/// offset2: new base for slave PIC  (typically 0x28)
+# Remap PIC IRQs to avoid conflict with CPU exception vectors.
+# offset1: new base for master PIC (typically 0x20)
+# offset2: new base for slave PIC  (typically 0x28)
 func pic_remap(offset1: u8, offset2: u8) {
     # Save masks
     var mask1 = inb(PIC1_DATA);

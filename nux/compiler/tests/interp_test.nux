@@ -1,0 +1,306 @@
+# interp_test.nux — does the MIR mean what the source said?
+#
+# This is the test that closes the loop the compiler has been missing: a program is
+# written as source, parsed, lowered to MIR, and then *executed*, and the answer is
+# compared against what the source obviously computes. Every other test checks that a
+# stage produced something plausible; this one checks that the something is right.
+#
+# It is also the only test in the project that runs a Nux program at all before the
+# bootstrap exists — no seed, no image, no hardware.
+#
+#   nux run nux/compiler/tests/interp_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/parser";
+import "nux_lower/lower";
+import "nux_lower/mir";
+import "nux_vm/interp";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+# Compile a source string to MIR, failing loudly if the front end rejects it.
+func compile(source: &str) {
+    var engine = DiagnosticEngine.init();
+    var ast = parse_source(source, "interp.nux", engine);
+
+    if (engine.has_errors == 1) {
+        print("  (source did not parse)\n");
+        engine.print_all();
+        return 0;
+    }
+    return lower_to_mir(ast, engine);
+}
+
+# Run `main` with no arguments and return its integer result.
+func run_main_int(source: &str) -> i64 {
+    var mir = compile(source);
+    if (mir == 0) { return -999999; }
+
+    var interpreter = Interpreter.init(mir);
+    var no_arguments = Vec[Value].new();
+    var result = interpreter.run("main", no_arguments);
+
+    if (interpreter.trapped() == true) { return -999998; }
+    return result.bits;
+}
+
+func run_and_report(source: &str) -> Interpreter {
+    var mir = compile(source);
+    var interpreter = Interpreter.init(mir);
+    var no_arguments = Vec[Value].new();
+    var ignored = interpreter.run("main", no_arguments);
+    return interpreter;
+}
+
+func main() -> i32 {
+    print("interpreter suite\n");
+
+    test_arithmetic();
+    test_precedence();
+    test_calls();
+    test_conditionals();
+    test_loops();
+    test_comparisons();
+    test_checked_overflow();
+    test_division_by_zero();
+    test_step_budget();
+    test_call_depth();
+    test_output();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. arithmetic ─────────────────────────────────────────────────────────
+func test_arithmetic() {
+    check_int(run_main_int("func main() -> i32 { return 2 + 3; }"), 5, "2 + 3 = 5");
+    check_int(run_main_int("func main() -> i32 { return 10 - 4; }"), 6, "10 - 4 = 6");
+    check_int(run_main_int("func main() -> i32 { return 6 * 7; }"), 42, "6 * 7 = 42");
+    check_int(run_main_int("func main() -> i32 { return 20 / 4; }"), 5, "20 / 4 = 5");
+    check_int(run_main_int("func main() -> i32 { return 17 % 5; }"), 2, "17 % 5 = 2");
+    check_int(run_main_int("func main() -> i32 { return 1 << 4; }"), 16, "1 << 4 = 16");
+    check_int(run_main_int("func main() -> i32 { return 0 - 3; }"), -3, "0 - 3 = -3");
+}
+
+# ── 2. precedence is the parser's job, proven by the result ───────────────
+func test_precedence() {
+    check_int(run_main_int("func main() -> i32 { return 2 + 3 * 4; }"), 14,
+        "2 + 3 * 4 = 14, not 20");
+    check_int(run_main_int("func main() -> i32 { return (2 + 3) * 4; }"), 20,
+        "parentheses override precedence");
+    check_int(run_main_int("func main() -> i32 { return 100 / 10 / 2; }"), 5,
+        "division is left-associative");
+}
+
+# ── 3. calls, including nested ones ───────────────────────────────────────
+func test_calls() {
+    var source = "func add(a: i32, b: i32) -> i32 { return a + b; }\n"
+        + "func main() -> i32 { return add(3, 4); }";
+    check_int(run_main_int(source), 7, "add(3, 4) = 7");
+
+    var nested = "func double(x: i32) -> i32 { return x * 2; }\n"
+        + "func main() -> i32 { return double(double(5)); }";
+    check_int(run_main_int(nested), 20, "double(double(5)) = 20");
+
+    var local = "func f() -> i32 { var a = 6; var b = 7; return a * b; }\n"
+        + "func main() -> i32 { return f(); }";
+    check_int(run_main_int(local), 42, "locals survive a call");
+}
+
+# ── 4. conditionals take the right branch ─────────────────────────────────
+func test_conditionals() {
+    var source = "func classify(x: i32) -> i32 { if (x > 0) { return 1; } return 0; }\n"
+        + "func main() -> i32 { return classify(5) * 10 + classify(0 - 5); }";
+    check_int(run_main_int(source), 10, "classify picks the then branch for positives only");
+
+    var with_else = "func f(x: i32) -> i32 { if (x == 1) { return 10; } else { return 20; } }\n"
+        + "func main() -> i32 { return f(1) + f(2); }";
+    check_int(run_main_int(with_else), 30, "if/else picks both branches correctly");
+}
+
+# ── 5. loops: the case where a lowering bug shows up as a hang ────────────
+func test_loops() {
+    var sum = "func main() -> i32 {\n"
+        + "  var total = 0;\n"
+        + "  var i = 1;\n"
+        + "  while (i <= 10) { total = total + i; i = i + 1; }\n"
+        + "  return total;\n"
+        + "}";
+    check_int(run_main_int(sum), 55, "sum of 1..10 = 55");
+
+    var countdown = "func main() -> i32 {\n"
+        + "  var n = 5;\n"
+        + "  var steps = 0;\n"
+        + "  while (n > 0) { n = n - 1; steps = steps + 1; }\n"
+        + "  return steps;\n"
+        + "}";
+    check_int(run_main_int(countdown), 5, "countdown from 5 takes 5 steps");
+}
+
+# ── 6. comparisons produce the right booleans ─────────────────────────────
+func test_comparisons() {
+    check_int(run_main_int("func main() -> i32 { if (3 < 5) { return 1; } return 0; }"), 1,
+        "3 < 5 is true");
+    check_int(run_main_int("func main() -> i32 { if (5 < 3) { return 1; } return 0; }"), 0,
+        "5 < 3 is false");
+    check_int(run_main_int("func main() -> i32 { if (4 == 4) { return 1; } return 0; }"), 1,
+        "4 == 4 is true");
+    check_int(run_main_int("func main() -> i32 { if (4 != 4) { return 1; } return 0; }"), 0,
+        "4 != 4 is false");
+    check_int(run_main_int("func main() -> i32 { if (3 >= 3) { return 1; } return 0; }"), 1,
+        "3 >= 3 is true");
+}
+
+# ── 7. a checked overflow must trap, not wrap ─────────────────────────────
+func test_checked_overflow() {
+    # 2^62 + 2^62 overflows a signed 64-bit value. The interpreter must trap.
+    var overflow = "func main() -> i32 {\n"
+        + "  var big = 4611686018427387904;\n"
+        + "  var also = 4611686018427387904;\n"
+        + "  return big + also;\n"
+        + "}";
+    var interpreter = run_and_report(overflow);
+    check(interpreter.trapped() == true, "checked add of two large values traps");
+
+    # A saturating add must NOT trap; it clamps.
+    var saturated = "func main() -> i32 {\n"
+        + "  var big = 4611686018427387904;\n"
+        + "  var also = 4611686018427387904;\n"
+        + "  return big +| also;\n"
+        + "}";
+    var sat_interpreter = run_and_report(saturated);
+    check(sat_interpreter.trapped() == false, "saturating add does not trap");
+}
+
+# ── 8. division by zero traps instead of being undefined ──────────────────
+func test_division_by_zero() {
+    var interpreter = run_and_report("func main() -> i32 { var z = 0; return 10 / z; }");
+    check(interpreter.trapped() == true, "division by zero traps");
+}
+
+# ── 9. the step budget bounds a runaway program ───────────────────────────
+func test_step_budget() {
+    var spin = "func main() -> i32 { var i = 0; while (i >= 0) { i = i + 1; } return i; }";
+    var mir = compile(spin);
+
+    var interpreter = Interpreter.init(mir);
+    interpreter.set_budget(5000);   # small, so the test finishes immediately
+
+    var no_arguments = Vec[Value].new();
+    var ignored = interpreter.run("main", no_arguments);
+
+    check(interpreter.trapped() == true, "an unbounded loop hits the step budget");
+    check(interpreter.steps > 5000, "the budget was actually consumed");
+}
+
+# ── 10. runaway recursion is caught by the depth limit ────────────────────
+func test_call_depth() {
+    var recursive = "func down(n: i32) -> i32 { return down(n + 1); }\n"
+        + "func main() -> i32 { return down(0); }";
+    var mir = compile(recursive);
+
+    var interpreter = Interpreter.init(mir);
+    var one_argument = Vec[Value].new();
+    var ignored_arg = one_argument.push(Value.int_value(0));
+    var ignored = interpreter.run("main", Vec[Value].new());
+
+    check(interpreter.trapped() == true, "unbounded recursion hits the depth limit");
+}
+
+# ── 11. output is captured, so a test can assert on it ────────────────────
+func test_output() {
+    var source = "func main() -> i32 { print(42); return 0; }";
+    var interpreter = run_and_report(source);
+
+    var text = interpreter.output_str();
+    check(text.len == 2, "the program printed two characters");
+    check(text.byte_at(0) == 52, "the first character is '4'");
+    check(text.byte_at(1) == 50, "the second character is '2'");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

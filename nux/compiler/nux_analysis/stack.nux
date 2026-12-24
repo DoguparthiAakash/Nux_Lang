@@ -1,0 +1,287 @@
+# Nux Stack Analysis — nux_analysis
+#
+# Answers one question, precisely: what is the deepest the stack gets in this
+# program? Not "roughly 4 KB" — the number, along the worst-case call chain, with
+# the chain written out so a reviewer can check it.
+#
+# This is what makes `@[stack(512)]` a promise instead of a comment, and it is
+# the reason P1 forbids recursion: with a cycle in the call graph the maximum
+# depth is unbounded, and a bound that does not exist cannot be reported.
+#
+# Frame contents, per function:
+#   locals        (known at lowering time)
+#   spill area    (from regalloc)
+#   saved regs    (from the ABI, per arch)
+#   return address
+
+# ─── Frame model ───────────────────────────────────────────────────────────
+
+class Frame {
+    var function_name;
+    var locals;          # bytes of local slots
+    var spills;          # bytes of spill slots
+    var saved;           # bytes of callee-saved registers pushed
+    var return_addr;     # bytes for the return address, 0 on some ABIs
+    var outgoing;        # argument area for the largest call
+
+    func init(name) {
+        this.function_name = name;
+        this.locals = 0;
+        this.spills = 0;
+        this.saved = 0;
+        this.return_addr = 4;
+        this.outgoing = 0;
+    }
+
+    func total(&self) -> u32 {
+        var raw = this.locals + this.spills + this.saved + this.return_addr + this.outgoing;
+        return align_up_16(raw);
+    }
+}
+
+# Alignment is part of the frame, not a rounding detail: an unaligned stack
+# pointer is a hardware fault on some parts and a silent performance cliff on
+# others. 16 bytes covers the strictest ABI we target (RISC-V).
+func align_up_16(value) {
+    var remainder = value % 16;
+    if (remainder == 0) { return value; }
+    return value + (16 - remainder);
+}
+
+# ─── Per-architecture ABI facts ────────────────────────────────────────────
+
+func saved_register_bytes(arch, registers_used) {
+    if (arch == "riscv32" || arch == "riscv64") {
+        # ra is always saved by a non-leaf function; s0-s11 only if used.
+        return 8 + (registers_used * 0);
+    }
+    if (arch == "armv6m" || arch == "armv7m") {
+        # push {r4-r7, lr} is 20 bytes regardless of how many are live; the
+        # instruction exists in 8-register multiples, so the cost is fixed.
+        return 20;
+    }
+    return 8;
+}
+
+# ─── Analysis ──────────────────────────────────────────────────────────────
+
+class StackReport {
+    var frames;          # List of Frame
+    var max_depth;       # bytes, worst case
+    var max_chain;       # List of function names, entry first
+    var unknown;         # List of names whose depth could not be bounded
+
+    func init() {
+        this.frames = new List();
+        this.frames.init();
+        this.max_depth = 0;
+        this.max_chain = new List();
+        this.max_chain.init();
+        this.unknown = new List();
+        this.unknown.init();
+    }
+
+    func frame_for(name) {
+        var i = 0;
+        while (i < this.frames.length()) {
+            var f = this.frames.get(i);
+            if (f.function_name == name) { return f; }
+            i = i + 1;
+        }
+        return 0;
+    }
+}
+
+func analyse_stack(module, allocs, diagnostics, profile) -> StackReport {
+    var report = new StackReport();
+    report.init();
+
+    # 1. Build one frame per function.
+    var i = 0;
+    while (i < module.functions.length()) {
+        var fn = module.functions.get(i);
+        var frame = new Frame();
+        frame.init(fn.name);
+        frame.locals = fn.local_bytes;
+        frame.saved = saved_register_bytes(module.target.arch, 0);
+
+        var alloc = allocs.get(i);
+        if (alloc != 0) { frame.spills = alloc.frame_bytes; }
+
+        report.frames.append(frame);
+        i = i + 1;
+    }
+
+    # 2. Outgoing argument areas: a frame must reserve room for the largest call
+    #    it makes, or the callee writes over the caller's locals.
+    var graph = build_call_graph(module);
+    i = 0;
+    while (i < module.functions.length()) {
+        var fn = module.functions.get(i);
+        var frame = report.frame_for(fn.name);
+        var node = call_node(graph, fn.name);
+        if (node != 0) {
+            var arg_max = 0;
+            var c = 0;
+            while (c < node.callees.length()) {
+                var callee = module.function(node.callees.get(c));
+                if (callee != 0) {
+                    var bytes = callee.params.length() * 4;
+                    if (bytes > arg_max) { arg_max = bytes; }
+                }
+                c = c + 1;
+            }
+            if (arg_max > 32) { arg_max = 32; }   # beyond 8 words is rejected upstream
+            frame.outgoing = arg_max;
+        }
+        i = i + 1;
+    }
+
+    # 3. Walk from the entry point, summing along each chain.
+    var entry = module.function(module.entry_name);
+    if (entry == 0) {
+        report.unknown.append(module.entry_name);
+        return report;
+    }
+    walk_chain(module, graph, report, entry.name, 0, new List().init(), 0);
+
+    # 4. Check the profile budget and any per-function annotation.
+    check_budget(module, report, diagnostics, profile);
+    return report;
+}
+
+# Depth-first walk carrying the running total. Cycles are reported, not followed:
+# a recursive program has no maximum depth, and pretending otherwise is how a
+# stack overflow ships.
+func walk_chain(module, graph, report, name, depth, chain, guard) {
+    if (guard > 256) {
+        report.unknown.append(name);
+        return report;
+    }
+
+    var frame = report.frame_for(name);
+    if (frame == 0) { return report; }
+
+    # Cycle check: the same function twice on one chain is recursion.
+    var i = 0;
+    while (i < chain.length()) {
+        if (chain.get(i) == name) {
+            report.unknown.append(name);
+            return report;
+        }
+        i = i + 1;
+    }
+
+    chain.append(name);
+    var here = depth + frame.total();
+
+    if (here > report.max_depth) {
+        report.max_depth = here;
+        report.max_chain = copy_list(chain);
+    }
+
+    var node = call_node(graph, name);
+    if (node != 0) {
+        var c = 0;
+        while (c < node.callees.length()) {
+            walk_chain(module, graph, report, node.callees.get(c), here, chain, guard + 1);
+            c = c + 1;
+        }
+    }
+
+    chain.remove(chain.length() - 1);
+    return report;
+}
+
+func copy_list(source) {
+    var out = new List();
+    out.init();
+    var i = 0;
+    while (i < source.length()) {
+        out.append(source.get(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+# ─── Budget enforcement ────────────────────────────────────────────────────
+
+func check_budget(module, report, diagnostics, profile) {
+    # 1. Profile-wide budget.
+    if (profile != 0 && profile.max_stack_bytes > 0) {
+        if (report.max_depth > profile.max_stack_bytes) {
+            emit(diagnostics, "NX0701", 0,
+                "worst-case stack " + int_to_str(report.max_depth) + " bytes exceeds the "
+                + profile.name + " budget of " + int_to_str(profile.max_stack_bytes),
+                "deepest chain: " + chain_text(report.max_chain) + "; reduce locals or move buffers to a static pool");
+        }
+    }
+
+    # 2. Recursion makes the depth unbounded: that is a hard failure, not a warning.
+    if (report.unknown.length() > 0) {
+        emit(diagnostics, "NX0203", 0,
+            "stack depth is unbounded: recursive or unresolved call chain through "
+            + report.unknown.get(0),
+            "rewrite iteratively, or prove a bound and annotate @[stack(n)]");
+    }
+    return report;
+}
+
+func chain_text(chain) {
+    var text = "";
+    var i = 0;
+    while (i < chain.length()) {
+        if (i > 0) { text = text + " -> "; }
+        text = text + chain.get(i);
+        i = i + 1;
+    }
+    return text;
+}
+
+func emit(diagnostics, code, span, message, help) {
+    var d = new Diagnostic();
+    var sp = span;
+    if (sp == 0) {
+        sp = new Span();
+        sp.init(0, 0, 0);
+    }
+    d.init(0, code, message, sp);
+    d.set_help(help);
+    diagnostics.emit(d);
+    return d;
+}
+
+# ─── Report rendering (goes into the support bundle) ───────────────────────
+
+func render_stack_report(report) -> [BoundedStr[96]; 64] {
+    var lines: [BoundedStr[96]; 64];
+    var n = 0;
+
+    var header = BoundedStr[96].new();
+    header.push_str("worst-case stack: ");
+    header.push_str(u32_to_str(report.max_depth));
+    header.push_str(" bytes");
+    lines[n] = header;
+    n = n + 1;
+
+    var chain_line = BoundedStr[96].new();
+    chain_line.push_str("chain: ");
+    chain_line.push_str(chain_text(report.max_chain));
+    lines[n] = chain_line;
+    n = n + 1;
+
+    var i = 0;
+    while (i < report.frames.length() && n < 64) {
+        var frame = report.frames.get(i);
+        var line = BoundedStr[96].new();
+        line.push_str("  ");
+        line.push_str(frame.function_name);
+        line.push_str(" = ");
+        line.push_str(u32_to_str(frame.total()));
+        line.push_str(" bytes");
+        lines[n] = line;
+        n = n + 1;
+        i = i + 1;
+    }
+    return lines;
+}

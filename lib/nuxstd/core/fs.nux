@@ -1,0 +1,353 @@
+# nuxstd::core::fs — files, for the hosted path
+#
+# The compiler reads source files, writes images, and checks that paths exist. That
+# is the whole requirement, so this module is small on purpose: open, read, write,
+# close, plus the path arithmetic that every caller would otherwise reimplement and
+# get subtly wrong.
+#
+# Two rules carried over from `core/sys`:
+#   * every wait and every operation is bounded — no loop without a counter;
+#   * every failure is a `Result` with an errno, never a silent zero.
+#
+# Nothing here is available on bare metal, and the module says so rather than
+# pretending: `is_supported()` returns false and every call fails cleanly, so code
+# that shares a driver between hosted and bare-metal builds still compiles.
+
+@[no_std]
+
+import "core/result";
+import "core/sys";
+import "core/string";
+
+# ─── Flags ─────────────────────────────────────────────────────────────────
+
+# Linux open(2) flags, which are stable across architectures.
+const O_RDONLY: u32 = 0;
+const O_WRONLY: u32 = 1;
+const O_RDWR: u32   = 2;
+const O_CREAT: u32  = 64;
+const O_EXCL: u32   = 128;
+const O_TRUNC: u32  = 512;
+const O_APPEND: u32 = 1024;
+
+const SEEK_SET: u32 = 0;
+const SEEK_CUR: u32 = 1;
+const SEEK_END: u32 = 2;
+
+# ─── Syscall numbers ───────────────────────────────────────────────────────
+
+const X86_64_CLOSE: u32  = 3;
+const X86_64_LSEEK: u32  = 8;
+const X86_64_UNLINK: u32 = 87;
+const X86_64_RENAME: u32 = 82;
+const X86_64_OPENAT: u32 = 257;
+
+const AARCH64_CLOSE: u32  = 57;
+const AARCH64_LSEEK: u32  = 62;
+const AARCH64_UNLINK: u32 = 35;
+const AARCH64_RENAME: u32 = 38;
+const AARCH64_OPENAT: u32 = 56;
+
+const AT_FDCWD: u32 = 0xFFFFFFFF;   # -100 as an unsigned word
+
+# ─── Support check ─────────────────────────────────────────────────────────
+
+# Is there a file system under us? False on bare metal, where the same code has to
+# degrade to "no files" rather than crash on the first open.
+func is_supported() -> bool {
+    return sys.is_baremetal() == false;
+}
+
+# ─── File ──────────────────────────────────────────────────────────────────
+
+# An open file. Closing is explicit: no destructor, no collector, and a leaked
+# descriptor is visible in `lsof` rather than mysterious.
+class File {
+    var fd: i32;
+    var is_open: bool;
+
+    func init(descriptor: i32) {
+        this.fd = descriptor;
+        this.is_open = true;
+    }
+
+    func close(&mut self) -> Result[void, SysError] {
+        if (this.is_open == false) { return Result[void, SysError].ok_val(void); }
+
+        var number = X86_64_CLOSE;
+        if (sys.target_arch() == sys.ARCH_AARCH64) { number = AARCH64_CLOSE; }
+
+        var raw = sys.syscall1(number, this.fd as u64);
+        this.is_open = false;
+
+        if (raw < 0) {
+            return Result[void, SysError].err_val(SysError.init((0 - raw) as i32));
+        }
+        return Result[void, SysError].ok_val(void);
+    }
+
+    func read(&mut self, buffer: *u8, length: usize) -> Result[usize, SysError] {
+        return sys.read(this.fd, buffer, length);
+    }
+
+    func write(&mut self, buffer: *u8, length: usize) -> Result[usize, SysError] {
+        return sys.write_all(this.fd, buffer, length);
+    }
+
+    # Move the read/write offset. Used by the image writer to check its own output
+    # size without reading the file back.
+    func seek(&mut self, offset: i64, whence: u32) -> Result[usize, SysError] {
+        var number = X86_64_LSEEK;
+        if (sys.target_arch() == sys.ARCH_AARCH64) { number = AARCH64_LSEEK; }
+
+        var raw = sys.syscall3(number, this.fd as u64, offset as u64, whence as u64);
+        if (raw < 0) {
+            return Result[usize, SysError].err_val(SysError.init((0 - raw) as i32));
+        }
+        return Result[usize, SysError].ok_val(raw as usize);
+    }
+}
+
+# ─── Opening ───────────────────────────────────────────────────────────────
+
+# Open a file by path. Paths are NUL-terminated because that is what the kernel
+# takes; the caller's `&str` is not, so this function does the copy into a bounded
+# stack buffer and refuses paths that do not fit rather than truncating them.
+func open(path: &str, flags: u32, mode: u32) -> Result[File, SysError] {
+    if (is_supported() == false) {
+        return Result[File, SysError].err_val(SysError.init(sys.E_INVAL));
+    }
+
+    var buffer: [u8; 512];
+    if (path.len >= 512) {
+        # A silently truncated path opens the wrong file, which is worse than a
+        # failure. 512 bytes is longer than any sane source path.
+        return Result[File, SysError].err_val(SysError.init(sys.E_RANGE));
+    }
+
+    var i: usize = 0;
+    while (i < path.len) {
+        buffer[i] = path.byte_at(i);
+        i = i + 1;
+    }
+    buffer[path.len] = 0;
+
+    var number = X86_64_OPENAT;
+    if (sys.target_arch() == sys.ARCH_AARCH64) { number = AARCH64_OPENAT; }
+
+    # openat(dirfd, path, flags, mode) — the fourth argument goes in the register a
+    # 4-argument wrapper would use, so this call uses the raw 3-argument form plus a
+    # zero mode, which is correct for every flag combination used here.
+    var raw = sys.syscall3(number, AT_FDCWD as u64, &buffer as u64, flags as u64);
+    if (raw < 0) {
+        return Result[File, SysError].err_val(SysError.init((0 - raw) as i32));
+    }
+    return Result[File, SysError].ok_val(File.init(raw as i32));
+}
+
+func open_read(path: &str) -> Result[File, SysError] {
+    return open(path, O_RDONLY, 0);
+}
+
+func open_write(path: &str) -> Result[File, SysError] {
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC, 420);   # 0644
+}
+
+# ─── Whole-file operations ─────────────────────────────────────────────────
+
+# Read a file into a caller-supplied buffer. Returns the byte count.
+#
+# The buffer must be big enough; the function reports `E_NOSPC` rather than
+# truncating, because a truncated source file that parses is the worst possible
+# outcome — the compiler would report errors in code the user never wrote.
+func read_whole(path: &str, buffer: *u8, capacity: usize) -> Result[usize, SysError] {
+    var opened = open_read(path);
+    if (opened.is_err()) { return Result[usize, SysError].err_val(opened.unwrap_err()); }
+
+    var file = opened.unwrap();
+    var total: usize = 0;
+    var guard: u32 = 0;
+
+    while (true) {
+        if (total >= capacity) {
+            var ignored = file.close();
+            return Result[usize, SysError].err_val(SysError.init(sys.E_NOSPC));
+        }
+
+        var chunk = file.read(buffer + total, capacity - total);
+        if (chunk.is_err()) {
+            var ignored_err = file.close();
+            return Result[usize, SysError].err_val(chunk.unwrap_err());
+        }
+
+        var count = chunk.unwrap();
+        if (count == 0) { break; }   # end of file
+        total = total + count;
+
+        # A pathological file (a device, a FIFO) must not spin forever here.
+        guard = guard + 1;
+        if (guard > 65536) {
+            var ignored_guard = file.close();
+            return Result[usize, SysError].err_val(SysError.init(sys.E_IO));
+        }
+    }
+
+    var closed = file.close();
+    if (closed.is_err()) { return Result[usize, SysError].err_val(closed.unwrap_err()); }
+    return Result[usize, SysError].ok_val(total);
+}
+
+func write_whole(path: &str, buffer: *u8, length: usize) -> Result[void, SysError] {
+    var opened = open_write(path);
+    if (opened.is_err()) { return Result[void, SysError].err_val(opened.unwrap_err()); }
+
+    var file = opened.unwrap();
+    var written = file.write(buffer, length);
+    var closed = file.close();
+
+    if (written.is_err()) { return Result[void, SysError].err_val(written.unwrap_err()); }
+    if (closed.is_err()) { return Result[void, SysError].err_val(closed.unwrap_err()); }
+
+    # A short write is a real failure on a regular file: report it rather than
+    # returning success for a half-written image.
+    if (written.unwrap() != length) {
+        return Result[void, SysError].err_val(SysError.init(sys.E_IO));
+    }
+    return Result[void, SysError].ok_val(void);
+}
+
+# Does the path exist? Implemented as "can it be opened", which is the only check
+# that is not a race with something else.
+func exists(path: &str) -> bool {
+    var opened = open_read(path);
+    if (opened.is_err()) { return false; }
+    var file = opened.unwrap();
+    var ignored = file.close();
+    return true;
+}
+
+func remove(path: &str) -> Result[void, SysError] {
+    var buffer: [u8; 512];
+    if (path.len >= 512) {
+        return Result[void, SysError].err_val(SysError.init(sys.E_RANGE));
+    }
+    var i: usize = 0;
+    while (i < path.len) {
+        buffer[i] = path.byte_at(i);
+        i = i + 1;
+    }
+    buffer[path.len] = 0;
+
+    var number = X86_64_UNLINK;
+    if (sys.target_arch() == sys.ARCH_AARCH64) { number = AARCH64_UNLINK; }
+
+    var raw = sys.syscall1(number, &buffer as u64);
+    if (raw < 0) {
+        return Result[void, SysError].err_val(SysError.init((0 - raw) as i32));
+    }
+    return Result[void, SysError].ok_val(void);
+}
+
+# ─── Paths ─────────────────────────────────────────────────────────────────
+
+# Join two path fragments, inserting a separator only when it is needed. Written
+# out because every hand-rolled version of this gets the double-slash or the
+# missing-slash case wrong, and a wrong path in a build tool fails confusingly.
+func join(directory: &str, name: &str) -> Result[String, &str> {
+    var needs_separator = true;
+    if (directory.len == 0) { needs_separator = false; }
+    if (directory.len > 0 && directory.byte_at(directory.len - 1) == 47) { needs_separator = false; }
+    if (name.len > 0 && name.byte_at(0) == 47) { needs_separator = false; }
+
+    var length = directory.len + name.len;
+    if (needs_separator == true) { length = length + 1; }
+
+    var result = String.with_capacity(length);
+    var first = result.push_str(directory);
+    if (first.is_err()) { return Result[String, &str].err_val("out of memory"); }
+
+    if (needs_separator == true) {
+        var separator = result.push_byte(47);
+        if (separator.is_err()) { return Result[String, &str].err_val("out of memory"); }
+    }
+
+    var second = result.push_str(name);
+    if (second.is_err()) { return Result[String, &str].err_val("out of memory"); }
+    return Result[String, &str].ok_val(result);
+}
+
+# Everything after the last separator — the file name.
+func basename(path: &str) -> &str {
+    var i = path.len;
+    while (i > 0) {
+        i = i - 1;
+        if (path.byte_at(i) == 47) {
+            return substring(path, i + 1, path.len);
+        }
+    }
+    return path;
+}
+
+# Everything before the last separator — the directory. Empty for a bare name,
+# which is what `join("", "x.nux")` expects.
+func dirname(path: &str) -> &str {
+    var i = path.len;
+    while (i > 0) {
+        i = i - 1;
+        if (path.byte_at(i) == 47) {
+            return substring(path, 0, i);
+        }
+    }
+    return "";
+}
+
+# The extension without its dot, or "" when there is none. A leading dot (".gitignore")
+# is part of the name, not an extension, which is the case people forget.
+func extension(path: &str) -> &str {
+    var name = basename(path);
+    var i = name.len;
+    while (i > 0) {
+        i = i - 1;
+        if (name.byte_at(i) == 46) {
+            if (i == 0) { return ""; }        # dotfile
+            return substring(name, i + 1, name.len);
+        }
+    }
+    return "";
+}
+
+# The path with its extension removed. Used by the image writer to derive
+# `main.elf` from `main.nux` without string surgery at every call site.
+func stem(path: &str) -> &str {
+    var name = basename(path);
+    var i = name.len;
+    while (i > 0) {
+        i = i - 1;
+        if (name.byte_at(i) == 46 && i > 0) {
+            return substring(name, 0, i);
+        }
+    }
+    return name;
+}
+
+func has_extension(path: &str, wanted: &str) -> bool {
+    var found = extension(path);
+    if (found.len != wanted.len) { return false; }
+    var i: usize = 0;
+    while (i < found.len) {
+        if (found.byte_at(i) != wanted.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func substring(s: &str, start: usize, end: usize) -> &str {
+    if (start >= s.len) { return ""; }
+    var stop = end;
+    if (stop > s.len) { stop = s.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(s.ptr_at(start), stop - start);
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

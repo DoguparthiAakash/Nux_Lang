@@ -1,0 +1,170 @@
+# nuxstd::bare::sys_bare — the hosted syscall surface, implemented on bare metal
+#
+# `core/sys` declares the small surface every program uses: write a byte, read a tick, exit, get memory.
+# On a host those are syscalls. Here they are a UART, a system timer, and a static region — and the point
+# of this module is that **the layer above it does not change**. `core/io`, `core/fmt` and `core/log` work
+# unchanged on a board with no operating system, because they only ever called these functions.
+#
+# Three decisions that matter on real hardware:
+#
+#   1. **The console write is bounded.** Waiting for a UART to become ready is a loop, and an unbounded
+#      loop in a system with a watchdog is a reset. The wait has a count, and a timeout is reported rather
+#      than spun on.
+#   2. **The tick is a counter, not a clock.** `now_ticks` returns the system timer's count, which wraps.
+#      All comparisons are wrap-safe subtractions, which is the only way a wrapping counter can be used
+#      for elapsed time.
+#   3. **There is no heap unless you ask for one.** `brk` hands out a static region and refuses past its
+#      end; profiles P1 and above reject the call entirely, so a flight build never links it in anger.
+
+@[no_std]
+
+import "core/result";
+import "core/mmio";
+
+# ─── Console ───────────────────────────────────────────────────────────────
+
+# A UART at a fixed address, as every microcontroller has. The fields are declared once, which is the whole
+# argument for `core/mmio`: the driver below contains no bit arithmetic.
+const UART_BASE: usize = 0x40004000;
+const UART_STATUS: usize = 0x00;     # bit 0: transmit ready
+const UART_DATA: usize = 0x04;       # write a byte to transmit
+const UART_ERROR: usize = 0x08;      # write one to clear a sticky error
+
+func uart_status_ready() -> bool {
+    var status = register_at(UART_BASE + UART_STATUS, "UART_STATUS");
+    return (status.read() & 0x01) != 0;
+}
+
+# Write one byte, waiting a bounded number of cycles for the transmitter.
+#
+# The bound is the important part. A UART that never becomes ready — unclocked, misconfigured, or dead —
+# would otherwise hang the system inside the first `print`, and a hang before the watchdog is armed is an
+# unrecoverable boot loop.
+func console_write(byte: u8) -> Result[void, &str> {
+    var attempts: u32 = 0;
+    var limit: u32 = 100000;
+
+    while (uart_status_ready() == false) {
+        attempts = attempts + 1;
+        if (attempts >= limit) {
+            # Report through the error register rather than the console: the console is what failed.
+            var error = register_at(UART_BASE + UART_ERROR, "UART_ERROR");
+            error.write_one_to_clear(0x01);
+            return Result[void, &str].err_val("console transmit timed out");
+        }
+    }
+
+    var data = register_at(UART_BASE + UART_DATA, "UART_DATA");
+    data.write(byte as u32);
+    return Result[void, &str].ok_val(void);
+}
+
+# Write a string, stopping at the first failure. A console that is half broken should not be written to
+# faster, and the caller already has the error.
+func console_write_str(text: &str) -> Result[usize, &str] {
+    var written: usize = 0;
+
+    while (written < text.len) {
+        var result = console_write(text.byte_at(written));
+        if (result.is_err()) {
+            return Result[usize, &str].err_val(result.unwrap_err());
+        }
+        written = written + 1;
+    }
+    return Result[usize, &str].ok_val(written);
+}
+
+# ─── Time ──────────────────────────────────────────────────────────────────
+
+const SYSTICK_BASE: usize = 0xE000E010;
+const SYSTICK_CTRL: usize = 0x00;
+const SYSTICK_LOAD: usize = 0x04;
+const SYSTICK_VALUE: usize = 0x08;
+
+# The system timer's current value. It counts down from the reload value and wraps, which is why every use
+# of it below is a subtraction.
+func now_ticks() -> u32 {
+    var value = register_at(SYSTICK_BASE + SYSTICK_VALUE, "SYSTICK_VALUE");
+    return value.read();
+}
+
+# Elapsed ticks between two readings, correct across a wrap.
+#
+# `now - then` in unsigned arithmetic is already wrap-safe; writing it as a subtraction and not as a
+# comparison is the whole trick, and it is worth a function so nobody re-derives it wrongly.
+func elapsed_ticks(then: u32, now: u32) -> u32 {
+    return now -% then;
+}
+
+# Has at least `ticks` elapsed since `then`?
+func elapsed_at_least(then: u32, now: u32, ticks: u32) -> bool {
+    return elapsed_ticks(then, now) >= ticks;
+}
+
+# Start the system timer at the given reload value, with the interrupt left to the vector table.
+func start_systick(reload: u32) {
+    var load = register_at(SYSTICK_BASE + SYSTICK_LOAD, "SYSTICK_LOAD");
+    load.write(reload);
+
+    var value = register_at(SYSTICK_BASE + SYSTICK_VALUE, "SYSTICK_VALUE");
+    value.write(0);
+
+    var control = register_at(SYSTICK_BASE + SYSTICK_CTRL, "SYSTICK_CTRL");
+    # bit 0: enable, bit 2: use the processor clock. The tick interrupt (bit 1) is enabled by the caller
+    # through the vector table, so starting the timer does not silently start interrupting.
+    control.write(0x05);
+    return;
+}
+
+# ─── Memory ────────────────────────────────────────────────────────────────
+
+# A static region handed out by `brk`. Sized at link time, reported by the support bundle, and refused past
+# its end — the difference between an out-of-memory error and a corrupted stack.
+const HEAP_SIZE: usize = 4096;
+
+var HEAP: [u8; 4096];
+var HEAP_USED: usize = 0;
+
+func brk(bytes: usize) -> Result[*u8, &str> {
+    if (HEAP_USED + bytes > HEAP_SIZE) {
+        return Result[*u8, &str].err_val("static heap exhausted");
+    }
+
+    var pointer = &HEAP + HEAP_USED;
+    HEAP_USED = HEAP_USED + bytes;
+    return Result[*u8, &str].ok_val(pointer);
+}
+
+func heap_used() -> usize {
+    return HEAP_USED;
+}
+
+func heap_capacity() -> usize {
+    return HEAP_SIZE;
+}
+
+# ─── Exit ──────────────────────────────────────────────────────────────────
+
+# There is nowhere to exit to. A bare-metal program that finishes either halts or resets, and halting is
+# the honest choice: a reset would look like a crash to the next person reading the logs.
+func exit(code: i32) {
+    console_write_str("\nexit ");
+    console_write_str(int_to_str(code as i64));
+    console_write_str("\n");
+
+    disable_interrupts();
+    while (true) {
+        wait_for_interrupt();
+    }
+}
+
+# ─── Intrinsics ────────────────────────────────────────────────────────────
+
+@[builtin = "cpu_wfi"]
+func wait_for_interrupt();
+
+@[builtin = "cpu_disable_interrupts"]
+func disable_interrupts() -> u32;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;

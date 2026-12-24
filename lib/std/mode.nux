@@ -1,0 +1,229 @@
+# std::mode — flight modes as a checked state machine
+#
+# "The spacecraft went into the wrong mode" is almost always a transition that
+# was legal in the code but not in the design: SAFE to SCIENCE while the
+# actuators were still slewing, BOOT to OPERATIONAL without a star tracker fix.
+#
+# This module makes the design's transition table the only way to change mode.
+# An illegal transition is refused and logged, not silently applied — and the
+# refusal itself is a fault worth investigating, because it means something
+# asked for a mode it should not have.
+#
+# No allocation, no floating point, total functions: safe to call from a fault
+# handler, which is exactly when a mode change matters most.
+
+@[no_std]
+@[deterministic]
+
+import "std/blackbox";
+import "std/fault";
+
+# ─── Modes ─────────────────────────────────────────────────────────────────
+
+const MODE_BOOT: u8         = 0;   # powered, self-test running
+const MODE_SAFE: u8         = 1;   # actuators off, beacon only
+const MODE_STANDBY: u8      = 2;   # healthy, idle, no actuator motion
+const MODE_NOMINAL: u8      = 3;   # full control
+const MODE_DEGRADED: u8     = 4;   # one or more channels unhealthy, still controlled
+const MODE_MAINTENANCE: u8  = 5;   # commanded by ground, actuators inhibited
+const MODE_SHUTDOWN: u8     = 6;   # terminal
+
+# ─── Transition table ──────────────────────────────────────────────────────
+
+# One legal edge. `guard` is an optional predicate the system must satisfy for
+# the transition to be allowed at all; a guard that returns false refuses the
+# transition, and the reason is recorded.
+class Transition {
+    var from: u8;
+    var to: u8;
+    var guard: func() -> bool;
+    var reason: &str;          # why this edge exists — for the review, not the code
+
+    func init(f: u8, t: u8, g: func() -> bool, why: &str) {
+        this.from = f;
+        this.to = t;
+        this.guard = g;
+        this.reason = why;
+    }
+}
+
+# The table. Kept as one static list so a reviewer can read the whole mode
+# design in twenty lines — which is the point.
+#
+# Deliberate omissions are as important as the entries:
+#   * nothing goes straight from BOOT to NOMINAL (self-test must pass first);
+#   * nothing goes from MAINTENANCE to NOMINAL without ground release;
+#   * SHUTDOWN is terminal: there is no edge out of it.
+func default_transitions() {
+    var table = new List();
+    table.init();
+
+    table.append(Transition.init(MODE_BOOT, MODE_SAFE, 0, "boot always reaches safe first"));
+    table.append(Transition.init(MODE_BOOT, MODE_STANDBY, 0, "self-test passed, nothing to do yet"));
+
+    table.append(Transition.init(MODE_SAFE, MODE_STANDBY, 0, "ground or autonomy cleared the fault"));
+    table.append(Transition.init(MODE_SAFE, MODE_MAINTENANCE, 0, "ground took control"));
+
+    table.append(Transition.init(MODE_STANDBY, MODE_NOMINAL, 0, "all channels healthy"));
+    table.append(Transition.init(MODE_STANDBY, MODE_MAINTENANCE, 0, "ground took control"));
+    table.append(Transition.init(MODE_STANDBY, MODE_SAFE, 0, "fault"));
+
+    table.append(Transition.init(MODE_NOMINAL, MODE_DEGRADED, 0, "a channel failed but control is possible"));
+    table.append(Transition.init(MODE_NOMINAL, MODE_SAFE, 0, "fault beyond recovery"));
+    table.append(Transition.init(MODE_NOMINAL, MODE_STANDBY, 0, "commanded idle"));
+
+    table.append(Transition.init(MODE_DEGRADED, MODE_NOMINAL, 0, "channel recovered"));
+    table.append(Transition.init(MODE_DEGRADED, MODE_SAFE, 0, "too many channels lost"));
+    table.append(Transition.init(MODE_DEGRADED, MODE_STANDBY, 0, "control not sustainable"));
+
+    table.append(Transition.init(MODE_MAINTENANCE, MODE_STANDBY, 0, "ground released control"));
+    table.append(Transition.init(MODE_MAINTENANCE, MODE_SAFE, 0, "ground commanded safe"));
+
+    table.append(Transition.init(MODE_STANDBY, MODE_SHUTDOWN, 0, "end of mission"));
+
+    return table;
+}
+
+# ─── State ─────────────────────────────────────────────────────────────────
+
+class ModeMachine {
+    var current: u8;
+    var transitions;
+    var history;              # RingBuffer[u8, 32] of recent modes
+    var rejections: u32;
+    var last_tick: u32;
+
+    func new(initial: u8) -> ModeMachine {
+        return ModeMachine {
+            current: initial,
+            transitions: default_transitions(),
+            history: RingBuffer[u8, 32].new(),
+            rejections: 0,
+            last_tick: 0
+        };
+    }
+
+    # Ask for a mode change. Returns true if it happened.
+    #
+    # Every rejection is logged with both modes and counted, because a refused
+    # transition is evidence: either the design or the caller is wrong, and both
+    # are worth knowing about before the next launch.
+    func request(&mut self, target: u8, tick: u32) -> bool {
+        if (target == this.current) {
+            return true;      # idempotent: asking for where you are is not an error
+        }
+
+        var edge = this.find_edge(this.current, target);
+        if (edge == 0) {
+            this.rejections = this.rejections +| 1;
+            bb_event(tick, EVT_MODE_CHANGE, this.current, target, 0xFFFF);
+            return false;
+        }
+
+        if (edge.guard != 0) {
+            if (edge.guard() == false) {
+                this.rejections = this.rejections +| 1;
+                bb_event(tick, EVT_MODE_CHANGE, this.current, target, 0xFFFE);
+                return false;
+            }
+        }
+
+        var previous = this.current;
+        this.current = target;
+        this.last_tick = tick;
+        var ignored = this.history.push(target);
+
+        bb_event(tick, EVT_MODE_CHANGE, previous, target, 0);
+        return true;
+    }
+
+    func find_edge(from: u8, to: u8) {
+        var i = 0;
+        while (i < this.transitions.length()) {
+            var edge = this.transitions.get(i);
+            if (edge.from == from && edge.to == to) { return edge; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    # Add an edge at run time — used by a mission-specific table built from
+    # configuration. The default table is deliberately not extensible from
+    # inside flight code, only from initialisation.
+    func allow(from: u8, to: u8, guard: func() -> bool, why: &str) {
+        this.transitions.append(Transition.init(from, to, guard, why));
+        return this;
+    }
+
+    func is(&self, mode: u8) -> bool {
+        return this.current == mode;
+    }
+
+    # Is this a mode in which actuators may move? Written once, so no control
+    # task has to re-derive it and get it subtly wrong.
+    func actuators_enabled(&self) -> bool {
+        if (this.current == MODE_NOMINAL) { return true; }
+        if (this.current == MODE_DEGRADED) { return true; }
+        return false;
+    }
+
+    func name_of(mode: u8) -> &str {
+        if (mode == MODE_BOOT) { return "BOOT"; }
+        if (mode == MODE_SAFE) { return "SAFE"; }
+        if (mode == MODE_STANDBY) { return "STANDBY"; }
+        if (mode == MODE_NOMINAL) { return "NOMINAL"; }
+        if (mode == MODE_DEGRADED) { return "DEGRADED"; }
+        if (mode == MODE_MAINTENANCE) { return "MAINTENANCE"; }
+        if (mode == MODE_SHUTDOWN) { return "SHUTDOWN"; }
+        return "UNKNOWN";
+    }
+
+    # The transition table as text, for the support bundle and the safety case.
+    func describe(&self) -> [BoundedStr[64]; 24] {
+        var lines: [BoundedStr[64]; 24];
+        var i = 0;
+        while (i < this.transitions.length() && i < 24) {
+            var edge = this.transitions.get(i);
+            var line = BoundedStr[64].new();
+            line.push_str(name_of(edge.from));
+            line.push_str(" -> ");
+            line.push_str(name_of(edge.to));
+            lines[i] = line;
+            i = i + 1;
+        }
+        return lines;
+    }
+}
+
+# ─── Health-driven mode policy ─────────────────────────────────────────────
+
+# Maps channel health onto a mode, so the "when do we go degraded" decision is
+# in one place instead of scattered across tasks as a chain of ifs.
+#
+# The policy is intentionally blunt: one bad channel is DEGRADED, two is SAFE.
+# A spacecraft with three sensors and two failures has no vote left, and flying
+# on a single unverified sensor is how the wrong decision gets made confidently.
+class HealthPolicy {
+    var degraded_threshold: u8;   # unhealthy channels that force DEGRADED
+    var safe_threshold: u8;       # unhealthy channels that force SAFE
+
+    func init(degraded: u8, safe: u8) {
+        this.degraded_threshold = degraded;
+        this.safe_threshold = safe;
+    }
+
+    func desired_mode(unhealthy_channels: u8) -> u8 {
+        if (unhealthy_channels >= this.safe_threshold) { return MODE_SAFE; }
+        if (unhealthy_channels >= this.degraded_threshold) { return MODE_DEGRADED; }
+        return MODE_NOMINAL;
+    }
+
+    # Apply the policy. Returns true if a transition happened.
+    func apply(&self, machine: ModeMachine, unhealthy_channels: u8, tick: u32) -> bool {
+        var target = this.desired_mode(unhealthy_channels);
+        if (machine.is(target) == true) { return false; }
+        if (machine.is(MODE_BOOT) == true) { return false; }
+        if (machine.is(MODE_MAINTENANCE) == true) { return false; }
+        return machine.request(target, tick);
+    }
+}

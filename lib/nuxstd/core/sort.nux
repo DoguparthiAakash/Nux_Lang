@@ -1,0 +1,309 @@
+# nuxstd::core::sort — sorting and searching without allocation
+#
+# The compiler sorts every list it has: symbols by name, functions by declaration
+# order, diagnostics by line. Doing that through a general-purpose sort that
+# allocates a temporary buffer is a per-file allocation in a build that already
+# allocates too much.
+#
+# So: insertion sort for short runs (which is most of them), a merge sort that
+# takes its scratch space from the caller, and binary search. All operate on a
+# borrowed slice; none allocate.
+#
+# Stability matters here and is not an afterthought: diagnostics sorted by line
+# must keep their original order within a line, or the same build produces
+# different output on different runs and the stage1/stage2 comparison fails for no
+# reason.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Insertion sort ────────────────────────────────────────────────────────
+
+# Stable, in place, no allocation. O(n²) but with a tiny constant, and for n below
+# about 32 it beats every alternative — which is why the merge sort below uses it
+# for its small runs.
+func insertion_sort[T](items: &mut [T], less: func(T, T) -> bool) {
+    var i: usize = 1;
+    while (i < items.len) {
+        var key = items[i];
+        var j = i;
+
+        # `less(key, items[j-1])` rather than `<=`: that is what makes it stable.
+        while (j > 0 && less(key, items[j - 1]) == true) {
+            items[j] = items[j - 1];
+            j = j - 1;
+        }
+        items[j] = key;
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Merge sort ────────────────────────────────────────────────────────────
+
+# Stable merge sort with caller-supplied scratch space. `scratch` must be at least
+# as long as `items`; the function returns Err when it is not, rather than
+# allocating or corrupting memory.
+#
+# The recursion is bounded by log2(n), which the stack analysis can see: at 64
+# levels a slice would need 2^64 elements, so the depth is safe on any target.
+func merge_sort[T](items: &mut [T], scratch: &mut [T], less: func(T, T) -> bool) -> Result[void, &str] {
+    if (scratch.len < items.len) {
+        return Result[void, &str].err_val("scratch buffer too small");
+    }
+    if (items.len <= 1) {
+        return Result[void, &str].ok_val(void);
+    }
+    return merge_sort_range(items, scratch, 0, items.len, less);
+}
+
+func merge_sort_range[T](items: &mut [T], scratch: &mut [T], start: usize, end: usize, less: func(T, T) -> bool) -> Result[void, &str] {
+    var length = end - start;
+
+    # Small runs are faster sorted directly. 16 is where the crossover sits on the
+    # targets this project runs on; the exact value matters less than having one.
+    if (length <= 16) {
+        insertion_sort_range(items, start, end, less);
+        return Result[void, &str].ok_val(void);
+    }
+
+    var middle = start + (length / 2);
+
+    var left = merge_sort_range(items, scratch, start, middle, less);
+    if (left.is_err()) { return left; }
+    var right = merge_sort_range(items, scratch, middle, end, less);
+    if (right.is_err()) { return right; }
+
+    # Already in order: the common case when merging runs from a sorted source.
+    if (less(items[middle], items[middle - 1]) == false) {
+        return Result[void, &str].ok_val(void);
+    }
+
+    # Copy the left run into scratch, then merge back. Only one side needs copying,
+    # which halves the memory traffic.
+    var i: usize = start;
+    while (i < middle) {
+        scratch[i] = items[i];
+        i = i + 1;
+    }
+
+    var left_index = start;
+    var right_index = middle;
+    var output = start;
+
+    while (left_index < middle && right_index < end) {
+        # `less(scratch[left], items[right])` keeps equal elements in source order.
+        if (less(items[right_index], scratch[left_index]) == true) {
+            items[output] = items[right_index];
+            right_index = right_index + 1;
+        } else {
+            items[output] = scratch[left_index];
+            left_index = left_index + 1;
+        }
+        output = output + 1;
+    }
+
+    while (left_index < middle) {
+        items[output] = scratch[left_index];
+        left_index = left_index + 1;
+        output = output + 1;
+    }
+    return Result[void, &str].ok_val(void);
+}
+
+func insertion_sort_range[T](items: &mut [T], start: usize, end: usize, less: func(T, T) -> bool) {
+    var i = start + 1;
+    while (i < end) {
+        var key = items[i];
+        var j = i;
+        while (j > start && less(key, items[j - 1]) == true) {
+            items[j] = items[j - 1];
+            j = j - 1;
+        }
+        items[j] = key;
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Searching ─────────────────────────────────────────────────────────────
+
+# Binary search over a sorted slice. Returns the index of a matching element, or
+# None. The loop is `low < high` with a mid computed as `low + (high-low)/2`, which
+# cannot overflow for any slice that fits in memory.
+func binary_search[T](items: &[T], key: T, compare: func(T, T) -> i32) -> Option[usize] {
+    var low: usize = 0;
+    var high: usize = items.len;
+
+    while (low < high) {
+        var middle = low + ((high - low) / 2);
+        var ordering = compare(items[middle], key);
+
+        if (ordering == 0) { return Option[usize].some_val(middle); }
+        if (ordering < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return Option[usize].none_val();
+}
+
+# First position where `key` could be inserted keeping order — the function you
+# actually want when inserting into a sorted table.
+func lower_bound[T](items: &[T], key: T, compare: func(T, T) -> i32) -> usize {
+    var low: usize = 0;
+    var high: usize = items.len;
+
+    while (low < high) {
+        var middle = low + ((high - low) / 2);
+        if (compare(items[middle], key) < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+# First position past every element equal to `key`.
+func upper_bound[T](items: &[T], key: T, compare: func(T, T) -> i32) -> usize {
+    var low: usize = 0;
+    var high: usize = items.len;
+
+    while (low < high) {
+        var middle = low + ((high - low) / 2);
+        if (compare(items[middle], key) <= 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+func is_sorted[T](items: &[T], less: func(T, T) -> bool) -> bool {
+    var i: usize = 1;
+    while (i < items.len) {
+        if (less(items[i], items[i - 1]) == true) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+# ─── Sorting indices ───────────────────────────────────────────────────────
+
+# Sort an index array by a key taken from a separate array. This is the trick that
+# lets a table stay in place while a view of it is ordered — the compiler uses it
+# for the symbol table, which must keep declaration order but be searchable by name.
+func sort_indices(indices: &mut [usize], keys: &[&str], less_text: func(&str, &str) -> bool) {
+    var i: usize = 1;
+    while (i < indices.len) {
+        var key_index = indices[i];
+        var j = i;
+        while (j > 0 && less_text(keys[key_index], keys[indices[j - 1]]) == true) {
+            indices[j] = indices[j - 1];
+            j = j - 1;
+        }
+        indices[j] = key_index;
+        i = i + 1;
+    }
+    return;
+}
+
+# ─── Integer comparators ──────────────────────────────────────────────────
+
+# The compiler's most common sorts are over integers and strings, so those two
+# comparators ship with the module. Everything else passes its own.
+
+func compare_i64(a: i64, b: i64) -> i32 {
+    if (a < b) { return -1; }
+    if (a > b) { return 1; }
+    return 0;
+}
+
+func less_i64(a: i64, b: i64) -> bool {
+    return a < b;
+}
+
+func compare_usize(a: usize, b: usize) -> i32 {
+    if (a < b) { return -1; }
+    if (a > b) { return 1; }
+    return 0;
+}
+
+func compare_str(a: &str, b: &str) -> i32 {
+    var shortest = a.len;
+    if (b.len < shortest) { shortest = b.len; }
+
+    var i: usize = 0;
+    while (i < shortest) {
+        var left = a.byte_at(i);
+        var right = b.byte_at(i);
+        if (left < right) { return -1; }
+        if (left > right) { return 1; }
+        i = i + 1;
+    }
+    if (a.len < b.len) { return -1; }
+    if (a.len > b.len) { return 1; }
+    return 0;
+}
+
+func less_str(a: &str, b: &str) -> bool {
+    return compare_str(a, b) < 0;
+}
+
+# ─── Quick select ─────────────────────────────────────────────────────────
+
+# Find the k-th smallest element in place. Used by the diagnostics printer, which
+# wants the median of a list of spans without sorting the whole thing.
+func select_kth[T](items: &mut [T], k: usize, less: func(T, T) -> bool) -> Option[T] {
+    if (k >= items.len) { return Option[T].none_val(); }
+
+    var low: usize = 0;
+    var high = items.len;
+    var target = k;
+
+    while (true) {
+        if (high - low <= 1) {
+            if (low < items.len) { return Option[T].some_val(items[low]); }
+            return Option[T].none_val();
+        }
+
+        var pivot_index = low + ((high - low) / 2);
+        var pivot = items[pivot_index];
+
+        # Partition around the pivot, three-way, so duplicates do not degrade this
+        # into quadratic time on a list with many equal keys.
+        var left = low;
+        var index = low;
+        var right = high;
+
+        while (index < right) {
+            if (less(items[index], pivot) == true) {
+                var temporary = items[left];
+                items[left] = items[index];
+                items[index] = temporary;
+                left = left + 1;
+                index = index + 1;
+            } else if (less(pivot, items[index]) == true) {
+                right = right - 1;
+                var swap = items[right];
+                items[right] = items[index];
+                items[index] = swap;
+            } else {
+                index = index + 1;
+            }
+        }
+
+        if (target < left) {
+            high = left;
+        } else if (target >= right) {
+            low = right;
+        } else {
+            return Option[T].some_val(pivot);
+        }
+    }
+    return Option[T].none_val();
+}

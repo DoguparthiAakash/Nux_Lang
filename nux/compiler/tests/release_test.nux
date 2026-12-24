@@ -1,0 +1,232 @@
+# release_test.nux — the release plan, checked as data
+#
+# A release procedure is worth having in code only if its shape can be asserted: the steps, their order, which ones are
+# required, and what "shippable" means. That is what this suite checks, without running anything.
+#
+#   nux run nux/compiler/tests/release_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_self/release";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("release suite\n");
+
+    test_plan_shape();
+    test_plan_order();
+    test_dry_run();
+    test_shippable();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the plan has the steps a release needs ────────────────────────────
+func test_plan_shape() {
+    var steps = plan("1.2.3");
+    check_int(steps.length() as i64, 5, "five steps");
+
+    # Every step must have a command and a reason. A step with no reason is a step somebody deletes because they cannot see why
+    # it is there.
+    var all_explained = true;
+    var i: usize = 0;
+    while (i < steps.length()) {
+        if (steps.get(i).command.len == 0 || steps.get(i).why.len == 0) { all_explained = false; }
+        i = i + 1;
+    }
+    check(all_explained == true, "every step has a command and a reason");
+
+    # Four required, one optional: the tag is a decision, not a check.
+    var required: u32 = 0;
+    i = 0;
+    while (i < steps.length()) {
+        if (steps.get(i).required == true) { required = required + 1; }
+        i = i + 1;
+    }
+    check_int(required as i64, 4, "four steps are required");
+
+    # The version reaches the packaging command, or the artefacts would carry the wrong number.
+    var found_version = false;
+    i = 0;
+    while (i < steps.length()) {
+        if (contains(steps.get(i).command, "1.2.3") == true) { found_version = true; }
+        i = i + 1;
+    }
+    check(found_version == true, "the version reaches the packaging command");
+}
+
+# ── 2. the order is the dependency graph ─────────────────────────────────
+func test_plan_order() {
+    var steps = plan("0.6.0");
+
+    # Checksums must come after packages: a checksum of a file that has not been built yet is a checksum of nothing.
+    var packages_index: i64 = -1;
+    var checksums_index: i64 = -1;
+
+    var i: usize = 0;
+    while (i < steps.length()) {
+        if (steps.get(i).kind == STEP_PACKAGES) { packages_index = i as i64; }
+        if (steps.get(i).kind == STEP_CHECKSUMS) { checksums_index = i as i64; }
+        i = i + 1;
+    }
+
+    check(packages_index >= 0 && checksums_index >= 0, "both steps are in the plan");
+    check(checksums_index > packages_index, "checksums come after the packages they describe");
+
+    # The doctor comes first: building from a tree that is inconsistent produces failures that look like compiler bugs.
+    check_int(steps.get(0).kind as i64, STEP_DOCTOR as i64, "the doctor is the first step");
+    check_int(steps.get(1).kind as i64, STEP_SUITES as i64, "and the suites are second");
+}
+
+# ── 3. a dry run runs nothing ────────────────────────────────────────────
+func test_dry_run() {
+    var report = release("0.6.0", true);
+
+    check_int(report.outcomes.length() as i64, 5, "a dry run records every step");
+    check_int(report.passed() as i64, 0, "and passes none of them, because none ran");
+    check_int(report.failed() as i64, 0, "and fails none");
+
+    # A dry run is not shippable: nothing was verified, so nothing can be released.
+    check(report.is_shippable() == false, "a dry run is not shippable");
+}
+
+# ── 4. what shippable means ──────────────────────────────────────────────
+func test_shippable() {
+    # A report where every step passed is shippable.
+    var good = ReleaseReport.init("1.0.0");
+    var steps = plan("1.0.0");
+
+    var i: usize = 0;
+    while (i < steps.length()) {
+        var ignored = good.outcomes.push(Outcome.init(steps.get(i), 0, ""));
+        i = i + 1;
+    }
+    check(good.is_shippable() == true, "all passed is shippable");
+
+    # One required step skipped blocks it: a required step that did not run is not a required step.
+    var skipped_required = ReleaseReport.init("1.0.0");
+    i = 0;
+    while (i < steps.length()) {
+        var status: u8 = 0;
+        if (steps.get(i).kind == STEP_SUITES) { status = 2; }
+        var ignored = skipped_required.outcomes.push(Outcome.init(steps.get(i), status, ""));
+        i = i + 1;
+    }
+    check(skipped_required.is_shippable() == false, "a skipped required step blocks the release");
+
+    # The optional step being skipped does not.
+    var skipped_optional = ReleaseReport.init("1.0.0");
+    i = 0;
+    while (i < steps.length()) {
+        var status: u8 = 0;
+        if (steps.get(i).required == false) { status = 2; }
+        var ignored = skipped_optional.outcomes.push(Outcome.init(steps.get(i), status, ""));
+        i = i + 1;
+    }
+    check(skipped_optional.is_shippable() == true, "a skipped optional step does not");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

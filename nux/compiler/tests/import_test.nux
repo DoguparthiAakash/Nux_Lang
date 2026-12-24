@@ -1,0 +1,282 @@
+# import_test.nux — the three import forms, and the checks around them
+#
+# Imports are the part of a language that every file touches and nobody tests, so the bugs
+# live in the awkward cases: an alias that collides, a selective import whose name is missing
+# from the target, `from` used as an ordinary identifier, a path that resolves only sometimes.
+#
+# This suite covers the parser shapes, the resolver's binding, and the name check that catches
+# a selective import pointing at something the target module does not declare.
+#
+#   nux run nux/compiler/tests/import_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/parser";
+import "nux_parse/ast";
+import "nux_resolve/resolve";
+import "nux_resolve/modules";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+func parse_source_only(source: &str) {
+    var engine = DiagnosticEngine.init();
+    return parse_source(source, "import.nux", engine);
+}
+
+func errors_in(source: &str) -> u32 {
+    var engine = DiagnosticEngine.init();
+    var ignored = parse_source(source, "import.nux", engine);
+    return engine.error_count();
+}
+
+func main() -> i32 {
+    print("import suite\n");
+
+    test_plain_import();
+    test_namespaced_import();
+    test_selective_import();
+    test_selective_renames();
+    test_from_as_identifier();
+    test_multiple_imports();
+    test_import_syntax_errors();
+    test_resolver_binds_imports();
+    test_name_declaration_check();
+    test_prefix_is_not_a_match();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the original form still works ──────────────────────────────────────
+func test_plain_import() {
+    var module = parse_source_only("import \"core/sys\";");
+    check(module.child_count() == 1, "one declaration");
+
+    var node = module.child(0);
+    check(node.kind == ND_IMPORT, "it is an import node");
+    check(equals(node.text, "core/sys") == true, "the path is preserved");
+    check(node.name.len == 0, "a plain import binds no namespace");
+    check(node.child_count() == 0, "a plain import names no items");
+    check_int(errors_in("import \"core/sys\";") as i64, 0, "it parses without error");
+}
+
+# ── 2. a namespaced import binds one name ─────────────────────────────────
+func test_namespaced_import() {
+    var module = parse_source_only("import \"core/sys\" as sys;");
+    var node = module.child(0);
+
+    check(equals(node.text, "core/sys") == true, "the path is preserved");
+    check(equals(node.name, "sys") == true, "the alias is recorded");
+    check_int(errors_in("import \"core/sys\" as sys;") as i64, 0, "it parses without error");
+}
+
+# ── 3. a selective import records each name ───────────────────────────────
+func test_selective_import() {
+    var source = "from \"core/sys\" import write, read;";
+    var module = parse_source_only(source);
+    var node = module.child(0);
+
+    check(node.kind == ND_IMPORT, "a from-import is an import node");
+    check(equals(node.text, "core/sys") == true, "the path follows 'from'");
+    check_int(node.child_count() as i64, 2, "two imported names");
+
+    var first = node.child(0);
+    check(first.kind == ND_IMPORT_ITEM, "each name is an import item");
+    check(equals(first.name, "write") == true, "the first name is write");
+    check(equals(node.child(1).name, "read") == true, "the second name is read");
+    check_int(errors_in(source) as i64, 0, "it parses without error");
+}
+
+# ── 4. renaming an imported name ──────────────────────────────────────────
+func test_selective_renames() {
+    var source = "from \"core/sys\" import write, read as read_all;";
+    var node = parse_source_only(source).child(0);
+
+    check_int(node.child_count() as i64, 2, "two items");
+
+    var plain = node.child(0);
+    check(plain.text.len == 0, "an un-renamed item has no alias");
+
+    var renamed = node.child(1);
+    check(equals(renamed.name, "read") == true, "the source name is kept");
+    check(equals(renamed.text, "read_all") == true, "the local alias is recorded");
+}
+
+# ── 5. `from` stays usable as an ordinary identifier ──────────────────────
+func test_from_as_identifier() {
+    # `from` is only special before a string. Everywhere else it is a name, and a language
+    # that made it a keyword would break code that has a variable called `from`.
+    var source = "func f() -> i32 { var from = 1; return from; }";
+    check_int(errors_in(source) as i64, 0, "`from` works as a variable name");
+
+    var call = "func from(x: i32) -> i32 { return x; }\nfunc f() -> i32 { return from(2); }";
+    check_int(errors_in(call) as i64, 0, "`from` works as a function name");
+}
+
+# ── 6. several imports in one file, in order ──────────────────────────────
+func test_multiple_imports() {
+    var source = "import \"core/sys\";\n"
+        + "import \"core/io\" as io;\n"
+        + "from \"core/string\" import String;\n"
+        + "func main() -> i32 { return 0; }";
+
+    var module = parse_source_only(source);
+    check_int(module.child_count() as i64, 4, "three imports and one function");
+
+    check(module.child(0).kind == ND_IMPORT, "the first import is first");
+    check(equals(module.child(1).name, "io") == true, "the alias survives among siblings");
+    check_int(module.child(2).child_count() as i64, 1, "the selective import keeps its item");
+    check(module.child(3).kind == ND_FUNC, "the function follows the imports");
+}
+
+# ── 7. malformed imports are errors, not silent acceptance ────────────────
+func test_import_syntax_errors() {
+    check(errors_in("import ;") > 0, "an import with no path is an error");
+    check(errors_in("import \"core/sys\" as ;") > 0, "an alias with no name is an error");
+    check(errors_in("from \"core/sys\" import ;") > 0, "a selective import with no names is an error");
+    check(errors_in("from \"core/sys\" write;") > 0, "a missing 'import' keyword is an error");
+}
+
+# ── 8. the resolver binds what the import introduced ──────────────────────
+func test_resolver_binds_imports() {
+    # A selective import makes an unqualified name resolve, so the resolver must not report it
+    # as unknown. This is the difference between a usable selective import and a syntax that
+    # parses and then fails to resolve.
+    var source = "from \"core/sys\" import write;\n"
+        + "func main() -> i32 { write(1); return 0; }";
+
+    var engine = DiagnosticEngine.init();
+    var ast = parse_source(source, "import.nux", engine);
+    var info = resolve_names(ast, engine);
+
+    var write_symbol = info.find("write");
+    check(write_symbol != 0, "the imported name is in the symbol table");
+    check_int(info.unresolved as i64, 0, "the imported name resolves");
+
+    # And a namespaced import binds the namespace itself.
+    var namespaced = "import \"core/sys\" as sys;\nfunc main() -> i32 { return 0; }";
+    var ns_engine = DiagnosticEngine.init();
+    var ns_ast = parse_source(namespaced, "import.nux", ns_engine);
+    var ns_info = resolve_names(ns_ast, ns_engine);
+    check(ns_info.find("sys") != 0, "the namespace is in the symbol table");
+}
+
+# ── 9. a selective import of a name the target does not declare is caught ──
+func test_name_declaration_check() {
+    # The check runs over source text, so it can be tested without a real module graph.
+    var module_text = "func write(fd: i32) { }\n"
+        + "class Buffer { }\n"
+        + "const LIMIT: i32 = 8;\n"
+        + "type Handle = u32;";
+
+    check(declares_name(module_text, "write") == true, "a function declaration is found");
+    check(declares_name(module_text, "Buffer") == true, "a class declaration is found");
+    check(declares_name(module_text, "LIMIT") == true, "a constant declaration is found");
+    check(declares_name(module_text, "Handle") == true, "a type alias is found");
+    check(declares_name(module_text, "missing") == false, "an undeclared name is not found");
+}
+
+# ── 10. a prefix is not a match ───────────────────────────────────────────
+func test_prefix_is_not_a_match() {
+    # `write_all` declares write_all, not write. A prefix match would accept the wrong
+    # import and fail later at the call site with a confusing message.
+    var module_text = "func write_all(fd: i32) { }";
+    check(declares_name(module_text, "write") == false, "'write' is not declared by 'write_all'");
+    check(declares_name(module_text, "write_all") == true, "'write_all' is declared");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

@@ -1,0 +1,165 @@
+# ai/tensor — N-dimensional tensors with reverse-mode autodiff
+# Pure Nux. Row-major f32 storage; gradients are tracked opt-in via
+# requires_grad, following the same pattern as the language spec (S9).
+
+import "std/mem";
+
+class Tensor {
+    var shape: Vec[usize];
+    var strides: Vec[usize];
+    var data: Vec[f32];       # row-major, contiguous
+    var grad: Vec[f32];       # same shape, valid when requires_grad
+    var requires_grad: bool;
+    var on_gpu: bool;
+
+    func new(shape: &[usize]) -> @own Tensor {
+        var t = Tensor { };
+        t.shape = Vec.new();
+        t.strides = Vec.new();
+        var n: usize = 1;
+        var i: usize = 0;
+        while (i < shape.len) {
+            t.shape.push(shape[i]);
+            n = n * shape[i];
+            i += 1;
+        }
+        # strides computed backwards; trailing stride is 1
+        t.strides = Vec.new();
+        var j: usize = t.shape.len;
+        var s: usize = 1;
+        t.strides.push(1);   # placeholder; filled below
+        j -= 1;
+        while (j > 0) {
+            t.strides.insert(0, s);
+            s = s * t.shape[j];
+            j -= 1;
+        }
+        t.data = Vec.new();
+        t.grad = Vec.new();
+        t.requires_grad = false;
+        t.on_gpu = false;
+        var k: usize = 0;
+        while (k < n) { t.data.push(0.0); t.grad.push(0.0); k += 1; }
+        return t;
+    }
+
+    static func zeros(shape: &[usize]) -> @own Tensor { return Tensor.new(shape); }
+
+    static func randn(shape: &[usize], seed: u64) -> @own Tensor {
+        var t = Tensor.new(shape);
+        var rng = Rng.new(seed);
+        var i: usize = 0;
+        while (i < t.data.len) {
+            t.data[i] = randn_f32(&rng);   # Box-Muller, runtime intrinsic
+            i += 1;
+        }
+        return t;
+    }
+
+    func numel(&self) -> usize { return this.data.len; }
+
+    func rows(&self) -> usize { return this.shape[0]; }
+    func cols(&self) -> usize { return this.shape[this.shape.len - 1]; }
+
+    func get(&self, i: usize, j: usize) -> f32 {
+        return this.data[i * this.cols() + j];
+    }
+
+    func set(&mut self, i: usize, j: usize, v: f32) {
+        this.data[i * this.cols() + j] = v;
+    }
+
+    # ---------- forward ops ----------
+
+    func matmul(&self, other: &Tensor) -> @own Tensor {
+        var out_shape = Vec.new();
+        out_shape.push(this.rows());
+        out_shape.push(other.cols());
+        var out = Tensor.new(&out_shape);
+        out.requires_grad = this.requires_grad || other.requires_grad;
+
+        var i: usize = 0;
+        while (i < this.rows()) {
+            var k: usize = 0;
+            while (k < this.cols()) {
+                var a = this.data[i * this.cols() + k];
+                var j: usize = 0;
+                while (j < other.cols()) {
+                    out.data[i * other.cols() + j] += a * other.data[k * other.cols() + j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    func add(&self, other: &Tensor) -> @own Tensor {
+        var out = Tensor.new(&this.shape);
+        out.requires_grad = this.requires_grad || other.requires_grad;
+        var i: usize = 0;
+        while (i < this.data.len) {
+            out.data[i] = this.data[i] + other.data[i];
+            i += 1;
+        }
+        return out;
+    }
+
+    func relu(&self) -> @own Tensor {
+        var out = Tensor.new(&this.shape);
+        out.requires_grad = this.requires_grad;
+        var i: usize = 0;
+        while (i < this.data.len) {
+            if (this.data[i] > 0.0) { out.data[i] = this.data[i]; }
+            i += 1;
+        }
+        return out;
+    }
+
+    func scale(&self, s: f32) -> @own Tensor {
+        var out = Tensor.new(&this.shape);
+        out.requires_grad = this.requires_grad;
+        var i: usize = 0;
+        while (i < this.data.len) {
+            out.data[i] = this.data[i] * s;
+            i += 1;
+        }
+        return out;
+    }
+
+    # ---------- backward passes (reverse mode) ----------
+
+    # Accumulates dL/dthis given dL/dout of relu on this.
+    func relu_backward(&mut self, dout: &Tensor) {
+        var i: usize = 0;
+        while (i < this.data.len) {
+            if (this.data[i] > 0.0) { this.grad[i] += dout.data[i]; }
+            i += 1;
+        }
+    }
+
+    func matmul_backward(&mut self, other: &Tensor, dout: &Tensor) {
+        # dA = dout * B^T ; dB = A^T * dout
+        var i: usize = 0;
+        while (i < this.rows()) {
+            var j: usize = 0;
+            while (j < this.cols()) {
+                var k: usize = 0;
+                var acc: f32 = 0.0;
+                while (k < other.cols()) {
+                    acc += dout.data[i * other.cols() + k] * other.data[j * other.cols() + k];
+                    k += 1;
+                }
+                this.grad[i * this.cols() + j] += acc;
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    func zero_grad(&mut self) {
+        var i: usize = 0;
+        while (i < this.grad.len) { this.grad[i] = 0.0; i += 1; }
+    }
+}

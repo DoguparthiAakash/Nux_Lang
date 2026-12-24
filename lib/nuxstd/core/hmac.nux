@@ -1,0 +1,172 @@
+# nuxstd::core::hmac — keyed hashing, for the cases where a plain hash is not enough
+#
+# A plain SHA-256 answers "did these bytes change". It does not answer "did somebody who does not have the key produce
+# these bytes", because anyone can compute a SHA-256. HMAC adds the key, and it does so in a way that survives the one
+# mistake people make when they try to invent this themselves: hashing `key || message` is vulnerable to a length
+# extension attack, and HMAC's double hash exists precisely to close that.
+#
+# The construction, which is worth knowing because every line of it matters:
+#
+#     HMAC(K, m) = H( (K' xor opad) || H( (K' xor ipad) || m ) )
+#
+# where K' is the key padded to the block size (64 bytes for SHA-256) and hashed first if it is longer, and ipad/opad
+# are the constants 0x36 and 0x5c repeated.
+#
+# What this is for: signing a firmware image so a board will only run one it was given, authenticating a telemetry
+# frame against a shared key, and deriving a key from a secret. What it is not: a password hash. A password needs a
+# deliberately slow function, and SHA-256 is deliberately fast — using this for passwords would be worse than using
+# nothing, because it looks secure.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/string";
+import "core/result";
+import "core/hash";
+
+const HMAC_BLOCK: usize = 64;
+const IPAD: u8 = 0x36;
+const OPAD: u8 = 0x5c;
+
+# ─── HMAC-SHA256 ───────────────────────────────────────────────────────────
+
+/// HMAC-SHA256 of a message under a key.
+///
+/// The key is padded or hashed into a block-sized buffer on the stack; the message is streamed through the hash, so a
+/// long message costs no memory. Nothing here allocates.
+func hmac_sha256(key: *u8, key_len: usize, message: *u8, message_len: usize) -> Digest {
+    # K': a key longer than the block is hashed first, and a shorter one is zero-padded. Both cases produce 64 bytes,
+    # which is what the pads xor against.
+    var block: [u8; 64];
+    var i: usize = 0;
+    while (i < 64) {
+        block[i] = 0;
+        i = i + 1;
+    }
+
+    if (key_len > HMAC_BLOCK) {
+        var hashed = sha256(key, key_len);
+        i = 0;
+        while (i < 32) {
+            block[i] = hashed.bytes[i];
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while (i < key_len) {
+            block[i] = *(key + i);
+            i = i + 1;
+        }
+    }
+
+    # Inner: H((K' xor ipad) || message).
+    var inner_pad: [u8; 64];
+    i = 0;
+    while (i < 64) {
+        inner_pad[i] = block[i] ^ IPAD;
+        i = i + 1;
+    }
+
+    var inner = Sha256.init();
+    inner.update(&inner_pad, 64);
+    inner.update(message, message_len);
+    var inner_digest = inner.finish();
+
+    # Outer: H((K' xor opad) || inner).
+    var outer_pad: [u8; 64];
+    i = 0;
+    while (i < 64) {
+        outer_pad[i] = block[i] ^ OPAD;
+        i = i + 1;
+    }
+
+    var outer = Sha256.init();
+    outer.update(&outer_pad, 64);
+    outer.update(&inner_digest.bytes, 32);
+    return outer.finish();
+}
+
+/// Compare a computed MAC against an expected one, in constant time.
+///
+/// A comparison that returns at the first differing byte tells an attacker how many bytes were right, which turns
+/// guessing a 32-byte MAC from impossible into 32 separate guesses. The loop always runs to the end and accumulates the
+/// difference.
+func mac_equals(computed: &Digest, expected: &Digest) -> bool {
+    return computed.equals(expected);
+}
+
+# ─── Key derivation ────────────────────────────────────────────────────────
+
+/// Derive a subkey from a master key and a label: `HMAC(master, label)`.
+///
+/// This is the smallest useful form of key derivation — one master secret, several purposes, no key used for two
+/// things. A key used for both telemetry authentication and firmware signing is a key whose compromise is twice as
+/// expensive as it needed to be.
+func derive_key(master: *u8, master_len: usize, label: &str) -> Digest {
+    return hmac_sha256(master, master_len, label as *u8, label.len);
+}
+
+/// Check a derived key against a label and an expected digest.
+func derived_key_matches(master: *u8, master_len: usize, label: &str, expected: &Digest) -> bool {
+    var computed = derive_key(master, master_len, label);
+    return mac_equals(&computed, expected);
+}
+
+# ─── Message authentication for a frame ────────────────────────────────────
+
+# The result of checking a frame's MAC.
+const MAC_OK: u8 = 0;
+const MAC_MISMATCH: u8 = 1;
+const MAC_TOO_SHORT: u8 = 2;
+
+/// Verify that a buffer ends with the MAC of everything before it.
+///
+/// The layout is the one every wire protocol uses: the MAC is the last 32 bytes, and it covers the header and the
+/// payload. Getting the boundary wrong — hashing the payload but not the header — is how a protocol becomes malleable:
+/// an attacker who can change the header without invalidating the MAC can change who a message is from.
+func verify_frame_mac(key: *u8, key_len: usize, frame: *u8, frame_len: usize) -> u8 {
+    if (frame_len <= 32) {
+        return MAC_TOO_SHORT;
+    }
+
+    var payload_len = frame_len - 32;
+    var computed = hmac_sha256(key, key_len, frame, payload_len);
+
+    # The expected MAC is the last 32 bytes of the frame, compared without an early exit.
+    var difference: u8 = 0;
+    var i: usize = 0;
+    while (i < 32) {
+        difference = difference | (computed.bytes[i] ^ *(frame + payload_len + i));
+        i = i + 1;
+    }
+
+    if (difference == 0) { return MAC_OK; }
+    return MAC_MISMATCH;
+}
+
+/// Append a MAC to a frame that is being built: the sender's side of the same layout.
+///
+/// The destination must have room for `length + 32` bytes. Returning the new length rather than writing into a
+/// caller-provided counter keeps the arithmetic in one place.
+func append_frame_mac(key: *u8, key_len: usize, frame: *u8, length: usize, capacity: usize) -> Result[usize, &str] {
+    if (length + 32 > capacity) {
+        return Result[usize, &str].err_val("no room for the MAC");
+    }
+
+    var mac = hmac_sha256(key, key_len, frame, length);
+
+    var i: usize = 0;
+    while (i < 32) {
+        *(frame + length + i) = mac.bytes[i];
+        i = i + 1;
+    }
+
+    return Result<usize, &str].ok_val(length + 32);
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+/// A digest as lower-case hex, into a caller buffer of at least 64 bytes. The form a log line or a config file wants.
+func digest_hex(digest: &Digest, buffer: *u8) -> &str {
+    return digest.to_hex(buffer);
+}

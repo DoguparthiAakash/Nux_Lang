@@ -1,0 +1,258 @@
+# db/vec — deterministic vector similarity index for embeddings
+# Exact brute-force cosine/L2 search over a persistent collection, plus an
+# IVF-style clustered index (k-means with fixed-seed init) for sublinear
+# queries. Ordering ties are broken by id so results are reproducible.
+
+import "std/collections";
+import "std/rand";
+import "std/math";
+
+class VecRecord {
+    var id: u64;
+    var vec: Vec;          # f32 components
+    var meta: @own String; # caller-defined payload (json, path, ...)
+}
+
+# ---------- distance functions ----------
+
+func l2_distance(a: &[f32], b: &[f32]) -> f32 {
+    if (a.len != b.len) { return 1e30; }
+    var acc: f32 = 0.0;
+    var i: usize = 0;
+    while (i < a.len) {
+        var d = a[i] - b[i];
+        acc += d * d;
+        i += 1;
+    }
+    return sqrt_f32(acc);
+}
+
+# Cosine distance in [0, 2]; zero vectors yield distance 1 by convention.
+func cosine_distance(a: &[f32], b: &[f32]) -> f32 {
+    if (a.len != b.len) { return 2.0; }
+    var dot: f32 = 0.0;
+    var na: f32 = 0.0;
+    var nb: f32 = 0.0;
+    var i: usize = 0;
+    while (i < a.len) {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+        i += 1;
+    }
+    if (na == 0.0 || nb == 0.0) { return 1.0; }
+    return 1.0 - dot / sqrt_f32(na * nb);
+}
+
+# ---------- flat collection ----------
+
+class VecIndex {
+    var dim: usize;
+    var use_cosine: bool;
+    var records: Vec;      # Vec of VecRecord
+
+    func new(dim: usize, use_cosine: bool) -> @own VecIndex {
+        var v = VecIndex { };
+        v.dim = dim;
+        v.use_cosine = use_cosine;
+        v.records = Vec.new();
+        return v;
+    }
+
+    func add(&mut self, id: u64, vec: &[f32], meta: &str) -> Result[usize, String] {
+        if (vec.len != self.dim) {
+            return Result.err_val(String.from("vec: dimension mismatch, expected ")
+                + str_from_int(self.dim as i32));
+        }
+        var r = VecRecord { };
+        r.id = id;
+        r.vec = Vec.new();
+        var i: usize = 0;
+        while (i < vec.len) { r.vec.push_f32(vec[i]); i += 1; }
+        r.meta = String.from(meta);
+        self.records.push_record(r);
+        return Result.ok_val(self.records.len);
+    }
+
+    # Top-k search. Deterministic: ties broken by ascending id.
+    func search(&self, query: &[f32], k: usize) -> Vec {
+        var best_ids = Vec.new();      # ids
+        var best_dists = Vec.new();    # f32
+        var found: usize = 0;
+        var i: usize = 0;
+        while (i < self.records.len) {
+            var r = self.records.get_record(i);
+            var d: f32 = 0.0;
+            if (self.use_cosine) { d = cosine_distance(query, r.vec.as_f32()); }
+            else { d = l2_distance(query, r.vec.as_f32()); }
+            # insertion into the top-k list, ordered by (dist, id)
+            var pos: usize = found;
+            while (pos > 0) {
+                var pd = best_dists.get_f32(pos - 1);
+                var pid = best_ids.get_u64(pos - 1);
+                if (pd < d || (pd == d && pid < r.id)) { break; }
+                pos -= 1;
+            }
+            if (pos < k) {
+                if (found < k) { found += 1; }
+                best_dists.insert_f32(pos, d);
+                best_ids.insert_u64(pos, r.id);
+                if (best_dists.len > k) {
+                    best_dists.truncate(k);
+                    best_ids.truncate(k);
+                }
+            }
+            i += 1;
+        }
+        return best_ids;
+    }
+
+    func len(&self) -> usize { return self.records.len; }
+}
+
+# ---------- IVF-style clustered index (deterministic k-means) ----------
+
+# Fixed-seed RNG makes centroid init — and therefore the whole index —
+# reproducible across runs and platforms.
+const IvfSeed: u64 = 0x9E3779B97F4A7C15;
+
+func kmeans_assign(vec: &[f32], centroids: &Vec, which: usize) -> usize {
+    var best: usize = 0;
+    var best_d: f32 = 1e30;
+    var c: usize = 0;
+    while (c < centroids.len) {
+        var cent = centroids.get_vec(c);
+        var d = l2_distance(vec, cent.as_f32());
+        if (d < best_d) { best = c; best_d = d; }
+        c += 1;
+    }
+    return best;
+}
+
+class IvfIndex {
+    var dim: usize;
+    var n_lists: usize;
+    var flat: @own VecIndex;
+    var centroids: Vec;      # Vec of Vec of f32
+    var assignments: Vec;    # Vec of Vec of record indices into flat
+    var trained: bool;
+
+    func new(dim: usize, n_lists: usize) -> @own IvfIndex {
+        var v = IvfIndex { };
+        v.dim = dim;
+        v.n_lists = n_lists;
+        v.flat = VecIndex.new(dim, false);
+        v.centroids = Vec.new();
+        v.assignments = Vec.new();
+        v.trained = false;
+        return v;
+    }
+
+    func add(&mut self, id: u64, vec: &[f32], meta: &str) -> Result[usize, String] {
+        return self.flat.add(id, vec, meta);
+    }
+
+    # Train on the stored vectors. Lloyd's algorithm, max_iters iterations,
+    # fixed-seed centroid seeding; empty clusters keep their previous centroid.
+    func train(&mut self, max_iters: usize) -> Result[usize, String] {
+        if (self.flat.len() < self.n_lists) {
+            return Result.err_val(String.from("ivf: need at least n_lists vectors"));
+        }
+        var rng = NuxRng.from_seed(IvfSeed);
+        self.centroids = Vec.new();
+        var c: usize = 0;
+        while (c < self.n_lists) {
+            var pick = (rng.next_u64() % (self.flat.len() as u64)) as usize;
+            var src = self.flat.records.get_record(pick);
+            var cent = Vec.new();
+            var i: usize = 0;
+            while (i < self.dim) { cent.push_f32(src.vec.get_f32(i)); i += 1; }
+            self.centroids.push_vec(cent);
+            c += 1;
+        }
+
+        var it: usize = 0;
+        while (it < max_iters) {
+            # assign every record to nearest centroid
+            self.assignments = Vec.new();
+            c = 0;
+            while (c < self.n_lists) {
+                self.assignments.push_vec(Vec.new());
+                c += 1;
+            }
+            var i: usize = 0;
+            while (i < self.flat.len()) {
+                var r = self.flat.records.get_record(i);
+                var best = kmeans_assign(r.vec.as_f32(), &self.centroids, 0);
+                self.assignments.get_vec(best).push_usize(i);
+                i += 1;
+            }
+            # update centroids to component means (integer-friendly accumulation)
+            c = 0;
+            while (c < self.n_lists) {
+                var members = self.assignments.get_vec(c);
+                if (members.len == 0) { c += 1; continue; }
+                var cent = self.centroids.get_vec(c);
+                cent.resize_f32(self.dim, 0.0);
+                var j: usize = 0;
+                while (j < members.len) {
+                    var r = self.flat.records.get_record(members.get_usize(j));
+                    var d: usize = 0;
+                    while (d < self.dim) {
+                        cent.add_f32(d, r.vec.get_f32(d));
+                        d += 1;
+                    }
+                    j += 1;
+                }
+                var d: usize = 0;
+                while (d < self.dim) {
+                    cent.set_f32(d, cent.get_f32(d) / (members.len as f32));
+                    d += 1;
+                }
+                c += 1;
+            }
+            it += 1;
+        }
+        self.trained = true;
+        return Result.ok_val(max_iters);
+    }
+
+    # Probe n_probe nearest lists, then exact-search inside them.
+    func search(&self, query: &[f32], k: usize, n_probe: usize) -> Vec {
+        if (!self.trained) { return self.flat.search(query, k); }
+        # pick nearest lists by centroid distance (ties by list index)
+        var list_ids = Vec.new();
+        var list_dists = Vec.new();
+        var c: usize = 0;
+        while (c < self.n_lists) {
+            var cent = self.centroids.get_vec(c);
+            var d = l2_distance(query, cent.as_f32());
+            var pos: usize = list_ids.len;
+            while (pos > 0 && list_dists.get_f32(pos - 1) > d) { pos -= 1; }
+            if (pos < n_probe) {
+                if (list_ids.len < n_probe) { list_ids.push_usize(0); list_dists.push_f32(0.0); }
+                list_dists.insert_f32(pos, d);
+                list_ids.insert_usize(pos, c);
+                if (list_dists.len > n_probe) {
+                    list_dists.truncate(n_probe);
+                    list_ids.truncate(n_probe);
+                }
+            }
+            c += 1;
+        }
+        # exact ranking inside probed lists, reusing flat scoring
+        var probe = VecIndex.new(self.dim, false);
+        var p: usize = 0;
+        while (p < list_ids.len) {
+            var members = self.assignments.get_vec(list_ids.get_usize(p));
+            var j: usize = 0;
+            while (j < members.len) {
+                var r = self.flat.records.get_record(members.get_usize(j));
+                probe.add(r.id, r.vec.as_f32(), r.meta.as_str());
+                j += 1;
+            }
+            p += 1;
+        }
+        return probe.search(query, k);
+    }
+}

@@ -1,80 +1,551 @@
-# Nux Name Resolution
-# Transforms AST into RST (Resolved Syntax Tree) where all names are uniquely identified.
+# nux_resolve/resolve — names to declarations
+#
+# Before this pass, an identifier is a string. After it, every identifier either
+# points at a declaration or is an error the author has to fix — and the error is
+# reported once, at the use, rather than becoming a confusing type error three
+# passes later.
+#
+# Three jobs, in this order:
+#   1. collect every top-level declaration into a symbol table;
+#   2. reject duplicates, because a name with two meanings is a bug that will
+#      surface as something else entirely;
+#   3. walk function bodies and resolve each identifier against the local scopes
+#      (innermost first) and then the module scope.
+#
+# The resolver does not type anything. It answers "which declaration is this?",
+# and the type checker answers "is it used correctly?" — keeping those two
+# questions apart is what makes the diagnostics readable.
 
-class RSTNode {
-    var type;
-    var span;
-    var def_id; # Unique identifier for variables/functions instead of string names
-    var children;
+@[profile(P0)]
 
-    func init(node_type, node_span) {
-        this.type = node_type;
-        this.span = node_span;
-        this.def_id = 0;
-        this.children = new List();
-        this.children.init();
+import "core/string";
+import "core/vec";
+import "nux_diagnostics/diagnostics";
+import "nux_parse/ast";
+
+# ─── Symbol kinds ──────────────────────────────────────────────────────────
+
+const SYM_FUNC: u8     = 1;
+const SYM_CLASS: u8    = 2;
+const SYM_CONST: u8    = 3;
+const SYM_VAR: u8      = 4;
+const SYM_TYPE: u8     = 5;
+const SYM_EXTERN: u8   = 6;
+const SYM_INTERFACE: u8 = 7;
+const SYM_LOCAL: u8    = 8;
+const SYM_PARAM: u8    = 9;
+const SYM_FIELD: u8    = 10;
+const SYM_METHOD: u8   = 11;
+const SYM_IMPORT: u8   = 12;   # a name brought in by `from ... import ...`
+const SYM_NAMESPACE: u8 = 13;  # a module bound by `import ... as name`
+
+class Symbol {
+    var name: &str;
+    var kind: u8;
+    var node: Node;
+    var type_text: &str;
+    var is_public: bool;
+    var owner: &str;         # class name for fields and methods, else ""
+
+    func init(n: &str, k: u8, decl) {
+        this.name = n;
+        this.kind = k;
+        this.node = decl;
+        this.type_text = "";
+        this.is_public = false;
+        this.owner = "";
     }
 }
 
-class Scope {
-    var bindings;
-    var lifetimes; # Track in-scope lifetimes like 'a
-    var is_unsafe; # Is this scope inside an unsafe { ... } block?
-    var parent;
+# Everything the later passes need to know about one module.
+class ModuleInfo {
+    var symbols: Vec[Symbol];
+    var imports: Vec[&str];
+    var functions: Vec[&str];     # names, in declaration order — order matters for
+                                 # determinism, so it is never a set
+    var classes: Vec[&str];
+    var unresolved: u32;
 
-    func init(p) {
-        this.bindings = new Map();
-        this.bindings.init();
-        this.lifetimes = new Map();
-        this.lifetimes.init();
-        this.is_unsafe = 0;
-        this.parent = p;
+    func new() -> ModuleInfo {
+        return ModuleInfo {
+            symbols: Vec[Symbol].new(),
+            imports: Vec[&str].new(),
+            functions: Vec[&str].new(),
+            classes: Vec[&str].new(),
+            unresolved: 0
+        };
     }
 
-    func bind(name, def_id) {
-        this.bindings.put(name, def_id);
-    }
-    
-    func bind_lifetime(name, def_id) {
-        this.lifetimes.put(name, def_id);
-    }
-
-    func resolve(name) {
-        var id = this.bindings.get(name);
-        if (id != 0) {
-            return id;
+    func find(name: &str) -> Symbol {
+        var i: usize = 0;
+        while (i < this.symbols.length()) {
+            var symbol = this.symbols.get(i);
+            if (str_eq(symbol.name, name) == true) { return symbol; }
+            i = i + 1;
         }
-        if (this.parent != 0) {
-            return this.parent.resolve(name);
+        return 0;
+    }
+
+    func find_in(owner: &str, name: &str) -> Symbol {
+        var i: usize = 0;
+        while (i < this.symbols.length()) {
+            var symbol = this.symbols.get(i);
+            if (str_eq(symbol.owner, owner) == true && str_eq(symbol.name, name) == true) {
+                return symbol;
+            }
+            i = i + 1;
         }
         return 0;
     }
 }
 
+# ─── Resolver ──────────────────────────────────────────────────────────────
+
 class Resolver {
-    var next_def_id;
-    var current_scope;
-    var diagnostics;
+    var diagnostics: DiagnosticEngine;
+    var info: ModuleInfo;
+    var local_scopes: Vec[Vec[Symbol]];
+    var current_function: &str;
+    var current_class: &str;
 
     func init(diag_engine) {
-        this.next_def_id = 1;
-        this.current_scope = new Scope();
-        this.current_scope.init(0);
         this.diagnostics = diag_engine;
+        this.info = ModuleInfo.new();
+        this.local_scopes = Vec[Vec[Symbol]].new();
+        this.current_function = "";
+        this.current_class = "";
     }
 
-    func next_id() {
-        var id = this.next_def_id;
-        this.next_def_id = this.next_def_id + 1;
-        return id;
+    # ── entry point ────────────────────────────────────────────────────────
+
+    func resolve_module(ast) -> ModuleInfo {
+        # Pass 1: collect declarations. Everything at module scope is visible
+        # everywhere in the module, so collecting first is what allows a function to
+        # call one declared below it.
+        var i: usize = 0;
+        while (i < ast.children.length()) {
+            this.collect(ast.children.get(i));
+            i = i + 1;
+        }
+
+        # Pass 2: walk bodies. Locals are only visible from their declaration
+        # onwards, which is why this pass needs its own scope stack.
+        i = 0;
+        while (i < ast.children.length()) {
+            var declaration = ast.children.get(i);
+            if (declaration.kind == ND_FUNC) {
+                this.resolve_function(declaration);
+            }
+            if (declaration.kind == ND_CLASS) {
+                this.resolve_class(declaration);
+            }
+            i = i + 1;
+        }
+
+        return this.info;
     }
 
-    func resolve_tree(ast_root) {
-        # Traverses the AST and builds the RST
-        var rst_root = new RSTNode();
-        rst_root.init("Module", ast_root.span);
-        
-        # simplified mapping logic
-        return rst_root;
+    # ── collection ─────────────────────────────────────────────────────────
+
+    func collect(declaration) {
+        if (declaration == 0) { return; }
+
+        if (declaration.kind == ND_IMPORT) {
+            var ignored = this.info.imports.push(declaration.text);
+
+            # `import "x" as ns;` binds one name: the namespace.
+            if (declaration.name.len > 0) {
+                this.declare(declaration.name, SYM_NAMESPACE, declaration, "");
+                return;
+            }
+
+            # `from "x" import A, B as C;` binds each local name, so an unqualified use
+            # resolves without a prefix. The alias wins when there is one, because that is
+            # the name the author will actually write.
+            var i: usize = 0;
+            while (i < declaration.children.length()) {
+                var item = declaration.children.get(i);
+                var local = item.name;
+                if (item.text.len > 0) { local = item.text; }
+                this.declare(local, SYM_IMPORT, item, "");
+                i = i + 1;
+            }
+            return;
+        }
+
+        if (declaration.kind == ND_FUNC) {
+            this.declare(declaration.name, SYM_FUNC, declaration, "");
+            var ignored_fn = this.info.functions.push(declaration.name);
+            return;
+        }
+
+        if (declaration.kind == ND_EXTERN_FUNC) {
+            this.declare(declaration.name, SYM_EXTERN, declaration, "");
+            var ignored_ext = this.info.functions.push(declaration.name);
+            return;
+        }
+
+        if (declaration.kind == ND_CONST) {
+            this.declare(declaration.name, SYM_CONST, declaration, "");
+            return;
+        }
+
+        if (declaration.kind == ND_VAR) {
+            this.declare(declaration.name, SYM_VAR, declaration, "");
+            return;
+        }
+
+        if (declaration.kind == ND_TYPE_ALIAS) {
+            this.declare(declaration.name, SYM_TYPE, declaration, "");
+            return;
+        }
+
+        if (declaration.kind == ND_INTERFACE) {
+            this.declare(declaration.name, SYM_INTERFACE, declaration, "");
+            return;
+        }
+
+        if (declaration.kind == ND_CLASS) {
+            this.declare(declaration.name, SYM_CLASS, declaration, "");
+            var ignored_class = this.info.classes.push(declaration.name);
+
+            # Fields and methods are collected into the module table with an owner,
+            # so a method lookup is a name plus a class rather than a second table.
+            var i: usize = 0;
+            while (i < declaration.children.length()) {
+                var member = declaration.children.get(i);
+                if (member.kind == ND_FIELD) {
+                    this.declare(member.name, SYM_FIELD, member, declaration.name);
+                }
+                if (member.kind == ND_FUNC) {
+                    this.declare(member.name, SYM_METHOD, member, declaration.name);
+                }
+                if (member.kind == ND_CONST) {
+                    this.declare(member.name, SYM_CONST, member, declaration.name);
+                }
+                i = i + 1;
+            }
+            return;
+        }
+
+        # Anything else at module scope is a declaration this pass does not know
+        # about; the parser should have rejected it, so say so plainly.
+        this.report("NX0110", declaration, "unsupported declaration at module scope");
+        return;
     }
+
+    func declare(name: &str, kind: u8, node, owner: &str) {
+        if (name.len == 0) { return; }
+
+        # Duplicate detection, scoped by owner so a method may share a name with a
+        # free function.
+        var existing = this.info.find_in(owner, name);
+        if (existing != 0) {
+            this.report("NX0111", node, "duplicate declaration of '" + name + "'");
+            return;
+        }
+
+        var symbol = Symbol.init(name, kind, node);
+        symbol.owner = owner;
+        symbol.is_public = has_flag(node, F_PUBLIC);
+
+        if (node.type_ref != 0) {
+            symbol.type_text = type_text(node.type_ref);
+        }
+
+        var ignored = this.info.symbols.push(symbol);
+        return;
+    }
+
+    # ── function bodies ────────────────────────────────────────────────────
+
+    func resolve_function(function) {
+        this.current_function = function.name;
+        this.push_scope();
+
+        # Parameters are locals that happen to be initialised by the caller.
+        var i: usize = 0;
+        while (i < function.children.length()) {
+            var parameter = function.children.get(i);
+            this.declare_local(parameter.name, SYM_PARAM, parameter);
+            i = i + 1;
+        }
+
+        # Contracts may mention parameters and globals, but no locals.
+        var c: usize = 0;
+        while (c < function.contracts.length()) {
+            this.resolve_node(function.contracts.get(c));
+            c = c + 1;
+        }
+
+        if (function.body != 0) {
+            this.resolve_node(function.body);
+        }
+
+        var popped = this.pop_scope();
+        this.current_function = "";
+        return;
+    }
+
+    func resolve_class(class_node) {
+        this.current_class = class_node.name;
+
+        var i: usize = 0;
+        while (i < class_node.children.length()) {
+            var member = class_node.children.get(i);
+            if (member.kind == ND_FUNC) {
+                # A method's implicit receiver: `self` inside the body.
+                this.current_function = member.name;
+                this.push_scope();
+                var self_symbol = Symbol.init("self", SYM_PARAM, member);
+                self_symbol.type_text = class_node.name;
+                this.bind_local(self_symbol);
+
+                var p: usize = 0;
+                while (p < member.children.length()) {
+                    this.declare_local(member.children.get(p).name, SYM_PARAM, member.children.get(p));
+                    p = p + 1;
+                }
+                if (member.body != 0) { this.resolve_node(member.body); }
+                var popped = this.pop_scope();
+                this.current_function = "";
+            }
+            i = i + 1;
+        }
+
+        this.current_class = "";
+        return;
+    }
+
+    func push_scope() {
+        var ignored = this.local_scopes.push(Vec[Symbol].new());
+        return;
+    }
+
+    func pop_scope() -> bool {
+        if (this.local_scopes.length() == 0) { return false; }
+        var ignored = this.local_scopes.pop();
+        return true;
+    }
+
+    func declare_local(name: &str, kind: u8, node) {
+        if (name.len == 0) { return; }
+        var symbol = Symbol.init(name, kind, node);
+        if (node.type_ref != 0) { symbol.type_text = type_text(node.type_ref); }
+        this.bind_local(symbol);
+        return;
+    }
+
+    func bind_local(symbol) {
+        if (this.local_scopes.length() == 0) { return; }
+        var scope = this.local_scopes.get(this.local_scopes.length() - 1);
+        var ignored = scope.push(symbol);
+        return;
+    }
+
+    func lookup_local(name: &str) -> Symbol {
+        var i = this.local_scopes.length();
+        while (i > 0) {
+            i = i - 1;
+            var scope = this.local_scopes.get(i);
+            var j = scope.length();
+            while (j > 0) {
+                j = j - 1;
+                var symbol = scope.get(j);
+                if (str_eq(symbol.name, name) == true) { return symbol; }
+            }
+        }
+        return 0;
+    }
+
+    # ── node walking ───────────────────────────────────────────────────────
+
+    func resolve_node(node) {
+        if (node == 0) { return; }
+
+        # A declaration inside a block introduces a name for the rest of the block.
+        if (node.kind == ND_LET) {
+            if (node.init != 0) { this.resolve_node(node.init); }
+            this.declare_local(node.name, SYM_LOCAL, node);
+            return;
+        }
+
+        if (node.kind == ND_IDENT) {
+            this.resolve_identifier(node);
+            return;
+        }
+
+        # A call's callee is a name being *used*, not a value being read, so it gets
+        # the function/method treatment rather than the value treatment.
+        if (node.kind == ND_CALL) {
+            if (node.children.length() > 0) {
+                var callee = node.children.get(0);
+                this.resolve_callable(callee, node);
+            }
+            var a: usize = 1;
+            while (a < node.children.length()) {
+                this.resolve_node(node.children.get(a));
+                a = a + 1;
+            }
+            return;
+        }
+
+        if (node.kind == ND_METHOD_CALL) {
+            if (node.children.length() > 0) {
+                this.resolve_node(node.children.get(0));
+            }
+            var m: usize = 1;
+            while (m < node.children.length()) {
+                this.resolve_node(node.children.get(m));
+                m = m + 1;
+            }
+            return;
+        }
+
+        # Field access: `x.y` resolves x, then y against x's type if it is a class.
+        if (node.kind == ND_FIELD) {
+            if (node.children.length() > 0) { this.resolve_node(node.children.get(0)); }
+            return;
+        }
+
+        # Recurse into everything else.
+        var i: usize = 0;
+        while (i < node.children.length()) {
+            this.resolve_node(node.children.get(i));
+            i = i + 1;
+        }
+        if (node.body != 0) {
+            this.push_scope();
+            this.resolve_node(node.body);
+            var popped = this.pop_scope();
+        }
+        if (node.condition != 0) { this.resolve_node(node.condition); }
+        if (node.init != 0) { this.resolve_node(node.init); }
+        if (node.step != 0) { this.resolve_node(node.step); }
+        if (node.else_branch != 0) { this.resolve_node(node.else_branch); }
+        return;
+    }
+
+    func resolve_identifier(node) {
+        var name = node.name;
+
+        if (name.len == 0) { return; }
+
+        # 1. locals and parameters, innermost first
+        var local = this.lookup_local(name);
+        if (local != 0) { return; }
+
+        # 2. fields of the enclosing class, as an implicit `this.field`
+        if (this.current_class.len > 0) {
+            var field = this.info.find_in(this.current_class, name);
+            if (field != 0) { return; }
+        }
+
+        # 3. module scope
+        var symbol = this.info.find(name);
+        if (symbol != 0) { return; }
+
+        # 4. language builtins and predeclared names
+        if (is_predeclared(name) == true) { return; }
+
+        this.info.unresolved = this.info.unresolved + 1;
+        this.report("NX0112", node, "unresolved name '" + name + "'");
+        return;
+    }
+
+    func resolve_callable(callee, call_node) {
+        if (callee == 0) { return; }
+        if (callee.kind != ND_IDENT) {
+            # Calling an expression result: `get_handler()()`. Nothing to resolve by
+            # name; the type checker handles the rest.
+            this.resolve_node(callee);
+            return;
+        }
+
+        var name = callee.name;
+        var symbol = this.info.find(name);
+        if (symbol != 0) { return; }
+
+        # A method of the enclosing class, called without `self.`
+        if (this.current_class.len > 0) {
+            var method = this.info.find_in(this.current_class, name);
+            if (method != 0) { return; }
+        }
+
+        var local = this.lookup_local(name);
+        if (local != 0) { return; }
+
+        if (is_predeclared(name) == true) { return; }
+
+        this.info.unresolved = this.info.unresolved + 1;
+        this.report("NX0112", callee, "call to unknown function '" + name + "'");
+        return;
+    }
+
+    func report(code, node, message) {
+        var span = new Span();
+        span.init(0, node.start, node.end);
+        var diagnostic = new Diagnostic();
+        diagnostic.init(0, code, message, span);
+        this.diagnostics.emit(diagnostic);
+        return;
+    }
+}
+
+# ─── Predeclared names ─────────────────────────────────────────────────────
+
+# Names the language provides without a declaration. Kept as one list so the
+# surface is reviewable: anything here is a promise the compiler keeps, and
+# everything else must be declared.
+func is_predeclared(name: &str) -> bool {
+    # types
+    if (str_eq(name, "i8") == true || str_eq(name, "i16") == true || str_eq(name, "i32") == true
+        || str_eq(name, "i64") == true || str_eq(name, "isize") == true) { return true; }
+    if (str_eq(name, "u8") == true || str_eq(name, "u16") == true || str_eq(name, "u32") == true
+        || str_eq(name, "u64") == true || str_eq(name, "usize") == true) { return true; }
+    if (str_eq(name, "f32") == true || str_eq(name, "f64") == true) { return true; }
+    if (str_eq(name, "bool") == true || str_eq(name, "char") == true) { return true; }
+    if (str_eq(name, "str") == true || str_eq(name, "void") == true) { return true; }
+    if (str_eq(name, "never") == true || str_eq(name, "byte") == true) { return true; }
+
+    # containers and result types
+    if (str_eq(name, "Vec") == true || str_eq(name, "Option") == true) { return true; }
+    if (str_eq(name, "Result") == true || str_eq(name, "String") == true) { return true; }
+
+    # I/O and conversion builtins
+    if (str_eq(name, "print") == true || str_eq(name, "println") == true) { return true; }
+    if (str_eq(name, "eprint") == true || str_eq(name, "eprintln") == true) { return true; }
+    if (str_eq(name, "int_to_str") == true || str_eq(name, "str_to_int") == true) { return true; }
+    if (str_eq(name, "str_from_raw") == true || str_eq(name, "slice_from_raw") == true) { return true; }
+    if (str_eq(name, "sizeof") == true || str_eq(name, "alignof") == true) { return true; }
+    if (str_eq(name, "sizeof_element") == true) { return true; }
+
+    # compiler-provided control
+    if (str_eq(name, "nux_fault") == true || str_eq(name, "nux_trap") == true) { return true; }
+    if (str_eq(name, "assert") == true || str_eq(name, "unreachable") == true) { return true; }
+    if (str_eq(name, "nux_len") == true) { return true; }
+
+    # math intrinsics that lower to instructions
+    if (str_eq(name, "sqrt_f32") == true || str_eq(name, "sqrt_f64") == true) { return true; }
+    if (str_eq(name, "abs_i32") == true || str_eq(name, "min_i32") == true) { return true; }
+    if (str_eq(name, "max_i32") == true) { return true; }
+
+    return false;
+}
+
+# ─── Convenience entry point ──────────────────────────────────────────────
+
+func resolve_names(ast, engine) -> ModuleInfo {
+    var resolver = Resolver.init(engine);
+    return resolver.resolve_module(ast);
+}
+
+func str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
 }

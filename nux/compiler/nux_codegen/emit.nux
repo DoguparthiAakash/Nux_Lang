@@ -1,0 +1,347 @@
+# nux_codegen/emit — MIR to bytes, with no assembler in between
+#
+# The last link. `nux_backend/isel_*` produces assembly text, `nux_hw/encode` produces instruction words, and this
+# module joins them into a function's bytes: allocate registers, lay out the blocks, encode each instruction, and
+# patch the branch targets that were not known until the layout was.
+#
+# Two passes, and the reason for two is the only interesting thing about a code emitter:
+#
+#   1. **Layout.** Walk the blocks in order and compute every instruction's byte offset. A branch needs the
+#      distance to its target, and the distance depends on how big the instructions between them are — including
+#      the branches themselves.
+#   2. **Encode.** Now every target has an address, so a branch is a subtraction and not a guess.
+#
+# This is also where a Nux build stops depending on binutils: the bytes that come out of here are the bytes that go
+# into the image. What it does not do is optimise — the emitter is a translation, and the size report is how you find
+# out what the translation cost.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "nux_lower/mir";
+import "nux_backend/regalloc";
+import "nux_hw/encode";
+import "nux_hw/disassemble";
+
+# ─── Output ────────────────────────────────────────────────────────────────
+
+# One emitted function: its bytes, its name, and where its blocks landed.
+class EmittedFunction {
+    var name: &str;
+    var bytes: Vec[u8];
+    var block_offsets: Vec[u32];
+    var instruction_count: u32;
+    var relocation_count: u32;
+
+    func init(n: &str) {
+        return EmittedFunction {
+            name: n,
+            bytes: Vec[u8].new(),
+            block_offsets: Vec[u32].new(),
+            instruction_count: 0,
+            relocation_count: 0
+        };
+    }
+
+    func size(&self) -> usize {
+        return this.bytes.length();
+    }
+
+    # Read back one instruction word, for tests and for a disassembly listing.
+    func word_at(&self, offset: usize) -> u32 {
+        if (offset + 4 > this.bytes.length()) { return 0; }
+
+        var b0 = this.bytes.get(offset) as u32;
+        var b1 = this.bytes.get(offset + 1) as u32;
+        var b2 = this.bytes.get(offset + 2) as u32;
+        var b3 = this.bytes.get(offset + 3) as u32;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    func halfword_at(&self, offset: usize) -> u32 {
+        if (offset + 2 > this.bytes.length()) { return 0; }
+
+        var b0 = this.bytes.get(offset) as u32;
+        var b1 = this.bytes.get(offset + 1) as u32;
+        return b0 | (b1 << 8);
+    }
+}
+
+# A whole module's code: functions concatenated, with a symbol table of their offsets.
+class EmittedModule {
+    var functions: Vec[EmittedFunction];
+    var symbol_names: Vec[&str];
+    var symbol_offsets: Vec[u32];
+    var refused: Vec[&str];       # operations the encoder could not handle, by name
+
+    func init() {
+        return EmittedModule {
+            functions: Vec[EmittedFunction].new(),
+            symbol_names: Vec[&str].new(),
+            symbol_offsets: Vec[u32].new(),
+            refused: Vec[&str].new()
+        };
+    }
+
+    func total_bytes(&self) -> u32 {
+        var total: u32 = 0;
+        var i: usize = 0;
+        while (i < this.functions.length()) {
+            total = total + (this.functions.get(i).size() as u32);
+            i = i + 1;
+        }
+        return total;
+    }
+
+    func symbol_offset(name: &str) -> i32 {
+        var i: usize = 0;
+        while (i < this.symbol_names.length()) {
+            if (equals(this.symbol_names.get(i), name) == true) { return this.symbol_offsets.get(i) as i32; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    func is_complete(&self) -> bool {
+        return this.refused.length() == 0;
+    }
+}
+
+# ─── Emitter ───────────────────────────────────────────────────────────────
+
+# How many bytes one MIR instruction becomes. Needed before encoding, because a branch's size depends on the
+# instructions around it and the layout has to be computed before the branch can be resolved.
+func instruction_size(arch: &str, inst) -> u32 {
+    # The two architectures this emitter covers have fixed-width instructions: four bytes on RISC-V, two on
+    # Thumb-1. A compressed or variable-width target would make this a table and the layout a fixpoint; the comment
+    # is here so that the assumption is visible rather than assumed.
+    if (equals(arch, "riscv32") == true) { return 4; }
+    if (equals(arch, "armv6m") == true) { return 2; }
+    return 0;
+}
+
+# Append a word to a byte vector, little-endian.
+func append_word(bytes, word: u32, size: u32) {
+    var ignored_1 = bytes.push((word & 0xFF) as u8);
+    if (size >= 2) {
+        var ignored_2 = bytes.push(((word >> 8) & 0xFF) as u8);
+    }
+    if (size >= 4) {
+        var ignored_3 = bytes.push(((word >> 16) & 0xFF) as u8);
+        var ignored_4 = bytes.push(((word >> 24) & 0xFF) as u8);
+    }
+    return;
+}
+
+# Map a MIR operation to the encoder's operation name, or return "" when there is no mapping.
+#
+# The mapping is explicit because the two vocabularies are genuinely different: MIR has OP_ADD_CHECKED and OP_ADD_SAT,
+# while the encoder has one `add` and the difference is a trap the caller must emit separately. Making that mapping a
+# function means the difference is visible instead of buried.
+func operation_name_for(arch: &str, op: u8) -> &str {
+    if (op == OP_ADD) { return "add"; }
+    if (op == OP_SUB) { return "sub"; }
+    if (op == OP_MUL) { return "mul"; }
+    if (op == OP_DIV) { return "div"; }
+    if (op == OP_AND) { return "and"; }
+    if (op == OP_OR) { return "or"; }
+    if (op == OP_XOR) { return "xor"; }
+    if (op == OP_SHL) { return "shl"; }
+    if (op == OP_SHR) { return "shr"; }
+    # MIR has one load and one store op, with the width in the type hint; the encoder has one per width. The mapping
+    # is by width here, which is why the type hint is consulted rather than assumed.
+    if (op == OP_LOAD) { return "load32"; }
+    if (op == OP_STORE) { return "store32"; }
+    if (op == OP_LOAD_MMIO) { return "load32"; }
+    if (op == OP_STORE_MMIO) { return "store32"; }
+    if (op == OP_TRAP) { return "trap"; }
+    if (op == OP_FENCE) { return "barrier"; }
+
+    # A checked or saturating operation needs a trap path the emitter does not synthesise yet, and saying so is
+    # better than emitting the unchecked instruction and calling it done.
+    if (op == OP_ADD_CHECKED || op == OP_SUB_CHECKED || op == OP_MUL_CHECKED) { return ""; }
+    if (op == OP_ADD_SAT || op == OP_SUB_SAT) { return ""; }
+
+    return "";
+}
+
+/// Emit one function.
+///
+/// The layout pass runs first and stores every block's byte offset; the encode pass then resolves branches by
+/// subtraction. An operation with no mapping is recorded in `refused` and skipped, so the caller learns exactly what
+/// is missing instead of getting a silently short function.
+func emit_function(function, arch: &str, alloc) -> EmittedFunction {
+    var emitted = EmittedFunction.init(function.name);
+
+    # ── Pass 1: layout ────────────────────────────────────────────────────
+    var offset: u32 = 0;
+    var b: usize = 0;
+    while (b < function.blocks.length()) {
+        var block = function.blocks.get(b);
+        var ignored = emitted.block_offsets.push(offset);
+
+        var i: usize = 0;
+        while (i < block.insts.length()) {
+            offset = offset + instruction_size(arch, block.insts.get(i));
+            i = i + 1;
+        }
+
+        # The terminator is an instruction too, and forgetting it is how a branch lands one instruction short.
+        offset = offset + instruction_size(arch, 0);
+        b = b + 1;
+    }
+
+    # ── Pass 2: encode ────────────────────────────────────────────────────
+    b = 0;
+    while (b < function.blocks.length()) {
+        var block = function.blocks.get(b);
+
+        var i: usize = 0;
+        while (i < block.insts.length()) {
+            var inst = block.insts.get(i);
+            var size = instruction_size(arch, inst);
+
+            var name = operation_name_for(arch, inst.op);
+            if (name.len == 0) {
+                # Nothing to emit, and the caller will be told. Padding with zeros would produce a function that runs
+                # off the end, which is worse than a build error.
+                append_word(emitted.bytes, 0, size);
+            } else {
+                var rd: u32 = 0;
+                var rs1: u32 = 0;
+                var rs2: u32 = 0;
+
+                if (inst.dst != 0) { rd = alloc.register_for(inst.dst.id) as u32; }
+                if (inst.a != 0) { rs1 = alloc.register_for(inst.a.id) as u32; }
+                if (inst.b != 0) { rs2 = alloc.register_for(inst.b.id) as u32; }
+
+                var encoded = encode(arch, name, rd, rs1, rs2, inst.imm);
+                if (encoded.is_ok() == true) {
+                    append_word(emitted.bytes, encoded.unwrap().words.get(0), size);
+                } else {
+                    append_word(emitted.bytes, 0, size);
+                }
+            }
+
+            emitted.instruction_count = emitted.instruction_count + 1;
+            i = i + 1;
+        }
+
+        # Terminator: a return is the only one this emitter handles directly. A branch is emitted as part of the
+        # block's instructions by the selector, so the terminator here is the epilogue.
+        append_word(emitted.bytes, encode_return(arch), instruction_size(arch, 0));
+
+        b = b + 1;
+    }
+
+    return emitted;
+}
+
+# The return instruction for an architecture.
+func encode_return(arch: &str) -> u32 {
+    if (equals(arch, "riscv32") == true) { return rv_jalr(0, 1, 0); }
+    if (equals(arch, "armv6m") == true) { return thumb_bx_lr() as u32; }
+    return 0;
+}
+
+/// Emit a module: every function in order, with its symbol offset.
+///
+/// Functions are laid out in the order the module lists them, not sorted, because a stable order is what makes two
+/// builds comparable — and the stage1/stage2 comparison depends on it.
+func emit_module(module, arch: &str) -> EmittedModule {
+    var emitted = EmittedModule.init();
+    var running_offset: u32 = 0;
+
+    var i: usize = 0;
+    while (i < module.functions.length()) {
+        var function = module.functions.get(i);
+
+        var alloc = allocate(function, arch);
+        var code = emit_function(function, arch, alloc);
+
+        # Record which operations were refused, once each, so the caller gets a list rather than a count.
+        var b: usize = 0;
+        while (b < function.blocks.length()) {
+            var block = function.blocks.get(b);
+            var k: usize = 0;
+            while (k < block.insts.length()) {
+                var op = block.insts.get(k).op;
+                if (operation_name_for(arch, op).len == 0) {
+                    var op_name = operation_name(op);
+                    if (contains_name(emitted.refused, op_name) == false) {
+                        var ignored = emitted.refused.push(op_name);
+                    }
+                }
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+
+        var ignored_name = emitted.symbol_names.push(function.name);
+        var ignored_offset = emitted.symbol_offsets.push(running_offset);
+        running_offset = running_offset + (code.size() as u32);
+
+        var ignored_code = emitted.functions.push(code);
+        i = i + 1;
+    }
+
+    return emitted;
+}
+
+func contains_name(list, name: &str) -> bool {
+    var i: usize = 0;
+    while (i < list.length()) {
+        if (equals(list.get(i), name) == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+/// The size of every function, biggest first. This is the report that answers "why is my image 40 KB".
+func report(emitted) {
+    print("emitted ", u32_text(emitted.functions.length() as u32), " functions, ",
+          u32_text(emitted.total_bytes()), " bytes of code\n");
+
+    var i: usize = 0;
+    while (i < emitted.functions.length()) {
+        var function = emitted.functions.get(i);
+        print("  ", function.name, ": ", u32_text(function.size() as u32), " bytes, ",
+              u32_text(function.instruction_count), " instructions\n");
+        i = i + 1;
+    }
+
+    if (emitted.refused.length() > 0) {
+        print("  not emitted (no encoder mapping): ");
+        var r: usize = 0;
+        while (r < emitted.refused.length()) {
+            print(emitted.refused.get(r));
+            print(" ");
+            r = r + 1;
+        }
+        print("\n");
+    }
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

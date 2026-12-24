@@ -1,0 +1,316 @@
+# compat_test.nux — do the compatibility promises actually hold?
+#
+# Three promises, tested separately because they fail in different ways:
+#   * editions: an old file keeps its old rules
+#   * format/ABI: an old image loads, a future one is refused with a reason
+#   * deprecations: an old name keeps working and says what to use instead
+#
+#   nux run nux/compiler/tests/compat_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_compat/editions";
+import "nux_compat/abi";
+import "nux_compat/loader";
+import "nux_compat/deprecations";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func main() -> i32 {
+    print("compatibility suite\n");
+
+    test_default_edition_is_oldest();
+    test_feature_gating();
+    test_edition_never_removed();
+    test_migration_checklist();
+    test_format_accepts_old();
+    test_format_refuses_new();
+    test_upgrade_fills_defaults();
+    test_symbol_stability();
+    test_deprecation_resolution();
+    test_deprecation_scan();
+    test_image_roundtrip();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. a file with no declaration keeps the old rules ─────────────────────
+func test_default_edition_is_oldest() {
+    check(default_edition() == 2024,
+        "an undeclared file gets edition 2024, not the newest");
+    check(current_edition() == 2026,
+        "new projects get edition 2026");
+    check(default_edition() < current_edition(),
+        "the default is older than the current edition");
+}
+
+# ── 2. features are gated by edition ──────────────────────────────────────
+func test_feature_gating() {
+    # 2024 must not have the 2026 features.
+    check(allows(2024, "overflow_operators") == false,
+        "2024 does not have overflow operators");
+    check(allows(2024, "contracts") == false,
+        "2024 does not have contracts");
+    check(allows(2024, "fault_blocks") == false,
+        "2024 does not have fault blocks");
+
+    # 2026 must have them.
+    check(allows(2026, "overflow_operators") == true,
+        "2026 has overflow operators");
+    check(allows(2026, "contracts") == true,
+        "2026 has contracts");
+    check(allows(2026, "safety_profiles") == true,
+        "2026 has safety profiles");
+
+    # The baseline is available everywhere.
+    check(allows(2024, "baseline") == true,
+        "the baseline feature is available in every edition");
+
+    # The rejection message names the edition and the fix.
+    var message = rejection(2024, "contracts");
+    check(message.len > 20, "the rejection message is not empty");
+}
+
+# ── 3. an edition is never removed ────────────────────────────────────────
+func test_edition_never_removed() {
+    check(is_known_edition(2024) == true, "2024 is still a known edition");
+    check(is_known_edition(2026) == true, "2026 is a known edition");
+
+    var promise = guarantee(2024);
+    check(promise.compiles_forever == true, "2024 is guaranteed to compile forever");
+    check(promise.rules_frozen == true, "2024's rules are frozen");
+
+    var current = guarantee(2026);
+    check(current.compiles_forever == true, "2026 is also guaranteed to compile forever");
+}
+
+# ── 4. migration produces a checklist, and the size is honest ─────────────
+func test_migration_checklist() {
+    var steps = migrations(2024);
+    check(steps.length() > 0, "moving from 2024 produces at least one step");
+    check(migration_effort(2024) == steps.length(),
+        "the effort figure matches the checklist length");
+    check(migration_effort(2026) == 0,
+        "a current-edition file has nothing to migrate");
+
+    var future = migrations(2026);
+    check(future.length() == 0, "no migration steps are listed for the current edition");
+}
+
+# ── 5. the loader accepts every format it claims to ───────────────────────
+func test_format_accepts_old() {
+    check(is_readable(FORMAT_VERSION, 1) == true,
+        "format 1 images are readable by the current loader");
+    check(is_readable(FORMAT_VERSION, 2) == true,
+        "format 2 images are readable");
+    check(is_readable(FORMAT_VERSION, FORMAT_VERSION) == true,
+        "current-format images are readable");
+}
+
+# ── 6. a future format is refused, and the reason says why ────────────────
+func test_format_refuses_new() {
+    check(is_readable(FORMAT_VERSION, FORMAT_VERSION + 1) == false,
+        "a future format is refused");
+
+    # Build a header claiming a future format and confirm the loader's message.
+    var buffer: [u8; 128];
+    var header = Header.init();
+    header.format_version = FORMAT_VERSION + 5;
+    write_header(header, &buffer);
+
+    var read = read_header(&buffer, 128);
+    check(read.ok == false, "a future-format image does not load");
+    check(read.message.len > 10, "the refusal carries a message");
+
+    # And a too-old one is refused as well.
+    var ancient = Header.init();
+    ancient.format_version = 0;
+    write_header(ancient, &buffer);
+    var ancient_read = read_header(&buffer, 128);
+    check(ancient_read.ok == false, "format 0 is refused");
+}
+
+# ── 7. upgrading fills the fields an old image did not have ───────────────
+func test_upgrade_fills_defaults() {
+    var old = Header.init();
+    old.format_version = 2;
+    old.abi_version = 1;
+    old.edition = 0;          # format 2 had no edition field
+
+    var upgraded = upgrade_to_current(old);
+    check(upgraded.format_version == FORMAT_VERSION,
+        "upgrade brings the format to current");
+    check(upgraded.abi_version == ABI_VERSION,
+        "upgrade brings the ABI to current");
+    check(upgraded.edition == 2024,
+        "an image from before editions gets edition 2024, not the newest");
+
+    var current = Header.init();
+    var unchanged = upgrade_to_current(current);
+    check(unchanged.edition == current.edition,
+        "upgrading a current image changes nothing");
+}
+
+# ── 8. symbols keep their identity across ABI versions ────────────────────
+func test_symbol_stability() {
+    var identity = symbol_identity("write", "core/sys", 1);
+    var later = symbol_identity("write", "core/sys", 2);
+
+    # The identity string carries the ABI, but the *mangled name* does not change: that is
+    # the property that lets an old image link against a new build.
+    check(resolves_across_abi("nuxstd__core__sys__write", 1, 2) == true,
+        "a symbol from ABI 1 resolves against ABI 2");
+
+    check(identity.len > 10, "the identity string names module, symbol and ABI");
+    check(equals(identity, later) == false,
+        "the identity records the ABI, so two ABIs are distinguishable");
+}
+
+# ── 9. a deprecated name resolves to its replacement ──────────────────────
+func test_deprecation_resolution() {
+    check(is_deprecated("print_int") == true, "print_int is deprecated");
+    check(equals(resolve("print_int"), "print") == true,
+        "print_int resolves to print");
+
+    check(is_deprecated("not_a_real_name") == false,
+        "an unknown name is not reported as deprecated");
+    check(equals(resolve("not_a_real_name"), "not_a_real_name") == true,
+        "resolving an unknown name returns it unchanged");
+
+    # A name with no replacement stays as it is rather than being pointed somewhere wrong.
+    check(equals(resolve("runtime::gc_collect"), "runtime::gc_collect") == true,
+        "a name with no replacement resolves to itself");
+
+    # Nothing is removed yet, so nothing is unavailable.
+    check(is_unavailable("print_int", 2026) == false,
+        "deprecated names still work in the current edition");
+}
+
+# ── 10. the usage scan finds names and skips comments and strings ─────────
+func test_deprecation_scan() {
+    var source = "func main() -> i32 {\n"
+        + "  print_int(5);\n"                      # a real usage, line 2
+        + "  # print_int in a comment is not a usage\n"
+        + "  print(\"print_int in a string is not a usage\");\n"
+        + "  return 0;\n"
+        + "}";
+
+    var usages = scan(source);
+    check(usages.length() == 1, "exactly one real usage is found");
+    if (usages.length() > 0) {
+        check(usages.get(0).line == 2, "the usage is reported on line 2");
+        check(equals(usages.get(0).replacement, "print") == true,
+            "the usage carries the replacement");
+    }
+
+    var clean = "func main() -> i32 { return 0; }";
+    check(scan(clean).length() == 0, "a clean file has no usages");
+}
+
+# ── 11. an image written by this compiler loads back ──────────────────────
+func test_image_roundtrip() {
+    # Build a minimal image: header, 16 bytes of text, 4 symbols-worth of table, a string
+    # table. Then load it and check the loader agrees about every field.
+    var image: [u8; 256];
+    var i: usize = 0;
+    while (i < 256) { image[i] = 0; i = i + 1; }
+
+    var header = Header.init();
+    header.text_size = 16;
+    header.rodata_size = 0;
+    header.data_size = 0;
+    header.bss_size = 8;
+    header.entry_address = 0x80000000;
+    header.symbol_count = 0;   # no symbol table in this minimal image
+    header.flags = 0;          # bit 1 clear: no symbols
+    write_header(header, &image);
+
+    var loaded = load(&image, 64 + 16);
+    check(loaded.is_ok() == true, "the image loads");
+    if (loaded.is_ok() == true) {
+        var result = loaded.unwrap();
+        check(result.text_size == 16, "the text size survives the round trip");
+        check(result.bss_size == 8, "the bss size survives the round trip");
+        check(result.header.entry_address == 0x80000000, "the entry address survives");
+        check(result.upgraded_from == 0, "a current-format image needs no upgrade");
+    }
+
+    # A truncated image must be refused, not read past the end.
+    var truncated = load(&image, 40);
+    check(truncated.is_err() == true, "a truncated image is refused");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

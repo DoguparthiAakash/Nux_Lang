@@ -1,0 +1,519 @@
+# nux_resolve/modules — the module graph
+#
+# Every pass so far has worked on one file. A compiler is not one file: the standard
+# library is seventeen, the compiler is twenty-two, and an `import` statement is a
+# promise that the other file will be compiled first.
+#
+# This module keeps that promise. It resolves import paths against search roots,
+# builds the dependency graph, refuses cycles (a cycle in a build order is a design
+# error, not something to break arbitrarily), and produces a topological order the
+# driver can compile in.
+#
+# Determinism is a requirement, not a nicety: the order must be stable across runs
+# or the stage1/stage2 comparison fails for a reason that is not a bug. So imports
+# are ordered by first appearance in the source, and the topological sort is a
+# stable depth-first walk, never a hash iteration.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/fs";
+import "core/result";
+import "nux_diagnostics/diagnostics";
+
+# ─── Module ────────────────────────────────────────────────────────────────
+
+# One source file in the build. `path` is the resolved path; `name` is the import
+# string as written, which is what a diagnostic should show.
+class Module {
+    var name: &str;          # "core/sys" — as written in the import
+    var path: &str;          # "lib/nuxstd/core/sys.nux" — where it was found
+    var imports: Vec[&str];  # import strings, in source order
+    var items: Vec[&str];    # selectively imported names, "name" or "name as alias"
+    var is_library: bool;
+    var state: u8;           # 0 unvisited, 1 visiting, 2 done
+    var order: u32;          # position in the compile order
+
+    func init(n: &str, p: &str) {
+        this.name = n;
+        this.path = p;
+        this.imports = Vec[&str].new();
+        this.items = Vec[&str].new();
+        this.is_library = false;
+        this.state = 0;
+        this.order = 0;
+    }
+}
+
+# ─── Graph ─────────────────────────────────────────────────────────────────
+
+const STATE_UNVISITED: u8 = 0;
+const STATE_VISITING: u8  = 1;
+const STATE_DONE: u8      = 2;
+
+class ModuleGraph {
+    var modules: Vec[Module];
+    var order: Vec[&str];        # module names in compile order
+    var roots: Vec[&str];        # search roots, tried in order
+    var cycles: u32;
+    var missing: u32;
+
+    func new() -> ModuleGraph {
+        return ModuleGraph {
+            modules: Vec[Module].new(),
+            order: Vec[&str].new(),
+            roots: Vec[&str].new(),
+            cycles: 0,
+            missing: 0
+        };
+    }
+
+    func add_root(root: &str) {
+        var ignored = this.roots.push(root);
+        return;
+    }
+
+    func find(name: &str) -> Module {
+        var i: usize = 0;
+        while (i < this.modules.length()) {
+            var module = this.modules.get(i);
+            if (equals(module.name, name) == true) { return module; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func add(module) {
+        var ignored = this.modules.push(module);
+        return module;
+    }
+}
+
+# ─── Loader ────────────────────────────────────────────────────────────────
+
+class Loader {
+    var diagnostics: DiagnosticEngine;
+    var graph: ModuleGraph;
+
+    func init(diag_engine) {
+        this.diagnostics = diag_engine;
+        this.graph = ModuleGraph.new();
+    }
+
+    # Load a program: the entry file plus everything it imports, transitively.
+    #
+    # The entry file is compiled first in dependency order, last in the list — which
+    # is why `order` ends with it. A linker that placed the entry point anywhere else
+    # would produce an image that starts in the wrong place.
+    func load(entry_path: &str, library_roots) -> ModuleGraph {
+        var i: usize = 0;
+        while (i < library_roots.length()) {
+            this.graph.add_root(library_roots.get(i));
+            i = i + 1;
+        }
+
+        var entry_name = derive_name(entry_path);
+        var entry = this.graph.add(Module.init(entry_name, entry_path));
+        var loaded = this.load_module(entry);
+        return this.graph;
+    }
+
+    # Depth-first load. Returns the module's compile order position.
+    func load_module(module) -> u32 {
+        if (module.state == STATE_DONE) { return module.order; }
+
+        if (module.state == STATE_VISITING) {
+            # A cycle. Report it once, at the import that closes it, and keep going:
+            # the build will fail on the report, but the user still sees the rest of
+            # the graph's problems in the same run.
+            this.graph.cycles = this.graph.cycles + 1;
+            this.report("NX0140", module.name, "import cycle through '" + module.name + "'");
+            return 0;
+        }
+
+        module.state = STATE_VISITING;
+
+        var text = read_source(module.path);
+        if (text.len == 0) {
+            this.graph.missing = this.graph.missing + 1;
+            this.report("NX0141", module.name, "cannot read module file '" + module.path + "'");
+            module.state = STATE_DONE;
+            return 0;
+        }
+
+        collect_imports(text, module);
+
+        # Load dependencies first, in source order. This is the line that makes the
+        # order deterministic: a Vec, walked forwards, never a set.
+        var i: usize = 0;
+        while (i < module.imports.length()) {
+            var import_name = module.imports.get(i);
+            var existing = this.graph.find(import_name);
+
+            if (existing != 0) {
+                var ignored = this.load_module(existing);
+                i = i + 1;
+                continue;
+            }
+
+            var resolved = this.resolve_path(import_name, module.path);
+            if (resolved.len == 0) {
+                this.graph.missing = this.graph.missing + 1;
+                this.report("NX0142", module.name, "cannot resolve import '" + import_name + "'");
+                i = i + 1;
+                continue;
+            }
+
+            var dependency = this.graph.add(Module.init(import_name, resolved));
+            var ignored_dep = this.load_module(dependency);
+            i = i + 1;
+        }
+
+        module.state = STATE_DONE;
+        module.order = this.graph.order.length() as u32;
+        var pushed = this.graph.order.push(module.name);
+        return module.order;
+    }
+
+    # Turn an import string into a file path.
+    #
+    # `import "core/sys"` is resolved relative to the importing file's directory
+    # first, then against each search root. Relative-first is what lets a module
+    # refer to its sibling by a short name without the roots having to be exhaustive.
+    func resolve_path(import_name: &str, importing_path: &str) -> &str {
+        var candidate = with_extension(import_name);
+
+        # 1. relative to the importer
+        var directory = fs.dirname(importing_path);
+        if (directory.len > 0) {
+            var joined = fs.join(directory, candidate);
+            if (joined.is_ok() == true) {
+                var relative = joined.unwrap().as_str();
+                if (fs.exists(relative) == true) { return relative; }
+            }
+        }
+
+        # 2. each search root
+        var i: usize = 0;
+        while (i < this.graph.roots.length()) {
+            var joined_root = fs.join(this.graph.roots.get(i), candidate);
+            if (joined_root.is_ok() == true) {
+                var path = joined_root.unwrap().as_str();
+                if (fs.exists(path) == true) { return path; }
+            }
+            i = i + 1;
+        }
+
+        return "";
+    }
+
+    func report(code, module_name, message) {
+        var span = new Span();
+        span.init(0, 0, 1);
+        var diagnostic = new Diagnostic();
+        diagnostic.init(0, code, message, span);
+        this.diagnostics.emit(diagnostic);
+        return;
+    }
+}
+
+# ─── Import scanning ───────────────────────────────────────────────────────
+
+# Collect `import "..."` strings from a source file.
+#
+# This is a deliberate re-scan rather than a reuse of the lexer: the loader runs
+# before parsing (it has to, to know what to parse), and a full lex of every file in
+# the graph just to find imports would double the front-end cost of a build. The scan
+# is narrow enough that a false positive requires the word `import` inside a comment
+# followed by a quoted string — and a comment is skipped by the same code.
+func collect_imports(text: &str, module) {
+    var i: usize = 0;
+    while (i < text.len) {
+        var byte = text.byte_at(i);
+
+        # Skip line comments.
+        if (byte == 35) {
+            while (i < text.len && text.byte_at(i) != 10) { i = i + 1; }
+            continue;
+        }
+
+        # Skip block comments, including nested ones.
+        if (byte == 47 && i + 1 < text.len && text.byte_at(i + 1) == 42) {
+            var depth: u32 = 1;
+            i = i + 2;
+            while (i < text.len && depth > 0) {
+                if (text.byte_at(i) == 47 && i + 1 < text.len && text.byte_at(i + 1) == 42) {
+                    depth = depth + 1;
+                    i = i + 2;
+                    continue;
+                }
+                if (text.byte_at(i) == 42 && i + 1 < text.len && text.byte_at(i + 1) == 47) {
+                    depth = depth - 1;
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+
+        # Skip string literals, so `import` inside a string is not a false positive.
+        if (byte == 34) {
+            i = i + 1;
+            while (i < text.len && text.byte_at(i) != 34) {
+                if (text.byte_at(i) == 92) { i = i + 1; }
+                i = i + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+
+        # `from "path" import ...` — the path follows `from`, not `import`, so it needs its
+        # own branch. Without it a selective import is invisible to the module loader and the
+        # dependency is silently missing from the graph.
+        if (matches_word(text, i, "from") == true) {
+            var j = i + 4;
+            while (j < text.len && (text.byte_at(j) == 32 || text.byte_at(j) == 9)) { j = j + 1; }
+
+            if (j < text.len && text.byte_at(j) == 34) {
+                j = j + 1;
+                var start = j;
+                while (j < text.len && text.byte_at(j) != 34) { j = j + 1; }
+                if (j > start) {
+                    var name = substring(text, start, j);
+                    var ignored_from = module.imports.push(name);
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        if (matches_word(text, i, "import") == true) {
+            var j = i + 6;
+            while (j < text.len && (text.byte_at(j) == 32 || text.byte_at(j) == 9)) { j = j + 1; }
+
+            if (j < text.len && text.byte_at(j) == 34) {
+                j = j + 1;
+                var start = j;
+                while (j < text.len && text.byte_at(j) != 34) { j = j + 1; }
+                if (j > start) {
+                    var name = substring(text, start, j);
+                    var ignored = module.imports.push(name);
+                }
+                i = j;
+                continue;
+            }
+
+            # Selective import: `import A, B as C;` — record each name so the loader and the
+            # resolver agree about what was asked for.
+            var k = j;
+            while (k < text.len && text.byte_at(k) != 59) {
+                if (is_word_start(text.byte_at(k)) == true) {
+                    var item_start = k;
+                    while (k < text.len && is_word_byte(text.byte_at(k)) == true) { k = k + 1; }
+                    var item_name = substring(text, item_start, k);
+                    if (equals(item_name, "as") == false) {
+                        var ignored_item = module.items.push(item_name);
+                    }
+                    continue;
+                }
+                k = k + 1;
+            }
+            i = k;
+            continue;
+        }
+
+        i = i + 1;
+    }
+    return;
+}
+
+func matches_word(text: &str, offset: usize, word: &str) -> bool {
+    if (offset + word.len > text.len) { return false; }
+
+    var i: usize = 0;
+    while (i < word.len) {
+        if (text.byte_at(offset + i) != word.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+
+    # The match must be a whole word: `important` is not `import`.
+    if (offset > 0) {
+        var before = text.byte_at(offset - 1);
+        if (is_word_byte(before) == true) { return false; }
+    }
+    if (offset + word.len < text.len) {
+        var after = text.byte_at(offset + word.len);
+        if (is_word_byte(after) == true) { return false; }
+    }
+    return true;
+}
+
+func is_word_byte(byte: u8) -> bool {
+    if (byte >= 97 && byte <= 122) { return true; }
+    if (byte >= 65 && byte <= 90) { return true; }
+    if (byte >= 48 && byte <= 57) { return true; }
+    return byte == 95;
+}
+
+# ─── Paths ─────────────────────────────────────────────────────────────────
+
+# Append `.nux` unless the import already carries an extension. `import "core/sys"`
+# and `import "core/sys.nux"` mean the same file, and both are accepted because
+# people write both.
+func with_extension(name: &str) -> &str {
+    var extension = fs.extension(name);
+    if (extension.len > 0) { return name; }
+
+    # A bounded static buffer: import names are short, and a compiler that allocates
+    # per import is a compiler that fragments on a large build.
+    var buffer: [u8; 256];
+    if (name.len + 4 >= 256) { return name; }
+
+    var i: usize = 0;
+    while (i < name.len) {
+        buffer[i] = name.byte_at(i);
+        i = i + 1;
+    }
+    buffer[name.len] = 46;      # '.'
+    buffer[name.len + 1] = 110; # 'n'
+    buffer[name.len + 2] = 117; # 'u'
+    buffer[name.len + 3] = 120; # 'x'
+    return str_from_raw(&buffer, name.len + 4);
+}
+
+# The module name for an entry file: `main.nux` -> `main`.
+func derive_name(path: &str) -> &str {
+    return fs.stem(path);
+}
+
+# ─── Selective imports ─────────────────────────────────────────────────────
+
+# Check that every name a module imports selectively is actually declared in the file it
+# imports from.
+#
+# This is a text scan rather than a symbol-table lookup because it runs before any module is
+# parsed — the loader's whole job is to work out what to parse. It is deliberately generous:
+# a name is accepted if any declaration form mentions it, and the cost of a false negative
+# (a missing name that is actually there) is one diagnostic, while the cost of no check at
+# all is a link error much later.
+func verify_selective_imports(graph, diagnostics) -> u32 {
+    var missing: u32 = 0;
+
+    var i: usize = 0;
+    while (i < graph.modules.length()) {
+        var module = graph.modules.get(i);
+
+        if (module.items.length() > 0 && module.imports.length() > 0) {
+            var target_name = module.imports.get(0);
+            var target = graph.find(target_name);
+
+            if (target != 0) {
+                var target_text = read_source(target.path);
+
+                var k: usize = 0;
+                while (k < module.items.length()) {
+                    var item = module.items.get(k);
+                    if (declares_name(target_text, item) == false) {
+                        missing = missing + 1;
+                        var span = new Span();
+                        span.init(0, 0, 1);
+                        var diagnostic = new Diagnostic();
+                        diagnostic.init(0, "NX0143",
+                            "'" + item + "' is imported from '" + target_name
+                            + "' but is not declared there", span);
+                        diagnostic.set_help("check the spelling, or export the name from the module");
+                        diagnostics.emit(diagnostic);
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return missing;
+}
+
+# Does this source declare a top-level name in any of the forms the language has?
+func declares_name(text: &str, name: &str) -> bool {
+    var keywords: [&str; 7] = ["func ", "class ", "interface ", "const ", "var ", "type ", "extern func "];
+
+    var i: usize = 0;
+    while (i < 7) {
+        var keyword = keywords[i];
+        var needle = keyword + name;
+
+        var position = 0;
+        while (position + needle.len <= text.len) {
+            if (matches_at(text, position, needle) == true) {
+                # The name must end where the declaration's name ends: `write_all` is not
+                # `write`, and a prefix match would accept the wrong import silently.
+                var after = position + needle.len;
+                if (after >= text.len) { return true; }
+                var next = text.byte_at(after);
+                if (is_word_byte(next) == false) { return true; }
+            }
+            position = position + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+func matches_at(text: &str, offset: usize, needle: &str) -> bool {
+    if (offset + needle.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < needle.len) {
+        if (text.byte_at(offset + i) != needle.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func is_word_start(byte: u8) -> bool {
+    if (byte >= 97 && byte <= 122) { return true; }
+    if (byte >= 65 && byte <= 90) { return true; }
+    return byte == 95;
+}
+
+func is_word_byte(byte: u8) -> bool {
+    if (is_word_start(byte) == true) { return true; }
+    return byte >= 48 && byte <= 57;
+}
+
+# ─── Reading ───────────────────────────────────────────────────────────────
+
+var SOURCE_BUFFER: [u8; 1048576];
+
+# Read a module's source into a shared static buffer. One megabyte covers any real
+# source file; a larger one is reported rather than truncated, because a truncated
+# source that parses is the worst outcome available.
+func read_source(path: &str) -> &str {
+    var read = fs.read_whole(path, &SOURCE_BUFFER, 1048576);
+    if (read.is_err()) { return ""; }
+    return str_from_raw(&SOURCE_BUFFER, read.unwrap());
+}
+
+# ─── Small string helpers ─────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func substring(s: &str, start: usize, end: usize) -> &str {
+    if (start >= s.len) { return ""; }
+    var stop = end;
+    if (stop > s.len) { stop = s.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(s.ptr_at(start), stop - start);
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

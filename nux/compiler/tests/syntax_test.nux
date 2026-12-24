@@ -1,0 +1,288 @@
+# syntax_test.nux — the new syntax, parsed and lowered, and the prelude functions
+#
+# Three additions this round: enums, range loops, and the prelude. Each is checked at the level where it can go wrong:
+# enums at the parser and the lowering table, range loops at the loop bound, and the prelude at its counters.
+#
+#   nux run nux/compiler/tests/syntax_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "core/prelude";
+import "nux_lex/token";
+import "nux_lex/lexer";
+import "nux_parse/ast";
+import "nux_parse/parser";
+import "nux_diagnostics/diagnostics";
+import "nux_lower/lower";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("syntax suite\n");
+
+    test_enum_token();
+    test_enum_parsing();
+    test_enum_lowering();
+    test_range_loop_parsing();
+    test_prelude();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. `enum` is a keyword now ────────────────────────────────────────────
+func test_enum_token() {
+    var engine = DiagnosticEngine.init();
+    var source = "enum Color : u8 { Red, Green = 5, Blue }";
+
+    var lexer = Lexer.init(source, engine);
+    var tokens = lexer.tokenize();
+    check(tokens.length() > 0, "the source tokenizes");
+
+    # The first token must be the enum keyword, not an identifier: a lexer that leaves `enum` as an identifier produces a
+    # parser error three tokens later that says nothing useful.
+    var first = tokens.get(0);
+    check_int(first.kind as i64, TK_ENUM as i64, "enum is lexed as a keyword");
+
+    # And it is still usable as a name elsewhere, because a keyword that cannot be a field name is a keyword that breaks
+    # somebody's struct.
+    var name_lexer = Lexer.init("var enum_value = 1;", engine);
+    var as_name = name_lexer.tokenize();
+    check_int(as_name.get(1).kind as i64, TK_IDENT as i64, "an identifier beginning with 'enum' is still an identifier");
+}
+
+# ── 2. parsing ────────────────────────────────────────────────────────────
+func test_enum_parsing() {
+    var engine = DiagnosticEngine.init();
+    var source = "enum Color : u8 { Red, Green = 5, Blue }\n";
+
+    var ast = parse_source(source, "syntax_test", engine);
+    check(engine.has_errors == 0, "the enum parses without errors");
+
+    var declaration = ast.child(0);
+    check_int(declaration.kind as i64, ND_ENUM as i64, "the declaration is an enum");
+    check(equals(declaration.name, "Color") == true, "with its name");
+    check_int(declaration.children.length() as i64, 3, "and three members");
+
+    var first = declaration.child(0);
+    check(equals(first.name, "Red") == true, "the first member is Red");
+    check_int(first.value as i64, -1, "with no explicit discriminant");
+
+    var second = declaration.child(1);
+    check(equals(second.name, "Green") == true, "the second is Green");
+    check_int(second.value as i64, 5, "with the discriminant it was given");
+
+    # A trailing comma is accepted, because a list a person edits by hand always ends up with one.
+    var with_comma = "enum E { A, B, }\n";
+    var comma_ast = parse_source(with_comma, "comma", engine);
+    check(comma_ast.child(0).children.length() == 2, "a trailing comma is accepted");
+
+    # An enum with no underlying type is legal and defaults to i32 at the type level.
+    var untyped = "enum Flag { Off, On }\n";
+    var untyped_ast = parse_source(untyped, "untyped", engine);
+    check(untyped_ast.child(0).type_ref == 0, "the underlying type is optional");
+}
+
+# ── 3. lowering: members become constants ────────────────────────────────
+func test_enum_lowering() {
+    # The value of a member must be folded into the instruction stream, not loaded from anywhere: an enum costs nothing at
+    # run time, and a test that only checks the AST would not notice if it did.
+    var engine = DiagnosticEngine.init();
+    var source = "enum Color : u8 { Red, Green = 5, Blue }\n\nfunc main() -> i32 {\n    return Color.Green;\n}\n";
+
+    var ast = parse_source(source, "syntax_test", engine);
+    check(engine.has_errors == 0, "the program parses");
+
+    var module = lower_to_mir(ast, engine);
+
+    var found_constant = false;
+    var constant_value: i64 = -1;
+
+    var i: usize = 0;
+    while (i < module.functions.length()) {
+        var function = module.functions.get(i);
+
+        var b: usize = 0;
+        while (b < function.blocks.length()) {
+            var block = function.blocks.get(b);
+
+            var k: usize = 0;
+            while (k < block.insts.length()) {
+                var inst = block.insts.get(k);
+
+                if (inst.op == OP_CONST && inst.imm == 5) {
+                    found_constant = true;
+                    constant_value = inst.imm;
+                }
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+
+    check(found_constant == true, "Color.Green lowers to a literal");
+    check_int(constant_value as i64, 5, "with the value the enum declared");
+}
+
+# ── 4. range loops ────────────────────────────────────────────────────────
+func test_range_loop_parsing() {
+    var engine = DiagnosticEngine.init();
+    var source = "func main() -> i32 {\n    var total = 0;\n    for (i in 0..10) {\n        total = total + i;\n    }\n    return total;\n}\n";
+
+    var ast = parse_source(source, "syntax_test", engine);
+    check(engine.has_errors == 0, "a range loop parses");
+
+    var function = ast.child(0);
+    check_int(function.kind as i64, ND_FUNC as i64, "the declaration is a function");
+
+    var body = function.body;
+    var found_for = false;
+
+    var i: usize = 0;
+    while (i < body.children.length()) {
+        if (body.children.get(i).kind == ND_FOR_IN) {
+            found_for = true;
+
+            # The condition is a range, which is what makes this a counted loop rather than a collection walk.
+            check_int(body.children.get(i).condition.kind as i64, ND_RANGE as i64,
+                "the loop condition is a range");
+        }
+        i = i + 1;
+    }
+    check(found_for == true, "the for loop is in the body");
+
+    # And it lowers to a loop with a comparison, rather than a call to a length function.
+    var module = lower_to_mir(ast, engine);
+    check(module.functions.length() == 1, "the function lowers");
+
+    var has_compare = false;
+    var has_length_call = false;
+
+    var function_mir = module.functions.get(0);
+    var b: usize = 0;
+    while (b < function_mir.blocks.length()) {
+        var block = function_mir.blocks.get(b);
+
+        var k: usize = 0;
+        while (k < block.insts.length()) {
+            var inst = block.insts.get(k);
+            if (inst.op == OP_CMP) { has_compare = true; }
+            if (inst.op == OP_CALL && inst.callee != 0) { has_length_call = true; }
+            k = k + 1;
+        }
+        b = b + 1;
+    }
+
+    check(has_compare == true, "the loop has a comparison");
+    check(has_length_call == false, "and does not call a length function for a range");
+}
+
+# ── 5. the prelude ───────────────────────────────────────────────────────
+func test_prelude() {
+    # A passing assertion counts, and does not stop anything.
+    assert(true, "this must not fire");
+    check_int(assertion_counts().passed as i64, 1, "a passing assertion is counted");
+    check_int(assertion_counts().failed as i64, 0, "and nothing failed");
+
+    ensure(true, "postcondition");
+    check_int(assertion_counts().passed as i64, 2, "ensure counts too");
+
+    # The failing path stops the program, so it cannot be called here — what can be checked is that the counters are
+    # separate from the assertion count, so a harness can tell "the suite ran" from "the suite passed".
+    var counts = assertion_counts();
+    check(counts.total() == counts.passed + counts.failed, "the totals agree");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

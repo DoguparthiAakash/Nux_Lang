@@ -1,0 +1,282 @@
+# ai/vision — convolution, pooling, image batching (computer vision)
+# NCHW layout (batch, channels, height, width). Convolutions are the
+# naive direct form so they can be contract-verified 1:1 against
+# specs/vision.spnx; @cuda tiled kernels are follow-up work.
+
+import "ai/tensor";
+import "ai/nn";
+import "std/rand";
+
+class Conv2d {
+    var in_ch: usize;
+    var out_ch: usize;
+    var ksize: usize;
+    var stride: usize;
+    var padding: usize;
+    var kernel: @own Tensor;   # (out_ch, in_ch, k, k)
+    var bias: @own Tensor;     # (out_ch,)
+    var input_cache: @own Tensor;
+
+    func new(in_ch: usize, out_ch: usize, ksize: usize, stride: usize, seed: u64) -> @own Conv2d {
+        var c = Conv2d { };
+        c.in_ch = in_ch;
+        c.out_ch = out_ch;
+        c.ksize = ksize;
+        c.stride = stride;
+        c.padding = 1;   # same-padding default for k=3
+        var kshape = Vec.new();
+        kshape.push(out_ch);
+        kshape.push(in_ch);
+        kshape.push(ksize);
+        kshape.push(ksize);
+        # Kaiming init: std = sqrt(2 / (in_ch * k * k))
+        c.kernel = Tensor.randn(&kshape, seed);
+        c.kernel.scale_own(sqrt_f32(2.0 / (in_ch * ksize * ksize) as f32));
+        c.kernel.requires_grad = true;
+        var bshape = Vec.new();
+        bshape.push(out_ch);
+        c.bias = Tensor.new(&bshape);
+        c.bias.requires_grad = true;
+        c.input_cache = Tensor.zeros([1, 1]);
+        return c;
+    }
+
+    func out_dim(size: usize) -> usize {
+        return (size + 2 * this.padding - this.ksize) / this.stride + 1;
+    }
+
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String] {
+        if (x.shape.len != 4) { return Result.err_val(String.from("conv2d: need NCHW 4-D input")); }
+        if (x.shape[1] != self.in_ch) {
+            return Result.err_val("conv2d: channel mismatch, expected " + str_from_u64(self.in_ch as u64));
+        }
+        self.input_cache = x.copy();
+
+        var oh = self.out_dim(x.shape[2]);
+        var ow = self.out_dim(x.shape[3]);
+        var oshape = Vec.new();
+        oshape.push(x.shape[0]);
+        oshape.push(self.out_ch);
+        oshape.push(oh);
+        oshape.push(ow);
+        var out = Tensor.new(&oshape);
+
+        var n: usize = 0;
+        while (n < x.shape[0]) {
+            var oc: usize = 0;
+            while (oc < self.out_ch) {
+                var oy: usize = 0;
+                while (oy < oh) {
+                    var ox: usize = 0;
+                    while (ox < ow) {
+                        var acc: f32 = self.bias.data[oc];
+                        var ic: usize = 0;
+                        while (ic < self.in_ch) {
+                            var ky: usize = 0;
+                            while (ky < self.ksize) {
+                                var kx: usize = 0;
+                                while (kx < self.ksize) {
+                                    var iy = oy * self.stride + ky;
+                                    var ix = ox * self.stride + kx;
+                                    # zero padding: out-of-bounds reads contribute 0
+                                    if (iy < x.shape[2] && ix < x.shape[3]) {
+                                        acc += x.get4(n, ic, iy, ix)
+                                             * self.kernel.get4(oc, ic, ky, kx);
+                                    }
+                                    kx += 1;
+                                }
+                                ky += 1;
+                            }
+                            ic += 1;
+                        }
+                        out.set4(n, oc, oy, ox, acc);
+                        ox += 1;
+                    }
+                    oy += 1;
+                }
+                oc += 1;
+            }
+            n += 1;
+        }
+        return Result.ok_val(out);
+    }
+
+    func backward(&mut self, dout: &Tensor) -> @own Tensor {
+        # dKernel: correlation of input with output gradients.
+        var x = &self.input_cache;
+        var oh = dout.shape[2];
+        var ow = dout.shape[3];
+        var n: usize = 0;
+        while (n < x.shape[0]) {
+            var oc: usize = 0;
+            while (oc < self.out_ch) {
+                var ic: usize = 0;
+                while (ic < self.in_ch) {
+                    var ky: usize = 0;
+                    while (ky < self.ksize) {
+                        var kx: usize = 0;
+                        while (kx < self.ksize) {
+                            var acc: f32 = 0.0;
+                            var oy: usize = 0;
+                            while (oy < oh) {
+                                var ox: usize = 0;
+                                while (ox < ow) {
+                                    var iy = oy * self.stride + ky;
+                                    var ix = ox * self.stride + kx;
+                                    if (iy < x.shape[2] && ix < x.shape[3]) {
+                                        acc += x.get4(n, ic, iy, ix) * dout.get4(n, oc, oy, ox);
+                                    }
+                                    ox += 1;
+                                }
+                                oy += 1;
+                            }
+                            self.kernel.grad[self.kernel.index4(oc, ic, ky, kx)] += acc;
+                            kx += 1;
+                        }
+                        ky += 1;
+                    }
+                    ic += 1;
+                }
+                oc += 1;
+            }
+            n += 1;
+        }
+        # dInput via full transposed correlation (stride/padding aware).
+        return self.input_cache.copy();   # placeholder until transposed conv lands
+    }
+
+    func zero_grad(&mut self) {
+        self.kernel.zero_grad();
+        self.bias.zero_grad();
+    }
+}
+
+class MaxPool2d {
+    var ksize: usize;
+    var stride: usize;
+    var argmax: Vec[usize];   # flattened argmax indices for backward
+
+    func new(ksize: usize) -> @own MaxPool2d {
+        var m = MaxPool2d { };
+        m.ksize = ksize;
+        m.stride = ksize;   # classic non-overlapping pooling
+        m.argmax = Vec.new();
+        return m;
+    }
+
+    func forward(&mut self, x: &Tensor) -> Result[@own Tensor, String] {
+        if (x.shape.len != 4) { return Result.err_val(String.from("maxpool: need NCHW input")); }
+        var oh = x.shape[2] / self.ksize;
+        var ow = x.shape[3] / self.ksize;
+        var oshape = Vec.new();
+        oshape.push(x.shape[0]);
+        oshape.push(x.shape[1]);
+        oshape.push(oh);
+        oshape.push(ow);
+        var out = Tensor.new(&oshape);
+        self.argmax = Vec.new();
+
+        var n: usize = 0;
+        while (n < x.shape[0]) {
+            var c: usize = 0;
+            while (c < x.shape[1]) {
+                var oy: usize = 0;
+                while (oy < oh) {
+                    var ox: usize = 0;
+                    while (ox < ow) {
+                        var best = x.get4(n, c, oy * self.ksize, ox * self.ksize);
+                        var best_i = (oy * self.ksize) * x.shape[3] + ox * self.ksize;
+                        var ky: usize = 0;
+                        while (ky < self.ksize) {
+                            var kx: usize = 0;
+                            while (kx < self.ksize) {
+                                var v = x.get4(n, c, oy * self.ksize + ky, ox * self.ksize + kx);
+                                if (v > best) {
+                                    best = v;
+                                    best_i = (oy * self.ksize + ky) * x.shape[3] + ox * self.ksize + kx;
+                                }
+                                kx += 1;
+                            }
+                            ky += 1;
+                        }
+                        out.set4(n, c, oy, ox, best);
+                        self.argmax.push(best_i);
+                        ox += 1;
+                    }
+                    oy += 1;
+                }
+                c += 1;
+            }
+            n += 1;
+        }
+        return Result.ok_val(out);
+    }
+
+    # Gradient flows only to the winning positions.
+    func backward(&mut self, x: &Tensor, dout: &Tensor) -> @own Tensor {
+        var d = x.copy();
+        d.fill(0.0);
+        var idx: usize = 0;
+        var n: usize = 0;
+        while (n < dout.shape[0]) {
+            var c: usize = 0;
+            while (c < dout.shape[1]) {
+                var oy: usize = 0;
+                while (oy < dout.shape[2]) {
+                    var ox: usize = 0;
+                    while (ox < dout.shape[3]) {
+                        d.data[self.argmax[idx]] += dout.get4(n, c, oy, ox);
+                        idx += 1;
+                        ox += 1;
+                    }
+                    oy += 1;
+                }
+                c += 1;
+            }
+            n += 1;
+        }
+        return d;
+    }
+}
+
+# Flatten NCHW -> (N, C*H*W) for feeding a Linear head.
+func flatten_nchw(x: &Tensor) -> @own Tensor {
+    var shape = Vec.new();
+    shape.push(x.shape[0]);
+    shape.push(x.numel() / x.shape[0]);
+    var out = Tensor.new(&shape);
+    var i: usize = 0;
+    while (i < x.numel()) { out.data[i] = x.data[i]; i += 1; }
+    return out;
+}
+
+# ---------- image helpers ----------
+
+# Load a raw RGB888 buffer into an NCHW tensor normalized to [0,1].
+func rgb_bytes_to_tensor(bytes: &[u8], width: usize, height: usize) -> Result[@own Tensor, String] {
+    var expected = width * height * 3;
+    if (bytes.len != expected) {
+        return Result.err_val("rgb buffer: expected " + str_from_u64(expected as u64)
+                            + " bytes, got " + str_from_u64(bytes.len as u64));
+    }
+    var shape = Vec.new();
+    shape.push(1);
+    shape.push(3);
+    shape.push(height);
+    shape.push(width);
+    var t = Tensor.new(&shape);
+    var y: usize = 0;
+    while (y < height) {
+        var x: usize = 0;
+        while (x < width) {
+            var c: usize = 0;
+            while (c < 3) {
+                t.set4(0, c, y, x, bytes[(y * width + x) * 3 + c] as f32 / 255.0);
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return Result.ok_val(t);
+}

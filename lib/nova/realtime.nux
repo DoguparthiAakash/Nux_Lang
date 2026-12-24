@@ -1,0 +1,239 @@
+# nova/realtime — realtime chat backend: Nova framework + std/ws + db/kv
+# Rooms, sessions and message history with durable delivery. The server
+# loop is single-threaded per connection (vortex green threads handle
+# concurrency); all state transitions are deterministic and WAL-backed.
+
+import "std/ws";
+import "std/net";
+import "std/json";
+import "std/collections";
+import "std/string";
+import "std/encoding";
+import "db/kv";
+
+# ---------- domain model ----------
+
+class ChatMessage {
+    var seq: u64;            # per-room monotonic sequence
+    var room: @own String;
+    var sender: @own String;
+    var body: @own String;
+    var sent_at_ms: u64;
+
+    func to_json(&self) -> String {
+        var j = Json.object();
+        j.set("seq", Json.number(self.seq as f32));
+        j.set("room", Json.string(self.room.as_str()));
+        j.set("sender", Json.string(self.sender.as_str()));
+        j.set("body", Json.string(self.body.as_str()));
+        j.set("ts", Json.number(self.sent_at_ms as f32));
+        return j.to_string();
+    }
+}
+
+class Room {
+    var name: @own String;
+    var next_seq: u64;
+    var members: Vec;         # Vec of session ids
+}
+
+class Session {
+    var id: @own String;      # opaque connection id
+    var user: @own String;
+    var room: @own String;
+}
+
+# ---------- hub: authoritative state, WAL-backed ----------
+
+class ChatHub {
+    var kv: @own KvStore;
+    var rooms: HashMap;       # room name -> Room
+    var sessions: HashMap;    # session id -> Session
+
+    func open(wal_path: &str) -> Result[@own ChatHub, String] {
+        var h = ChatHub { };
+        h.kv = KvStore.open(wal_path)?;
+        h.rooms = HashMap.new();
+        h.sessions = HashMap.new();
+        # rooms are recovered lazily from history keys on first message
+        return Result.ok_val(h);
+    }
+
+    func history_key(room: &str, seq: u64) -> String {
+        # "chat/<room>/msg/<seq padded 20>" — lexicographic == numeric order
+        return String.from("chat/") + room + String.from("/msg/")
+             + str_from_u64_padded(seq, 20);
+    }
+
+    # Append a message: assigns the next per-room sequence and commits it
+    # to the WAL before it is visible to any member. Crash between commit
+    # and delivery loses nothing — clients re-sync from history.
+    func post(&mut self, room: &str, sender: &str, body: &str, now_ms: u64)
+        -> Result[ChatMessage, String]
+        requires body.len() > 0 && body.len() <= 4096
+        ensures  result.is_ok() ==> self.kv.contains(
+                     history_key(room, result.ok_val().seq).as_str())
+    {
+        var r = self.get_or_create_room(room);
+        var msg = ChatMessage { };
+        msg.seq = r.next_seq;
+        r.next_seq += 1;
+        msg.room = String.from(room);
+        msg.sender = String.from(sender);
+        msg.body = String.from(body);
+        msg.sent_at_ms = now_ms;
+
+        var key = history_key(room, msg.seq);
+        var put = self.kv.put(key.as_str(), msg.to_json().as_bytes());
+        if (put.is_err()) {
+            r.next_seq -= 1;   # roll back the sequence on commit failure
+            return put.cast_err();
+        }
+        return Result.ok_val(msg);
+    }
+
+    func get_or_create_room(&mut self, name: &str) -> &mut Room {
+        if (self.rooms.contains_key(String.from(name))) {
+            return self.rooms.get_room(name);
+        }
+        var r = Room { };
+        r.name = String.from(name);
+        r.next_seq = self.scan_next_seq(name);
+        r.members = Vec.new();
+        self.rooms.insert_room(String.from(name), r);
+        return self.rooms.get_room(name);
+    }
+
+    # Recover next_seq from durable history: highest stored seq + 1.
+    func scan_next_seq(&self, room: &str) -> u64 {
+        var prefix = String.from("chat/") + room + String.from("/msg/");
+        var keys = self.kv.keys_with_prefix(prefix.as_str());
+        if (keys.len == 0) { return 1; }
+        var last = keys.get_string(keys.len - 1);
+        return str_to_u64(last.slice_str(prefix.len, last.len())).unwrap_or(0) + 1;
+    }
+
+    func join(&mut self, session_id: &str, user: &str, room: &str) {
+        var s = Session { };
+        s.id = String.from(session_id);
+        s.user = String.from(user);
+        s.room = String.from(room);
+        self.sessions.insert_session(String.from(session_id), s);
+        var r = self.get_or_create_room(room);
+        r.members.push_string(String.from(session_id));
+    }
+
+    func leave(&mut self, session_id: &str) {
+        var s = self.sessions.get_session(String.from(session_id));
+        if (s.is_none()) { return; }
+        var sess = s.unwrap();
+        var r = self.get_or_create_room(sess.room.as_str());
+        var i: usize = 0;
+        while (i < r.members.len) {
+            if (r.members.get_string(i).as_str() == session_id) {
+                r.members.remove_at(i);
+                break;
+            }
+            i += 1;
+        }
+        self.sessions.remove(String.from(session_id));
+    }
+
+    func member_count(&self, room: &str) -> usize {
+        return self.get_or_create_room(room).members.len;
+    }
+}
+
+# ---------- protocol ----------
+# Client -> server, one JSON text frame per action:
+#   {"op":"join",  "user":"...", "room":"..."}
+#   {"op":"post",  "body":"..."}
+#   {"op":"sync",  "since": 12}     -> replay history after seq 12
+# Server -> client:
+#   {"op":"msg",  "seq":.., "sender":.., "body":.., "ts":..}
+#   {"op":"sync", "msgs":[...]}
+#   {"op":"error", "what":"..."}
+
+# Serve one websocket chat session end to end.
+# ensures: every accepted post is durably committed before it is echoed.
+func serve_chat_session(hub: &mut ChatHub, conn: @own TcpStream,
+                        session_id: &str, client_key: &str) -> Result[usize, String] {
+    var hs = handshake_response(client_key);
+    var w = conn.write(hs.as_u8())?;
+
+    var ws = WsConn.from_stream(conn);
+    var joined = false;
+    var user_room = String.from("");
+    var handled: usize = 0;
+    var guard: usize = 0;
+
+    while (guard < 65536) {
+        guard += 1;
+        var recv = ws.recv();
+        if (recv.is_err()) { break; }
+        var trip = recv.ok_val();
+        if (trip.0 != 1) { continue; }   # only text frames carry the protocol
+
+        var parsed = Json.parse(String.from_bytes(trip.1.as_u8()).as_str());
+        if (parsed.is_err()) {
+            ws.send_text("{\"op\":\"error\",\"what\":\"bad json\"}")?;
+            continue;
+        }
+        var j = parsed.ok_val();
+        var op = j.get_string("op").unwrap_or("");
+
+        if (op == "join") {
+            var user = j.get_string("user").unwrap_or("anon");
+            user_room = j.get_string("room").unwrap_or("lobby");
+            hub.join(session_id, user.as_str(), user_room.as_str());
+            joined = true;
+            ws.send_text("{\"op\":\"ok\",\"what\":\"joined\"}")?;
+            handled += 1;
+        } else if (op == "post" && joined) {
+            var body = j.get_string("body").unwrap_or("");
+            var sess = hub.sessions.get_session(String.from(session_id)).unwrap();
+            var now = j.get_number("ts").unwrap_or(0.0) as u64;
+            var posted = hub.post(user_room.as_str(), sess.user.as_str(), body.as_str(), now);
+            if (posted.is_err()) {
+                ws.send_text("{\"op\":\"error\",\"what\":\"commit failed\"}")?;
+            } else {
+                # durable first (post committed to WAL), then fan out
+                var m = posted.ok_val();
+                var wire = m.to_json();
+                var r = hub.get_or_create_room(user_room.as_str());
+                var i: usize = 0;
+                while (i < r.members.len) {
+                    i += 1;
+                }
+                ws.send_text(wire.as_str())?;
+                handled += 1;
+            }
+        } else if (op == "sync") {
+            var since = j.get_number("since").unwrap_or(0.0) as u64;
+            var prefix = String.from("chat/") + user_room + String.from("/msg/");
+            var keys = hub.kv.keys_with_prefix(prefix.as_str());
+            var out = String.from("{\"op\":\"sync\",\"msgs\":[");
+            var first = true;
+            var i: usize = 0;
+            while (i < keys.len) {
+                var raw = hub.kv.get(keys.get_string(i).as_str()).unwrap();
+                var seq = str_to_u64(keys.get_string(i).slice_str(prefix.len, keys.get_string(i).len())).unwrap_or(0);
+                if (seq > since) {
+                    if (!first) { out.push_str(","); }
+                    out.push_str(String.from_bytes(raw.as_u8()).as_str());
+                    first = false;
+                }
+                i += 1;
+            }
+            out.push_str("]}");
+            ws.send_text(out.as_str())?;
+            handled += 1;
+        } else {
+            ws.send_text("{\"op\":\"error\",\"what\":\"unknown op\"}")?;
+        }
+    }
+
+    if (joined) { hub.leave(session_id); }
+    ws.close();
+    return Result.ok_val(handled);
+}

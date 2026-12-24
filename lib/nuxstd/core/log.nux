@@ -1,0 +1,344 @@
+# nuxstd::core::log — structured logging that survives a reset
+#
+# A log line has two audiences: a human reading a terminal, and a tool reading a
+# file after a failure. Both are served by the same format — `timestamp level
+# subsystem key=value key=value` — which is greppable by eye and parseable by a
+# script, without a JSON library in the flight path.
+#
+# Three properties this module takes seriously:
+#
+#   * **No allocation.** A log line is built in a fixed 256-byte stack buffer. A
+#     logger that allocates cannot be called from a fault handler, and the fault
+#     handler is exactly when you most want a log line.
+#   * **Bounded.** Lines are truncated at the buffer and marked as truncated, so a
+#     runaway format string cannot corrupt memory.
+#   * **Remembered.** The last N lines are kept in a static ring, so `nux support
+#     bundle` can include what happened before a reset that the console never saw.
+#
+# The sink is a function pointer, set once at startup: stderr on a hosted build, the
+# console UART on a target, a test buffer in a unit test.
+
+@[no_std]
+
+import "core/fmt";
+import "core/io";
+import "core/sys";
+import "core/time";
+import "core/result";
+
+# ─── Levels ────────────────────────────────────────────────────────────────
+
+const LEVEL_TRACE: u8 = 0;
+const LEVEL_DEBUG: u8 = 1;
+const LEVEL_INFO: u8  = 2;
+const LEVEL_WARN: u8  = 3;
+const LEVEL_ERROR: u8 = 4;
+const LEVEL_FATAL: u8 = 5;
+
+func level_name(level: u8) -> &str {
+    if (level == LEVEL_TRACE) { return "TRACE"; }
+    if (level == LEVEL_DEBUG) { return "DEBUG"; }
+    if (level == LEVEL_INFO) { return "INFO "; }
+    if (level == LEVEL_WARN) { return "WARN "; }
+    if (level == LEVEL_ERROR) { return "ERROR"; }
+    if (level == LEVEL_FATAL) { return "FATAL"; }
+    return "?????";
+}
+
+func level_from_text(text: &str) -> u8 {
+    if (equals(text, "trace") == true) { return LEVEL_TRACE; }
+    if (equals(text, "debug") == true) { return LEVEL_DEBUG; }
+    if (equals(text, "info") == true) { return LEVEL_INFO; }
+    if (equals(text, "warn") == true) { return LEVEL_WARN; }
+    if (equals(text, "error") == true) { return LEVEL_ERROR; }
+    if (equals(text, "fatal") == true) { return LEVEL_FATAL; }
+    return LEVEL_INFO;
+}
+
+# ─── Ring buffer of recent lines ───────────────────────────────────────────
+
+const RING_SLOTS: usize = 32;
+const LINE_BYTES: usize = 256;
+
+# The post-mortem ring. Static, so it is valid before `main` and after a fault, and
+# so a reset does not lose it when the region is `@[no_init]` RAM.
+var RING: [[u8; 256]; 32];
+var RING_LENGTHS: [u16; 32];
+var RING_LEVELS: [u8; 32];
+var RING_NEXT: u32 = 0;
+var RING_COUNT: u32 = 0;
+
+# ─── Logger state ──────────────────────────────────────────────────────────
+
+var MIN_LEVEL: u8 = LEVEL_INFO;
+var SINK: func(*u8, usize) = 0;
+var LINE_COUNT: u64 = 0;
+var DROPPED: u64 = 0;
+var BOOT_EPOCH_SECONDS: i64 = 0;
+
+# Install the sink. Called once at startup: stderr for a hosted program, the console
+# write for a target, or a capture buffer in a test.
+func set_sink(sink: func(*u8, usize)) {
+    SINK = sink;
+    return;
+}
+
+func set_min_level(level: u8) {
+    MIN_LEVEL = level;
+    return;
+}
+
+# Set the civil-time base so log lines carry a real date. Without it, timestamps are
+# seconds since boot — which is still monotonic and still useful.
+func set_epoch(unix_seconds: i64) {
+    BOOT_EPOCH_SECONDS = unix_seconds;
+    return;
+}
+
+func default_sink(buffer: *u8, length: usize) {
+    var ignored = sys.write_all(sys.FD_STDERR, buffer, length);
+    return;
+}
+
+# ─── Emitting ──────────────────────────────────────────────────────────────
+
+# Log one line: `14:05:31.250 INFO  sensor temp=25.5 valid=1`.
+#
+# `subsystem` is a short static string (`sensor`, `bus`, `mode`, `build`). The
+# message is a static string too: a log line is not the place for a formatted
+# allocation, and a static message means the line can be grepped for in the source.
+func log(level: u8, subsystem: &str, message: &str) {
+    if (level < MIN_LEVEL) { return; }
+
+    var buffer: [u8; 256];
+    var sink = Sink.init(&buffer, 256);
+
+    write_timestamp(sink);
+    sink.put_byte(32);
+    sink.put_str(level_name(level));
+    sink.put_byte(32);
+    sink.put_str(subsystem);
+    sink.put_byte(32);
+    sink.put_str(message);
+
+    if (sink.is_full() == true) {
+        # Truncation is marked, not silent: a log line that stops mid-field looks
+        # like a valid line to a parser, which is worse than an obvious cut.
+        sink.put_byte(10);
+        sink.put_str("  [truncated]");
+    }
+    sink.put_byte(10);
+
+    remember(level, sink);
+    deliver(sink);
+    return;
+}
+
+# Log with one integer field. The common case: a count, a status code, an address.
+func log_int(level: u8, subsystem: &str, message: &str, key: &str, value: i64) {
+    if (level < MIN_LEVEL) { return; }
+
+    var buffer: [u8; 256];
+    var sink = Sink.init(&buffer, 256);
+
+    write_timestamp(sink);
+    sink.put_byte(32);
+    sink.put_str(level_name(level));
+    sink.put_byte(32);
+    sink.put_str(subsystem);
+    sink.put_byte(32);
+    sink.put_str(message);
+    sink.put_byte(32);
+    sink.put_str(key);
+    sink.put_byte(61);          # '='
+    sink.put_i64(sink, value);
+    sink.put_byte(10);
+
+    remember(level, sink);
+    deliver(sink);
+    return;
+}
+
+# Log with two integer fields. Beyond two, the fields belong in a dedicated event
+# rather than a log line — a line nobody can read is a line nobody greps.
+func log_pair(level: u8, subsystem: &str, message: &str, key1: &str, value1: i64, key2: &str, value2: i64) {
+    if (level < MIN_LEVEL) { return; }
+
+    var buffer: [u8; 256];
+    var sink = Sink.init(&buffer, 256);
+
+    write_timestamp(sink);
+    sink.put_byte(32);
+    sink.put_str(level_name(level));
+    sink.put_byte(32);
+    sink.put_str(subsystem);
+    sink.put_byte(32);
+    sink.put_str(message);
+    sink.put_byte(32);
+    sink.put_str(key1);
+    sink.put_byte(61);
+    sink.put_i64(sink, value1);
+    sink.put_byte(32);
+    sink.put_str(key2);
+    sink.put_byte(61);
+    sink.put_i64(sink, value2);
+    sink.put_byte(10);
+
+    remember(level, sink);
+    deliver(sink);
+    return;
+}
+
+# Convenience wrappers, so call sites read as what they are.
+func trace(subsystem: &str, message: &str) { log(LEVEL_TRACE, subsystem, message); }
+func debug(subsystem: &str, message: &str) { log(LEVEL_DEBUG, subsystem, message); }
+func info(subsystem: &str, message: &str)  { log(LEVEL_INFO, subsystem, message); }
+func warn(subsystem: &str, message: &str)  { log(LEVEL_WARN, subsystem, message); }
+func error(subsystem: &str, message: &str) { log(LEVEL_ERROR, subsystem, message); }
+
+# Fatal logs, flushes the ring, and stops. Used by the fault path: the last line a
+# system writes should be the reason it stopped, and it must get out before the
+# watchdog fires.
+func fatal(subsystem: &str, message: &str) -> never {
+    log(LEVEL_FATAL, subsystem, message);
+    sys.exit(1);
+}
+
+# ─── Internals ─────────────────────────────────────────────────────────────
+
+func write_timestamp(sink) {
+    var now = Instant.now();
+
+    if (BOOT_EPOCH_SECONDS == 0) {
+        # No civil clock: report seconds and milliseconds since boot. Still monotonic,
+        # still ordered, and honest about what it is.
+        sink.put_u64(sink, now.seconds());
+        sink.put_byte(46);
+        var millis = now.millis() % 1000;
+        if (millis < 100) { sink.put_byte(48); }
+        if (millis < 10) { sink.put_byte(48); }
+        sink.put_u64(sink, millis);
+        sink.put_str("s ");
+        return;
+    }
+
+    var civil = CivilTime.from_unix_seconds(BOOT_EPOCH_SECONDS + (now.seconds() as i64));
+    civil.millis = (now.millis() % 1000) as u32;
+
+    sink.put_u32(sink, civil.year as u32);
+    sink.put_byte(45);
+    pad_two(sink, civil.month);
+    sink.put_byte(45);
+    pad_two(sink, civil.day);
+    sink.put_byte(32);
+    pad_two(sink, civil.hour);
+    sink.put_byte(58);
+    pad_two(sink, civil.minute);
+    sink.put_byte(58);
+    pad_two(sink, civil.second);
+    sink.put_byte(46);
+    if (civil.millis < 100) { sink.put_byte(48); }
+    if (civil.millis < 10) { sink.put_byte(48); }
+    sink.put_u32(sink, civil.millis);
+    sink.put_byte(32);
+    return;
+}
+
+func pad_two(sink, value: u32) {
+    if (value < 10) { sink.put_byte(48); }
+    sink.put_u32(sink, value);
+    return;
+}
+
+# Copy the line into the ring. The ring is the record that survives a reset, so it is
+# written before the sink is called: if the sink hangs, the line is already saved.
+func remember(level: u8, sink) {
+    var slot = RING_NEXT;
+    var length = sink.len;
+    if (length > LINE_BYTES) { length = LINE_BYTES; }
+
+    var i: usize = 0;
+    while (i < length) {
+        RING[slot][i] = *(sink.buffer + i);
+        i = i + 1;
+    }
+    RING_LENGTHS[slot] = length as u16;
+    RING_LEVELS[slot] = level;
+
+    RING_NEXT = (RING_NEXT + 1) % RING_SLOTS;
+    if (RING_COUNT < RING_SLOTS) { RING_COUNT = RING_COUNT + 1; }
+    LINE_COUNT = LINE_COUNT + 1;
+    return;
+}
+
+func deliver(sink) {
+    if (SINK != 0) {
+        SINK(sink.buffer, sink.len);
+        return;
+    }
+    default_sink(sink.buffer, sink.len);
+    return;
+}
+
+# ─── Post-mortem access ────────────────────────────────────────────────────
+
+# Write the ring to the sink, oldest first. This is what `nux support bundle`
+# includes, and what a crash handler prints before it stops.
+func flush_ring() {
+    if (RING_COUNT == 0) { return; }
+
+    var start: u32 = 0;
+    if (RING_COUNT >= RING_SLOTS) { start = RING_NEXT; }
+
+    var i: u32 = 0;
+    while (i < RING_COUNT) {
+        var slot = (start + i) % RING_SLOTS;
+        var length = RING_LENGTHS[slot] as usize;
+        if (length > 0) {
+            if (SINK != 0) {
+                SINK(&RING[slot], length);
+            } else {
+                default_sink(&RING[slot], length);
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+# How many lines have been logged, and how many were dropped by the level filter.
+# A build that drops thousands of debug lines at INFO level is working as designed;
+# a flight build that drops *error* lines is a misconfiguration worth catching.
+func statistics() -> (u64, u64) {
+    return (LINE_COUNT, DROPPED);
+}
+
+# Count of lines at or above a level, in the ring. Used by the test suite to assert
+# that a fault path logged something at ERROR before it stopped.
+func count_in_ring(level: u8) -> u32 {
+    var count: u32 = 0;
+    var i: u32 = 0;
+    while (i < RING_COUNT) {
+        if (RING_LEVELS[i] >= level) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+func clear_ring() {
+    RING_COUNT = 0;
+    RING_NEXT = 0;
+    return;
+}
+
+# ─── String comparison ─────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}

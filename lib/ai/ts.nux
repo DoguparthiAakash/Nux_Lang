@@ -1,0 +1,158 @@
+# lib/ai/ts.nux
+# Time-series forecasting: Holt-Winters (triple exponential smoothing)
+# with a deterministic integer-friendly implementation.
+#
+# Inputs are i64 series (already scaled by the caller, e.g. x1_000_000
+# like bandit.nux). Level, trend and seasonality updates are pure
+# integer recurrences; forecasts extend the last fitted state for h
+# steps ahead. All operations are closed-form on the given series, so
+# identical inputs always produce identical forecasts — no RNG, no
+# floating accumulation drift.
+#
+# Model: additive seasonality with period m.
+#   level:   L_t = a * (y_t - S_{t-m}) + (1-a) * (L_{t-1} + T_{t-1})
+#   trend:   T_t = b * (L_t - L_{t-1}) + (1-b) * T_{t-1}
+#   season:  S_t = c * (y_t - L_t) + (1-c) * S_{t-m}
+#   forecast: y_{t+h} = L_t + h * T_t + S_{t + ((h-1) mod m) - m + 1}
+# (standard textbook indexing, evaluated deterministically)
+
+use std::result::{Result, Ok, Err};
+
+pub const ERR_SHORT_SERIES: &str = "series shorter than two seasons";
+pub const ERR_BAD_PERIOD: &str = "period must be >= 2";
+pub const ERR_BAD_ALPHA: &str = "smoothing params must be in (0, SCALE]";
+
+# Scale factor for integer smoothing parameters: alpha = a / SCALE.
+pub const SCALE: i64 = 1_000_000;
+
+struct Fitted {
+    level: i64,
+    trend: i64,
+    season: Vec<i64>,   # last m seasonal components
+    m: i64,
+}
+
+# Fit Holt-Winters on a series of at least two full seasons.
+pub fn fit(series: &Vec<i64>, m: i64, alpha: i64, beta: i64, gamma: i64) -> Result<Fitted, String> {
+    if m < 2 {
+        return Err(ERR_BAD_PERIOD.to_string());
+    }
+    if alpha <= 0 || alpha > SCALE || beta <= 0 || beta > SCALE || gamma <= 0 || gamma > SCALE {
+        return Err(ERR_BAD_ALPHA.to_string());
+    }
+    let need = (2 * m) as usize;
+    if series.len() < need {
+        return Err(ERR_SHORT_SERIES.to_string());
+    }
+    # initial seasonal components: average of each position over the
+    # first two seasons, minus the first-season mean (deterministic)
+    let mut season_avg = vec![0i64; m as usize];
+    let mut season_sum = 0i64;
+    let mut j = 0usize;
+    while j < m as usize {
+        season_sum = season_sum + series[j];
+        j = j + 1;
+    }
+    let first_mean = season_sum / m;
+    let mut j = 0usize;
+    while j < m as usize {
+        let s1 = series[j];
+        let s2 = series[j + m as usize];
+        season_avg[j] = ((s1 + s2) / 2) - first_mean;
+        j = j + 1;
+    }
+    # initial level/trend from the first two seasons
+    let mut sum2 = 0i64;
+    for v in series[..need].iter() {
+        sum2 = sum2 + *v;
+    }
+    let mut level = sum2 / (need as i64);
+    let mut trend = 0i64;
+    # run the recurrences over the remaining observations
+    let mut i = need;
+    while i < series.len() {
+        let y = series[i];
+        let s_prev = season_avg[(i as i64 % m) as usize];
+        let l_prev = level;
+        let t_prev = trend;
+        # integer smoothing with SCALE-fixed coefficients
+        let l_new = (alpha * (y - s_prev) + (SCALE - alpha) * (l_prev + t_prev)) / SCALE;
+        let t_new = (beta * (l_new - l_prev) + (SCALE - beta) * t_prev) / SCALE;
+        let s_new = (gamma * (y - l_new) + (SCALE - gamma) * s_prev) / SCALE;
+        level = l_new;
+        trend = t_new;
+        season_avg[(i as i64 % m) as usize] = s_new;
+        i = i + 1;
+    }
+    Ok(Fitted { level: level, trend: trend, season: season_avg, m: m })
+}
+
+# Forecast h steps ahead from the fitted state.
+pub fn forecast(f: &Fitted, h: i64) -> Result<Vec<i64>, String> {
+    if h < 0 {
+        return Err("horizon must be non-negative".to_string());
+    }
+    let mut out = Vec::new();
+    let mut step = 1i64;
+    while step <= h {
+        let idx = ((step - 1) % f.m) as usize;
+        out.push(f.level + step * f.trend + f.season[idx]);
+        step = step + 1;
+    }
+    Ok(out)
+}
+
+# In-sample one-step errors for diagnostics: (y_t - fitted_t) per t.
+# Fitted values use the pre-update state, exactly as in `fit`.
+pub fn residuals(series: &Vec<i64>, f: &Fitted) -> Vec<i64> {
+    let m = f.m as usize;
+    let mut out: Vec<i64> = Vec::new();
+    let mut i = 2 * m;
+    while i < series.len() {
+        let idx = i % m;
+        let fitted = f.level + f.trend + f.season[idx];
+        out.push(series[i] - fitted);
+        i = i + 1;
+    }
+    out
+}
+
+# Mean absolute error over residuals (integer division).
+pub fn mae(errs: &Vec<i64>) -> i64 {
+    if errs.len() == 0 {
+        return 0;
+    }
+    let mut acc = 0i64;
+    for e in errs.iter() {
+        acc = acc + if *e < 0 { -*e } else { *e };
+    }
+    acc / errs.len() as i64
+}
+
+# Simple anomaly detector: |y_t - fitted_t| > threshold flags the point.
+# Returns flagged indexes (absolute, into the original series).
+pub fn detect_anomalies(series: &Vec<i64>, f: &Fitted, threshold: i64) -> Vec<usize> {
+    let m = f.m as usize;
+    let mut out: Vec<usize> = Vec::new();
+    let mut i = 2 * m;
+    while i < series.len() {
+        let idx = i % m;
+        let fitted = f.level + f.trend + f.season[idx];
+        let d = series[i] - fitted;
+        if (if d < 0 { -d } else { d }) > threshold {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+# Serialize fitted state for persistence alongside db::kv.
+pub fn serialize(f: &Fitted) -> String {
+    let mut out = Vec::new();
+    out.push(format!("level = {}", f.level));
+    out.push(format!("trend = {}", f.trend));
+    out.push(format!("m = {}", f.m));
+    out.push(format!("season = {}", f.season.iter().map(|v| format!("{}", v)).collect::<Vec<String>>().join(",")));
+    out.join("\n")
+}

@@ -1,0 +1,340 @@
+# dce_lint_test.nux — the transform and the lint, on programs small enough to reason about
+#
+# Dead value elimination is the one transformation that provably cannot change behaviour, so the tests check both halves of
+# that claim: the dead instruction goes, and the instruction with a side effect stays even when its result is unused.
+#
+#   nux run nux/compiler/tests/dce_lint_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_lower/mir";
+import "nux_lower/dce";
+import "nux_check/lint";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("dce and lint suite\n");
+
+    test_removes_dead_constant();
+    test_keeps_side_effects();
+    test_removes_dead_chain();
+    test_lint_unused_parameter();
+    test_lint_unreachable_block();
+    test_lint_repeated_literal();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── MIR helpers ───────────────────────────────────────────────────────────
+
+func span0() {
+    var span = new Span();
+    span.init(0, 0, 0);
+    return span;
+}
+
+func value(id: i64) {
+    return MirValue.init(id, "i32");
+}
+
+func inst(op: u8, dst, a, b) {
+    var i = MirInst.init(op, span0());
+    i.dst = dst;
+    i.a = a;
+    i.b = b;
+    return i;
+}
+
+func block_of(id: i64) {
+    return BasicBlock.init(id);
+}
+
+func count_instructions(function) -> u32 {
+    var total: u32 = 0;
+    var b: usize = 0;
+    while (b < function.blocks.length()) {
+        total = total + (function.blocks.get(b).insts.length() as u32);
+        b = b + 1;
+    }
+    return total;
+}
+
+# ── 1. a dead constant goes ───────────────────────────────────────────────
+func test_removes_dead_constant() {
+    # v1 = 1; v2 = 2 (never used); return v1
+    var function = MirFunction.init("dead_const");
+    var block = block_of(0);
+
+    var v1 = value(1);
+    var v2 = value(2);
+
+    var ignored_a = block.insts.push(inst(OP_CONST, v1, 0, 0));
+    ignored_a = block.insts.push(inst(OP_CONST, v2, 0, 0));
+    ignored_a = block.insts.push(inst(OP_RET, 0, v1, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 3;
+
+    check_int(count_instructions(function) as i64, 3, "three instructions to start");
+
+    var report = eliminate_function(function);
+
+    check_int(report.instructions_removed as i64, 1, "one instruction is removed");
+    check_int(count_instructions(function) as i64, 2, "leaving two");
+}
+
+# ── 2. an instruction with a side effect stays ───────────────────────────
+func test_keeps_side_effects() {
+    # A call whose result nothing reads, and a store whose value nothing reads. Both must survive: the call happens and
+    # memory changes, whether or not a value is used.
+    var function = MirFunction.init("side_effects");
+    var block = block_of(0);
+
+    var result = value(1);
+    var address = value(2);
+    var stored = value(3);
+
+    var call = inst(OP_CALL, result, 0, 0);
+    ignored_a = block.insts.push(call);
+
+    ignored_a = block.insts.push(inst(OP_CONST, address, 0, 0));
+    ignored_a = block.insts.push(inst(OP_CONST, stored, 0, 0));
+    ignored_a = block.insts.push(inst(OP_STORE, 0, address, stored));
+    ignored_a = block.insts.push(inst(OP_RET, 0, 0, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 4;
+
+    var report = eliminate_function(function);
+
+    # The two constants feeding the store are dead as values but the store is not, and the store reads them, so nothing is
+    # removed here. That is the conservative answer and it is the correct one.
+    check_int(report.instructions_removed as i64, 0, "nothing with a side effect is removed");
+    check_int(count_instructions(function) as i64, 5, "the function is unchanged");
+}
+
+# ── 3. a chain of dead values goes in more than one round ────────────────
+func test_removes_dead_chain() {
+    # v3 = v2 + 1 (dead); v2 = v1 + 1 (dead once v3 is gone); v1 = 1 (dead once v2 is gone); return 0
+    var function = MirFunction.init("dead_chain");
+    var block = block_of(0);
+
+    var v1 = value(1);
+    var v2 = value(2);
+    var v3 = value(3);
+
+    ignored_a = block.insts.push(inst(OP_CONST, v1, 0, 0));
+    ignored_a = block.insts.push(inst(OP_ADD, v2, v1, 0));
+    ignored_a = block.insts.push(inst(OP_ADD, v3, v2, 0));
+    ignored_a = block.insts.push(inst(OP_RET, 0, 0, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 4;
+
+    var report = eliminate_function(function);
+
+    check(report.instructions_removed >= 2, "the chain is removed, not just its tail");
+    check_int(count_instructions(function) as i64, 1, "leaving only the return");
+}
+
+# ── 4. lint: an unused parameter ─────────────────────────────────────────
+func test_lint_unused_parameter() {
+    # A function with two parameters that reads only the first.
+    var function = MirFunction.init("ignores_second");
+    var block = block_of(0);
+
+    var first = value(1);
+    var second = value(2);
+    var sum = value(3);
+
+    var ignored_param_a = function.params.push(first);
+    var ignored_param_b = function.params.push(second);
+
+    ignored_a = block.insts.push(inst(OP_ADD, sum, first, first));
+    ignored_a = block.insts.push(inst(OP_RET, 0, sum, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 4;
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var report = lint_module(module);
+
+    var found = has_code(report, "NX0801");
+    check(found == true, "an unused parameter is reported as NX0801");
+    check_int(report.warnings as i64, 1, "as a warning, not a note");
+}
+
+# ── 5. lint: an unreachable block ────────────────────────────────────────
+func test_lint_unreachable_block() {
+    # Block 0 returns; block 1 is never branched to.
+    var function = MirFunction.init("dead_block");
+
+    var first = block_of(0);
+    ignored_a = first.insts.push(inst(OP_RET, 0, 0, 0));
+
+    var second = block_of(1);
+    ignored_a = second.insts.push(inst(OP_CONST, value(1), 0, 0));
+    ignored_a = second.insts.push(inst(OP_RET, 0, 0, 0));
+
+    var ignored_b1 = function.blocks.push(first);
+    var ignored_b2 = function.blocks.push(second);
+    function.next_value_id = 2;
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var report = lint_module(module);
+    check(has_code(report, "NX0804") == true, "an unreachable block is reported as NX0804");
+}
+
+# ── 6. lint: a repeated literal ──────────────────────────────────────────
+func test_lint_repeated_literal() {
+    # The same constant four times: the threshold, so it is reported.
+    var function = MirFunction.init("magic");
+    var block = block_of(0);
+
+    var i: i64 = 0;
+    while (i < 4) {
+        var v = value(i + 1);
+        var constant = inst(OP_CONST, v, 0, 0);
+        constant.imm = 255;
+        ignored_a = block.insts.push(constant);
+        i = i + 1;
+    }
+
+    # One use so the constants are not dead, and a return.
+    ignored_a = block.insts.push(inst(OP_ADD, value(9), value(1), value(2)));
+    ignored_a = block.insts.push(inst(OP_RET, 0, value(9), 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 10;
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var report = lint_module(module);
+    check(has_code(report, "NX0805") == true, "a repeated literal is reported as NX0805");
+
+    # And a literal used once must not be reported, or the lint would fire on every program.
+    var quiet = MirFunction.init("one_literal");
+    var quiet_block = block_of(0);
+    var single = inst(OP_CONST, value(1), 0, 0);
+    single.imm = 42;
+    ignored_a = quiet_block.insts.push(single);
+    ignored_a = quiet_block.insts.push(inst(OP_RET, 0, value(1), 0));
+
+    var ignored_quiet = quiet.blocks.push(quiet_block);
+    quiet.next_value_id = 2;
+
+    var quiet_module = MirModule.init();
+    var ignored_quiet_fn = quiet_module.functions.push(quiet);
+
+    var quiet_report = lint_module(quiet_module);
+    check(has_code(quiet_report, "NX0805") == false, "a single literal is not reported");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func has_code(report, code: &str) -> bool {
+    var i: usize = 0;
+    while (i < report.findings.length()) {
+        if (equals(report.findings.get(i).code, code) == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

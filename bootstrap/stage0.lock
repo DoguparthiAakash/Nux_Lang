@@ -1,0 +1,69 @@
+# stage0.lock — the pinned bootstrap seed
+#
+# This file is part of the trust base. It records exactly which binary is allowed
+# to produce the first Nux-built compiler, so that "we bootstrapped from something"
+# is a checkable claim rather than a story.
+#
+# Format: `key = value`, one per line, `#` starts a comment.
+#
+# Read by:  nux self verify   (fails if the seed's hash does not match)
+#           nux self build    (refuses to start without a verified seed)
+#
+# A change to any line here is a change to what the whole toolchain rests on.
+# Review it like a change to the compiler, because that is what it is.
+
+format = 1
+
+# ─── What the seed is ──────────────────────────────────────────────────────
+seed_name = nuxc
+seed_source = nux/nux_oleg/nux_dist
+seed_language = Rust
+seed_description = the last non-Nux compiler; used once, to produce stage1
+
+# ─── Where it runs ─────────────────────────────────────────────────────────
+host_os = linux
+host_arch = x86_64
+binary_path = bootstrap/stage0/nuxc
+
+# ─── Which source produced it ──────────────────────────────────────────────
+source_commit = 8f08b42
+source_date = 2026-12-22
+
+# ─── The hash ──────────────────────────────────────────────────────────────
+#
+# PENDING is not a placeholder for "probably fine": `nux self verify` treats it as
+# a hard failure, so no bootstrap can silently run against an unpinned seed.
+#
+# To fill it in:
+#   1. build the seed from seed_source at source_commit
+#   2. run:  nux self hash bootstrap/stage0/nuxc
+#   3. paste the output below, replacing PENDING
+#   4. commit, with the reason for the pin in the message
+#
+sha256 = PENDING
+size_bytes = PENDING
+
+# ─── What the seed is allowed to do ────────────────────────────────────────
+#
+# The seed may compile stage1 and nothing else. It is not a fallback for a broken
+# build, it is not used to produce release images, and it is not invoked by any
+# command other than `nux self build`. Recording that here keeps the constraint
+# visible to anyone reading the manifest rather than buried in a driver.
+allowed_use = produce stage1 only
+forbidden_use = release images, library builds, test runs
+
+# ─── Verification state ────────────────────────────────────────────────────
+#
+# Set to `verified` only after `nux self verify` passes on the recorded hash, on
+# the recorded host, and after the fixed-point check has succeeded once.
+verification = unverified
+verified_on =
+verified_by =
+
+# ─── History ───────────────────────────────────────────────────────────────
+#
+# Every seed change gets a line: date, old hash prefix, new hash prefix, reason.
+# An empty history means the seed has never been changed since the manifest was
+# written — which is the state you want to be in.
+#
+# history =

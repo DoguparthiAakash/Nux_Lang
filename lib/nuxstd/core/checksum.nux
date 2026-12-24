@@ -1,0 +1,211 @@
+# nuxstd::core::checksum — the cheap ones, for when a CRC is more than the job needs
+#
+# A CRC is the right answer for a wire frame and the wrong answer for a log line: it costs a table or eight rounds of
+# bit work per byte, and a great deal of the time all you need is "did this arrive intact, cheaply". These are the
+# checksums that fit that gap, plus one that does a different job entirely.
+#
+#   Adler-32      two running sums, a few instructions per byte, good at catching the burst errors that matter in text
+#   Fletcher-16   the same idea with a modular reduction, cheaper on small parts
+#   Fletcher-32   the wider version, for when a 16-bit checksum collides too often
+#   XOR-8         a parity byte: catches single-bit flips and nothing else, which is exactly right for a heartbeat
+#   Luhn          not an integrity check at all — a transcription check, for the numbers humans type
+#
+# The distinction between the first four and the last is the point of the module: Luhn catches a swapped pair of digits
+# in a number somebody read off a label, and using it to protect a frame would be a category error. Each function's
+# comment says which job it does.
+
+@[profile(P1)]
+@[no_std]
+
+import "core/string";
+
+# ─── Adler-32 ──────────────────────────────────────────────────────────────
+
+# The largest prime below 65536, which is the modulus Adler-32 uses.
+const ADLER_MODULUS: u32 = 65521;
+
+/// Adler-32 over a buffer. Two sums, one addition each, with the modulus applied in blocks to avoid a division per
+/// byte.
+///
+/// The block size is the largest number of bytes that can be accumulated before the sums could overflow 32 bits, which
+/// is 5552 — a number that appears in every implementation of this algorithm and in nobody's memory.
+func adler32(data: *u8, length: usize) -> u32 {
+    var a: u32 = 1;
+    var b: u32 = 0;
+
+    var i: usize = 0;
+    while (i < length) {
+        var block = length - i;
+        if (block > 5552) { block = 5552; }
+
+        var j: usize = 0;
+        while (j < block) {
+            a = a + (*(data + i + j) as u32);
+            b = b + a;
+            j = j + 1;
+        }
+
+        a = a % ADLER_MODULUS;
+        b = b % ADLER_MODULUS;
+        i = i + block;
+    }
+
+    return (b << 16) | a;
+}
+
+# ─── Fletcher ──────────────────────────────────────────────────────────────
+
+/// Fletcher-16 over a buffer. The same two-sum idea as Adler but with a modulus of 255, which makes the reduction a
+/// subtraction on parts with no divider — the reason it exists at all.
+func fletcher16(data: *u8, length: usize) -> u16 {
+    var sum1: u32 = 0;
+    var sum2: u32 = 0;
+
+    var i: usize = 0;
+    while (i < length) {
+        sum1 = (sum1 + (*(data + i) as u32)) % 255;
+        sum2 = (sum2 + sum1) % 255;
+        i = i + 1;
+    }
+
+    return ((sum2 << 8) | sum1) as u16;
+}
+
+/// Fletcher-32: the same structure with a 65535 modulus, for data long enough that a 16-bit checksum collides.
+func fletcher32(data: *u8, length: usize) -> u32 {
+    var sum1: u32 = 0;
+    var sum2: u32 = 0;
+
+    var i: usize = 0;
+    while (i < length) {
+        # 359 is the largest block that cannot overflow before the reduction.
+        var block = length - i;
+        if (block > 359) { block = 359; }
+
+        var j: usize = 0;
+        while (j < block) {
+            sum1 = sum1 + (*(data + i + j) as u32);
+            sum2 = sum2 + sum1;
+            j = j + 1;
+        }
+
+        sum1 = sum1 % 65535;
+        sum2 = sum2 % 65535;
+        i = i + block;
+    }
+
+    return (sum2 << 16) | sum1;
+}
+
+# ─── Parity ────────────────────────────────────────────────────────────────
+
+/// XOR of every byte. Catches any odd number of flipped bits in the same position and nothing else — which is the right
+/// trade for a heartbeat byte that only needs to say "this is not stuck at zero".
+func xor8(data: *u8, length: usize) -> u8 {
+    var value: u8 = 0;
+
+    var i: usize = 0;
+    while (i < length) {
+        value = value ^ (*(data + i));
+        i = i + 1;
+    }
+    return value;
+}
+
+# ─── Luhn ──────────────────────────────────────────────────────────────────
+
+/// The Luhn check digit, for numbers a human transcribes: card numbers, some serial numbers, IMEI.
+///
+/// This is not an integrity check against corruption — it catches a single wrong digit and most swapped pairs, which is
+/// the error a person makes and a checksum does not.
+func luhn_check_digit(digits: *u8, length: usize) -> u8 {
+    var sum: u32 = 0;
+    var double_it = true;      # the check digit will be appended, so the last given digit doubles
+
+    var i: usize = length;
+    while (i > 0) {
+        i = i - 1;
+        var digit = *(digits + i) as u32;
+
+        if (double_it == true) {
+            digit = digit * 2;
+            if (digit > 9) { digit = digit - 9; }
+        }
+
+        sum = sum + digit;
+        double_it = double_it == false;
+    }
+
+    var remainder = sum % 10;
+    if (remainder == 0) { return 0; }
+    return (10 - remainder) as u8;
+}
+
+/// Validate a number that already carries its check digit.
+func luhn_valid(digits: *u8, length: usize) -> bool {
+    if (length < 2) { return false; }
+
+    var sum: u32 = 0;
+    var double_it = false;
+
+    var i: usize = length;
+    while (i > 0) {
+        i = i - 1;
+        var digit = *(digits + i) as u32;
+
+        # A digit outside 0..9 is not a number, and a validator that coerces it is a validator that accepts typos.
+        if (digit > 9) { return false; }
+
+        if (double_it == true) {
+            digit = digit * 2;
+            if (digit > 9) { digit = digit - 9; }
+        }
+
+        sum = sum + digit;
+        double_it = double_it == false;
+    }
+
+    return (sum % 10) == 0;
+}
+
+# ─── Dispatch ──────────────────────────────────────────────────────────────
+
+# Which checksum a protocol asked for.
+const CHECK_ADLER32: u8 = 0;
+const CHECK_FLETCHER16: u8 = 1;
+const CHECK_FLETCHER32: u8 = 2;
+const CHECK_XOR8: u8 = 3;
+
+func checksum_name(kind: u8) -> &str {
+    if (kind == CHECK_ADLER32) { return "adler32"; }
+    if (kind == CHECK_FLETCHER16) { return "fletcher16"; }
+    if (kind == CHECK_FLETCHER32) { return "fletcher32"; }
+    if (kind == CHECK_XOR8) { return "xor8"; }
+    return "unknown";
+}
+
+/// Compute a checksum by kind, into a 32-bit result so one call site can hold any of them.
+func compute(kind: u8, data: *u8, length: usize) -> u32 {
+    if (kind == CHECK_ADLER32) { return adler32(data, length); }
+    if (kind == CHECK_FLETCHER16) { return fletcher16(data, length) as u32; }
+    if (kind == CHECK_FLETCHER32) { return fletcher32(data, length); }
+    if (kind == CHECK_XOR8) { return xor8(data, length) as u32; }
+    return 0;
+}
+
+/// The width in bits, so a caller can mask before comparing. A 16-bit checksum compared as 32 bits fails every time and
+/// looks like a broken link.
+func checksum_bits(kind: u8) -> u8 {
+    if (kind == CHECK_ADLER32) { return 32; }
+    if (kind == CHECK_FLETCHER16) { return 16; }
+    if (kind == CHECK_FLETCHER32) { return 32; }
+    if (kind == CHECK_XOR8) { return 8; }
+    return 0;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;

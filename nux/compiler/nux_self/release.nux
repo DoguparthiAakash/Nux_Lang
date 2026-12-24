@@ -1,0 +1,254 @@
+# nux_self/release — cutting a release, as a program rather than a runbook
+#
+# A release procedure written in a document is a procedure that drifts: somebody skips a step, the notes say one thing and the
+# artefacts another. This is the same procedure as code, in the order it has to run, with the steps that must pass before the
+# next one starts.
+#
+# The order is not negotiable and each dependency is real:
+#
+#   1. **doctor** — the tree is consistent before anything is built from it
+#   2. **suites** — a release of untested code is a release of unknown code
+#   3. **packages** — the five platforms, each on a machine that can build its binary
+#   4. **checksums** — computed after the packages, never before
+#   5. **notes** — the changelog section, because release notes written from memory are wrong
+#
+# A dry run prints the plan and the reason for each step without running anything, which is what a release manager reads before
+# starting.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+
+# ─── Steps ─────────────────────────────────────────────────────────────────
+
+const STEP_DOCTOR: u8 = 0;
+const STEP_SUITES: u8 = 1;
+const STEP_PACKAGES: u8 = 2;
+const STEP_CHECKSUMS: u8 = 3;
+const STEP_NOTES: u8 = 4;
+
+class Step {
+    var kind: u8;
+    var name: &str;
+    var command: &str;
+    var why: &str;
+    var required: bool;
+
+    func init(k: u8, n: &str, c: &str, reason: &str, must_pass: bool) -> Step {
+        return Step { kind: k, name: n, command: c, why: reason, required: must_pass };
+    }
+}
+
+# The plan. One function, so the order and the reasons are in one place rather than in a document that drifts from it.
+func plan(version: &str) -> Vec[Step] {
+    var steps = Vec[Step].new();
+
+    var ignored_a = steps.push(Step.init(STEP_DOCTOR, "doctor", "nux doctor",
+        "the tree must be consistent before anything is built from it", true));
+
+    var ignored_b = steps.push(Step.init(STEP_SUITES, "suites", "nux ci --junit build/report.xml",
+        "a release of untested code is a release of unknown code", true));
+
+    var ignored_c = steps.push(Step.init(STEP_PACKAGES, "packages", "installers/build.sh all --version " + version,
+        "five platforms, each built on a machine that can build its binary", true));
+
+    var ignored_d = steps.push(Step.init(STEP_CHECKSUMS, "checksums", "cd dist && sha256sum -c SHA256SUMS",
+        "computed after the packages, because a checksum of a file that changed is a lie", true));
+
+    var ignored_e = steps.push(Step.init(STEP_NOTES, "notes", "git tag -a v" + version,
+        "the changelog section, because release notes written from memory are wrong", false));
+
+    return steps;
+}
+
+# ─── Running ───────────────────────────────────────────────────────────────
+
+class Outcome {
+    var step: Step;
+    var status: u8;          # 0 passed, 1 failed, 2 skipped
+    var detail: &str;
+
+    func init(s, st: u8, d: &str) {
+        return Outcome { step: s, status: st, detail: d };
+    }
+}
+
+class ReleaseReport {
+    var version: &str;
+    var outcomes: Vec[Outcome];
+
+    func init(v: &str) {
+        return ReleaseReport { version: v, outcomes: Vec[Outcome].new() };
+    }
+
+    func passed(&self) -> u32 {
+        var count: u32 = 0;
+        var i: usize = 0;
+        while (i < this.outcomes.length()) {
+            if (this.outcomes.get(i).status == 0) { count = count + 1; }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    func failed(&self) -> u32 {
+        var count: u32 = 0;
+        var i: usize = 0;
+        while (i < this.outcomes.length()) {
+            if (this.outcomes.get(i).status == 1) { count = count + 1; }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    # A release is shippable when every required step passed. A skipped optional step does not block it; a skipped required one
+    # does, because a required step that did not run is not a required step.
+    func is_shippable(&self) -> bool {
+        var i: usize = 0;
+        while (i < this.outcomes.length()) {
+            var outcome = this.outcomes.get(i);
+
+            if (outcome.step.required == true && outcome.status != 0) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    func report(&self) {
+        print("release ", this.version, "\n");
+
+        var i: usize = 0;
+        while (i < this.outcomes.length()) {
+            var outcome = this.outcomes.get(i);
+            var step = outcome.step;
+
+            if (outcome.status == 0) { print("  pass  "); }
+            else if (outcome.status == 1) { print("  FAIL  "); }
+            else { print("  skip  "); }
+
+            print(step.name);
+            if (step.required == false) { print(" (optional)"); }
+            print("\n");
+
+            if (outcome.status != 0 && outcome.detail.len > 0) {
+                print("        ", outcome.detail, "\n");
+            }
+            i = i + 1;
+        }
+
+        print("\n", u32_text(this.passed()), " passed, ", u32_text(this.failed()), " failed — ");
+        if (this.is_shippable() == true) {
+            print("shippable\n");
+        } else {
+            print("NOT shippable\n");
+        }
+        return;
+    }
+}
+
+/// Run the plan, or print it.
+///
+/// A dry run is the default for a reason: a release is not something to start by accident, and reading the plan is how a
+/// release manager notices that a step they expected is not there.
+func release(version: &str, dry_run: bool) -> ReleaseReport {
+    var report = ReleaseReport.init(version);
+    var steps = plan(version);
+
+    var i: usize = 0;
+    while (i < steps.length()) {
+        var step = steps.get(i);
+
+        if (dry_run == true) {
+            print("would run: ", step.command, "\n");
+            print("  why: ", step.why, "\n");
+            var ignored = report.outcomes.push(Outcome.init(step, 2, "dry run"));
+            i = i + 1;
+            continue;
+        }
+
+        print("running: ", step.command, "\n");
+        var exit_code = run_command(step.command);
+
+        if (exit_code == 0) {
+            var ignored_ok = report.outcomes.push(Outcome.init(step, 0, ""));
+        } else {
+            var detail = "exit " + int_text(exit_code);
+            var ignored_fail = report.outcomes.push(Outcome.init(step, 1, detail));
+
+            # A required step that fails stops the release: running the next step on a broken tree produces artefacts nobody
+            # should ship, and the failure is easier to read at the step that caused it.
+            if (step.required == true) {
+                print("stopping: ", step.name, " failed\n");
+                break;
+            }
+        }
+
+        i = i + 1;
+    }
+
+    return report;
+}
+
+# ─── Entry ─────────────────────────────────────────────────────────────────
+
+func main() -> i32 {
+    var arguments = sys_args();
+    var version = "0.0.0-dev";
+    var dry_run = true;
+
+    var i: usize = 1;
+    while (i < arguments.length()) {
+        var argument = arguments.get(i);
+
+        if (equal(argument, "--version") == true && i + 1 < arguments.length()) {
+            version = arguments.get(i + 1);
+            i = i + 2;
+            continue;
+        }
+
+        if (equal(argument, "--run") == true) {
+            dry_run = false;
+        }
+
+        i = i + 1;
+    }
+
+    var report = release(version, dry_run);
+    report.report();
+
+    if (report.is_shippable() == false) { return 1; }
+    return 0;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equal(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func int_text(value: i32) -> &str {
+    return int_to_str(value as i64);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+@[builtin = "sys_args"]
+func sys_args();
+
+@[builtin = "run_command"]
+func run_command(command: &str) -> i32;

@@ -1,0 +1,264 @@
+# nux_hw/driver_uart — one driver, every part that describes a UART
+#
+# This is the payoff of describing hardware instead of writing a header per chip. The driver below knows no
+# addresses and no bit positions: it asks the machine description for a peripheral named `uart`, for a status
+# register with a field called `READY` (or `TXE`, or `TXRDY` — the names are matched against a list, because
+# datasheets disagree), and for a data register. Everything else follows.
+#
+# The same code therefore drives an MSP430's USCI, an STM32's USART and a RISC-V virt machine's 16550, as long as
+# the description says where things are. That is what "runs on almost any hardware" has to mean at the driver
+# level: not "we ported it", but "there was nothing to port".
+#
+# What the driver does not hide: the wait. Writing a byte is a poll with a bound, and the bound is a parameter,
+# because the right number depends on the part's clock and the caller knows both.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+import "nux_hw/descriptor";
+
+# The field names that mean "the transmitter is ready", in the order they are tried. A description that uses any
+# of these works without the driver changing.
+func ready_field_names() -> Vec[&str> {
+    var names = Vec[&str].new();
+    var ignored = names.push("READY");
+    ignored = names.push("TXE");
+    ignored = names.push("TXRDY");
+    ignored = names.push("TXIF");
+    ignored = names.push("UCBUSY");
+    return names;
+}
+
+# The register names that mean "write a byte here".
+func data_register_names() -> Vec[&str] {
+    var names = Vec<&str].new();
+    var ignored = names.push("TXBUF");
+    ignored = names.push("DATA");
+    ignored = names.push("TXD");
+    ignored = names.push("THR");
+    return names;
+}
+
+# A resolved UART: the offsets and masks the driver needs, taken from the description rather than written down.
+class UartDriver {
+    var peripheral_name: &str;
+    var base: usize;
+    var status_offset: usize;
+    var ready_mask: u32;
+    var ready_shift: u32;
+    var data_offset: usize;
+    var is_ready_high: bool;      # true when the bit being set means ready, false when it means busy
+
+    func init() {
+        return UartDriver {
+            peripheral_name: "",
+            base: 0,
+            status_offset: 0,
+            ready_mask: 0,
+            ready_shift: 0,
+            data_offset: 0,
+            is_ready_high: true
+        };
+    }
+
+    func is_open(&self) -> bool {
+        return this.base != 0 && this.ready_mask != 0;
+    }
+}
+
+/// Resolve a UART from a machine description.
+///
+/// The failures are the interesting part, because they are what a port to a new part actually produces: no
+/// peripheral by that name, no status register with a recognised ready field, no data register. Each names what was
+/// looked for and what the description has, so the fix is a description edit rather than a debugging session.
+func open(machine, peripheral_name: &str) -> Result[UartDriver, &str> {
+    var peripheral = machine.peripheral(peripheral_name);
+    if (peripheral == 0) {
+        return Result<UartDriver, &str].err_val("no peripheral named '" + peripheral_name + "' in the description");
+    }
+
+    var driver = UartDriver.init();
+    driver.peripheral_name = peripheral_name;
+    driver.base = peripheral.base;
+
+    # Find a status register with a ready-like field.
+    var names = ready_field_names();
+    var i: usize = 0;
+    while (i < peripheral.registers.length()) {
+        var register = peripheral.registers.get(i);
+
+        var n: usize = 0;
+        while (n < names.length()) {
+            var field_index = register.field_index(names.get(n));
+            if (field_index >= 0) {
+                driver.status_offset = register.offset;
+                driver.ready_mask = register.field_masks.get(field_index as usize);
+                driver.ready_shift = register.field_shifts.get(field_index as usize);
+
+                # A field called UCBUSY means "busy", which is the opposite polarity of "ready". Getting this
+                # wrong produces a driver that waits for the transmitter to be busy and then writes anyway.
+                driver.is_ready_high = equals(names.get(n), "UCBUSY") == false;
+                break;
+            }
+            n = n + 1;
+        }
+
+        if (driver.ready_mask != 0) { break; }
+        i = i + 1;
+    }
+
+    if (driver.ready_mask == 0) {
+        return Result<UartDriver, &str].err_val(
+            "no status register with a ready field (READY, TXE, TXRDY, TXIF, UCBUSY) in '" + peripheral_name + "'");
+    }
+
+    # Find the data register.
+    var data_names = data_register_names();
+    i = 0;
+    while (i < peripheral.registers.length()) {
+        var register = peripheral.registers.get(i);
+
+        var d: usize = 0;
+        while (d < data_names.length()) {
+            if (equals(register.name, data_names.get(d)) == true) {
+                driver.data_offset = register.offset;
+                break;
+            }
+            d = d + 1;
+        }
+
+        if (driver.data_offset != 0) { break; }
+        i = i + 1;
+    }
+
+    # Offset zero is legal for a data register on some parts, so the check is on whether a name matched at all.
+    if (driver.data_offset == 0) {
+        var has_named_data = false;
+        var k: usize = 0;
+        while (k < peripheral.registers.length()) {
+            var register = peripheral.registers.get(k);
+            var d2: usize = 0;
+            while (d2 < data_names.length()) {
+                if (equals(register.name, data_names.get(d2)) == true) { has_named_data = true; }
+                d2 = d2 + 1;
+            }
+            k = k + 1;
+        }
+
+        if (has_named_data == false) {
+            return Result<UartDriver, &str].err_val(
+                "no data register (TXBUF, DATA, TXD, THR) in '" + peripheral_name + "'");
+        }
+    }
+
+    return Result<UartDriver, &str].ok_val(driver);
+}
+
+# ─── I/O ───────────────────────────────────────────────────────────────────
+
+# Read a device register. Volatile: the compiler must not cache it, which is why the access goes through a pointer
+# the optimiser cannot reason about.
+func read_register(base: usize, offset: usize) -> u32 {
+    var address = (base + offset) as *u32;
+    return *(address);
+}
+
+func write_register(base: usize, offset: usize, value: u32) {
+    var address = (base + offset) as *u32;
+    *(address) = value;
+    return;
+}
+
+/// Is the transmitter ready? Reads the status register and tests the mask that came from the description.
+func is_ready(driver) -> bool {
+    var status = read_register(driver.base, driver.status_offset);
+    var bit = (status & driver.ready_mask) != 0;
+
+    if (driver.is_ready_high == true) { return bit; }
+    return bit == false;
+}
+
+/// Write one byte, waiting a bounded number of polls.
+///
+/// The bound is the caller's, because only the caller knows the clock: a million polls is a millisecond at 16 MHz
+/// and a second at 16 kHz. A UART that never becomes ready is reported rather than spun on, which on a part with a
+/// watchdog is the difference between a diagnostic and a reset loop.
+func write_byte(driver, byte: u8, max_polls: u32) -> Result[void, &str> {
+    if (driver.is_open() == false) {
+        return Result<void, &str].err_val("uart is not open");
+    }
+
+    var polls: u32 = 0;
+    while (is_ready(driver) == false) {
+        polls = polls + 1;
+        if (polls >= max_polls) {
+            return Result<void, &str].err_val("uart transmitter never became ready");
+        }
+    }
+
+    write_register(driver.base, driver.data_offset, byte as u32);
+    return Result<void, &str].ok_val(void);
+}
+
+/// Write a string, stopping at the first failure.
+func write_str(driver, text: &str, max_polls: u32) -> Result<usize, &str> {
+    var written: usize = 0;
+
+    while (written < text.len) {
+        var result = write_byte(driver, text.byte_at(written), max_polls);
+        if (result.is_err()) {
+            return Result<usize, &str].err_val(result.unwrap_err());
+        }
+        written = written + 1;
+    }
+    return Result<usize, &str].ok_val(written);
+}
+
+# ─── Reporting ─────────────────────────────────────────────────────────────
+
+/// What the driver resolved. Printed once at boot, because "which registers did you actually decide to use" is the
+/// first question when a UART produces nothing.
+func describe(driver) {
+    print("uart ", driver.peripheral_name, ": base 0x", hex(driver.base as u32),
+          ", status +", u32_text(driver.status_offset as u32),
+          " mask 0x", hex(driver.ready_mask),
+          ", data +", u32_text(driver.data_offset as u32), "\n");
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

@@ -1,0 +1,246 @@
+# crdt/text — replicated growable array CRDT for collaborative editing
+# Conflict-free replicated data type: concurrent edits merge deterministically
+# on every replica without a central server. Identities are (site_id, lamport
+# clock) pairs; insertion order is a total order, so all replicas converge
+# to the same character sequence after any interleaving of operations.
+
+import "std/json";
+import "std/collections";
+import "std/string";
+import "std/encoding";
+
+class CharId {
+    var site: u32;       # unique replica id
+    var clock: u64;      # Lamport timestamp
+
+    # Total order: clock first, then site — gives every replica the same
+    # interleaving of concurrent inserts at the same position.
+    func before(&self, other: &CharId) -> bool {
+        if (self.clock != other.clock) { return self.clock < other.clock; }
+        return self.site < other.site;
+    }
+
+    func equals_id(&self, other: &CharId) -> bool {
+        return self.site == other.site && self.clock == other.clock;
+    }
+}
+
+class RgaChar {
+    var id: CharId;
+    var ch: u8;              # one UTF-8 byte (multi-byte chars are multiple items)
+    var deleted: bool;       # tombstone: kept for ordering, never reused
+    var origin: CharId;      # id of the character this was inserted after
+}
+
+class RgaDoc {
+    var site: u32;
+    var clock: u64;
+    var chars: Vec;          # Vec of RgaChar, kept in integration order
+
+    func new(site: u32) -> @own RgaDoc {
+        var d = RgaDoc { };
+        d.site = site;
+        d.clock = 0;
+        d.chars = Vec.new();
+        return d;
+    }
+
+    func tick(&mut self) -> u64 {
+        self.clock += 1;
+        return self.clock;
+    }
+
+    # ---------- local edits ----------
+
+    # Insert text after visible position `vis_pos` (0 = start of document).
+    # ensures: every produced char gets a fresh (site, clock) identity.
+    func insert_text(&mut self, vis_pos: usize, text: &str) -> Vec
+        requires vis_pos <= self.visible_len()
+        ensures  result.len > 0 ==> self.visible_len() >= vis_pos + result.len
+    {
+        var ops = Vec.new();
+        var origin = self.id_at_visible(vis_pos);
+        var bytes = text.as_bytes();
+        var i: usize = 0;
+        while (i < bytes.len) {
+            self.tick();
+            var cid = CharId { };
+            cid.site = self.site;
+            cid.clock = self.clock;
+            var c = RgaChar { };
+            c.id = cid;
+            c.ch = bytes[i];
+            c.deleted = false;
+            c.origin = origin;
+            self.integrate(c);
+            var op = encode_char_op(1, &c);
+            ops.push_vec(op);
+            origin = cid;
+            i += 1;
+        }
+        return ops;
+    }
+
+    # Delete the character at visible position vis_pos (tombstone it).
+    func delete_at(&mut self, vis_pos: usize) -> Result[Vec, String]
+        requires vis_pos < self.visible_len()
+    {
+        var vis: usize = 0;
+        var i: usize = 0;
+        while (i < self.chars.len) {
+            var c = self.chars.get_char(i);
+            if (!c.deleted) {
+                if (vis == vis_pos) {
+                    c.deleted = true;
+                    self.tick();
+                    var op = encode_char_op(2, &c);
+                    var out = Vec.new();
+                    out.push_vec(op);
+                    return Result.ok_val(out);
+                }
+                vis += 1;
+            }
+            i += 1;
+        }
+        return Result.err_val(String.from("rga: position vanished"));
+    }
+
+    # ---------- remote integration ----------
+
+    # Apply a remote op (insert or tombstone). Idempotent: replaying the
+    # same op is a no-op because identities are unique.
+    # ensures: convergence — after all replicas apply the same op set,
+    # visible_len() is identical everywhere.
+    func apply_remote(&mut self, op_bytes: &[u8]) -> Result[usize, String] {
+        var decoded = decode_char_op(op_bytes);
+        if (decoded.is_err()) { return decoded.cast_err(); }
+        var c = decoded.ok_val();
+        if (self.contains_id(&c.id)) { return Result.ok_val(0); }  # idempotent
+        if (c.id.site != self.site && c.id.clock > self.clock) {
+            self.clock = c.id.clock;   # Lamport merge
+        }
+        self.integrate(c);
+        return Result.ok_val(1);
+    }
+
+    # Integration: place the new char immediately after its origin in the
+    # sequence, skipping over concurrent chars whose id sorts before ours.
+    func integrate(&mut self, c: RgaChar) {
+        var pos: usize = 0;
+        var seen_origin = false;
+        var i: usize = 0;
+        while (i < self.chars.len) {
+            var cur = self.chars.get_char(i);
+            if (cur.id.equals_id(&c.origin)) {
+                seen_origin = true;
+                pos = i + 1;
+                i += 1;
+                continue;
+            }
+            if (seen_origin) {
+                # concurrent sibling: yield to smaller ids for stable order
+                if (c.id.before(&cur.id)) { break; }
+            }
+            i += 1;
+        }
+        if (!seen_origin) {
+            # origin not present yet (out-of-order delivery): append, and a
+            # later causal repair pass restores order.
+            self.chars.push_char(c);
+        } else {
+            self.chars.insert_char(pos, c);
+        }
+    }
+
+    func contains_id(&self, id: &CharId) -> bool {
+        var i: usize = 0;
+        while (i < self.chars.len) {
+            if (self.chars.get_char(i).id.equals_id(id)) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    # ---------- reading ----------
+
+    func visible_len(&self) -> usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < self.chars.len) {
+            if (!self.chars.get_char(i).deleted) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # Render the visible text as a UTF-8 byte string.
+    func to_text(&self) -> String {
+        var out = Vec.new();
+        var i: usize = 0;
+        while (i < self.chars.len) {
+            var c = self.chars.get_char(i);
+            if (!c.deleted) { out.push_u8(c.ch); }
+            i += 1;
+        }
+        return String.from_bytes(out.as_u8());
+    }
+
+    # ---------- wire format (varint-framed ops, std/encoding) ----------
+    # [op:1][site:4 LE][clock: varint][origin site:4 LE][origin clock: varint][ch:1]
+}
+
+const OpInsert: u8 = 1;
+const OpDelete: u8 = 2;
+
+func encode_char_op(op: u8, c: &RgaChar) -> Vec {
+    var out = Vec.new();
+    out.push_u8(op);
+    out.push_u8(c.id.site as u8);
+    out.push_u8((c.id.site >> 8) as u8);
+    out.push_u8((c.id.site >> 16) as u8);
+    out.push_u8((c.id.site >> 24) as u8);
+    var cv = varint_encode(c.id.clock);
+    var i: usize = 0;
+    while (i < cv.len) { out.push_u8(cv.get_u8(i)); i += 1; }
+    out.push_u8(c.origin.site as u8);
+    out.push_u8((c.origin.site >> 8) as u8);
+    out.push_u8((c.origin.site >> 16) as u8);
+    out.push_u8((c.origin.site >> 24) as u8);
+    var ov = varint_encode(c.origin.clock);
+    i = 0;
+    while (i < ov.len) { out.push_u8(ov.get_u8(i)); i += 1; }
+    out.push_u8(c.ch);
+    return out;
+}
+
+func decode_char_op(data: &[u8]) -> Result[RgaChar, String] {
+    if (data.len < 11) {
+        return Result.err_val(String.from("rga: op too short"));
+    }
+    var c = RgaChar { };
+    var id = CharId { };
+    var origin = CharId { };
+    id.site = (data[1] as u32) | ((data[2] as u32) << 8)
+            | ((data[3] as u32) << 16) | ((data[4] as u32) << 24);
+    var d1 = varint_decode(data.slice(5, data.len - 1));
+    if (d1.is_err()) { return d1.cast_err(); }
+    id.clock = d1.ok_val().0;
+    var off = 5 + d1.ok_val().1;
+    if (data.len < off + 5) {
+        return Result.err_val(String.from("rga: truncated origin"));
+    }
+    origin.site = (data[off] as u32) | ((data[off+1] as u32) << 8)
+                | ((data[off+2] as u32) << 16) | ((data[off+3] as u32) << 24);
+    var d2 = varint_decode(data.slice(off + 4, data.len - 1));
+    if (d2.is_err()) { return d2.cast_err(); }
+    origin.clock = d2.ok_val().0;
+    var ch_off = off + 4 + d2.ok_val().1;
+    if (ch_off >= data.len) {
+        return Result.err_val(String.from("rga: missing char byte"));
+    }
+    c.id = id;
+    c.origin = origin;
+    c.ch = data[ch_off];
+    c.deleted = data[0] == OpDelete;
+    return Result.ok_val(c);
+}

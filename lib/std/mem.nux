@@ -1,7 +1,7 @@
-/// std::mem — Nux Memory Management
-///
-/// Provides memory allocation and management for both bare-metal (kernel)
-/// and user-space (Linux/Windows) contexts.
+# std::mem — Nux Memory Management
+#
+# Provides memory allocation and management for both bare-metal (kernel)
+# and user-space (Linux/Windows) contexts.
 
 @[no_std]
 
@@ -13,29 +13,29 @@ var heap_ptr:   *u8 = 0x00400000;  # cursor (same as start initially)
 
 # ─── Primitives ───────────────────────────────────────────────────────────────
 
-/// Allocate `size` bytes from the heap.
+# Allocate `size` bytes from the heap.
 @[builtin = "mem_alloc"]
 func alloc(size: u32) -> *u8;
 
-/// Free a previously allocated block.
+# Free a previously allocated block.
 @[builtin = "mem_free"]
 func free(ptr: *u8);
 
-/// Copy `n` bytes from `src` to `dst`.
+# Copy `n` bytes from `src` to `dst`.
 @[builtin = "mem_copy"]
 func copy(dst: *u8, src: *u8, n: u32);
 
-/// Fill `n` bytes at `dst` with the byte value `val`.
+# Fill `n` bytes at `dst` with the byte value `val`.
 @[builtin = "mem_set"]
 func set(dst: *u8, val: u8, n: u32);
 
-/// Compare `n` bytes between `a` and `b`.
+# Compare `n` bytes between `a` and `b`.
 @[builtin = "mem_cmp"]
 func cmp(a: *u8, b: *u8, n: u32) -> u32;
 
 # ─── Advanced Allocation ──────────────────────────────────────────────────────
 
-/// Allocate `count` elements of `elem_size` bytes each, zero-filled.
+# Allocate `count` elements of `elem_size` bytes each, zero-filled.
 func calloc(count: u32, elem_size: u32) -> *u8 {
     var total = count * elem_size;
     var ptr: *u8 = alloc(total);
@@ -45,7 +45,7 @@ func calloc(count: u32, elem_size: u32) -> *u8 {
     return ptr;
 }
 
-/// Resize a previously allocated block.
+# Resize a previously allocated block.
 func realloc(old_ptr: *u8, old_size: u32, new_size: u32) -> *u8 {
     var new_ptr: *u8 = alloc(new_size);
     if (new_ptr != 0) {
@@ -59,7 +59,7 @@ func realloc(old_ptr: *u8, old_size: u32, new_size: u32) -> *u8 {
     return new_ptr;
 }
 
-/// Copy `n` bytes from `src` to `dst`, handling overlapping regions safely.
+# Copy `n` bytes from `src` to `dst`, handling overlapping regions safely.
 func move(dst: *u8, src: *u8, n: u32) {
     if (dst == src) {
         return;

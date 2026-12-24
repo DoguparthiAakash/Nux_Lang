@@ -1,0 +1,230 @@
+# fault_injection_test.nux — does the fault handling actually work?
+#
+# This is the test that matters most for the stated goal ("survive broken
+# hardware"). It injects each fault the hardware can produce and asserts that the
+# system reaches a defined state instead of continuing in an unknown one.
+#
+#   nux run nux/compiler/tests/fault_injection_test.nux
+#   nux check nux/compiler/tests/fault_injection_test.nux --profile P1
+#
+# A failure here is not a flaky test: the seed is fixed, so the same bit flips in
+# the same place every run.
+
+@[profile(P1)]
+@[cfg(fault_inject)]
+
+import "std/fault";
+import "std/fault_inject";
+import "std/validate";
+import "std/mode";
+import "std/bounded";
+import "std/blackbox";
+import "std/checked";
+
+# ─── Minimal system under test ─────────────────────────────────────────────
+
+class SystemUnderTest {
+    var machine: ModeMachine;
+    var faults: FaultManager;
+    var temperature: Tmr[i32];
+    var validator: ChannelValidator;
+    var safe_state_reached: bool;
+    var safe_state_reason: u8;
+
+    func new() -> SystemUnderTest {
+        return SystemUnderTest {
+            machine: ModeMachine.new(MODE_BOOT),
+            faults: FaultManager.new(3),
+            temperature: Tmr[i32].new(20000),
+            validator: ChannelValidator.init(Range.init(-40.0, 125.0), 2.0, 50),
+            safe_state_reached: false,
+            safe_state_reason: 0
+        };
+    }
+
+    # The safe state in this test: stop, record why, and do not resume. Real
+    # systems also zero actuators here; the assertion is the same either way.
+    func enter_safe(reason: u8) {
+        this.safe_state_reached = true;
+        this.safe_state_reason = reason;
+        var ignored = this.machine.request(MODE_SAFE, now_tick());
+        return;
+    }
+
+    func cycle(injector: Injector) {
+        var ignored = injector.step();
+
+        # 1. Replicated state read. A bit flip shows up here as a mismatch.
+        var (temp, agreed) = this.temperature.read();
+        if (agreed == false) {
+            var keep_running = this.faults.handle(FAULT_TMR_MISMATCH, 0, now_tick());
+            if (keep_running == false) {
+                this.enter_safe(FAULT_TMR_MISMATCH);
+                return;
+            }
+        }
+
+        # 2. Validated input.
+        var reading = this.validator.submit((temp as f32) / 1000.0);
+        if (reading.valid == false) {
+            var keep_going = this.faults.handle(FAULT_SENSOR_RANGE + reading.reason, 0, now_tick());
+            if (keep_going == false) {
+                this.enter_safe(FAULT_SENSOR_RANGE);
+                return;
+            }
+        }
+
+        # 3. Brownout is terminal: persist and stop.
+        if (BROWNOUT_ACTIVE == true) {
+            this.enter_safe(FAULT_BROWNOUT);
+            return;
+        }
+    }
+}
+
+# ─── Test cases ────────────────────────────────────────────────────────────
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func expect(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ", name);
+    } else {
+        FAILED = FAILED + 1;
+        print("  FAIL  ", name);
+    }
+}
+
+func main() -> i32 {
+    print("fault injection suite");
+
+    test_bitflip_in_tmr();
+    test_stuck_sensor();
+    test_bus_timeout();
+    test_brownout();
+    test_recovery_budget_exhausts();
+    test_safe_state_is_terminal();
+    test_units_mismatch_rejected();
+    test_crc_detects_corruption();
+
+    print("");
+    print("passed ", int_to_str(PASSED), ", failed ", int_to_str(FAILED));
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. A bit flip in replicated state must be outvoted ─────────────────────
+func test_bitflip_in_tmr() {
+    var system = SystemUnderTest.new();
+    var injector = Injector.new(12345);   # fixed seed: reproducible
+
+    # Point the flip at the middle copy of the TMR value.
+    injector.schedule(INJ_BITFLIP, &system.temperature.b as u32, 1, 0);
+    system.cycle(injector);
+    system.cycle(injector);
+
+    # The vote repairs the odd copy, so the system keeps running and the value
+    # is unchanged.
+    var (value, agreed) = system.temperature.read();
+    expect(agreed == true, "bit flip in one TMR copy is outvoted");
+    expect(system.safe_state_reached == false, "system stays out of safe state");
+}
+
+# ── 2. A stuck sensor is detected by the validator, not by luck ────────────
+func test_stuck_sensor() {
+    var system = SystemUnderTest.new();
+    var injector = Injector.new(777);
+
+    # Freeze the channel at 20 °C and feed the same value repeatedly; the stuck
+    # detector trips after its limit.
+    injector.schedule(INJ_STUCK_SENSOR, 0, 1, 20000);
+
+    var i = 0;
+    while (i < 60) {
+        system.cycle(injector);
+        i = i + 1;
+    }
+
+    # After enough identical samples the reading is rejected, which is a
+    # sensor fault, not a safe-state event: the controller runs on history.
+    expect(system.validator.reject_rate() > 0.0, "stuck sensor produces rejections");
+    expect(system.safe_state_reached == false, "a stuck sensor alone does not end the mission");
+}
+
+# ── 3. A dead bus must produce a fault, not a hang ─────────────────────────
+func test_bus_timeout() {
+    var system = SystemUnderTest.new();
+    var injector = Injector.new(99);
+
+    injector.schedule(INJ_BUS_TIMEOUT, 0x40020000, 1, 0);
+    var result = inject_bus(0x40020000);
+
+    expect(result.is_err(), "injected bus timeout is reported");
+    expect(result.unwrap_err() != 0, "bus timeout carries an error, not silence");
+}
+
+# ── 4. Brownout is terminal and reaches safe state ─────────────────────────
+func test_brownout() {
+    var system = SystemUnderTest.new();
+    var injector = Injector.new(3);
+
+    injector.schedule(INJ_BROWNOUT, 0, 1, 0);
+    system.cycle(injector);
+
+    expect(system.safe_state_reached == true, "brownout reaches safe state");
+    expect(system.safe_state_reason == FAULT_BROWNOUT, "safe state records the right reason");
+}
+
+# ── 5. Persistent faults exhaust the recovery budget ──────────────────────
+func test_recovery_budget_exhausts() {
+    var budget = RecoveryBudget.init(3);
+
+    var allowed = 0;
+    var i = 0;
+    while (i < 10) {
+        if (budget.try_again() == true) { allowed = allowed + 1; }
+        i = i + 1;
+    }
+
+    expect(allowed == 3, "recovery is attempted exactly the budgeted number of times");
+    expect(budget.exhausted == true, "budget reports exhaustion");
+}
+
+# ── 6. Safe state is terminal: no path back into normal operation ─────────
+func test_safe_state_is_terminal() {
+    var machine = ModeMachine.new(MODE_BOOT);
+    var ignored = machine.request(MODE_SAFE, 0);
+    ignored = machine.request(MODE_NOMINAL, 0);
+
+    # SAFE -> NOMINAL is not in the table, so it must be refused.
+    expect(machine.is(MODE_SAFE) == true, "SAFE cannot jump straight to NOMINAL");
+    expect(machine.rejections > 0, "refused transition is counted");
+}
+
+# ── 7. The Mars Climate Orbiter case must not typecheck ───────────────────
+func test_units_mismatch_rejected() {
+    var result = orbiter_mismatch();
+    expect(result == 3, "lbf.s assigned to N.s is rejected");
+
+    var converted = orbiter_correct();
+    expect(converted.is_ok(), "explicit conversion is accepted");
+}
+
+# ── 8. A corrupted frame is caught, not consumed ──────────────────────────
+func test_crc_detects_corruption() {
+    var buffer: [u8; 16];
+    buffer[0] = 0x01;
+    buffer[1] = 0x02;
+    buffer[2] = 0x03;
+    buffer[3] = 0x04;
+
+    frame_seal16(&buffer, 4);
+    expect(frame_verify16(&buffer, 4) == true, "sealed frame verifies");
+
+    buffer[2] = buffer[2] ^ 0x01;   # flip one bit
+    expect(frame_verify16(&buffer, 4) == false, "single-bit corruption is caught");
+}
+
+main();

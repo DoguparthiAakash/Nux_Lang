@@ -1,0 +1,192 @@
+# nuxstd::core::result — Option and Result, defined in Nux
+#
+# The compiler treats these two types specially (so `?` works and the checker
+# can reason about them), but they are ordinary Nux classes here: no runtime
+# support, no compiler magic beyond the operator, no dependency on the C or Rust
+# runtime the old standard library leaned on.
+#
+# Why this file exists first: every other module in nuxstd returns these types,
+# so if they came from the runtime, the "pure Nux" claim would be false at the
+# very first function signature.
+
+@[no_std]
+
+# ─── Option ────────────────────────────────────────────────────────────────
+
+# A value that may be absent. Replaces null pointers entirely: there is no way
+# to get at the inner value without going through `unwrap`, `unwrap_or` or a
+# match, so the "forgot to check" bug does not exist.
+class Option[T] {
+    var present: bool;
+    var value: T;
+
+    # Some(value).
+    func some_val(v: T) -> Option[T] {
+        return Option[T] { present: true, value: v };
+    }
+
+    # None. The inner value is still allocated (this is a value type, not a
+    # tagged pointer) but must never be read: every accessor checks `present`.
+    func none_val() -> Option[T] {
+        return Option[T] { present: false };
+    }
+
+    func is_some(&self) -> bool {
+        return this.present;
+    }
+
+    func is_none(&self) -> bool {
+        return this.present == false;
+    }
+
+    # Read the value. In a P2/P3 build the checker proves `present` first; in
+    # P0/P1 this is a fault rather than undefined behaviour, which is the whole
+    # difference from a null dereference.
+    func unwrap(&self) -> T {
+        if (this.present == false) {
+            nux_fault(NX_FAULT_UNWRAP_NONE);
+        }
+        return this.value;
+    }
+
+    # Read the value, or use a default. The safe accessor, and the one to use in
+    # a control loop where a missing value has a sane fallback.
+    func unwrap_or(&self, fallback: T) -> T {
+        if (this.present == false) { return fallback; }
+        return this.value;
+    }
+
+    # Transform the value if present. Absent stays absent — no allocation, no
+    # closure object, just a call.
+    func map[U](&self, f: func(T) -> U) -> Option[U] {
+        if (this.present == false) {
+            return Option[U].none_val();
+        }
+        return Option[U].some_val(f(this.value));
+    }
+
+    # Chain an operation that can itself fail.
+    func and_then[U](&self, f: func(T) -> Option[U]) -> Option[U] {
+        if (this.present == false) {
+            return Option[U].none_val();
+        }
+        return f(this.value);
+    }
+
+    # Convert to a Result, supplying the error to use when absent.
+    func ok_or[E](&self, error: E) -> Result[T, E] {
+        if (this.present == false) {
+            return Result[T, E].err_val(error);
+        }
+        return Result[T, E].ok_val(this.value);
+    }
+}
+
+# ─── Result ────────────────────────────────────────────────────────────────
+
+# Success or failure, with the failure carrying a reason. This replaces
+# exceptions and error codes at once: the caller cannot ignore a Result without
+# writing `unwrap`, and `unwrap` is visible in review.
+class Result[T, E] {
+    var ok: bool;
+    var value: T;
+    var error: E;
+
+    func ok_val(v: T) -> Result[T, E] {
+        return Result[T, E] { ok: true, value: v };
+    }
+
+    func err_val(e: E) -> Result[T, E] {
+        return Result[T, E] { ok: false, error: e };
+    }
+
+    func is_ok(&self) -> bool {
+        return this.ok;
+    }
+
+    func is_err(&self) -> bool {
+        return this.ok == false;
+    }
+
+    # Read the success value. A fault on the error path, not undefined
+    # behaviour: a wrong unwrap is a bug to be found, not a corrupted register.
+    func unwrap(&self) -> T {
+        if (this.ok == false) {
+            nux_fault(NX_FAULT_UNWRAP_ERR);
+        }
+        return this.value;
+    }
+
+    # Read the error. Symmetric with unwrap, and equally explicit.
+    func unwrap_err(&self) -> E {
+        if (this.ok == true) {
+            nux_fault(NX_FAULT_UNWRAP_OK);
+        }
+        return this.error;
+    }
+
+    func unwrap_or(&self, fallback: T) -> T {
+        if (this.ok == false) { return fallback; }
+        return this.value;
+    }
+
+    # Convert a Result into an Option, discarding the reason. Use when the
+    # caller genuinely does not care why, and be aware that a discarded reason
+    # is a diagnostic you will want later.
+    func ok(&self) -> Option[T] {
+        if (this.ok == false) {
+            return Option[T].none_val();
+        }
+        return Option[T].some_val(this.value);
+    }
+
+    # Map the success value, keeping the error type.
+    func map[U](&self, f: func(T) -> U) -> Result[U, E] {
+        if (this.ok == false) {
+            return Result[U, E].err_val(this.error);
+        }
+        return Result[U, E].ok_val(f(this.value));
+    }
+
+    # Map the error, keeping the success type. Used to convert a low-level
+    # errno into a subsystem error without losing the value.
+    func map_err[F](&self, f: func(E) -> F) -> Result[T, F] {
+        if (this.ok == true) {
+            return Result[T, F].ok_val(this.value);
+        }
+        return Result[T, F].err_val(f(this.error));
+    }
+
+    # Chain an operation that can fail. This is what `?` lowers to.
+    func and_then[U](&self, f: func(T) -> Result[U, E]) -> Result[U, E] {
+        if (this.ok == false) {
+            return Result[U, E].err_val(this.error);
+        }
+        return f(this.value);
+    }
+
+    # Turn a failure into a success value, so a caller can continue with a
+    # degraded result rather than propagating.
+    func or_else(&self, fallback: T) -> T {
+        if (this.ok == true) { return this.value; }
+        return fallback;
+    }
+}
+
+# ─── Fault codes ───────────────────────────────────────────────────────────
+
+# A failed unwrap is a program bug, and it is reported through the same fault path
+# as an overflow or a bounds failure — logged, counted, and handled by `on fault`.
+# It is deliberately not a panic-and-abort: on a flight computer, aborting is not
+# an available option.
+const NX_FAULT_UNWRAP_NONE: u16 = 0x0101;
+const NX_FAULT_UNWRAP_ERR: u16  = 0x0102;
+const NX_FAULT_UNWRAP_OK: u16   = 0x0103;
+const NX_FAULT_BOUNDS: u16      = 0x0104;
+const NX_FAULT_OVERFLOW: u16    = 0x0105;
+const NX_FAULT_ALLOC: u16       = 0x0106;
+
+# Provided by nuxstd::core::panic. Declared here so this module does not depend
+# on the whole panic machinery just to report a failed unwrap.
+@[builtin = "nux_fault"]
+func nux_fault(code: u16) -> never;

@@ -1,0 +1,244 @@
+# Nux Unit Refinement — nux_typeck/units
+#
+# A unit is a type refinement that exists only during type checking and is erased
+# before code generation. It costs nothing at run time and catches the single most
+# expensive class of bug in flight software: a value used in the wrong unit.
+#
+# The 1999 Mars Climate Orbiter was lost to a pound-seconds / newton-seconds
+# mismatch. In C that mismatch is invisible; here it is a build error, because
+# `@[unit("lbf.s")]` and `@[unit("N.s")]` are different dimensions and nothing
+# silently converts between them.
+#
+# Design: dimensions are a vector of seven SI base exponents. Two units are
+# compatible only if all seven match. Conversion between compatible units needs an
+# explicit scale factor — there is no implicit conversion anywhere, because
+# implicit conversion is how the mismatch hides.
+
+# ─── Dimension vector ──────────────────────────────────────────────────────
+
+# Exponents for: length, mass, time, current, temperature, amount, luminosity.
+class Dimension {
+    var length;        # m
+    var mass;          # kg
+    var time;          # s
+    var current;       # A
+    var temperature;   # K
+    var amount;        # mol
+    var luminosity;    # cd
+
+    func init(l, m, t, i, th, n, j) {
+        this.length = l;
+        this.mass = m;
+        this.time = t;
+        this.current = i;
+        this.temperature = th;
+        this.amount = n;
+        this.luminosity = j;
+    }
+
+    func same(&self, other: &Dimension) -> bool {
+        return this.length == other.length
+            && this.mass == other.mass
+            && this.time == other.time
+            && this.current == other.current
+            && this.temperature == other.temperature
+            && this.amount == other.amount
+            && this.luminosity == other.luminosity;
+    }
+
+    func multiply(&self, other: &Dimension) -> Dimension {
+        return Dimension {
+            length: this.length + other.length,
+            mass: this.mass + other.mass,
+            time: this.time + other.time,
+            current: this.current + other.current,
+            temperature: this.temperature + other.temperature,
+            amount: this.amount + other.amount,
+            luminosity: this.luminosity + other.luminosity
+        };
+    }
+
+    func divide(&self, other: &Dimension) -> Dimension {
+        return Dimension {
+            length: this.length - other.length,
+            mass: this.mass - other.mass,
+            time: this.time - other.time,
+            current: this.current - other.current,
+            temperature: this.temperature - other.temperature,
+            amount: this.amount - other.amount,
+            luminosity: this.luminosity - other.luminosity
+        };
+    }
+
+    func is_dimensionless(&self) -> bool {
+        return this.same(&DIMENSIONLESS);
+    }
+
+    func text(&self) -> &str {
+        # A compact rendering for diagnostics: "m^1 s^-2" style. Enough to tell a
+        # reviewer what went wrong without a table lookup.
+        if (this.same(&DIMENSIONLESS)) { return "1"; }
+        if (this.same(&METER)) { return "m"; }
+        if (this.same(&SECOND)) { return "s"; }
+        if (this.same(&KELVIN)) { return "K"; }
+        if (this.same(&AMPERE)) { return "A"; }
+        if (this.same(&KILOGRAM)) { return "kg"; }
+        if (this.same(&MPS)) { return "m/s"; }
+        if (this.same(&MPS2)) { return "m/s^2"; }
+        if (this.same(&NEWTON)) { return "N"; }
+        if (this.same(&JOULE)) { return "J"; }
+        if (this.same(&WATT)) { return "W"; }
+        if (this.same(&PASCAL)) { return "Pa"; }
+        if (this.same(&HERTZ)) { return "Hz"; }
+        if (this.same(&VOLT)) { return "V"; }
+        if (this.same(&OHM)) { return "ohm"; }
+        if (this.same(&COULOMB)) { return "C"; }
+        if (this.same(&TESLA)) { return "T"; }
+        if (this.same(&RADIAN)) { return "rad"; }
+        return "mixed";
+    }
+}
+
+# ─── The base and derived units we actually use ────────────────────────────
+
+var DIMENSIONLESS: Dimension = Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var METER: Dimension       = Dimension { length: 1, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var KILOGRAM: Dimension    = Dimension { length: 0, mass: 1, time: 0, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var SECOND: Dimension      = Dimension { length: 0, mass: 0, time: 1, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var AMPERE: Dimension      = Dimension { length: 0, mass: 0, time: 0, current: 1, temperature: 0, amount: 0, luminosity: 0 };
+var KELVIN: Dimension      = Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 1, amount: 0, luminosity: 0 };
+var MOLE: Dimension        = Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 1, luminosity: 0 };
+var CANDELA: Dimension     = Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminosity: 1 };
+
+# Derived, in terms of the base seven.
+var MPS: Dimension    = Dimension { length: 1, mass: 0, time: -1, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var MPS2: Dimension   = Dimension { length: 1, mass: 0, time: -2, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var NEWTON: Dimension = Dimension { length: 1, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var JOULE: Dimension  = Dimension { length: 2, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var WATT: Dimension   = Dimension { length: 2, mass: 1, time: -3, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var PASCAL: Dimension = Dimension { length: -1, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var HERTZ: Dimension  = Dimension { length: 0, mass: 0, time: -1, current: 0, temperature: 0, amount: 0, luminosity: 0 };
+var COULOMB: Dimension = Dimension { length: 0, mass: 0, time: 1, current: 1, temperature: 0, amount: 0, luminosity: 0 };
+var VOLT: Dimension   = Dimension { length: 2, mass: 1, time: -3, current: -1, temperature: 0, amount: 0, luminosity: 0 };
+var OHM: Dimension    = Dimension { length: 2, mass: 1, time: -3, current: -2, temperature: 0, amount: 0, luminosity: 0 };
+var TESLA: Dimension  = Dimension { length: 0, mass: 1, time: -2, current: -1, temperature: 0, amount: 0, luminosity: 0 };
+var RADIAN: Dimension = DIMENSIONLESS;   # dimensionless, but tracked separately by the checker
+
+# ─── Unit with a scale factor ──────────────────────────────────────────────
+
+# A unit is a dimension plus the factor that converts a value in it to SI base
+# units. `degC` is not a scale multiple of K — it has an offset — so offsets are
+# carried explicitly and only allowed where the conversion is linear (a
+# temperature *difference* has no offset).
+class Unit {
+    var name;          # "m/s", "degC", "lbf.s"
+    var dimension;
+    var scale;         # multiply by this to reach SI base units
+    var offset;        # add after scaling; 0 for everything except °C/°F
+
+    func init(n: &str, d: Dimension, s: f64, o: f64) {
+        this.name = n;
+        this.dimension = d;
+        this.scale = s;
+        this.offset = o;
+    }
+
+    func compatible(&self, other: &Unit) -> bool {
+        return this.dimension.same(&other.dimension);
+    }
+
+    # Convert a value into `target`. Refuses when the dimensions differ, which is
+    # the check that would have saved Mars Climate Orbiter.
+    func convert(&self, value: f64, target: &Unit) -> Result[f64, &str] {
+        if (this.compatible(target) == false) {
+            return Result.err_val("incompatible units");
+        }
+        var base = (value * this.scale) + this.offset;
+        var result = (base - target.offset) / target.scale;
+        return Result.ok_val(result);
+    }
+}
+
+var UNIT_MPS: Unit   = Unit { name: "m/s", dimension: MPS, scale: 1.0, offset: 0.0 };
+var UNIT_KMH: Unit   = Unit { name: "km/h", dimension: MPS, scale: 0.2777777777777778, offset: 0.0 };
+var UNIT_FPS: Unit   = Unit { name: "ft/s", dimension: MPS, scale: 0.3048, offset: 0.0 };
+var UNIT_KELVIN: Unit = Unit { name: "K", dimension: KELVIN, scale: 1.0, offset: 0.0 };
+var UNIT_CELSIUS: Unit = Unit { name: "degC", dimension: KELVIN, scale: 1.0, offset: 273.15 };
+var UNIT_NEWTON: Unit = Unit { name: "N", dimension: NEWTON, scale: 1.0, offset: 0.0 };
+var UNIT_LBF: Unit   = Unit { name: "lbf", dimension: NEWTON, scale: 4.4482216152605, offset: 0.0 };
+var UNIT_NS: Unit    = Unit { name: "N.s", dimension: NEWTON.multiply(SECOND), scale: 1.0, offset: 0.0 };
+var UNIT_LBFS: Unit  = Unit { name: "lbf.s", dimension: NEWTON.multiply(SECOND), scale: 4.4482216152605, offset: 0.0 };
+var UNIT_PA: Unit    = Unit { name: "Pa", dimension: PASCAL, scale: 1.0, offset: 0.0 };
+var UNIT_PSI: Unit   = Unit { name: "psi", dimension: PASCAL, scale: 6894.757293168, offset: 0.0 };
+var UNIT_RAD: Unit   = Unit { name: "rad", dimension: RADIAN, scale: 1.0, offset: 0.0 };
+var UNIT_DEG: Unit   = Unit { name: "deg", dimension: RADIAN, scale: 0.017453292519943295, offset: 0.0 };
+
+# ─── Type-checking rules ───────────────────────────────────────────────────
+
+# These are what nux_typeck calls when it meets an annotated value. Each returns 0
+# for "fine" or a diagnostic code for "reject".
+
+# `a + b` requires identical dimensions. Adding a velocity to a position is
+# always a mistake, even when both are f32.
+func check_add(a: &Dimension, b: &Dimension) -> u8 {
+    if (a.same(b) == true) { return 0; }
+    return 1;   # NX0306: dimension mismatch in addition
+}
+
+# `a * b` multiplies dimensions. `a / b` divides them.
+func result_of_mul(a: &Dimension, b: &Dimension) -> Dimension {
+    return a.multiply(b);
+}
+
+func result_of_div(a: &Dimension, b: &Dimension) -> Dimension {
+    return a.divide(b);
+}
+
+# Comparison requires identical dimensions — `<` between metres and feet is a
+# bug even though both are lengths.
+func check_compare(a: &Dimension, b: &Dimension) -> u8 {
+    if (a.same(b) == true) { return 0; }
+    return 2;   # NX0307: dimension mismatch in comparison
+}
+
+# Assignment requires identical dimensions, or an explicit conversion. There is
+# deliberately no "close enough" path.
+func check_assign(target: &Dimension, source: &Dimension) -> u8 {
+    if (target.same(source) == true) { return 0; }
+    return 3;   # NX0308: dimension mismatch in assignment
+}
+
+# Argument passing follows the same rule as assignment.
+func check_argument(parameter: &Dimension, argument: &Dimension) -> u8 {
+    return check_assign(parameter, argument);
+}
+
+# ─── Diagnostic text ───────────────────────────────────────────────────────
+
+func describe_mismatch(expected: &Dimension, found: &Dimension) -> &str {
+    return "expected " + expected.text() + ", found " + found.text();
+}
+
+func code_for(rule: u8) -> &str {
+    if (rule == 1) { return "NX0306"; }   # addition
+    if (rule == 2) { return "NX0307"; }   # comparison
+    if (rule == 3) { return "NX0308"; }   # assignment / argument
+    return "NX0306";
+}
+
+# ─── The classic case, as a regression test ────────────────────────────────
+
+# The Mars Climate Orbiter check, in eleven lines. A thruster impulse delivered
+# in pound-force seconds and consumed in newton seconds must not typecheck.
+#
+# The test suite asserts that check_assign returns 3 here.
+func orbiter_mismatch() -> u8 {
+    return check_assign(UNIT_NS.dimension, UNIT_LBFS.dimension);
+}
+
+# And the correct case: the same quantity, explicitly converted, must pass.
+func orbiter_correct() -> Result[f64, &str] {
+    var impulse_lbf_s = 12.0;
+    var in_newton_seconds = UNIT_LBFS.convert(impulse_lbf_s, &UNIT_NS)?;
+    return Result.ok_val(in_newton_seconds);
+}

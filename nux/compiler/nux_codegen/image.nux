@@ -1,0 +1,330 @@
+# nux_codegen/image — turning selected instructions into bytes
+#
+# The last gap in the native path. Everything before this produces *text*: assembly lines
+# from the instruction selector, symbols from the symbol table, sizes from the layout. An
+# image is what a programmer flashes, and this is the pass that produces one — in Nux,
+# rather than by handing a list of strings to a builtin that shells out.
+#
+# Two outputs, one model:
+#
+#   * **ELF** — for anything with a loader, a debugger or a disassembler.
+#   * **raw binary** — for a boot ROM or a programmer that wants a flat blob.
+#
+# Both are built from the same `Image` value, so the two cannot disagree about what is in
+# the program. That is the property worth having: a raw binary that differs from the ELF
+# built in the same run is a class of bug nobody enjoys debugging.
+#
+# Instruction *encoding* is not here. The selector emits assembly text, and the assembler
+# turns it into machine code; this pass assembles the sections, the header, the symbol table
+# and the layout around whatever bytes come back. Keeping encoding out means the image
+# writer can be tested with synthetic bytes, which is what `image_test` does.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+import "core/result";
+import "nux_backend/baremetal";
+import "nux_backend/symbols";
+import "nux_compat/abi";
+
+# ─── Image ─────────────────────────────────────────────────────────────────
+
+class Image {
+    var text: Vec[u8];
+    var rodata: Vec[u8];
+    var data: Vec[u8];
+    var bss_size: u32;
+    var symbols;              # SymbolTable from nux_backend/symbols
+    var entry_address: u32;
+    var arch: u32;
+    var edition: u32;
+
+    func new() -> Image {
+        return Image {
+            text: Vec[u8].new(),
+            rodata: Vec[u8].new(),
+            data: Vec[u8].new(),
+            bss_size: 0,
+            symbols: 0,
+            entry_address: 0,
+            arch: 0,
+            edition: 2026
+        };
+    }
+
+    func flash_size(&self) -> usize {
+        return this.text.length() + this.rodata.length() + this.data.length();
+    }
+
+    func ram_size(&self) -> usize {
+        return this.data.length() + (this.bss_size as usize);
+    }
+
+    func symbol_count(&self) -> usize {
+        if (this.symbols == 0) { return 0; }
+        return this.symbols.count();
+    }
+}
+
+# ─── Building ──────────────────────────────────────────────────────────────
+
+# Assemble an image from its parts. The order of operations matters and is the same as the
+# loader's reading order: header, text, rodata, data, string table, symbol table. A writer
+# and a reader that agree on order are the whole of binary compatibility for a format this
+# simple.
+func build(text_bytes, rodata_bytes, data_bytes, bss_bytes, symbols, entry, arch, edition) -> Image {
+    var image = Image.new();
+    image.text = text_bytes;
+    image.rodata = rodata_bytes;
+    image.data = data_bytes;
+    image.bss_size = bss_bytes;
+    image.symbols = symbols;
+    image.entry_address = entry;
+    image.arch = arch;
+    image.edition = edition;
+    return image;
+}
+
+# Encode an image as ELF32 bytes.
+#
+# Returns Err rather than a partial image: an ELF that is truncated in the middle of its
+# section table is a file that fails in a debugger with a message about the debugger.
+func to_elf(image) -> Result[Vec[u8], &str> {
+    var bytes = Vec[u8].new();
+
+    # The header comes from nux_compat/abi, so there is exactly one description of the format
+    # in the codebase and the loader reads what the writer wrote.
+    var header = Header.init();
+    header.format_version = FORMAT_VERSION;
+    header.abi_version = ABI_VERSION;
+    header.edition = image.edition;
+    header.arch = image.arch;
+    header.entry_address = image.entry_address;
+    header.text_size = image.text.length() as u32;
+    header.rodata_size = image.rodata.length() as u32;
+    header.data_size = image.data.length() as u32;
+    header.bss_size = image.bss_size;
+    header.symbol_count = image.symbol_count() as u32;
+
+    # Bit 1 of the flags says "this image carries a symbol table". The loader checks it
+    # before walking the table, which is what lets a stripped image be a smaller file rather
+    # than a corrupt one.
+    if (image.symbol_count() > 0) {
+        header.flags = header.flags | 2;
+    }
+
+    var header_bytes: [u8; 64];
+    write_header(header, &header_bytes);
+
+    var i: usize = 0;
+    while (i < 64) {
+        var ignored = bytes.push(header_bytes[i]);
+        i = i + 1;
+    }
+
+    append_all(bytes, image.text);
+    append_all(bytes, image.rodata);
+    append_all(bytes, image.data);
+
+    if (image.symbol_count() > 0) {
+        var table = image.symbols;
+        table.sort_by_name();
+
+        put_u32(bytes, table.count() as u32);
+
+        var s: usize = 0;
+        while (s < table.count()) {
+            var symbol = table.symbols.get(s);
+            var name_offset = table.strings.add(symbol.mangled);
+
+            put_u32(bytes, name_offset);
+            put_u32(bytes, symbol.offset);
+            put_u32(bytes, symbol.size);
+            put_u32(bytes, ((symbol.bind as u32) << 4) | (symbol.kind as u32));
+            put_u32(bytes, symbol.section);
+
+            s = s + 1;
+        }
+
+        # The string table follows the symbols, and its size is implicit: it runs to the end
+        # of the file. That is what the loader assumes, and the loader is the only reader.
+        var k: usize = 0;
+        while (k < table.strings.size()) {
+            var ignored_byte = bytes.push(table.strings.bytes.get(k));
+            k = k + 1;
+        }
+    }
+
+    if (bytes.length() > 0xFFFFFFFF) {
+        return Result[Vec[u8], &str].err_val("image is larger than 4 GB");
+    }
+    return Result[Vec[u8], &str].ok_val(bytes);
+}
+
+# Encode as a flat binary: text, rodata, data, nothing else. A programmer that wants a blob
+# wants exactly the loadable bytes, and a header in the middle of it would be written to
+# flash at the wrong address.
+func to_binary(image) -> Vec[u8] {
+    var bytes = Vec[u8].new();
+    append_all(bytes, image.text);
+    append_all(bytes, image.rodata);
+    append_all(bytes, image.data);
+    return bytes;
+}
+
+# Encode as Intel HEX, for the programmers that take it. Sixteen-byte records, which is what
+# every tool in the ecosystem assumes.
+func to_hex(image) -> Vec[u8] {
+    var flat = to_binary(image);
+    var output = Vec[u8].new();
+
+    var offset: usize = 0;
+    while (offset < flat.length()) {
+        var count = 16;
+        if (offset + count > flat.length()) { count = flat.length() - offset; }
+
+        var checksum: u32 = count + ((offset >> 8) & 0xFF) + (offset & 0xFF);
+
+        var ignored_colon = output.push(58);   # ':'
+        push_hex_byte(output, count as u8);
+        push_hex_byte(output, ((offset >> 8) & 0xFF) as u8);
+        push_hex_byte(output, (offset & 0xFF) as u8);
+        push_hex_byte(output, 0);              # record type: data
+
+        var i: usize = 0;
+        while (i < count) {
+            var byte = flat.get(offset + i);
+            push_hex_byte(output, byte);
+            checksum = checksum + (byte as u32);
+            i = i + 1;
+        }
+
+        var final_checksum = (0x100 - (checksum & 0xFF)) & 0xFF;
+        push_hex_byte(output, final_checksum as u8);
+
+        var ignored_newline = output.push(10);
+        offset = offset + count;
+    }
+
+    # The EOF record, without which a programmer may keep waiting for more data.
+    var eof = ":00000001FF";
+    var e: usize = 0;
+    while (e < eof.len) {
+        var ignored_eof = output.push(eof.byte_at(e));
+        e = e + 1;
+    }
+    var ignored_final_newline = output.push(10);
+
+    return output;
+}
+
+# ─── Verification before writing ───────────────────────────────────────────
+
+# What is wrong with this image, if anything. Run before writing a file: an image that
+# overflows its flash is a build error, and finding out at flash time is too late.
+func validate(image, target) -> Vec[&str] {
+    var problems = Vec[&str].new();
+
+    if (image.flash_size() > target.flash_size) {
+        var ignored = problems.push("image does not fit in flash");
+    }
+    if (image.ram_size() > target.ram_size) {
+        var ignored_ram = problems.push("image does not fit in RAM");
+    }
+    if (image.entry_address < target.flash_base) {
+        var ignored_entry = problems.push("entry point is below the flash base");
+    }
+    if (image.entry_address >= target.flash_base + target.flash_size) {
+        var ignored_high = problems.push("entry point is past the end of flash");
+    }
+    if (image.text.length() == 0) {
+        var ignored_empty = problems.push("image has no code");
+    }
+
+    # An image with an engine symbol in it is the one thing this project exists to prevent.
+    if (image.symbols != 0) {
+        var s: usize = 0;
+        while (s < image.symbols.count()) {
+            var name = image.symbols.symbols.get(s).mangled;
+            if (starts_with_text(name, "ovm_") == true
+                || starts_with_text(name, "jit_") == true
+                || starts_with_text(name, "interp_") == true) {
+                var ignored_engine = problems.push("image links a runtime engine symbol");
+                break;
+            }
+            s = s + 1;
+        }
+    }
+    return problems;
+}
+
+# A short description for the build log: sizes, entry, symbol count. One line, because a
+# build that prints a paragraph per artefact is a build people stop reading.
+func describe(image) -> &str {
+    var text = "text " + u32_text(image.text.length() as u32) + " B";
+    text = text + ", rodata " + u32_text(image.rodata.length() as u32) + " B";
+    text = text + ", data " + u32_text(image.data.length() as u32) + " B";
+    text = text + ", bss " + u32_text(image.bss_size) + " B";
+    text = text + ", entry 0x" + hex_text(image.entry_address);
+    text = text + ", " + u32_text(image.symbol_count() as u32) + " symbols";
+    return text;
+}
+
+# ─── Byte helpers ──────────────────────────────────────────────────────────
+
+func append_all(destination, source) {
+    var i: usize = 0;
+    while (i < source.length()) {
+        var ignored = destination.push(source.get(i));
+        i = i + 1;
+    }
+    return;
+}
+
+func put_u32(bytes, value: u32) {
+    var ignored_b0 = bytes.push((value & 0xFF) as u8);
+    var ignored_b1 = bytes.push(((value >> 8) & 0xFF) as u8);
+    var ignored_b2 = bytes.push(((value >> 16) & 0xFF) as u8);
+    var ignored_b3 = bytes.push(((value >> 24) & 0xFF) as u8);
+    return;
+}
+
+var HEX_DIGITS: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70];
+
+func push_hex_byte(bytes, value: u8) {
+    var ignored_high = bytes.push(HEX_DIGITS[value >> 4]);
+    var ignored_low = bytes.push(HEX_DIGITS[value & 0xF]);
+    return;
+}
+
+func hex_text(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = HEX_DIGITS[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func starts_with_text(text: &str, prefix: &str) -> bool {
+    if (prefix.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < prefix.len) {
+        if (text.byte_at(i) != prefix.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

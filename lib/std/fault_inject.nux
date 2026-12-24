@@ -1,0 +1,264 @@
+# std::fault_inject — prove the fault handling works before the hardware does it for you
+#
+# A fault handler that has never run is not a fault handler, it is a hypothesis.
+# This module injects the faults a spacecraft actually sees, deterministically,
+# so the test suite can assert that each one reaches safe state.
+#
+# Everything here is compiled out unless `@[cfg(fault_inject)]` is set: a
+# release image contains none of this code, and `nux support unsafe-report`
+# shows no injection hooks in the binary.
+#
+# Determinism is the point. A seeded xorshift generator means the same seed
+# reproduces the same bit flip at the same instruction, so a failure in CI is
+# reproducible on a desk.
+
+@[no_std]
+@[deterministic]
+
+import "std/fault";
+import "std/blackbox";
+
+# ─── Seeded generator ──────────────────────────────────────────────────────
+
+# xorshift32: three shifts and three xors, no multiply, no table. It is not
+# cryptographic and does not need to be — it needs to be identical on every
+# target, and it is.
+class Rng {
+    var state: u32;
+
+    func init(seed: u32) {
+        # A zero state is a fixed point of xorshift, so it is replaced rather than
+        # silently producing a constant stream.
+        if (seed == 0) { this.state = 0x9E3779B9; } else { this.state = seed; }
+    }
+
+    func next(&mut self) -> u32 {
+        var x = this.state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 17);
+        x = x ^ (x << 5);
+        this.state = x;
+        return x;
+    }
+
+    # A value in [0, bound). Rejection sampling keeps the distribution flat; the
+    # loop is bounded because each pass halves the rejection probability.
+    func below(&mut self, bound: u32) -> u32 {
+        if (bound == 0) { return 0; }
+        var limit = 0xFFFFFFFF - (0xFFFFFFFF % bound);
+        var value = this.next();
+        var tries = 0;
+        while (value >= limit && tries < 32) {
+            value = this.next();
+            tries = tries + 1;
+        }
+        return value % bound;
+    }
+}
+
+# ─── Injection record ──────────────────────────────────────────────────────
+
+const INJ_BITFLIP: u8      = 1;   # a single bit flips in RAM
+const INJ_STUCK_SENSOR: u8 = 2;   # a channel freezes at its current value
+const INJ_BUS_TIMEOUT: u8  = 3;   # a peripheral stops answering
+const INJ_WATCHDOG_STALL: u8 = 4; # a task blocks past its deadline
+const INJ_BROWNOUT: u8     = 5;   # supply sags
+const INJ_TRUNCATED_READ: u8 = 6; # a read returns short/garbage
+const INJ_CLOCK_SKEW: u8   = 7;   # the tick source drifts
+
+class Injection {
+    var kind: u8;
+    var target: u32;       # address, channel index, or task index
+    var at_cycle: u32;     # cycle number to fire on
+    var fired: bool;
+    var detail: u16;       # bit index, timeout value, etc.
+
+    func init(k: u8, t: u32, cycle: u32, d: u16) {
+        this.kind = k;
+        this.target = t;
+        this.at_cycle = cycle;
+        this.fired = false;
+        this.detail = d;
+    }
+}
+
+# ─── Harness ───────────────────────────────────────────────────────────────
+
+# The test-side controller. Kept small on purpose: an injection harness that is
+# complicated is a harness that has its own bugs, and then you are debugging the
+# thing that was supposed to find bugs.
+class Injector {
+    var plan;              # List of Injection
+    var rng: Rng;
+    var cycle: u32;
+    var fired_count: u32;
+    var enabled: bool;
+
+    func new(seed: u32) -> Injector {
+        return Injector {
+            plan: new List().init(),
+            rng: Rng { state: seed },
+            cycle: 0,
+            fired_count: 0,
+            enabled: true
+        };
+    }
+
+    func schedule(kind: u8, target: u32, at_cycle: u32, detail: u16) {
+        this.plan.append(Injection.init(kind, target, at_cycle, detail));
+        return this;
+    }
+
+    # Advance the harness by one cycle and apply whatever was scheduled for it.
+    # Returns the number of injections fired this cycle.
+    func step(&mut self) -> u32 {
+        if (this.enabled == false) { return 0; }
+        this.cycle = this.cycle +| 1;
+        var fired: u32 = 0;
+
+        var i = 0;
+        while (i < this.plan.length()) {
+            var inj = this.plan.get(i);
+            if (inj.fired == false && inj.at_cycle <= this.cycle) {
+                this.apply(inj);
+                inj.fired = true;
+                fired = fired + 1;
+                this.fired_count = this.fired_count + 1;
+            }
+            i = i + 1;
+        }
+        return fired;
+    }
+
+    func apply(inj) {
+        if (inj.kind == INJ_BITFLIP) {
+            # Flip one bit at a target address. The bit index comes from the seed,
+            # so the same seed flips the same bit.
+            var bit = this.rng.below(32);
+            var addr = inj.target as *u8;
+            var word = mem_read32(addr);
+            var flipped = word ^ (1 << bit);
+            mem_write32(addr, flipped);
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_MEMORY_PARITY, bit as u16);
+            return;
+        }
+
+        if (inj.kind == INJ_STUCK_SENSOR) {
+            # Freezing a channel is done by the sensor shim, which reads this flag.
+            STUCK_CHANNEL = inj.target as u8;
+            STUCK_VALUE = inj.detail as i32;
+            bb_event(now_tick(), EVT_SENSOR_REJECT, 0, FAULT_SENSOR_STUCK, 0);
+            return;
+        }
+
+        if (inj.kind == INJ_BUS_TIMEOUT) {
+            BUS_DEAD_ADDRESS = inj.target;
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_BUS_TIMEOUT, 0);
+            return;
+        }
+
+        if (inj.kind == INJ_WATCHDOG_STALL) {
+            # Stall the task named by `target` for `detail` microseconds. Done by
+            # the scheduler's task wrapper, which checks this counter.
+            STALL_TASK = inj.target;
+            STALL_US = inj.detail as u32;
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_WATCHDOG, 0);
+            return;
+        }
+
+        if (inj.kind == INJ_BROWNOUT) {
+            BROWNOUT_ACTIVE = true;
+            bb_event(now_tick(), EVT_BROWNOUT, 0, FAULT_BROWNOUT, 0);
+            return;
+        }
+
+        if (inj.kind == INJ_TRUNCATED_READ) {
+            TRUNCATED_READ_LEN = inj.detail as u32;
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_BUS_PARITY, 0);
+            return;
+        }
+
+        if (inj.kind == INJ_CLOCK_SKEW) {
+            # A tick source that drifts is worse than one that stops: every timing
+            # measurement becomes quietly wrong.
+            CLOCK_SKEW_PER_MILLE = inj.detail as u32;
+            bb_event(now_tick(), EVT_FAULT, 0, FAULT_ASSERT, 0);
+            return;
+        }
+    }
+
+    # Clear all injections, so the next test starts from a known state.
+    func reset(&mut self) {
+        this.plan = new List();
+        this.plan.init();
+        this.cycle = 0;
+        this.fired_count = 0;
+        this.enabled = true;
+
+        STUCK_CHANNEL = 0xFF;
+        BUS_DEAD_ADDRESS = 0;
+        STALL_TASK = 0xFFFFFFFF;
+        STALL_US = 0;
+        BROWNOUT_ACTIVE = false;
+        TRUNCATED_READ_LEN = 0;
+        CLOCK_SKEW_PER_MILLE = 1000;
+        return this;
+    }
+
+    func report(&self) -> (u32, u32) {
+        return (this.fired_count, this.plan.length());
+    }
+}
+
+# ─── Injection state, read by the shims ────────────────────────────────────
+
+var STUCK_CHANNEL: u8 = 0xFF;
+var STUCK_VALUE: i32 = 0;
+var BUS_DEAD_ADDRESS: u32 = 0;
+var STALL_TASK: u32 = 0xFFFFFFFF;
+var STALL_US: u32 = 0;
+var BROWNOUT_ACTIVE: bool = false;
+var TRUNCATED_READ_LEN: u32 = 0;
+var CLOCK_SKEW_PER_MILLE: u32 = 1000;
+
+# ─── Shim helpers ──────────────────────────────────────────────────────────
+
+# Wraps a sensor read with the injection point. In a release build this is a
+# direct call: the branch folds away because the flag is a compile-time false.
+func inject_sensor(channel: u8, raw: i32) -> i32 {
+    if (channel == STUCK_CHANNEL) {
+        return STUCK_VALUE;
+    }
+    return raw;
+}
+
+# Wraps a bus address check with the injection point.
+func inject_bus(address: u32) -> Result[void, &str] {
+    if (address == BUS_DEAD_ADDRESS && BUS_DEAD_ADDRESS != 0) {
+        return Result.err_val("injected bus timeout");
+    }
+    return Result.ok_val(void);
+}
+
+# Wraps a task call with the stall injection.
+func inject_task_stall(task_index: u32) {
+    if (task_index == STALL_TASK && STALL_US > 0) {
+        hw_delay_us(STALL_US);
+    }
+    return;
+}
+
+# Wraps a tick read with the skew injection. 1000 per-mille = no skew.
+func inject_tick(real_ticks: u32) -> u32 {
+    if (CLOCK_SKEW_PER_MILLE == 1000) { return real_ticks; }
+    return (real_ticks *% CLOCK_SKEW_PER_MILLE) / 1000;
+}
+
+@[builtin = "hw_delay_us"]
+func hw_delay_us(us: u32);
+
+@[builtin = "mem_read32"]
+func mem_read32(addr: *u8) -> u32;
+
+@[builtin = "mem_write32"]
+func mem_write32(addr: *u8, value: u32);

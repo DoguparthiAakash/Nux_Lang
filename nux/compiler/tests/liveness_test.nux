@@ -1,0 +1,321 @@
+# liveness_test.nux — live sets computed by hand, compared with the analysis
+#
+# Liveness is the analysis most likely to be subtly wrong and least likely to be noticed: an over-approximation costs a
+# register, an under-approximation reuses a register that still holds a value and miscompiles. So every case below is a
+# function small enough to work out on paper, with the expected live sets written down.
+#
+#   nux run nux/compiler/tests/liveness_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_lower/mir";
+import "nux_analysis/liveness";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("liveness suite\n");
+
+    test_straight_line();
+    test_two_blocks();
+    test_loop();
+    test_dead_values();
+    test_interference();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ─── MIR helpers ───────────────────────────────────────────────────────────
+
+func span0() {
+    var span = new Span();
+    span.init(0, 0, 0);
+    return span;
+}
+
+func value(id: i64) {
+    return MirValue.init(id, "i32");
+}
+
+func inst(op: u8, dst, a, b) {
+    var i = MirInst.init(op, span0());
+    i.dst = dst;
+    i.a = a;
+    i.b = b;
+    return i;
+}
+
+func block_of(id: i64) {
+    return BasicBlock.init(id);
+}
+
+# ── 1. straight line: a value used once is live between its definition and its use ─
+func test_straight_line() {
+    # v1 = 1; v2 = 2; v3 = v1 + v2; return v3
+    var function = MirFunction.init("straight");
+    var block = block_of(0);
+
+    var v1 = value(1);
+    var v2 = value(2);
+    var v3 = value(3);
+
+    var ignored_a = block.insts.push(inst(OP_CONST, v1, 0, 0));
+    ignored_a = block.insts.push(inst(OP_CONST, v2, 0, 0));
+    ignored_a = block.insts.push(inst(OP_ADD, v3, v1, v2));
+    ignored_a = block.insts.push(inst(OP_RET, 0, v3, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 4;
+
+    var liveness = analyse(function);
+
+    check(liveness.converged == true, "the analysis converges");
+    check_int(liveness.block_count as i64, 1, "one block");
+
+    # v1 and v2 are live inside the block but not live-in: they are defined before they are used.
+    check(liveness.is_live_in(0, 1) == false, "v1 is not live entering the block it is defined in");
+    check(liveness.is_live_in(0, 2) == false, "v2 likewise");
+    check(liveness.is_live_in(0, 3) == false, "v3 is defined in the block too");
+
+    # The return makes v3 live out of the block, which is what an allocator needs to know.
+    check(liveness.is_live_out(0, 3) == true, "v3 is live out because it is returned");
+}
+
+# ── 2. two blocks: the branch carries liveness backwards ──────────────────
+func test_two_blocks() {
+    # block 0: v1 = 1; branch to block 1
+    # block 1: v2 = v1 + v1; return v2
+    var function = MirFunction.init("two_blocks");
+
+    var first = block_of(0);
+    var v1 = value(1);
+    var v2 = value(2);
+
+    var ignored_a = first.insts.push(inst(OP_CONST, v1, 0, 0));
+    var branch = inst(OP_BR, 0, 0, 0);
+    branch.target_block = 1;
+    ignored_a = first.insts.push(branch);
+
+    var second = block_of(1);
+    ignored_a = second.insts.push(inst(OP_ADD, v2, v1, v1));
+    ignored_a = second.insts.push(inst(OP_RET, 0, v2, 0));
+
+    var ignored_block_1 = function.blocks.push(first);
+    var ignored_block_2 = function.blocks.push(second);
+    function.next_value_id = 3;
+
+    var liveness = analyse(function);
+
+    # v1 is defined in block 0 and used in block 1, so it is live out of block 0 and live in to block 1. This is the
+    # case an interval-based allocator gets wrong when a value crosses a block boundary.
+    check(liveness.is_live_out(0, 1) == true, "v1 is live out of the block that defines it");
+    check(liveness.is_live_in(1, 1) == true, "and live in to the block that uses it");
+    check_int(liveness.pressure_in(1) as i64, 1, "one value is live entering the second block");
+}
+
+# ── 3. a loop: liveness must reach a fixpoint, not a single pass ──────────
+func test_loop() {
+    # block 0: v1 = 0; branch to 1
+    # block 1: v1 = v1 + 1; if v1 < 10 then block 1 else block 2
+    # block 2: return v1
+    var function = MirFunction.init("loop");
+
+    var entry = block_of(0);
+    var v1 = value(1);
+    var v2 = value(2);
+    var v3 = value(3);
+
+    var ignored_a = entry.insts.push(inst(OP_CONST, v1, 0, 0));
+    var to_header = inst(OP_BR, 0, 0, 0);
+    to_header.target_block = 1;
+    ignored_a = entry.insts.push(to_header);
+
+    var header = block_of(1);
+    ignored_a = header.insts.push(inst(OP_ADD, v1, v1, v1));
+    var condition = inst(OP_BR_COND, 0, v1, v3);
+    condition.target_block = 1;
+    condition.false_block = 2;
+    ignored_a = header.insts.push(condition);
+
+    var exit = block_of(2);
+    ignored_a = exit.insts.push(inst(OP_RET, 0, v1, 0));
+
+    var ignored_b1 = function.blocks.push(entry);
+    var ignored_b2 = function.blocks.push(header);
+    var ignored_b3 = function.blocks.push(exit);
+    function.next_value_id = 4;
+
+    var liveness = analyse(function);
+
+    check(liveness.converged == true, "the loop analysis converges");
+    check(liveness.rounds > 1, "and takes more than one round, because the back edge carries liveness");
+
+    # v1 is live across the loop body: it is used at the top of an iteration and defined at the bottom of the previous
+    # one. That is exactly what makes a loop counter need a register for the whole loop.
+    check(liveness.is_live_in(1, 1) == true, "the loop variable is live entering the header");
+    check(liveness.is_live_out(1, 1) == true, "and live out of it, through the back edge");
+}
+
+# ── 4. dead values ───────────────────────────────────────────────────────
+func test_dead_values() {
+    # v1 = 1; v2 = 2 (never used); return v1
+    var function = MirFunction.init("dead");
+    var block = block_of(0);
+
+    var v1 = value(1);
+    var v2 = value(2);
+
+    var ignored_a = block.insts.push(inst(OP_CONST, v1, 0, 0));
+    ignored_a = block.insts.push(inst(OP_CONST, v2, 0, 0));
+    ignored_a = block.insts.push(inst(OP_RET, 0, v1, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 3;
+
+    var liveness = analyse(function);
+    var dead = dead_values(function, liveness);
+
+    check_int(dead.length() as i64, 1, "one value is dead");
+    if (dead.length() == 1) {
+        check_int(dead.get(0).id as i64, 2, "and it is v2, the one nothing reads");
+    }
+
+    # v1 is returned, so it must not be reported dead. An analysis that removed it would return garbage.
+    var v1_dead = false;
+    var i: usize = 0;
+    while (i < dead.length()) {
+        if (dead.get(i).id == 1) { v1_dead = true; }
+        i = i + 1;
+    }
+    check(v1_dead == false, "the returned value is not reported dead");
+
+    # A call with an unused result is not dead: the call happens whether or not anything reads its value.
+    var call_function = MirFunction.init("call_result_unused");
+    var call_block = block_of(0);
+    var result = value(1);
+
+    var call = inst(OP_CALL, result, 0, 0);
+    ignored_a = call_block.insts.push(call);
+    ignored_a = call_block.insts.push(inst(OP_RET, 0, 0, 0));
+
+    var ignored_call_block = call_function.blocks.push(call_block);
+    call_function.next_value_id = 2;
+
+    var call_liveness = analyse(call_function);
+    var call_dead = dead_values(call_function, call_liveness);
+
+    check_int(call_dead.length() as i64, 0, "a call with an unused result is not dead");
+}
+
+# ── 5. interference: the question register allocation asks ───────────────
+func test_interference() {
+    # v1 = 1; v2 = v1 + 1; v3 = v1 + v2; return v3
+    # v1 and v2 are both live at the third instruction, so they interfere; v2 is dead after it, so it does not interfere
+    # with anything defined later.
+    var function = MirFunction.init("interference");
+    var block = block_of(0);
+
+    var v1 = value(1);
+    var v2 = value(2);
+    var v3 = value(3);
+
+    var ignored_a = block.insts.push(inst(OP_CONST, v1, 0, 0));
+    ignored_a = block.insts.push(inst(OP_ADD, v2, v1, v1));
+    ignored_a = block.insts.push(inst(OP_ADD, v3, v1, v2));
+    ignored_a = block.insts.push(inst(OP_RET, 0, v3, 0));
+
+    var ignored_block = function.blocks.push(block);
+    function.next_value_id = 4;
+
+    var liveness = analyse(function);
+
+    check(interfere(liveness, 1, 2) == true, "v1 and v2 interfere: both live at the same point");
+    check(interfere(liveness, 1, 1) == false, "a value does not interfere with itself");
+
+    # The pressure figure is the number of registers that would eliminate every spill in this function.
+    check(liveness.max_pressure() <= 3, "the pressure is at most three values");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

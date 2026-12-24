@@ -1,0 +1,267 @@
+# nux_compat/editions — old code keeps compiling, on purpose
+#
+# The problem this solves: a language that adds safety rules breaks the code written
+# before them. Nux has added quite a few — checked arithmetic, `unsafe assumes`, fault
+# blocks, units — and without editions every one of those would be a breaking change for
+# every existing file.
+#
+# So a module declares the edition it was written for:
+#
+#     @[edition(2024)]
+#
+# and the compiler applies the rules of *that* edition to it. A 2024 file keeps
+# compiling with 2024's rules in a 2026 compiler, indefinitely. New rules apply to new
+# editions, and a module opts in by changing one line — deliberately, once, with the
+# migration in front of the author.
+#
+# This is Rust's model rather than Java's, and the reason is worth stating: Java's
+# compatibility is about *binaries* (old bytecode, new JVM), which Nux also does in
+# `nux_compat/abi.nux`. But binary compatibility alone does not help someone whose source
+# stops compiling, and source compatibility alone does not help someone whose shipped
+# image stops loading. Both are needed, and they are different mechanisms.
+#
+# The rule that keeps this honest: **an edition is never removed.** A file marked 2024
+# compiles in every future compiler, or the edition system has failed.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+
+# ─── Features ──────────────────────────────────────────────────────────────
+
+# A named language feature that arrived in a particular edition. Features are how the
+# edition machinery reasons: a rule is not "on" or "off", it is "on from edition N".
+class Feature {
+    var name: &str;
+    var introduced_in: u32;      # edition year
+    var description: &str;
+    var diagnostic: &str;        # what the author is told when it is not available
+
+    func init(n: &str, year: u32, desc: &str, diag: &str) {
+        return Feature {
+            name: n,
+            introduced_in: year,
+            description: desc,
+            diagnostic: diag
+        };
+    }
+}
+
+# Every feature the compiler knows about, in the order they arrived. This list is the
+# language's changelog as the compiler sees it.
+func features() {
+    var list = Vec[Feature].new();
+
+    var ignored = list.push(Feature.init("baseline", 2024,
+        "the 2024 language: functions, classes, ownership, Result-based errors",
+        "this is the baseline; nothing is required"));
+
+    ignored = list.push(Feature.init("overflow_operators", 2026,
+        "explicit overflow policy: +% wrapping, +| saturating, +? checked",
+        "write +%, +| or +? to state the overflow policy, or add @[edition(2026)]"));
+
+    ignored = list.push(Feature.init("checked_arithmetic_default", 2026,
+        "bare + - * trap on overflow instead of wrapping",
+        "bare arithmetic now traps on overflow; add @[edition(2026)] to adopt it"));
+
+    ignored = list.push(Feature.init("unsafe_assumes", 2026,
+        "unsafe blocks carry an audit id and a justification",
+        "write: unsafe assumes \"HW-014: why this is safe\" { ... }"));
+
+    ignored = list.push(Feature.init("contracts", 2026,
+        "requires / ensures / assumes clauses and #[total]",
+        "contracts need @[edition(2026)]; the syntax is rejected in 2024 modules"));
+
+    ignored = list.push(Feature.init("fault_blocks", 2026,
+        "on fault { ... } and safe_state { ... }",
+        "fault handling needs @[edition(2026)]"));
+
+    ignored = list.push(Feature.init("unit_types", 2026,
+        "@[unit(\"m/s\")] refinements checked by the type checker",
+        "unit refinements need @[edition(2026)]"));
+
+    ignored = list.push(Feature.init("safety_profiles", 2026,
+        "@[profile(P0..P3)] and the NX02xx determinism rules",
+        "safety profiles need @[edition(2026)]"));
+
+    return list;
+}
+
+# ─── Editions ──────────────────────────────────────────────────────────────
+
+# The edition a module is compiled as. `year` is the only thing that matters; `name` is
+# for diagnostics.
+class Edition {
+    var year: u32;
+    var name: &str;
+    var is_current: bool;
+
+    func init(y: u32, n: &str, current: bool) {
+        return Edition { year: y, name: n, is_current: current };
+    }
+}
+
+const EDITION_2024: u32 = 2024;
+const EDITION_2026: u32 = 2026;
+
+# The edition a file gets when it declares none. Deliberately the *oldest*, not the
+# newest: a file written before editions existed must keep its old meaning, or adding the
+# feature broke every file in existence.
+func default_edition() -> u32 {
+    return EDITION_2024;
+}
+
+# The edition new projects get from `nux init`. Different from the default on purpose:
+# new code should start with every safety rule on.
+func current_edition() -> u32 {
+    return EDITION_2026;
+}
+
+func edition_name(year: u32) -> &str {
+    if (year == 2024) { return "2024"; }
+    if (year == 2026) { return "2026"; }
+    return "unknown";
+}
+
+func is_known_edition(year: u32) -> bool {
+    if (year == 2024) { return true; }
+    if (year == 2026) { return true; }
+    return false;
+}
+
+# Is this edition at least `year`? Every gate in the compiler is this one comparison,
+# which is why the edition system is cheap to reason about.
+func edition_at_least(module_edition: u32, year: u32) -> bool {
+    return module_edition >= year;
+}
+
+# Is a feature available in this edition?
+func allows(module_edition: u32, feature_name: &str) -> bool {
+    var all = features();
+    var i: usize = 0;
+    while (i < all.length()) {
+        var feature = all.get(i);
+        if (equals(feature.name, feature_name) == true) {
+            return edition_at_least(module_edition, feature.introduced_in);
+        }
+        i = i + 1;
+    }
+    # An unknown feature name is a compiler bug, not a user error: allowing it is the
+    # lenient direction and keeps a typo from blocking a build.
+    return true;
+}
+
+# The message to show when a feature is used in an edition that does not have it. Every
+# diagnostic names the edition and the one-line fix, because "this is not allowed" without
+# a route forward is the kind of message people work around instead of fixing.
+func rejection(module_edition: u32, feature_name: &str) -> &str {
+    var all = features();
+    var i: usize = 0;
+    while (i < all.length()) {
+        var feature = all.get(i);
+        if (equals(feature.name, feature_name) == true) {
+            return feature.name + " requires edition "
+                + year_text(feature.introduced_in) + " (this module is edition "
+                + year_text(module_edition) + "); "
+                + feature.diagnostic;
+        }
+        i = i + 1;
+    }
+    return "this construct is not available in edition " + year_text(module_edition);
+}
+
+# ─── Migration ─────────────────────────────────────────────────────────────
+
+# One step of "what changes when you move from edition A to B". This is what
+# `nux compat migrate` prints: not a rewrite, a checklist.
+class MigrationStep {
+    var from_year: u32;
+    var to_year: u32;
+    var change: &str;
+    var action: &str;
+
+    func init(f: u32, t: u32, c: &str, a: &str) {
+        return MigrationStep { from_year: f, to_year: t, change: c, action: a };
+    }
+}
+
+func migrations(from_year: u32) {
+    var steps = Vec[MigrationStep].new();
+
+    if (from_year <= EDITION_2024) {
+        var ignored = steps.push(MigrationStep.init(2024, 2026,
+            "bare arithmetic now traps on overflow instead of wrapping",
+            "either accept the trap, or write +% / +| where wrapping or saturating is intended"));
+
+        ignored = steps.push(MigrationStep.init(2024, 2026,
+            "unsafe blocks must carry an assumption with an audit id",
+            "add: unsafe assumes \"ID: why this is safe\" { ... }"));
+
+        ignored = steps.push(MigrationStep.init(2024, 2026,
+            "a module may declare a safety profile, and P1+ forbids the heap",
+            "add @[profile(P0)] to keep the current behaviour, or P1 to adopt the flight rules"));
+
+        ignored = steps.push(MigrationStep.init(2024, 2026,
+            "contracts and fault blocks become available",
+            "optional: add requires/ensures where a precondition is currently a comment"));
+    }
+
+    return steps;
+}
+
+# How many things a module would have to change to move to the current edition. Zero
+# means the move is free; the number is the size of the checklist.
+func migration_effort(module_edition: u32) -> u32 {
+    if (module_edition >= current_edition()) { return 0; }
+    return migrations(module_edition).length() as u32;
+}
+
+# ─── Compatibility statement ───────────────────────────────────────────────
+
+# What the compiler promises about a given edition. Printed by `nux compat`, and the
+# thing to cite when someone asks "will this still build in two years".
+class EditionGuarantee {
+    var edition: u32;
+    var compiles_forever: bool;
+    var rules_frozen: bool;
+    var summary: &str;
+
+    func init(e: u32, forever: bool, frozen: bool, s: &str) {
+        return EditionGuarantee {
+            edition: e,
+            compiles_forever: forever,
+            rules_frozen: frozen,
+            summary: s
+        };
+    }
+}
+
+func guarantee(edition_year: u32) -> EditionGuarantee {
+    if (edition_year == EDITION_2024) {
+        return EditionGuarantee.init(EDITION_2024, true, true,
+            "frozen: this edition's rules never change, and files marked 2024 keep compiling");
+    }
+    if (edition_year == EDITION_2026) {
+        return EditionGuarantee.init(EDITION_2026, true, false,
+            "current: rules may still be clarified within the edition, never broken");
+    }
+    return EditionGuarantee.init(edition_year, false, false,
+        "unknown edition: no guarantee can be made");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func year_text(year: u32) -> &str {
+    return edition_name(year);
+}

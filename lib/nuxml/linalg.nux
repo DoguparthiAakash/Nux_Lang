@@ -1,0 +1,390 @@
+# nuxml::linalg — solving the equations a model reduces to
+#
+# Fitting a linear model, inverting a covariance matrix, computing a least-squares solution:
+# they are all the same problem, `A x = b`, and they all go wrong the same way. A matrix that is
+# singular, or nearly so, produces a solution that looks fine and is nonsense. So every function
+# here reports conditioning problems instead of returning a number.
+#
+# Fixed point in, fixed point out, and partial pivoting throughout: without it, an ordinary
+# matrix with a small leading element produces garbage that is indistinguishable from an answer.
+#
+# Everything works on caller-supplied buffers, and `n` is the matrix size, so a 2x2 solve and a
+# 20x20 solve are the same code with different buffers.
+
+@[no_std]
+
+import "core/result";
+import "nuxml/tensor";
+
+const LINALG_EPSILON: i64 = 16;      # about 2.4e-4, the smallest pivot worth dividing by
+
+# ─── LU with partial pivoting ──────────────────────────────────────────────
+
+# Decompose `a` (n x n) into `lu` and a permutation, in place.
+#
+# `permutation` receives the row order: row `i` of the result came from row `permutation[i]` of
+# the input. The decomposition is what makes solving several right-hand sides cheap — factor
+# once, solve many times — which is exactly the pattern a training loop has.
+func lu_decompose(a, n: usize, lu, permutation) -> Result[usize, &str> {
+    if (n == 0) { return Result[usize, &str].err_val("empty matrix"); }
+
+    # Copy, because the caller's matrix is usually still needed.
+    var i: usize = 0;
+    while (i < n) {
+        var j: usize = 0;
+        while (j < n) {
+            lu.set2(i, j, a.at2(i, j));
+            j = j + 1;
+        }
+        *(permutation + i) = (i as i64);
+        i = i + 1;
+    }
+
+    var swaps: usize = 0;
+
+    var column: usize = 0;
+    while (column < n) {
+        # Pivot: the largest absolute value in this column at or below the diagonal.
+        var pivot_row = column;
+        var pivot_value = lu.at2(column, column);
+        if (pivot_value < 0) { pivot_value = 0 - pivot_value; }
+
+        var candidate = column + 1;
+        while (candidate < n) {
+            var value = lu.at2(candidate, column);
+            if (value < 0) { value = 0 - value; }
+            if (value > pivot_value) {
+                pivot_value = value;
+                pivot_row = candidate;
+            }
+            candidate = candidate + 1;
+        }
+
+        if (pivot_value < LINALG_EPSILON) {
+            return Result[usize, &str].err_val("matrix is singular or nearly singular");
+        }
+
+        if (pivot_row != column) {
+            var k: usize = 0;
+            while (k < n) {
+                var temporary = lu.at2(column, k);
+                lu.set2(column, k, lu.at2(pivot_row, k));
+                lu.set2(pivot_row, k, temporary);
+                k = k + 1;
+            }
+
+            var saved = *(permutation + column);
+            *(permutation + column) = *(permutation + pivot_row);
+            *(permutation + pivot_row) = saved;
+            swaps = swaps + 1;
+        }
+
+        # Eliminate below the diagonal.
+        var row: usize = column + 1;
+        while (row < n) {
+            var factor = fix_div(lu.at2(row, column), lu.at2(column, column));
+            lu.set2(row, column, factor);   # the L part, stored below the diagonal
+
+            var j: usize = column + 1;
+            while (j < n) {
+                var updated = lu.at2(row, j) - fix_mul(factor, lu.at2(column, j));
+                lu.set2(row, j, updated);
+                j = j + 1;
+            }
+            row = row + 1;
+        }
+
+        column = column + 1;
+    }
+
+    return Result[usize, &str].ok_val(swaps);
+}
+
+# Solve `A x = b` from an existing LU factorisation. `b` is a 1-D tensor of length n, `x` receives
+# the answer.
+func lu_solve(lu, n: usize, permutation, b, x) -> Result[void, &str> {
+    var i: usize = 0;
+
+    # Forward substitution through L (unit diagonal), applying the permutation as we go.
+    while (i < n) {
+        var total = *(b.data + (*(permutation + i) as usize));
+        var j: usize = 0;
+        while (j < i) {
+            total = total - fix_mul(lu.at2(i, j), *(x.data + j));
+            j = j + 1;
+        }
+        *(x.data + i) = total;
+        i = i + 1;
+    }
+
+    # Back substitution through U.
+    i = n;
+    while (i > 0) {
+        i = i - 1;
+        var total_back = *(x.data + i);
+        var k: usize = i + 1;
+        while (k < n) {
+            total_back = total_back - fix_mul(lu.at2(i, k), *(x.data + k));
+            k = k + 1;
+        }
+
+        var diagonal = lu.at2(i, i);
+        if (diagonal == 0) {
+            return Result[void, &str].err_val("zero on the diagonal during back substitution");
+        }
+        *(x.data + i) = fix_div(total_back, diagonal);
+    }
+
+    return Result[void, &str].ok_val(void);
+}
+
+# Solve `A x = b` in one call: factor, then substitute. This is what a caller usually wants.
+func solve(a, n: usize, b, x, lu_scratch, permutation) -> Result[void, &str> {
+    var factored = lu_decompose(a, n, lu_scratch, permutation);
+    if (factored.is_err()) {
+        return Result[void, &str].err_val(factored.unwrap_err());
+    }
+    return lu_solve(lu_scratch, n, permutation, b, x);
+}
+
+# ─── Determinant and inverse ───────────────────────────────────────────────
+
+# Determinant from the LU factorisation: the product of the diagonal, negated for each row swap.
+# Computing it any other way is slower and less stable.
+func determinant(a, n: usize, lu_scratch, permutation) -> Result[i64, &str> {
+    var swaps = lu_decompose(a, n, lu_scratch, permutation);
+    if (swaps.is_err()) {
+        return Result[i64, &str].err_val(swaps.unwrap_err());
+    }
+
+    var product: i64 = FIX_ONE;
+    var i: usize = 0;
+    while (i < n) {
+        product = fix_mul(product, lu_scratch.at2(i, i));
+        i = i + 1;
+    }
+
+    if ((swaps.unwrap() % 2) == 1) { product = 0 - product; }
+    return Result[i64, &str].ok_val(product);
+}
+
+# Invert `a` by Gauss-Jordan with partial pivoting on an augmented n x 2n buffer.
+#
+# Gauss-Jordan rather than LU-then-solve-n-times because the result is the inverse itself, and
+# the augmented matrix keeps the pivoting and the elimination in one place where it can be read.
+func inverse(a, n: usize, out, augmented) -> Result[void, &str> {
+    if (n == 0) { return Result[void, &str].err_val("empty matrix"); }
+
+    var i: usize = 0;
+    while (i < n) {
+        var j: usize = 0;
+        while (j < n) {
+            augmented.set2(i, j, a.at2(i, j));
+            augmented.set2(i, j + n, 0);
+            j = j + 1;
+        }
+        augmented.set2(i, i + n, FIX_ONE);
+        i = i + 1;
+    }
+
+    var column: usize = 0;
+    while (column < n) {
+        var pivot_row = column;
+        var pivot_value = augmented.at2(column, column);
+        if (pivot_value < 0) { pivot_value = 0 - pivot_value; }
+
+        var candidate = column + 1;
+        while (candidate < n) {
+            var value = augmented.at2(candidate, column);
+            if (value < 0) { value = 0 - value; }
+            if (value > pivot_value) {
+                pivot_value = value;
+                pivot_row = candidate;
+            }
+            candidate = candidate + 1;
+        }
+
+        if (pivot_value < LINALG_EPSILON) {
+            return Result[void, &str].err_val("matrix is singular and cannot be inverted");
+        }
+
+        if (pivot_row != column) {
+            var k: usize = 0;
+            while (k < 2 * n) {
+                var temporary = augmented.at2(column, k);
+                augmented.set2(column, k, augmented.at2(pivot_row, k));
+                augmented.set2(pivot_row, k, temporary);
+                k = k + 1;
+            }
+        }
+
+        # Normalise the pivot row so the pivot becomes one.
+        var diagonal = augmented.at2(column, column);
+        var j: usize = 0;
+        while (j < 2 * n) {
+            augmented.set2(column, j, fix_div(augmented.at2(column, j), diagonal));
+            j = j + 1;
+        }
+
+        # Eliminate the column from every other row.
+        var row: usize = 0;
+        while (row < n) {
+            if (row != column) {
+                var factor = augmented.at2(row, column);
+                if (factor != 0) {
+                    var m: usize = 0;
+                    while (m < 2 * n) {
+                        var updated = augmented.at2(row, m) - fix_mul(factor, augmented.at2(column, m));
+                        augmented.set2(row, m, updated);
+                        m = m + 1;
+                    }
+                }
+            }
+            row = row + 1;
+        }
+
+        column = column + 1;
+    }
+
+    i = 0;
+    while (i < n) {
+        var j2: usize = 0;
+        while (j2 < n) {
+            out.set2(i, j2, augmented.at2(i, j2 + n));
+            j2 = j2 + 1;
+        }
+        i = i + 1;
+    }
+
+    return Result[void, &str].ok_val(void);
+}
+
+# ─── Least squares ─────────────────────────────────────────────────────────
+
+# Fit `A x = b` in the least-squares sense, by the normal equations `(A^T A) x = A^T b`.
+#
+# The normal equations square the condition number, so they are the wrong choice for an
+# ill-conditioned design matrix — QR is the right one, and it is not here yet. They are the right
+# choice for the case this library targets: a handful of features, well-scaled sensor data, and a
+# matrix small enough that the extra conditioning loss is visible in the residual rather than
+# hidden. The residual is returned so the caller can check that claim.
+#
+# `a` is rows x columns, `b` is rows, `x` receives `columns` values.
+func least_squares(a, rows: usize, columns: usize, b, x, ata_scratch, atb_scratch, lu_scratch, permutation) -> Result[i64, &str> {
+    if (rows < columns) {
+        return Result[i64, &str].err_val("fewer equations than unknowns");
+    }
+
+    # A^T A
+    var i: usize = 0;
+    while (i < columns) {
+        var j: usize = 0;
+        while (j < columns) {
+            var total: i64 = 0;
+            var r: usize = 0;
+            while (r < rows) {
+                total = fix_clamp(total + fix_mul(a.at2(r, i), a.at2(r, j)));
+                r = r + 1;
+            }
+            ata_scratch.set2(i, j, total);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    # A^T b
+    i = 0;
+    while (i < columns) {
+        var total_b: i64 = 0;
+        var r2: usize = 0;
+        while (r2 < rows) {
+            total_b = fix_clamp(total_b + fix_mul(a.at2(r2, i), *(b.data + r2)));
+            r2 = r2 + 1;
+        }
+        *(atb_scratch.data + i) = total_b;
+        i = i + 1;
+    }
+
+    var solved = solve(ata_scratch, columns, atb_scratch, x, lu_scratch, permutation);
+    if (solved.is_err()) {
+        return Result[i64, &str].err_val(solved.unwrap_err());
+    }
+
+    # Residual sum of squares, so the fit can be judged rather than assumed.
+    var residual: i64 = 0;
+    var row: usize = 0;
+    while (row < rows) {
+        var predicted: i64 = 0;
+        var k: usize = 0;
+        while (k < columns) {
+            predicted = fix_clamp(predicted + fix_mul(a.at2(row, k), *(x.data + k)));
+            k = k + 1;
+        }
+
+        var error = *(b.data + row) - predicted;
+        residual = fix_clamp(residual + fix_mul(error, error));
+        row = row + 1;
+    }
+
+    return Result[i64, &str].ok_val(residual);
+}
+
+# ─── Checks ────────────────────────────────────────────────────────────────
+
+# Is this matrix symmetric to within a tolerance? Covariance matrices must be, and a matrix that
+# is not is usually a bug in how it was built rather than a property of the data.
+func is_symmetric(a, n: usize, tolerance: i64) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        var j: usize = i + 1;
+        while (j < n) {
+            var difference = a.at2(i, j) - a.at2(j, i);
+            if (difference < 0) { difference = 0 - difference; }
+            if (difference > tolerance) { return false; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+# Trace: the sum of the diagonal. Used as a cheap scale check before inverting.
+func trace(a, n: usize) -> i64 {
+    var total: i64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        total = fix_clamp(total + a.at2(i, i));
+        i = i + 1;
+    }
+    return total;
+}
+
+# A rough condition indicator: the ratio of the largest to the smallest diagonal magnitude after
+# LU. Not the condition number — that needs a norm and a second solve — but it is enough to warn
+# that a solve is about to be meaningless, and it costs one pass.
+func conditioning_hint(lu, n: usize) -> Result[i64, &str> {
+    var largest: i64 = 0;
+    var smallest: i64 = 0;
+    var first = true;
+
+    var i: usize = 0;
+    while (i < n) {
+        var value = lu.at2(i, i);
+        if (value < 0) { value = 0 - value; }
+
+        if (first == true) {
+            largest = value;
+            smallest = value;
+            first = false;
+        } else {
+            if (value > largest) { largest = value; }
+            if (value < smallest) { smallest = value; }
+        }
+        i = i + 1;
+    }
+
+    if (smallest == 0) {
+        return Result[i64, &str].err_val("zero pivot: the matrix is singular");
+    }
+    return Result[i64, &str].ok_val(fix_div(largest, smallest));
+}

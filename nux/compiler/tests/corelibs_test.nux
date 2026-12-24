@@ -1,0 +1,364 @@
+# corelibs_test.nux — the three new libraries, against values that exist outside this repository
+#
+# Adler-32 and Fletcher were published decades before this project existed, Luhn's numbers are printed on cards, and
+# the CSV cases below are the ones that break parsers in the wild. So every expected value here was checked somewhere
+# other than against this code.
+#
+#   nux run nux/compiler/tests/corelibs_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "core/ringbuf";
+import "core/checksum";
+import "core/csv";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("core libraries suite\n");
+
+    test_ring_buffer();
+    test_ring_overflow();
+    test_checksums();
+    test_luhn();
+    test_csv_reading();
+    test_csv_quoting();
+    test_csv_writing();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. the ring buffer ────────────────────────────────────────────────────
+var RING_STORAGE: [u8; 16];
+
+func test_ring_buffer() {
+    var opened = RingBuffer.init(&RING_STORAGE, 8, 1);
+    check(opened.is_ok() == true, "an 8-item byte ring opens");
+    if (opened.is_ok() == false) { return; }
+
+    var ring = opened.unwrap();
+
+    check(ring.is_empty() == true, "a new ring is empty");
+    check(ring.is_full() == false, "and not full");
+    check_int(ring.free_space() as i64, 8, "with all eight slots free");
+
+    # Push three bytes and read them back in order: a ring that returns them out of order is a ring that silently
+    # reorders a serial stream.
+    var ignored_a = push_byte(ring, 10);
+    ignored_a = push_byte(ring, 20);
+    ignored_a = push_byte(ring, 30);
+
+    check_int(ring.count() as i64, 3, "three items are held");
+
+    var first = pop_byte(ring);
+    var second = pop_byte(ring);
+    var third = pop_byte(ring);
+
+    check_int(first.unwrap() as i64, 10, "the first byte comes back first");
+    check_int(second.unwrap() as i64, 20, "then the second");
+    check_int(third.unwrap() as i64, 30, "then the third");
+    check(ring.is_empty() == true, "and the ring is empty again");
+
+    # A capacity that is not a power of two is refused rather than rounded: a caller who asked for 100 and got 64 has a
+    # buffer that overflows at a rate they did not plan for.
+    check(RingBuffer.init(&RING_STORAGE, 10, 1).is_err() == true, "a non-power-of-two capacity is refused");
+    check(RingBuffer.init(&RING_STORAGE, 8, 0).is_err() == true, "a zero item size is refused");
+}
+
+func test_ring_overflow() {
+    var ring = RingBuffer.init(&RING_STORAGE, 8, 1).unwrap();
+
+    var i: u32 = 0;
+    while (i < 8) {
+        var ignored = push_byte(ring, i as u8);
+        i = i + 1;
+    }
+
+    check(ring.is_full() == true, "eight pushes fill an eight-slot ring");
+
+    # A ninth push must be refused and counted, not silently overwrite the oldest item: a dropped sample that nobody
+    # counts is a gap in the data that looks like a gap in reality.
+    var ninth = push_byte(ring, 99);
+    check(ninth == false, "a push into a full ring is refused");
+    check_int(ring.dropped as i64, 1, "and counted");
+
+    # The oldest item is still the oldest item, which is what proves nothing was overwritten.
+    var oldest = pop_byte(ring);
+    check_int(oldest.unwrap() as i64, 0, "the oldest byte is still the oldest");
+
+    # Wrap: push and pop enough to take the free-running counters past the capacity, then check the order holds.
+    var wrapped = RingBuffer.init(&RING_STORAGE, 4, 1).unwrap();
+    var round: u32 = 0;
+    while (round < 10) {
+        var ignored_push = push_byte(wrapped, (round + 100) as u8);
+        var ignored_pop = pop_byte(wrapped);
+        round = round + 1;
+    }
+
+    var ignored_final = push_byte(wrapped, 7);
+    var last = pop_byte(wrapped);
+    check_int(last.unwrap() as i64, 7, "the ring still works after the counters wrap");
+}
+
+# ── 2. checksums, against published values ───────────────────────────────
+func test_checksums() {
+    # Adler-32 of "Wikipedia" is 0x11E60398 — the example from the specification's own description.
+    var text: [u8; 9] = [87, 105, 107, 105, 112, 101, 100, 105, 97];
+    check_int(adler32(&text, 9) as i64, 0x11E60398, "Adler-32 of 'Wikipedia'");
+
+    # Adler-32 of the empty input is 1: the initial value of the first sum, and a value a wrong implementation returns
+    # as 0.
+    check_int(adler32(&text, 0) as i64, 1, "Adler-32 of nothing is 1");
+
+    # Fletcher-16 of "abcde" is 0xC8F0 — the worked example from the algorithm's description.
+    var fletcher: [u8; 5] = [97, 98, 99, 100, 101];
+    check_int(fletcher16(&fletcher, 5) as i64, 0xC8F0, "Fletcher-16 of 'abcde'");
+
+    # XOR-8 of a single byte is that byte, and of two equal bytes is zero — the property a parity byte relies on.
+    var one: [u8; 1] = [42];
+    check_int(xor8(&one, 1) as i64, 42, "XOR-8 of one byte");
+
+    var pair: [u8; 2] = [7, 7];
+    check_int(xor8(&pair, 2) as i64, 0, "XOR-8 of two equal bytes is zero");
+
+    # The width table is what stops a 16-bit checksum being compared as 32 bits, which fails every time.
+    check_int(checksum_bits(CHECK_FLETCHER16) as i64, 16, "Fletcher-16 is sixteen bits");
+    check_int(checksum_bits(CHECK_ADLER32) as i64, 32, "Adler-32 is thirty-two");
+    check_int(checksum_bits(CHECK_XOR8) as i64, 8, "XOR-8 is eight");
+}
+
+# ── 3. Luhn, against a published number ──────────────────────────────────
+func test_luhn() {
+    # 79927398713 is the worked example in the algorithm's description: it is valid.
+    var valid: [u8; 11] = [7, 9, 9, 2, 7, 3, 9, 8, 7, 1, 3];
+    check(luhn_valid(&valid, 11) == true, "79927398713 is valid");
+
+    # Change one digit and it must fail, which is the whole purpose.
+    var invalid: [u8; 11] = [7, 9, 9, 2, 7, 3, 9, 8, 7, 1, 4];
+    check(luhn_valid(&invalid, 11) == false, "a single wrong digit fails");
+
+    # The check digit computed for the first ten digits must be the one that makes the number valid.
+    var without_check: [u8; 10] = [7, 9, 9, 2, 7, 3, 9, 8, 7, 1];
+    check_int(luhn_check_digit(&without_check, 10) as i64, 3, "the check digit for 7992739871 is 3");
+
+    # A non-digit is rejected rather than coerced: a validator that accepts a typo is not a validator.
+    var with_letter: [u8; 4] = [1, 2, 250, 4];
+    check(luhn_valid(&with_letter, 4) == false, "a non-digit is rejected");
+}
+
+# ── 4. CSV reading ────────────────────────────────────────────────────────
+var CSV_SCRATCH: [u8; 64];
+
+func test_csv_reading() {
+    var text = "a,b,c\n1,2,3\n";
+    var bytes = text_bytes(text);
+    var reader = CsvReader.init(&bytes, text.len);
+
+    var first = next_field(reader, &CSV_SCRATCH, 64);
+    check(first.is_ok() == true, "the first field reads");
+    if (first.is_ok() == true) {
+        check(equals(first.unwrap().text(), "a") == true, "and is 'a'");
+        check(first.unwrap().is_last_in_row == false, "and is not the last in its row");
+    }
+
+    var ignored_b = next_field(reader, &CSV_SCRATCH, 64);
+    var ignored_c = next_field(reader, &CSV_SCRATCH, 64);
+    var third = next_field(reader, &CSV_SCRATCH, 64);
+
+    check(equals(third.unwrap().text(), "c") == true, "the third field is 'c'");
+    check(third.unwrap().is_last_in_row == true, "and ends the row");
+    check_int(reader.row as i64, 1, "the reader has moved to the second row");
+
+    # Measure without materialising: what a caller checks before allocating a table.
+    var measured = measure(CsvReader.init(&bytes, text.len));
+    check_int(measured.rows as i64, 2, "two rows are measured");
+    check_int(measured.columns as i64, 3, "three columns");
+}
+
+func test_csv_quoting() {
+    # A quoted field containing a comma and a doubled quote: `"a,""b"` is the value `a,"b`.
+    var text = "\"a,\"\"b\",plain\n";
+    var bytes = text_bytes(text);
+    var reader = CsvReader.init(&bytes, text.len);
+
+    var first = next_field(reader, &CSV_SCRATCH, 64);
+    check(first.is_ok() == true, "a quoted field reads");
+    if (first.is_ok() == true) {
+        var field = first.unwrap();
+        check(field.is_quoted == true, "and is marked as quoted");
+        check(equals(field.text(), "a,\"b") == true, "with the comma and the doubled quote decoded");
+    }
+
+    var second = next_field(reader, &CSV_SCRATCH, 64);
+    check(equals(second.unwrap().text(), "plain") == true, "the next field is unquoted");
+
+    # An unterminated quote is an error, not a guess: guessing is how every later column shifts by one.
+    var broken_text = "\"unterminated\n";
+    var broken_bytes = text_bytes(broken_text);
+    var broken = next_field(CsvReader.init(&broken_bytes, broken_text.len), &CSV_SCRATCH, 64);
+    check(broken.is_err() == true, "an unterminated quote is refused");
+
+    # CRLF is one line ending, not two.
+    var crlf_text = "x\r\ny\r\n";
+    var crlf_bytes = text_bytes(crlf_text);
+    var crlf = CsvReader.init(&crlf_bytes, crlf_text.len);
+    var first_x = next_field(crlf, &CSV_SCRATCH, 64);
+    check(equals(first_x.unwrap().text(), "x") == true, "a CRLF row reads as 'x'");
+    check_int(crlf.row as i64, 1, "and the row counter advanced once, not twice");
+}
+
+func test_csv_writing() {
+    var out: [u8; 128];
+    var writer = CsvWriter.init(&out, 128);
+
+    write_field(writer, "plain");
+    write_field(writer, "has,comma");
+    write_field(writer, "has\"quote");
+    end_row(writer);
+    write_field(writer, "next");
+    end_row(writer);
+
+    check(writer.overflowed == false, "the writer did not overflow");
+    var produced = str_from_raw(&out, writer.written);
+
+    # Only the fields that need quoting get quotes: quoting everything is valid and unreadable in a diff.
+    check(contains(produced, "plain,") == true, "a plain field is not quoted");
+    check(contains(produced, "\"has,comma\"") == true, "a field with a comma is quoted");
+    check(contains(produced, "\"has\"\"quote\"") == true, "and a quote is doubled");
+
+    # Round trip: what the writer produced, the reader must parse back to the same values.
+    var reader = CsvReader.init(&out, writer.written);
+    var first = next_field(reader, &CSV_SCRATCH, 64);
+    check(equals(first.unwrap().text(), "plain") == true, "the first field round-trips");
+
+    var second = next_field(reader, &CSV_SCRATCH, 64);
+    check(equals(second.unwrap().text(), "has,comma") == true, "the quoted field round-trips");
+
+    var third = next_field(reader, &CSV_SCRATCH, 64);
+    check(equals(third.unwrap().text(), "has\"quote") == true, "and the one containing a quote");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func text_bytes(text: &str) {
+    var bytes = Vec[u8].new();
+
+    var i: usize = 0;
+    while (i < text.len) {
+        var ignored = bytes.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return bytes;
+}
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

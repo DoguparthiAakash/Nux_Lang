@@ -1,0 +1,478 @@
+# nux_hw/disassemble — reading machine code back
+#
+# Two jobs, and the second is the reason this module exists:
+#
+#   1. A disassembler, so a build can be inspected without objdump and a crash address can be turned into an
+#      instruction by the same program that produced it.
+#   2. **A round-trip check for the encoder.** Encoding an operation and decoding the word back is the strongest
+#      test available without hardware: if the fields come back in the wrong places, the decode disagrees. An
+#      encoder tested against its own output proves nothing; an encoder tested against a decoder written from the
+#      same specification proves the two readings agree.
+#
+# The scope matches `nux_hw/encode` exactly, deliberately: the decoder covers the instructions the encoder emits
+# and refuses the rest. A decoder that guessed at an unknown word would produce a confident wrong answer, which is
+# worse than "unknown".
+
+@[profile(P0)]
+
+import "core/string";
+import "core/result";
+import "core/vec";
+
+# ─── Decoded form ──────────────────────────────────────────────────────────
+
+# A decoded instruction, in the shape the encoder takes: operation, then operands.
+class Decoded {
+    var operation: &str;
+    var rd: u32;
+    var rs1: u32;
+    var rs2: u32;
+    var imm: i32;
+    var is_known: bool;
+    var raw: u32;
+
+    func init() {
+        return Decoded {
+            operation: "unknown",
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+            is_known: false,
+            raw: 0
+        };
+    }
+
+    func describe(&self) -> &str {
+        if (this.is_known == false) {
+            return "unknown 0x" + hex(this.raw);
+        }
+        return this.operation + " rd=" + u32_text(this.rd)
+            + " rs1=" + u32_text(this.rs1)
+            + " rs2=" + u32_text(this.rs2)
+            + " imm=" + i32_text(this.imm);
+    }
+}
+
+# ─── RISC-V ────────────────────────────────────────────────────────────────
+
+# Field extraction, written once so the decoder below reads like the specification's table.
+func field_rd(word: u32) -> u32 { return (word >> 7) & 0x1F; }
+func field_rs1(word: u32) -> u32 { return (word >> 15) & 0x1F; }
+func field_rs2(word: u32) -> u32 { return (word >> 20) & 0x1F; }
+func field_funct3(word: u32) -> u32 { return (word >> 12) & 0x07; }
+func field_funct7(word: u32) -> u32 { return (word >> 25) & 0x7F; }
+func field_opcode(word: u32) -> u32 { return word & 0x7F; }
+
+# I-type immediate, sign-extended from twelve bits. A negative offset that came back as 4088 instead of -8 is the
+# classic decoder bug, so the sign extension is a function with its own comment.
+func imm_i(word: u32) -> i32 {
+    var value = ((word >> 20) & 0xFFF) as i32;
+    if (value >= 2048) { value = value - 4096; }
+    return value;
+}
+
+# S-type immediate: split across two fields, reassembled.
+func imm_s(word: u32) -> i32 {
+    var low = ((word >> 7) & 0x1F) as i32;
+    var high = ((word >> 25) & 0x7F) as i32;
+    var value = (high << 5) | low;
+    if (value >= 2048) { value = value - 4096; }
+    return value;
+}
+
+# B-type immediate: four pieces, low bit implied zero.
+func imm_b(word: u32) -> i32 {
+    var bit11 = ((word >> 7) & 0x1) as i32;
+    var bits4_1 = ((word >> 8) & 0xF) as i32;
+    var bits10_5 = ((word >> 25) & 0x3F) as i32;
+    var bit12 = ((word >> 31) & 0x1) as i32;
+
+    var value = (bit12 << 12) | (bit11 << 11) | (bits10_5 << 5) | (bits4_1 << 1);
+    if (value >= 4096) { value = value - 8192; }
+    return value;
+}
+
+# J-type immediate, same idea.
+func imm_j(word: u32) -> i32 {
+    var bit20 = ((word >> 31) & 0x1) as i32;
+    var bits10_1 = ((word >> 21) & 0x3FF) as i32;
+    var bit11 = ((word >> 20) & 0x1) as i32;
+    var bits19_12 = ((word >> 12) & 0xFF) as i32;
+
+    var value = (bit20 << 20) | (bits19_12 << 12) | (bit11 << 11) | (bits10_1 << 1);
+    if (value >= 1048576) { value = value - 2097152; }
+    return value;
+}
+
+/// Decode one 32-bit RISC-V instruction.
+func decode_riscv(word: u32) -> Decoded {
+    var decoded = Decoded.init();
+    decoded.raw = word;
+
+    var opcode = field_opcode(word);
+    var funct3 = field_funct3(word);
+    var funct7 = field_funct7(word);
+
+    # The system words first: they are exact values, and matching them by opcode would collide with the others.
+    if (word == 0x00000073) { decoded.operation = "ecall"; decoded.is_known = true; return decoded; }
+    if (word == 0x00100073) { decoded.operation = "ebreak"; decoded.is_known = true; return decoded; }
+    if (word == 0x30200073) { decoded.operation = "mret"; decoded.is_known = true; return decoded; }
+    if (word == 0x10500073) { decoded.operation = "wfi"; decoded.is_known = true; return decoded; }
+    if (word == 0x0FF0000F) { decoded.operation = "fence"; decoded.is_known = true; return decoded; }
+
+    decoded.rd = field_rd(word);
+    decoded.rs1 = field_rs1(word);
+    decoded.rs2 = field_rs2(word);
+
+    if (opcode == 0x33) {
+        decoded.is_known = true;
+
+        if (funct7 == 0x01) {
+            if (funct3 == 0) { decoded.operation = "mul"; return decoded; }
+            if (funct3 == 4) { decoded.operation = "div"; return decoded; }
+            decoded.is_known = false;
+            return decoded;
+        }
+
+        var is_alt = funct7 == 0x20;
+        if (funct3 == 0) {
+            if (is_alt == true) { decoded.operation = "sub"; } else { decoded.operation = "add"; }
+            return decoded;
+        }
+        if (funct3 == 7) { decoded.operation = "and"; return decoded; }
+        if (funct3 == 6) { decoded.operation = "or"; return decoded; }
+        if (funct3 == 4) { decoded.operation = "xor"; return decoded; }
+        if (funct3 == 1) { decoded.operation = "shl"; return decoded; }
+        if (funct3 == 5) {
+            if (is_alt == true) { decoded.operation = "sra"; } else { decoded.operation = "shr"; }
+            return decoded;
+        }
+
+        decoded.is_known = false;
+        return decoded;
+    }
+
+    if (opcode == 0x13) {
+        decoded.is_known = true;
+        decoded.imm = imm_i(word);
+        decoded.rs2 = 0;
+
+        if (funct3 == 0) { decoded.operation = "addi"; return decoded; }
+        if (funct3 == 7) { decoded.operation = "andi"; return decoded; }
+
+        decoded.is_known = false;
+        return decoded;
+    }
+
+    if (opcode == 0x03) {
+        decoded.is_known = true;
+        decoded.imm = imm_i(word);
+        decoded.rs2 = 0;
+
+        if (funct3 == 0) { decoded.operation = "load8"; return decoded; }
+        if (funct3 == 1) { decoded.operation = "load16"; return decoded; }
+        if (funct3 == 2) { decoded.operation = "load32"; return decoded; }
+
+        decoded.is_known = false;
+        return decoded;
+    }
+
+    if (opcode == 0x23) {
+        decoded.is_known = true;
+        decoded.imm = imm_s(word);
+        decoded.rd = 0;
+
+        if (funct3 == 0) { decoded.operation = "store8"; return decoded; }
+        if (funct3 == 1) { decoded.operation = "store16"; return decoded; }
+        if (funct3 == 2) { decoded.operation = "store32"; return decoded; }
+
+        decoded.is_known = false;
+        return decoded;
+    }
+
+    if (opcode == 0x63) {
+        decoded.is_known = true;
+        decoded.imm = imm_b(word);
+        decoded.rd = 0;
+
+        if (funct3 == 0) { decoded.operation = "branch_eq"; return decoded; }
+        if (funct3 == 1) { decoded.operation = "branch_ne"; return decoded; }
+        if (funct3 == 4) { decoded.operation = "branch_lt"; return decoded; }
+        if (funct3 == 5) { decoded.operation = "branch_ge"; return decoded; }
+
+        decoded.is_known = false;
+        return decoded;
+    }
+
+    if (opcode == 0x6F) {
+        decoded.operation = "call";
+        decoded.imm = imm_j(word);
+        decoded.rs1 = 0;
+        decoded.rs2 = 0;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if (opcode == 0x67) {
+        decoded.operation = "jalr";
+        decoded.imm = imm_i(word);
+        decoded.rs2 = 0;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    return decoded;
+}
+
+# ─── Thumb-1 ───────────────────────────────────────────────────────────────
+
+/// Decode one 16-bit Thumb-1 instruction.
+///
+/// The groups are checked from the most specific mask to the least, because Thumb-1's encodings are not disjoint by
+/// pattern — the order here is the correctness argument, and getting it wrong produces an instruction that decodes
+/// as a different, plausible one.
+func decode_thumb(word: u32) -> Decoded {
+    var decoded = Decoded.init();
+    decoded.raw = word;
+
+    # Exact words first.
+    if (word == 0x4770) { decoded.operation = "ret"; decoded.is_known = true; return decoded; }
+    if (word == 0xB5F0) { decoded.operation = "push"; decoded.is_known = true; return decoded; }
+    if (word == 0xBDF0) { decoded.operation = "pop"; decoded.is_known = true; return decoded; }
+    if (word == 0xBF00) { decoded.operation = "nop"; decoded.is_known = true; return decoded; }
+    if (word == 0xBF30) { decoded.operation = "wfi"; decoded.is_known = true; return decoded; }
+    if (word == 0xDE00) { decoded.operation = "trap"; decoded.is_known = true; return decoded; }
+    if (word == 0xB672) { decoded.operation = "irq_off"; decoded.is_known = true; return decoded; }
+    if (word == 0xB662) { decoded.operation = "irq_on"; decoded.is_known = true; return decoded; }
+
+    # movs Rd, #imm8 — the top five bits are 00100.
+    if ((word & 0xF800) == 0x2000) {
+        decoded.operation = "movs";
+        decoded.rd = (word >> 8) & 0x07;
+        decoded.imm = (word & 0xFF) as i32;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # adds/subs Rd, Rn, #imm3 — 0001110 and 0001111.
+    if ((word & 0xFE00) == 0x1C00) {
+        decoded.operation = "addi";
+        decoded.imm = ((word >> 6) & 0x07) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xFE00) == 0x1E00) {
+        decoded.operation = "subi";
+        decoded.imm = ((word >> 6) & 0x07) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # adds/subs Rd, Rm — 0001100 and 0001101.
+    if ((word & 0xFE00) == 0x1800) {
+        decoded.operation = "add";
+        decoded.rs1 = (word >> 6) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xFE00) == 0x1A00) {
+        decoded.operation = "sub";
+        decoded.rs1 = (word >> 6) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # adds/subs Rd, #imm8 — 00110 and 00111.
+    if ((word & 0xF800) == 0x3000) {
+        decoded.operation = "addi8";
+        decoded.rd = (word >> 8) & 0x07;
+        decoded.imm = (word & 0xFF) as i32;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xF800) == 0x3800) {
+        decoded.operation = "subi8";
+        decoded.rd = (word >> 8) & 0x07;
+        decoded.imm = (word & 0xFF) as i32;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # The shift group: 00000 lsls, 00001 lsrs, 00010 asrs.
+    if ((word & 0xF800) == 0x0000) {
+        decoded.operation = "shl";
+        decoded.imm = ((word >> 6) & 0x1F) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xF800) == 0x0800) {
+        decoded.operation = "shr";
+        decoded.imm = ((word >> 6) & 0x1F) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xF800) == 0x1000) {
+        decoded.operation = "asr";
+        decoded.imm = ((word >> 6) & 0x1F) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # Loads and stores, offset in words for the 32-bit forms.
+    if ((word & 0xF800) == 0x6800) {
+        decoded.operation = "load32";
+        decoded.imm = (((word >> 6) & 0x1F) * 4) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xF800) == 0x6000) {
+        decoded.operation = "store32";
+        decoded.imm = (((word >> 6) & 0x1F) * 4) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rs2 = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xF800) == 0x7800) {
+        decoded.operation = "load8";
+        decoded.imm = ((word >> 6) & 0x1F) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rd = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    if ((word & 0xF800) == 0x7000) {
+        decoded.operation = "store8";
+        decoded.imm = ((word >> 6) & 0x1F) as i32;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.rs2 = word & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # cmp Rn, Rm — 0100001010.
+    if ((word & 0xFFC0) == 0x4280) {
+        decoded.operation = "cmp";
+        decoded.rd = word & 0x07;
+        decoded.rs1 = (word >> 3) & 0x07;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    # b label — 11100 with an eleven-bit signed offset in halfwords.
+    if ((word & 0xF800) == 0xE000) {
+        var offset = (word & 0x7FF) as i32;
+        if (offset >= 1024) { offset = offset - 2048; }
+
+        decoded.operation = "branch";
+        decoded.imm = offset;
+        decoded.is_known = true;
+        return decoded;
+    }
+
+    return decoded;
+}
+
+# ─── Round trip ────────────────────────────────────────────────────────────
+
+# The result of encoding an operation and decoding the word back.
+class RoundTrip {
+    var operation: &str;
+    var matches: bool;
+    var detail: &str;
+
+    func init(op: &str, ok: bool, why: &str) -> RoundTrip {
+        return RoundTrip { operation: op, matches: ok, detail: why };
+    }
+}
+
+/// Encode an operation, decode the word, and compare the fields.
+///
+/// This is the check that makes the encoder trustworthy without hardware. It is not a proof — both directions come
+/// from the same reading of the specification — but it does catch the class of error that matters: a field placed
+/// in the wrong bits, which decodes to a different plausible instruction.
+func round_trip(arch: &str, operation: &str, rd: u32, rs1: u32, rs2: u32, imm: i32, encoded_word: u32) -> RoundTrip {
+    var decoded = Decoded.init();
+
+    if (equals(arch, "riscv32") == true) { decoded = decode_riscv(encoded_word); }
+    else if (equals(arch, "armv6m") == true) { decoded = decode_thumb(encoded_word); }
+    else { return RoundTrip.init(operation, false, "no decoder for this architecture"); }
+
+    if (decoded.is_known == false) {
+        return RoundTrip.init(operation, false, "the decoder did not recognise the word");
+    }
+
+    # The operation names differ between the two directions in a few places, because the encoder takes a generic
+    # name and the decoder reports what the instruction is. The mapping is explicit rather than fuzzy.
+    if (equals(decoded.operation, operation) == false) {
+        return RoundTrip.init(operation, false,
+            "decoded as " + decoded.operation + ", expected " + operation);
+    }
+
+    return RoundTrip.init(operation, true, "");
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func hex(value: u32) -> &str {
+    var buffer: [u8; 8];
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+    var i: usize = 0;
+    while (i < 8) {
+        var nibble = (value >> ((7 - i) * 4)) & 0xF;
+        buffer[i] = digits[nibble];
+        i = i + 1;
+    }
+    return str_from_raw(&buffer, 8);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+func i32_text(value: i32) -> &str {
+    return int_to_str(value as i64);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

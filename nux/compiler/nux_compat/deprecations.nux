@@ -1,0 +1,293 @@
+# nux_compat/deprecations — old names keep working
+#
+# Editions protect the *syntax* of old code; this protects its *vocabulary*. When a
+# library function is renamed or moved — `std/io::println` becoming `nuxstd/core/io`'s
+# `println`, `String.from` becoming `String.from_str` — the old name keeps resolving, with
+# a warning that says what to write instead.
+#
+# The rules, and they are the difference between a deprecation and a break:
+#
+#   1. **A deprecated name always keeps its behaviour.** Not "usually"; always. A
+#      deprecation that changes semantics is a removal wearing a warning.
+#   2. **Removal is an edition boundary, never a release.** A name is removed only when a
+#      new edition exists that does not have it, so a module pinned to the old edition
+#      keeps compiling.
+#   3. **Nothing is removed silently.** `nux compat` lists every deprecated name a file
+#      uses, and the support bundle carries the same list.
+#
+# There is no `removed_in` date on any entry here today, and that is deliberate: nothing
+# has been removed, and adding the field before there is something to put in it would be
+# the kind of empty promise this project tries not to make.
+
+@[profile(P0)]
+
+import "core/string";
+import "core/vec";
+
+# ─── Entry ─────────────────────────────────────────────────────────────────
+
+class Deprecation {
+    var old_name: &str;
+    var new_name: &str;         # empty when the name has no replacement
+    var since_edition: u32;
+    var reason: &str;
+    var is_removed: bool;       # true once no edition accepts it any more
+
+    func init(old: &str, new_name: &str, since: u32, why: &str) {
+        return Deprecation {
+            old_name: old,
+            new_name: new_name,
+            since_edition: since,
+            reason: why,
+            is_removed: false
+        };
+    }
+
+    # The line a warning prints. Names the replacement and the edition that introduced it,
+    # because "deprecated" without "use this instead" is a message people learn to ignore.
+    func message(&self) -> &str {
+        if (self.new_name.len == 0) {
+            return self.old_name + " is deprecated (since edition "
+                + year_text(self.since_edition) + "): " + self.reason;
+        }
+        return self.old_name + " is deprecated (since edition "
+            + year_text(self.since_edition) + "): " + self.reason
+            + "; use " + self.new_name + " instead";
+    }
+}
+
+# The table. Every entry is a promise that the old name still works, so an entry is only
+# added when the shim behind it exists.
+func table() {
+    var list = Vec[Deprecation].new();
+
+    # Library reorganisation: lib/std was the original library; lib/nuxstd replaced it
+    # because eleven of std's modules depended on the Rust and C runtime.
+    var ignored = list.push(Deprecation.init(
+        "std/io::print", "nuxstd/core/io::print", 2026,
+        "lib/std depends on the old runtime; nuxstd is pure Nux"));
+
+    ignored = list.push(Deprecation.init(
+        "std/io::println", "nuxstd/core/io::println", 2026,
+        "lib/std depends on the old runtime; nuxstd is pure Nux"));
+
+    ignored = list.push(Deprecation.init(
+        "std/mem::alloc", "nuxstd/core/mem::alloc", 2026,
+        "the allocator moved, and now reports failure instead of returning null"));
+
+    ignored = list.push(Deprecation.init(
+        "std/string::String::from", "nuxstd/core/string::String::from", 2026,
+        "String.from now returns Result, because allocation can fail"));
+
+    # Language-level renames that the resolver rewrites.
+    ignored = list.push(Deprecation.init(
+        "print_int", "print", 2026,
+        "the interpreter's integer printer is not part of the language"));
+
+    ignored = list.push(Deprecation.init(
+        "Vec::new_len", "Vec::with_capacity", 2026,
+        "the old name implied the length was set, which it never was"));
+
+    # A name with no replacement: the behaviour is gone, and the message says so rather than
+    # pointing at something that does not do the same thing.
+    ignored = list.push(Deprecation.init(
+        "runtime::gc_collect", "", 2026,
+        "there is no garbage collector; free explicitly, or use an arena"));
+
+    return list;
+}
+
+# ─── Lookup ────────────────────────────────────────────────────────────────
+
+func find(name: &str) -> Deprecation {
+    var all = table();
+    var i: usize = 0;
+    while (i < all.length()) {
+        var entry = all.get(i);
+        if (equals(entry.old_name, name) == true) { return entry; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The current name for a possibly-deprecated one. Returns the input unchanged when it is
+# not deprecated, so this is safe to call on every name the resolver sees.
+func resolve(name: &str) -> &str {
+    var entry = find(name);
+    if (entry == 0) { return name; }
+    if (entry.new_name.len == 0) { return name; }
+    return entry.new_name;
+}
+
+func is_deprecated(name: &str) -> bool {
+    return find(name) != 0;
+}
+
+# Would this name fail to resolve in the given edition? Only true for a removed entry in an
+# edition at or past its removal — which, today, is nothing.
+func is_unavailable(name: &str, edition_year: u32) -> bool {
+    var entry = find(name);
+    if (entry == 0) { return false; }
+    if (entry.is_removed == false) { return false; }
+    return edition_year >= (entry.since_edition + 2);
+}
+
+# ─── Usage scan ────────────────────────────────────────────────────────────
+
+class Usage {
+    var name: &str;
+    var replacement: &str;
+    var line: u32;
+
+    func init(n: &str, r: &str, l: u32) {
+        return Usage { name: n, replacement: r, line: l };
+    }
+}
+
+# Find deprecated names in a source file, with line numbers.
+#
+# A word-boundary scan, not a parse: `nux compat` has to work on a file that may not
+# compile — that is precisely when someone runs it.
+func scan(text: &str) -> Vec[Usage] {
+    var found = Vec[Usage].new();
+    var all = table();
+    var line: u32 = 1;
+
+    var i: usize = 0;
+    while (i < text.len) {
+        var byte = text.byte_at(i);
+
+        if (byte == 10) {
+            line = line + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # Skip comments and strings, so a mention in prose is not a usage.
+        if (byte == 35) {
+            while (i < text.len && text.byte_at(i) != 10) { i = i + 1; }
+            continue;
+        }
+        if (byte == 34) {
+            i = i + 1;
+            while (i < text.len && text.byte_at(i) != 34) {
+                if (text.byte_at(i) == 92) { i = i + 1; }
+                i = i + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+
+        if (is_word_start(byte) == true) {
+            var start = i;
+            while (i < text.len && is_word_byte(text.byte_at(i)) == true) { i = i + 1; }
+            var word = slice(text, start, i);
+
+            var k: usize = 0;
+            while (k < all.length()) {
+                var entry = all.get(k);
+                # Match on the last path component, so `std/io::print` is found by the
+                # token `print` as well as by its full name.
+                if (equals(word, entry.old_name) == true
+                    || ends_with(entry.old_name, word) == true) {
+                    var ignored = found.push(Usage.init(entry.old_name, entry.new_name, line));
+                    break;
+                }
+                k = k + 1;
+            }
+            continue;
+        }
+
+        i = i + 1;
+    }
+    return found;
+}
+
+# Print the scan result the way `nux compat` does: one line per usage, then a summary.
+func report(usages, edition_year: u32) {
+    if (usages.length() == 0) {
+        print("compat: no deprecated names in use\n");
+        return;
+    }
+
+    var i: usize = 0;
+    while (i < usages.length()) {
+        var usage = usages.get(i);
+        print("warning: line ");
+        print(u32_text(usage.line));
+        print(": ");
+        if (usage.replacement.len == 0) {
+            print(usage.name);
+            print(" is deprecated and has no replacement\n");
+        } else {
+            print(usage.name);
+            print(" -> ");
+            print(usage.replacement);
+            print("\n");
+        }
+        i = i + 1;
+    }
+
+    print("\n");
+    print(u32_text(usages.length() as u32));
+    print(" deprecated name(s); all of them still work in edition ");
+    print(year_text(edition_year));
+    print("\n");
+    return;
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func is_word_start(byte: u8) -> bool {
+    if (byte >= 97 && byte <= 122) { return true; }
+    if (byte >= 65 && byte <= 90) { return true; }
+    return byte == 95;
+}
+
+func is_word_byte(byte: u8) -> bool {
+    if (is_word_start(byte) == true) { return true; }
+    return byte >= 48 && byte <= 57;
+}
+
+func ends_with(text: &str, suffix: &str) -> bool {
+    if (suffix.len > text.len) { return false; }
+    var offset = text.len - suffix.len;
+    var i: usize = 0;
+    while (i < suffix.len) {
+        if (text.byte_at(offset + i) != suffix.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func year_text(year: u32) -> &str {
+    return u32_to_str(year);
+}
+
+func u32_text(value: u32) -> &str {
+    return u32_to_str(value);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;

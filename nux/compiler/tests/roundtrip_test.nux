@@ -1,0 +1,361 @@
+# roundtrip_test.nux — encode, decode, compare, and resolve a driver from a description
+#
+# Two things are tested here, and both are about the same claim: that hardware described as data is enough.
+#
+#   1. The encoder and the decoder agree. Encoding an operation and decoding the word back catches a field in the
+#      wrong bits, which is the one bug a hand-written encoder actually makes.
+#   2. A driver resolves itself from a machine description, by field name, so the same code drives a different
+#      part without changing.
+#
+#   nux run nux/compiler/tests/roundtrip_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_hw/descriptor";
+import "nux_hw/encode";
+import "nux_hw/disassemble";
+import "nux_hw/driver_uart";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("round-trip suite\n");
+
+    test_riscv_decode();
+    test_riscv_immediates();
+    test_thumb_decode();
+    test_thumb_immediates();
+    test_roundtrip();
+    test_driver_resolution();
+    test_driver_failures();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── 1. RISC-V: the words from the encoder test decode to the same operations ─
+func test_riscv_decode() {
+    # add x1, x2, x3 = 0x003100B3
+    var add = decode_riscv(0x003100B3);
+    check(add.is_known == true, "0x003100B3 is recognised");
+    check(equals(add.operation, "add") == true, "and decodes as add");
+    check_int(add.rd as i64, 1, "with rd 1");
+    check_int(add.rs1 as i64, 2, "rs1 2");
+    check_int(add.rs2 as i64, 3, "rs2 3");
+
+    # sub differs only in funct7.
+    var sub = decode_riscv(0x403100B3);
+    check(equals(sub.operation, "sub") == true, "the sub word decodes as sub");
+
+    # The M extension.
+    var mul = decode_riscv(rv_mul(5, 6, 7));
+    check(equals(mul.operation, "mul") == true, "a mul word decodes as mul");
+    var div = decode_riscv(rv_div(5, 6, 7));
+    check(equals(div.operation, "div") == true, "a div word decodes as div");
+
+    # The system words are exact.
+    check(equals(decode_riscv(0x00100073).operation, "ebreak") == true, "ebreak decodes");
+    check(equals(decode_riscv(0x10500073).operation, "wfi") == true, "wfi decodes");
+
+    # An unrecognised word is reported as unknown rather than guessed at.
+    var unknown = decode_riscv(0xFFFFFFFF);
+    check(unknown.is_known == false, "an unrecognised word is reported unknown");
+}
+
+# ── 2. immediates survive the trip, including the sign ───────────────────
+func test_riscv_immediates() {
+    # addi x1, x2, 5
+    var positive = decode_riscv(rv_addi(1, 2, 5));
+    check_int(positive.imm as i64, 5, "a positive immediate decodes");
+
+    # addi x1, x2, -1: the sign extension is the part that is usually wrong.
+    var negative = decode_riscv(rv_addi(1, 2, -1));
+    check_int(negative.imm as i64, -1, "a negative immediate decodes as -1, not 4095");
+
+    # The largest negative and positive twelve-bit values.
+    check_int(decode_riscv(rv_addi(1, 2, -2048)).imm as i64, -2048, "-2048 survives");
+    check_int(decode_riscv(rv_addi(1, 2, 2047)).imm as i64, 2047, "2047 survives");
+
+    # A store offset, which is split across two fields.
+    check_int(decode_riscv(rv_sw(5, 6, 100)).imm as i64, 100, "a store offset reassembles");
+    check_int(decode_riscv(rv_sw(5, 6, -4)).imm as i64, -4, "and a negative store offset");
+
+    # A branch offset, scrambled into four pieces.
+    check_int(decode_riscv(rv_beq(1, 2, 8)).imm as i64, 8, "a branch offset reassembles");
+    check_int(decode_riscv(rv_beq(1, 2, -8)).imm as i64, -8, "and a backward branch offset");
+
+    # A jump offset.
+    check_int(decode_riscv(rv_jal(1, 16)).imm as i64, 16, "a jump offset reassembles");
+}
+
+# ── 3. Thumb-1 decoding ──────────────────────────────────────────────────
+func test_thumb_decode() {
+    # movs r0, #1 = 0x2001
+    var movs = decode_thumb(0x2001);
+    check(equals(movs.operation, "movs") == true, "0x2001 decodes as movs");
+    check_int(movs.rd as i64, 0, "with rd 0");
+    check_int(movs.imm as i64, 1, "and immediate 1");
+
+    # adds r0, r1 = 0x1840
+    var adds = decode_thumb(0x1840);
+    check(equals(adds.operation, "add") == true, "0x1840 decodes as add");
+    check_int(adds.rd as i64, 0, "rd 0");
+    check_int(adds.rs1 as i64, 1, "source register 1");
+
+    # subs r0, r1 = 0x1A40
+    check(equals(decode_thumb(0x1A40).operation, "sub") == true, "0x1A40 decodes as sub");
+
+    # cmp r0, r1 = 0x4288
+    var cmp = decode_thumb(0x4288);
+    check(equals(cmp.operation, "cmp") == true, "0x4288 decodes as cmp");
+    check_int(cmp.rs1 as i64, 1, "with the compared register");
+
+    # The exact words.
+    check(equals(decode_thumb(0x4770).operation, "ret") == true, "bx lr decodes as ret");
+    check(equals(decode_thumb(0xB5F0).operation, "push") == true, "push decodes");
+    check(equals(decode_thumb(0xBF30).operation, "wfi") == true, "wfi decodes");
+    check(equals(decode_thumb(0xDE00).operation, "trap") == true, "udf decodes as trap");
+    check(equals(decode_thumb(0xB672).operation, "irq_off") == true, "cpsid decodes");
+}
+
+# ── 4. Thumb immediates and scaled offsets ───────────────────────────────
+func test_thumb_immediates() {
+    # ldr r0, [r1, #4] = 0x6848: the stored field is the word offset, the decoded value is bytes.
+    var load = decode_thumb(0x6848);
+    check(equals(load.operation, "load32") == true, "0x6848 decodes as a word load");
+    check_int(load.imm as i64, 4, "and the offset is four bytes, not one word");
+
+    # lsls r0, r1, #2 = 0x0088
+    var shift = decode_thumb(0x0088);
+    check(equals(shift.operation, "shl") == true, "0x0088 decodes as a shift");
+    check_int(shift.imm as i64, 2, "with shift amount 2");
+
+    # b +2 = 0xE002, and a backward branch.
+    check_int(decode_thumb(0xE002).imm as i64, 2, "a forward branch offset");
+    check_int(decode_thumb(thumb_b(-2) as u32).imm as i64, -2, "a backward branch offset");
+}
+
+# ── 5. the round-trip helper ─────────────────────────────────────────────
+func test_roundtrip() {
+    # Encode, decode, compare — for a handful of operations on both architectures.
+    var add = encode("riscv32", "add", 1, 2, 3, 0);
+    check(add.is_ok() == true, "riscv add encodes");
+    if (add.is_ok() == true) {
+        var result = round_trip("riscv32", "add", 1, 2, 3, 0, add.unwrap().words.get(0));
+        check(result.matches == true, "and round-trips through the decoder");
+    }
+
+    var sub = encode("riscv32", "sub", 4, 5, 6, 0);
+    if (sub.is_ok() == true) {
+        var result = round_trip("riscv32", "sub", 4, 5, 6, 0, sub.unwrap().words.get(0));
+        check(result.matches == true, "sub round-trips");
+    }
+
+    var thumb_add = encode("armv6m", "add", 0, 1, 0, 0);
+    if (thumb_add.is_ok() == true) {
+        var result = round_trip("armv6m", "add", 0, 1, 0, 0, thumb_add.unwrap().words.get(0));
+        check(result.matches == true, "thumb add round-trips");
+    }
+
+    # A deliberate mismatch must be reported, not passed: if this said "matches", the helper would be worthless.
+    var mismatched = round_trip("riscv32", "sub", 1, 2, 3, 0, rv_add(1, 2, 3));
+    check(mismatched.matches == false, "an add word does not match an expected sub");
+}
+
+# ── 6. a driver resolved from a description ──────────────────────────────
+func uart_machine(status_name: &str, data_name: &str) {
+    var machine = MachineDescription.init("test", "armv6m");
+    machine.clock_hz = 1000000;
+    machine.vector_count = 16;
+
+    var ignored_flash = machine.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x00000000, 65536, "flash", false, true));
+    var ignored_ram = machine.add_region(
+        MemoryRegion.init(REGION_RAM, 0x20000000, 8192, "ram", true, false));
+    var ignored_periph = machine.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x40000000, 65536, "peripherals", false, false));
+
+    var uart = PeripheralSpec.init("uart", 0x40004000, 4);
+
+    var status = RegisterSpec.init(status_name, 0x00, 32, 0);
+    var ignored_ready = status.add_field("READY", 0x01, 0);
+    var ignored_added = uart.add(status);
+
+    var data = RegisterSpec.init(data_name, 0x04, 32, 1);
+    var ignored_data = uart.add(data);
+
+    var ignored_uart = machine.add_peripheral(uart);
+    return machine;
+}
+
+func test_driver_resolution() {
+    # A part whose registers are named STATUS and DATA.
+    var first = uart_machine("STATUS", "DATA");
+    var opened = open(first, "uart");
+
+    check(opened.is_ok() == true, "the driver resolves a described uart");
+    if (opened.is_ok() == true) {
+        var driver = opened.unwrap();
+        check_int(driver.base as i64, 0x40004000, "the base comes from the description");
+        check_int(driver.status_offset as i64, 0x00, "the status offset comes from the description");
+        check_int(driver.data_offset as i64, 0x04, "the data offset comes from the description");
+        check_int(driver.ready_mask as i64, 0x01, "the ready mask comes from the field");
+        check(driver.is_ready_high == true, "READY is active high");
+        check(driver.is_open() == true, "and the driver reports itself open");
+    }
+
+    # The same driver, a part that names its registers differently: STM32-style.
+    var second = uart_machine("SR", "DR");
+    var second_opened = open(second, "uart");
+    check(second_opened.is_ok() == true, "a differently named uart also resolves");
+
+    # And a part whose status field is called TXE rather than READY.
+    var third = uart_machine("STATUS", "TXBUF");
+    var third_opened = open(third, "uart");
+    check(third_opened.is_ok() == true, "a TXBUF data register resolves");
+}
+
+# ── 7. the failures name what was missing ────────────────────────────────
+func test_driver_failures() {
+    var machine = uart_machine("STATUS", "DATA");
+
+    # No such peripheral.
+    var missing = open(machine, "usart2");
+    check(missing.is_err() == true, "an unknown peripheral is refused");
+    if (missing.is_err() == true) {
+        check(contains(missing.unwrap_err(), "usart2") == true, "the error names the peripheral asked for");
+    }
+
+    # A peripheral with no ready field: the description cannot be used, and the error says what was looked for.
+    var bad = MachineDescription.init("bad", "armv6m");
+    bad.clock_hz = 1000000;
+    var ignored_flash = bad.add_region(
+        MemoryRegion.init(REGION_FLASH, 0x00000000, 65536, "flash", false, true));
+    var ignored_periph = bad.add_region(
+        MemoryRegion.init(REGION_PERIPHERAL, 0x40000000, 65536, "peripherals", false, false));
+
+    var peripheral = PeripheralSpec.init("uart", 0x40004000, 0);
+    var register = RegisterSpec.init("DATA", 0x00, 32, 1);
+    var ignored_register = peripheral.add(register);
+    var ignored_peripheral = bad.add_peripheral(peripheral);
+
+    var no_ready = open(bad, "uart");
+    check(no_ready.is_err() == true, "a uart with no ready field is refused");
+    if (no_ready.is_err() == true) {
+        check(contains(no_ready.unwrap_err(), "ready field") == true,
+            "the error says which field it looked for");
+    }
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func contains(haystack: &str, needle: &str) -> bool {
+    if (needle.len > haystack.len) { return false; }
+
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        var matched = true;
+        var j: usize = 0;
+        while (j < needle.len) {
+            if (haystack.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func equals(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

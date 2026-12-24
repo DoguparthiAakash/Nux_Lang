@@ -1,0 +1,324 @@
+# sim_test.nux — running the bytes, with answers that can be checked by hand
+#
+# The simulator exists so that "it compiles" can become "it computes". Its tests are therefore arithmetic with known
+# answers, plus the failure modes that a simulator must not paper over: an undefined instruction, a store outside
+# memory, a program that never ends.
+#
+#   nux run nux/compiler/tests/sim_test.nux
+
+@[profile(P0)]
+
+import "core/vec";
+import "core/string";
+import "nux_hw/encode";
+import "nux_hw/sim";
+import "nux_lower/mir";
+import "nux_codegen/emit";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func check_int(actual: i64, expected: i64, name: &str) {
+    if (actual == expected) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print(" (expected ");
+    print_int(expected);
+    print(", got ");
+    print_int(actual);
+    print(")\n");
+    return;
+}
+
+func main() -> i32 {
+    print("simulator suite\n");
+
+    test_arithmetic();
+    test_memory();
+    test_loop();
+    test_division_by_zero();
+    test_budget();
+    test_traps();
+    test_emitted_code_runs();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
+
+# ── helpers ───────────────────────────────────────────────────────────────
+
+# A program is a list of instruction words, loaded at a base address.
+func program_of(words) {
+    var bytes = Vec[u8].new();
+
+    var i: usize = 0;
+    while (i < words.length()) {
+        var word = words.get(i);
+        var ignored_1 = bytes.push((word & 0xFF) as u8);
+        var ignored_2 = bytes.push(((word >> 8) & 0xFF) as u8);
+        var ignored_3 = bytes.push(((word >> 16) & 0xFF) as u8);
+        var ignored_4 = bytes.push(((word >> 24) & 0xFF) as u8);
+        i = i + 1;
+    }
+    return bytes;
+}
+
+func simulate(words, max_steps: u32) {
+    var simulator = Simulator.init();
+    simulator.load(program_of(words), 0x1000, 4096);
+    simulator.pc = 0x1000;
+    var ignored = simulator.run(max_steps);
+    return simulator;
+}
+
+# ── 1. arithmetic, checked by hand ───────────────────────────────────────
+func test_arithmetic() {
+    # addi x1, x0, 5      -> x1 = 5
+    # addi x2, x1, 3      -> x2 = 8
+    # add  x3, x1, x2     -> x3 = 13
+    # sub  x4, x2, x1     -> x4 = 3
+    # ebreak
+    var words = Vec[u32].new();
+    var ignored = words.push(rv_addi(1, 0, 5));
+    ignored = words.push(rv_addi(2, 1, 3));
+    ignored = words.push(rv_add(3, 1, 2));
+    ignored = words.push(rv_sub(4, 2, 1));
+    ignored = words.push(rv_ebreak());
+
+    var simulator = simulate(words, 100);
+
+    check_int(simulator.stop_reason as i64, STOP_HALTED as i64, "the program halts at ebreak");
+    check_int(simulator.read_reg(1) as i64, 5, "x1 is 5");
+    check_int(simulator.read_reg(2) as i64, 8, "x2 is 8");
+    check_int(simulator.read_reg(3) as i64, 13, "x3 is 13");
+    check_int(simulator.read_reg(4) as i64, 3, "x4 is 3");
+    check_int(simulator.instructions as i64, 4, "four instructions executed, not five");
+
+    # x0 must stay zero: a simulator that lets x0 be written corrupts every computation that uses it as a sink.
+    ignored = words.push(rv_addi(0, 0, 99));
+    var second = simulate(words, 100);
+    check_int(second.read_reg(0) as i64, 0, "x0 stays zero");
+}
+
+# ── 2. memory round trip ─────────────────────────────────────────────────
+func test_memory() {
+    # addi x1, x0, 64     -> x1 = 64 (an address inside the loaded region)
+    # addi x2, x0, 1234   -> x2 = 1234
+    # sw   x2, 0(x1)      -> store
+    # lw   x3, 0(x1)      -> x3 = 1234
+    # ebreak
+    var words = Vec[u32].new();
+    var ignored = words.push(rv_addi(1, 0, 64));
+    ignored = words.push(rv_addi(2, 0, 1234));
+    ignored = words.push(rv_sw(2, 1, 0));
+    ignored = words.push(rv_lw(3, 1, 0));
+    ignored = words.push(rv_ebreak());
+
+    var simulator = simulate(words, 100);
+
+    check_int(simulator.stop_reason as i64, STOP_HALTED as i64, "the memory program halts");
+    check_int(simulator.read_reg(3) as i64, 1234, "the value comes back through memory");
+}
+
+# ── 3. a loop, which is where a simulator earns its keep ─────────────────
+func test_loop() {
+    # Sum 1..5 in a loop. The offsets are computed by hand from the instruction layout, which is why the arithmetic is
+    # spelled out: each branch offset is the number of bytes between the branch and its target.
+    #
+    #  0: addi x1, x0, 0      sum = 0
+    #  4: addi x2, x0, 5      counter = 5
+    #  8: add  x1, x1, x2     sum += counter      <- loop
+    # 12: addi x2, x2, -1     counter -= 1
+    # 16: bne  x2, x0, -8     if counter != 0, back to 8
+    # 20: ebreak
+    var words = Vec<u32>.new();
+    var ignored = words.push(rv_addi(1, 0, 0));
+    ignored = words.push(rv_addi(2, 0, 5));
+    ignored = words.push(rv_add(1, 1, 2));
+    ignored = words.push(rv_addi(2, 2, -1));
+    ignored = words.push(rv_bne(2, 0, -8));
+    ignored = words.push(rv_ebreak());
+
+    var simulator = simulate(words, 200);
+
+    check_int(simulator.stop_reason as i64, STOP_HALTED as i64, "the loop terminates");
+    check_int(simulator.read_reg(1) as i64, 15, "the sum of 1..5 is 15");
+    check_int(simulator.branches_taken as i64, 5, "five branches were taken");
+
+    # The loop runs 1 + 1 + 5*3 + 1 instructions: two setup, three per iteration, one ebreak.
+    check_int(simulator.instructions as i64, 19, "and nineteen instructions were executed");
+}
+
+# ── 4. division by zero follows the specification ────────────────────────
+func test_division_by_zero() {
+    # addi x1, x0, 10
+    # addi x2, x0, 0
+    # div  x3, x1, x2
+    # ebreak
+    var words = Vec[u32].new();
+    var ignored = words.push(rv_addi(1, 0, 10));
+    ignored = words.push(rv_addi(2, 0, 0));
+    ignored = words.push(rv_div(3, 1, 2));
+    ignored = words.push(rv_ebreak());
+
+    var simulator = simulate(words, 100);
+
+    # The RISC-V specification says all ones, and the simulator follows the specification rather than whatever the
+    # host language does with a division by zero.
+    check_int(simulator.read_reg(3) as i64, 0xFFFFFFFF, "division by zero produces all ones");
+}
+
+# ── 5. a program that never ends is stopped by the budget ────────────────
+func test_budget() {
+    # jal x0, 0 — an infinite loop, which is the shape of a program that hangs.
+    var words = Vec[u32].new();
+    var ignored = words.push(rv_jal(0, 0));
+
+    var simulator = simulate(words, 50);
+
+    check_int(simulator.stop_reason as i64, STOP_BUDGET as i64, "the budget stops an infinite loop");
+    check_int(simulator.instructions as i64, 50, "and the step count is exact");
+    check(simulator.stop_detail.len > 0, "with a reason, not just a stop");
+}
+
+# ── 6. undefined instructions and bad stores trap ────────────────────────
+func test_traps() {
+    # 0xFFFFFFFF is not an instruction. Executing it as a nop would let a wrong encoding pass every test.
+    var words = Vec<u32>.new();
+    var ignored = words.push(0xFFFFFFFF);
+
+    var simulator = simulate(words, 10);
+    check_int(simulator.stop_reason as i64, STOP_TRAP as i64, "an undefined word traps");
+
+    # A store far outside the loaded memory.
+    var store_words = Vec<u32>.new();
+    var ignored_store = store_words.push(rv_addi(1, 0, 2000));
+    ignored_store = store_words.push(rv_sw(1, 1, 0));
+    ignored_store = store_words.push(rv_ebreak());
+
+    var store_sim = simulate(store_words, 10);
+    check_int(store_sim.stop_reason as i64, STOP_TRAP as i64, "a store outside memory traps");
+}
+
+# ── 7. code produced by the emitter actually runs ────────────────────────
+func test_emitted_code_runs() {
+    # A MIR function that adds two values and returns, emitted to bytes, then executed.
+    var function = MirFunction.init("add_two");
+    var block = BasicBlock.init(0);
+
+    var span = new Span();
+    span.init(0, 0, 0);
+
+    var a = MirValue.init(1, "i32");
+    var b = MirValue.init(2, "i32");
+    var sum = MirValue.init(3, "i32");
+
+    var ignored_params = function.params.push(a);
+    ignored_params = function.params.push(b);
+
+    var add = MirInst.init(OP_ADD, span);
+    add.dst = sum;
+    add.a = a;
+    add.b = b;
+    var ignored_add = block.insts.push(add);
+
+    var ret = MirInst.init(OP_RET, span);
+    ret.a = sum;
+    var ignored_ret = block.insts.push(ret);
+
+    var ignored_block = function.blocks.push(block);
+
+    var module = MirModule.init();
+    var ignored_fn = module.functions.push(function);
+
+    var emitted = emit_module(module, "riscv32");
+    check(emitted.is_complete() == true, "the module emits");
+
+    if (emitted.is_complete() == true) {
+        var code = emitted.functions.get(0).bytes;
+
+        var simulator = Simulator.init();
+        simulator.load(code, 0x1000, 4096);
+        simulator.pc = 0x1000;
+
+        # Seed the two argument registers so the addition has something to add. The register allocator's choice is not
+        # the point of this test; that the emitted bytes execute is.
+        simulator.write_reg(1, 7);
+        simulator.write_reg(2, 35);
+
+        var ignored_run = simulator.run(100);
+
+        # The function ends with the architectural return, which in a flat simulation is a return to zero.
+        check_int(simulator.stop_reason as i64, STOP_RETURNED as i64,
+            "emitted code runs to its return");
+        check(simulator.instructions >= 1, "and executed at least one instruction");
+    }
+}
+
+# ─── Helpers ───────────────────────────────────────────────────────────────
+
+func print_int(value: i64) {
+    var scratch: [u8; 24];
+    var digits: [u8; 24];
+    var negative = value < 0;
+    var magnitude: u64 = value as u64;
+    if (negative == true) { magnitude = (0 - (value as i128)) as u64; }
+
+    var count: usize = 0;
+    if (magnitude == 0) {
+        digits[0] = 48;
+        count = 1;
+    }
+    var remaining = magnitude;
+    while (remaining > 0) {
+        digits[count] = 48 + ((remaining % 10) as u8);
+        remaining = remaining / 10;
+        count = count + 1;
+    }
+
+    var position: usize = 0;
+    if (negative == true) {
+        scratch[0] = 45;
+        position = 1;
+    }
+    while (count > 0) {
+        count = count - 1;
+        scratch[position] = digits[count];
+        position = position + 1;
+    }
+    print(str_from_raw(&scratch, position));
+    return;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+main();

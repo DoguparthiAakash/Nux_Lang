@@ -1,0 +1,107 @@
+# safety.nux — the four things that make Nux different, in one readable file
+#
+#   1. an overflow policy that is written down, not assumed
+#   2. a contract the verifier can check
+#   3. an unsafe block that says what it assumes, with an audit id
+#   4. a fault path with a defined safe state
+#
+# Read this before reading the architecture document; it is the same story in 80 lines.
+#
+#     nux run   examples/safety.nux
+#     nux check examples/safety.nux --profile P2
+#     nux verify examples/safety.nux --strict
+#     nux support unsafe-report        (lists the assumption below)
+
+@[profile(P2)]
+
+# ─── 1. Arithmetic says what happens on overflow ───────────────────────────
+
+# Sum a buffer of readings with saturating addition.
+#
+# `+|` is saturating: the total stops at the type's limit instead of wrapping to a
+# negative number. In a telemetry accumulator, a wrap means a full tank reads as an
+# empty one — the failure mode this operator exists to remove.
+func accumulate(readings: &[i32], count: usize) -> i32 {
+    var total = 0;
+    var i = 0;
+    while (i < count) {
+        total = total +| readings[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+# ─── 2. A contract the verifier can check ─────────────────────────────────
+
+# Convert a per-mille command to a percentage, and refuse to guess.
+#
+# The `requires` clause is the caller's obligation; the `ensures` clause is this
+# function's promise. In P2 these are runtime checks; move the module to P3 and the
+# same two lines become proof obligations, so the binary carries no check at all.
+@[total]
+func per_mille_to_percent(per_mille: i32) -> i32
+    requires { per_mille >= 0 && per_mille <= 1000 }
+    ensures  { result >= 0 && result <= 100 }
+{
+    return per_mille / 10;
+}
+
+# ─── 3. Unsafe states its assumption ──────────────────────────────────────
+
+# Enable a device by writing its control register.
+#
+# The `assumes` string is not decoration: it carries an audit id, `nux support
+# unsafe-report` lists it, and a reviewer reads it. An unsafe block without one is
+# rejected by `NX0401` in any profile above P0.
+func enable_device(control_register: *u32) -> bool {
+    unsafe assumes "HW-014: control register is mapped for the life of the boot"
+    {
+        *control_register = 1;
+    }
+    return true;
+}
+
+# ─── 4. A fault path with a defined safe state ────────────────────────────
+
+# What the system does when nothing else worked.
+#
+# `safe_state` must be `#[total]` and allocation-free — it runs when the heap may
+# already be gone. The checker enforces both, because a safe state that can fail is
+# not a safe state.
+@[total]
+func enter_safe_state(reason: u16) {
+    print("SAFE STATE, reason ");
+    print(reason);
+    print("\n");
+    while (true) {
+        # Actuators zeroed, beacon on, wait for the watchdog. Real code does the first
+        # two; this example stops at the report.
+        break;
+    }
+}
+
+func main() -> i32 {
+    var readings: [i32; 4];
+    readings[0] = 100;
+    readings[1] = 200;
+    readings[2] = 300;
+    readings[3] = 400;
+
+    var total = accumulate(&readings, 4);
+    print("total ");
+    print(total);
+    print("\n");
+
+    var percent = per_mille_to_percent(750);
+    print("750 per-mille is ");
+    print(percent);
+    print(" percent\n");
+
+    var enabled = enable_device(0x40020000 as *u32);
+    if (enabled == false) {
+        enter_safe_state(0x0001);
+    }
+
+    print("all checks passed\n");
+    return 0;
+}

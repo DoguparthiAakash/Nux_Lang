@@ -1,0 +1,226 @@
+# nuxstd::core::arena — allocation that all goes away at once
+#
+# A compiler pass allocates a lot of small things that share one lifetime: the AST
+# for a file, the symbols for a module, the MIR for a function. Freeing them one
+# at a time costs more than the allocation did, and getting one wrong costs a
+# debugging afternoon.
+#
+# An arena inverts that: allocate freely, then drop the whole region. It is the
+# single biggest reason a compiler can be fast without a sophisticated allocator,
+# and it is why this module exists alongside `core/mem`.
+#
+# Guarantees:
+#   * `alloc` never frees, so it never fragments;
+#   * `checkpoint`/`rollback` gives scope-like lifetimes without a stack frame;
+#   * `reset` reuses the whole region for the next file — a build over a thousand
+#     files does not grow, it recycles.
+#
+# Not provided, deliberately: `free`. An arena with per-object free is a heap with
+# extra steps.
+
+@[no_std]
+
+import "core/result";
+
+# ─── Arena ─────────────────────────────────────────────────────────────────
+
+class Arena {
+    var base: *u8;           # start of the region
+    var capacity: usize;     # bytes available
+    var used: usize;         # bytes handed out
+    var high_water: usize;   # peak, for sizing the region next time
+    var allocations: u64;
+    var failed: bool;
+
+    # Wrap a caller-owned region. No syscall, no growth: an arena is a fixed
+    # resource, and knowing its ceiling is the point.
+    func init(region: *u8, bytes: usize) -> Arena {
+        return Arena {
+            base: region,
+            capacity: bytes,
+            used: 0,
+            high_water: 0,
+            allocations: 0,
+            failed: false
+        };
+    }
+
+    # ── allocation ─────────────────────────────────────────────────────────
+
+    # Hand out `size` bytes aligned to `align` (a power of two).
+    #
+    # Returns None when the region is exhausted. It does not grow: a compiler pass
+    # that silently allocates 2 GB because a file was large is worse than a pass
+    # that fails and says so.
+    func alloc(&mut self, size: usize, align: usize) -> Option[*u8] {
+        var padding = this.padding_for(align);
+        var needed = padding + size;
+
+        if (this.used + needed > this.capacity) {
+            this.failed = true;
+            return Option[*u8].none_val();
+        }
+
+        var pointer = this.base + (this.used + padding);
+        this.used = this.used + needed;
+        this.allocations = this.allocations + 1;
+        if (this.used > this.high_water) { this.high_water = this.used; }
+
+        return Option[*u8].some_val(pointer);
+    }
+
+    # Allocate and zero. Useful for AST nodes, where a half-initialised node is a
+    # crash waiting to happen.
+    func alloc_zeroed(&mut self, size: usize, align: usize) -> Option[*u8] {
+        var memory = this.alloc(size, align);
+        if (memory.is_none()) { return memory; }
+
+        var pointer = memory.unwrap();
+        var i: usize = 0;
+        while (i < size) {
+            *(pointer + i) = 0;
+            i = i + 1;
+        }
+        return memory;
+    }
+
+    # Copy a value into the arena and return a pointer to it. This is how a pass
+    # keeps a node after its temporary stack frame is gone.
+    func copy_bytes(&mut self, source: *u8, size: usize) -> Option[*u8] {
+        var memory = this.alloc(size, 8);
+        if (memory.is_none()) { return memory; }
+
+        var destination = memory.unwrap();
+        var i: usize = 0;
+        while (i < size) {
+            *(destination + i) = *(source + i);
+            i = i + 1;
+        }
+        return memory;
+    }
+
+    func padding_for(&self, align: usize) -> usize {
+        if (align <= 1) { return 0; }
+        var address = (this.base + this.used) as usize;
+        var remainder = address % align;
+        if (remainder == 0) { return 0; }
+        return align - remainder;
+    }
+
+    # ── scope-like lifetimes ───────────────────────────────────────────────
+
+    # Save the current position. Everything allocated after this can be released
+    # with one `rollback`, which is how a pass scopes its temporaries without a
+    # per-object free.
+    func checkpoint(&self) -> usize {
+        return this.used;
+    }
+
+    func rollback(&mut self, mark: usize) {
+        if (mark <= this.used) { this.used = mark; }
+        return;
+    }
+
+    # Reuse the whole region. Called between files in a build: the arena's high
+    # water mark tells you whether the region is big enough for the next one.
+    func reset(&mut self) {
+        this.used = 0;
+        this.failed = false;
+        return;
+    }
+
+    # ── reporting ──────────────────────────────────────────────────────────
+
+    func used_bytes(&self) -> usize {
+        return this.used;
+    }
+
+    func peak_bytes(&self) -> usize {
+        return this.high_water;
+    }
+
+    func remaining(&self) -> usize {
+        if (this.used >= this.capacity) { return 0; }
+        return this.capacity - this.used;
+    }
+
+    # Did any allocation fail since the last reset? A pass should check this once
+    # at the end rather than after every allocation — the failure is not
+    # recoverable, so reporting it once is enough.
+    func exhausted(&self) -> bool {
+        return this.failed;
+    }
+
+    func summary(&self) -> (usize, usize, u64) {
+        return (this.used, this.high_water, this.allocations);
+    }
+}
+
+# ─── Scoped arena ──────────────────────────────────────────────────────────
+
+# An arena with a scope stack, for passes that nest: a module contains functions,
+# a function contains blocks. Entering a scope is a checkpoint; leaving it frees
+# everything the scope allocated.
+class ScopedArena {
+    var arena: Arena;
+    var marks: [usize; 32];
+    var depth: usize;
+
+    func init(region: *u8, bytes: usize) -> ScopedArena {
+        return ScopedArena {
+            arena: Arena.init(region, bytes),
+            depth: 0
+        };
+    }
+
+    func enter(&mut self) {
+        if (this.depth >= 32) {
+            # A nesting depth of 32 covers any realistic pass. Beyond that, the pass
+            # has a structural problem, and growing silently would hide it.
+            return;
+        }
+        this.marks[this.depth] = this.arena.checkpoint();
+        this.depth = this.depth + 1;
+        return;
+    }
+
+    func leave(&mut self) {
+        if (this.depth == 0) { return; }
+        this.depth = this.depth - 1;
+        this.arena.rollback(this.marks[this.depth]);
+        return;
+    }
+
+    func alloc(&mut self, size: usize, align: usize) -> Option[*u8] {
+        return this.arena.alloc(size, align);
+    }
+
+    func reset(&mut self) {
+        this.arena.reset();
+        this.depth = 0;
+        return;
+    }
+}
+
+# ─── Static arenas ─────────────────────────────────────────────────────────
+
+# A fixed region in .bss, for the bare-metal path where there is no syscall to
+# grow anything. 64 KB is enough for a compiler pass over a large file; the number
+# is a parameter so a smaller target can use a smaller region.
+var COMPILER_REGION: [u8; 65536];
+
+# The compiler's arena, initialised lazily on first use. One arena for the whole
+# build, reset per file — which is why a build over a thousand files uses the same
+# memory as a build over one.
+var COMPILER_ARENA: Arena = Arena.init(&COMPILER_REGION, 65536);
+
+func compiler_arena() -> Arena {
+    return COMPILER_ARENA;
+}
+
+# Per-file reset, called by the driver before each file. Keeps the high-water mark
+# so the support bundle can report the real peak rather than the region size.
+func reset_compiler_arena() {
+    COMPILER_ARENA.reset();
+    return;
+}

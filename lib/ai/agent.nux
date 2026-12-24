@@ -1,0 +1,218 @@
+# ai/agent — tool-calling agent loop over ai/llm, memory in db/graph
+# The agent runs a bounded ReAct-style loop: observe -> think -> act
+# (call a registered tool) -> observe. Tool calls are structured JSON,
+# validated against each tool's declared signature; the loop always
+# terminates via step budget, explicit stop, or tool error exhaustion.
+# Episodic memory (tool -> result -> next thought) is recorded in a
+# db/graph property graph so sessions can be replayed and audited.
+
+import "ai/llm";
+import "db/graph";
+import "std/json";
+import "std/collections";
+import "std/string";
+
+# ---------- tool registry ----------
+
+class Tool {
+    var name: @own String;
+    var description: @own String;
+    var param_names: Vec;       # Vec of String, in order
+    var handler_id: usize;
+}
+
+class ToolRegistry {
+    var tools: HashMap;        # name -> Tool
+
+    func new() -> @own ToolRegistry {
+        var r = ToolRegistry { };
+        r.tools = HashMap.new();
+        return r;
+    }
+
+    func register(&mut self, name: &str, description: &str,
+                  params: &[&str], handler_id: usize) -> Result[usize, String]
+        requires name.len() > 0
+        ensures  result.is_ok() ==> self.tools.contains_key(String.from(name))
+    {
+        if (self.tools.contains_key(String.from(name))) {
+            return Result.err_val(String.from("agent: tool already registered: ") + name);
+        }
+        var t = Tool { };
+        t.name = String.from(name);
+        t.description = String.from(description);
+        t.param_names = Vec.new();
+        var i: usize = 0;
+        while (i < params.len) {
+            t.param_names.push_string(String.from(params[i]));
+            i += 1;
+        }
+        t.handler_id = handler_id;
+        self.tools.insert_tool(String.from(name), t);
+        return Result.ok_val(handler_id);
+    }
+
+    # Validate a call against the declared signature. Missing parameters
+    # are rejected before any handler runs.
+    func validate_call(&self, tool_name: &str, call: &Json) -> Result[usize, String] {
+        var t = self.tools.get_tool(String.from(tool_name));
+        if (t.is_none()) {
+            return Result.err_val(String.from("agent: unknown tool: ") + tool_name);
+        }
+        var tool = t.unwrap();
+        var i: usize = 0;
+        while (i < tool.param_names.len) {
+            var pname = tool.param_names.get_string(i);
+            if (!call.has_key(pname.as_str())) {
+                return Result.err_val(String.from("agent: missing parameter: ") + pname.as_str());
+            }
+            i += 1;
+        }
+        return Result.ok_val(tool.handler_id);
+    }
+}
+
+# ---------- agent state ----------
+
+class AgentStep {
+    var thought: @own String;
+    var tool_name: @own String;
+    var tool_args_json: @own String;
+    var observation: @own String;
+    var ok: bool;
+}
+
+# Trace node kinds in the memory graph.
+const NodeThought: &str = "thought";
+const NodeAction: &str = "action";
+const NodeObservation: &str = "observation";
+
+# Run one agent session.
+#
+# Host callbacks:
+#   generate_fn(decision_id, prompt_json) -> Json with "thought", "tool",
+#     "args" (object), and optional "stop": true. Backed by ai/llm sampling
+#     or any other decoder.
+#   exec_fn(handler_id, args_json) -> Result[String, String]
+#
+# ensures: the loop performs at most max_steps tool executions and every
+# accepted step is durably recorded in the memory graph before the next
+# thought is generated.
+func run_agent(registry: &ToolRegistry, memory: &mut GraphDb,
+               session_id: u64, max_steps: usize,
+               generate_fn: fn(usize, &str) -> Json,
+               exec_fn: fn(usize, &str) -> Result[String, String]) -> Result[Vec, String]
+    requires max_steps > 0 && max_steps <= 64
+{
+    var trace = Vec.new();
+    var prev_node: u64 = 0;
+    var step: usize = 0;
+
+    while (step < max_steps) {
+        step += 1;
+
+        # 1. think + act: ask the decoder for the next structured step
+        var decision = generate_fn(session_id, "");
+        var thought = decision.get_string("thought").unwrap_or("");
+        if (decision.get_bool("stop").unwrap_or(false)) {
+            break;   # agent decided it is done
+        }
+        var tool_name = decision.get_string("tool").unwrap_or("");
+        var args = decision.get("args");
+
+        # 2. validate the call against the declared signature
+        var thought_node = memory.add_node(NodeThought, thought.as_str());
+        if (thought_node.is_err()) {
+            return Result.err_val(String.from("agent: memory write failed"));
+        }
+        var ok = false;
+        var observation = String.from("");
+
+        var v = registry.validate_call(tool_name.as_str(), &args);
+        if (v.is_err()) {
+            observation = v.err_val();
+        } else {
+            var exec = exec_fn(v.ok_val(), args.to_string().as_str());
+            if (exec.is_ok()) {
+                ok = true;
+                observation = exec.ok_val();
+            } else {
+                observation = exec.err_val();
+            }
+        }
+
+        # 3. record: thought -> action -> observation, then link the chain
+        var action_node = memory.add_node(NodeAction, tool_name.as_str());
+        var obs_node = memory.add_node(NodeObservation, observation.as_str());
+        if (action_node.is_err() || obs_node.is_err()) {
+            return Result.err_val(String.from("agent: memory write failed"));
+        }
+        if (prev_node != 0) {
+            memory.add_edge(prev_node, thought_node.ok_val(), "next", 1.0)?;
+        } else {
+            # first step hangs off the session anchor
+            memory.add_edge(session_id, thought_node.ok_val(), "starts", 1.0)?;
+        }
+        memory.add_edge(thought_node.ok_val(), action_node.ok_val(), "acts", 1.0)?;
+        memory.add_edge(action_node.ok_val(), obs_node.ok_val(), "yields", 1.0)?;
+        prev_node = obs_node.ok_val();
+
+        # 4. append to trace and stop on hard failure
+        var s = AgentStep { };
+        s.thought = thought;
+        s.tool_name = tool_name;
+        s.tool_args_json = args.to_string();
+        s.observation = observation;
+        s.ok = ok;
+        trace.push_step(s);
+        if (!ok) { break; }
+    }
+    return Result.ok_val(trace);
+}
+
+# ---------- built-in tools ----------
+
+# echo: identity tool for smoke-testing the loop end to end.
+func tool_echo(args_json: &str) -> Result[String, String] {
+    var j = Json.parse(args_json);
+    if (j.is_err()) { return Result.err_val(String.from("echo: bad json")); }
+    return Result.ok_val(j.ok_val().get_string("text").unwrap_or(""));
+}
+
+# kv_get: expose db/kv reads to the agent with a read-only surface.
+func tool_kv_get(store: &KvStore, args_json: &str) -> Result[String, String] {
+    var j = Json.parse(args_json);
+    if (j.is_err()) { return Result.err_val(String.from("kv_get: bad json")); }
+    var key = j.ok_val().get_string("key").unwrap_or("");
+    var v = store.get(key.as_str());
+    if (v.is_none()) {
+        return Result.err_val(String.from("kv_get: no such key: ") + key.as_str());
+    }
+    return Result.ok_val(String.from_bytes(v.unwrap().as_u8()).as_str());
+}
+
+# vec_search: semantic recall over a persistent VecStore.
+func tool_vec_search(store: &VecStore, args_json: &str, k: usize) -> Result[String, String] {
+    var j = Json.parse(args_json);
+    if (j.is_err()) { return Result.err_val(String.from("vec_search: bad json")); }
+    var q = j.ok_val().get("query");
+    var dims = store.index_dim();
+    var query = Vec.new();
+    var i: usize = 0;
+    while (i < dims) {
+        query.push_f32(q.get_number_index(i).unwrap_or(0.0));
+        i += 1;
+    }
+    var ids = store.search(query.as_f32(), k);
+    var out = String.from("[");
+    var first = true;
+    i = 0;
+    while (i < ids.len) {
+        if (!first) { out.push_str(","); }
+        out.push_str(str_from_u64(ids.get_u64(i)));
+        first = false;
+        i += 1;
+    }
+    out.push_str("]");
+    return Result.ok_val(out.as_str());
+}
