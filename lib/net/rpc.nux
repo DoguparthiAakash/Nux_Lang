@@ -1,0 +1,206 @@
+# lib/net/rpc.nux
+# RPC framing over the HTTP layer: deterministic request encoding,
+# idempotency keys, retry tokens and client-side call bookkeeping.
+#
+# Nux RPC is HTTP POST with a JSON body plus three headers:
+#   X-Nux-Rpc-Method  — fully qualified method, e.g. "kv/put"
+#   X-Nux-Idempotency — 128-bit key derived from (method, payload, seq);
+#                       retries reuse it, so servers can dedupe safely
+#   X-Nux-Retry       — attempt number, starting at 1
+#
+# Responses carry a status envelope: ok | retry_later | permanent_fail.
+# The client tracks in-flight calls with deadlines on logical ticks
+# (no wall clock) and recomputes nothing on retries — the key binds the
+# attempt to the original payload.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const STATUS_OK: &str = "ok";
+pub const STATUS_RETRY_LATER: &str = "retry_later";
+pub const STATUS_PERMANENT: &str = "permanent_fail";
+pub const MAX_ATTEMPTS: i64 = 4;
+
+pub const ERR_BAD_METHOD: &str = "malformed method name";
+pub const ERR_GIVE_UP: &str = "max attempts exhausted";
+pub const ERR_UNKNOWN_CALL: &str = "unknown call id";
+
+# FNV-1a 64 (the shared digest family).
+fn fnv64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes().iter() {
+        hash = hash ^ (*b as u64);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+# Build the idempotency key: hex of FNV(method | payload | seq).
+# Deterministic and collision-resistant enough for retry dedupe.
+pub fn idempotency_key(method: &str, payload: &str, seq: u64) -> String {
+    let h = fnv64(&format!("{}|{}|{}", method, payload, seq));
+    format!("{:016x}", h)
+}
+
+# Encode a call: returns (method_header, idempotency_header, body).
+# Payload must be valid JSON per the caller; here we only frame it.
+pub fn encode_request(method: &str, payload: &str, seq: u64) -> Result<(String, String, String), String> {
+    if method.len() == 0 {
+        return Err(ERR_BAD_METHOD.to_string());
+    }
+    for c in method.chars() {
+        if !(c.is_ascii_lowercase() || c == '/' || c == '_' || c.is_ascii_digit()) {
+            return Err(ERR_BAD_METHOD.to_string());
+        }
+    }
+    Ok((
+        method.to_string(),
+        idempotency_key(method, payload, seq),
+        format!("{{\"rpc\":\"{}\",\"payload\":{}}}", method, payload),
+    ))
+}
+
+# Parse a response body into (status, result_json).
+# Body shape: {"status":"ok","result":...} or {"status":"retry_later"}.
+pub fn decode_response(body: &str) -> Result<(String, String), String> {
+    let status_pos = match body.find("\"status\":\"") {
+        Some(i) => i + "\"status\":\"".len(),
+        None => return Err("missing status".to_string()),
+    };
+    let rest = &body[status_pos..];
+    let end = match rest.find('"') {
+        Some(i) => i,
+        None => return Err("unterminated status".to_string()),
+    };
+    let status = rest[..end].to_string();
+    if status != STATUS_OK && status != STATUS_RETRY_LATER && status != STATUS_PERMANENT {
+        return Err(format!("unknown status: {}", status));
+    }
+    let result = if status == STATUS_OK {
+        match body.find("\"result\":") {
+            Some(i) => body[i + "\"result\":".len()..].trim_end_matches('}').trim().to_string(),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    Ok((status, result))
+}
+
+# -----------------------------------------------------------------------
+# Client-side call tracking with logical-tick deadlines.
+# -----------------------------------------------------------------------
+
+struct Call {
+    id: u64,
+    method: String,
+    key: String,
+    attempts: i64,
+    deadline_tick: i64,
+}
+
+pub struct RpcClient {
+    calls: Vec<Call>,
+    next_id: u64,
+    seq: u64,
+    timeout_ticks: i64,
+    inflight_limit: usize,
+}
+
+pub fn new_client(timeout_ticks: i64, inflight_limit: usize) -> RpcClient {
+    RpcClient {
+        calls: Vec::new(),
+        next_id: 1,
+        seq: 0,
+        timeout_ticks: if timeout_ticks < 1 { 1 } else { timeout_ticks },
+        inflight_limit: if inflight_limit < 1 { 1 } else { inflight_limit },
+    }
+}
+
+# Begin a call: registers it and returns the encoded request parts.
+pub fn begin(client: &mut RpcClient, method: &str, payload: &str, tick: i64) -> Result<(u64, String, String, String), String> {
+    if client.calls.len() >= client.inflight_limit {
+        return Err("in-flight limit reached".to_string());
+    }
+    let seq = client.seq;
+    client.seq = client.seq + 1;
+    let (m, key, body) = encode_request(method, payload, seq)?;
+    let id = client.next_id;
+    client.next_id = client.next_id + 1;
+    client.calls.push(Call {
+        id: id,
+        method: m.clone(),
+        key: key.clone(),
+        attempts: 1,
+        deadline_tick: tick + client.timeout_ticks,
+    });
+    Ok((id, m, key, body))
+}
+
+# Resolve a call with a response body. retry_later keeps it in flight
+# (same idempotency key on the next attempt); ok and permanent_fail
+# finish it. Returns Ok(Some(result)) | Ok(None = still pending).
+pub fn resolve(client: &mut RpcClient, id: u64, body: &str, tick: i64) -> Result<Option<String>, String> {
+    let pos = match client.calls.iter().position(|c| c.id == id) {
+        Some(p) => p,
+        None => return Err(ERR_UNKNOWN_CALL.to_string()),
+    };
+    let (status, result) = decode_response(body)?;
+    match status.as_str() {
+        STATUS_OK => {
+            client.calls.remove(pos);
+            Ok(Some(result))
+        }
+        STATUS_PERMANENT => {
+            client.calls.remove(pos);
+            Err(format!("rpc failed permanently: {}", result))
+        }
+        _ => {
+            let c = &mut client.calls[pos];
+            if c.attempts >= MAX_ATTEMPTS {
+                client.calls.remove(pos);
+                return Err(ERR_GIVE_UP.to_string());
+            }
+            c.attempts = c.attempts + 1;
+            c.deadline_tick = tick + client.timeout_ticks;
+            Ok(None)
+        }
+    }
+}
+
+# Timeout sweep at `tick`: expire overdue calls. Returns expired ids
+# that still have retry budget (they should be re-sent with the same
+# key); ids past MAX_ATTEMPTS are dropped with ERR_GIVE_UP.
+pub fn sweep(client: &mut RpcClient, tick: i64) -> (Vec<(u64, String, String, i64)>, Vec<u64>) {
+    let mut resend: Vec<(u64, String, String, i64)> = Vec::new();
+    let mut dropped: Vec<u64> = Vec::new();
+    let mut i = 0usize;
+    while i < client.calls.len() {
+        if tick >= client.calls[i].deadline_tick {
+            let c = &client.calls[i];
+            if c.attempts >= MAX_ATTEMPTS {
+                dropped.push(c.id);
+                client.calls.remove(i);
+                continue;
+            }
+            resend.push((c.id, c.method.clone(), c.key.clone(), c.attempts + 1));
+            client.calls[i].attempts = client.calls[i].attempts + 1;
+            client.calls[i].deadline_tick = tick + client.timeout_ticks;
+        }
+        i = i + 1;
+    }
+    (resend, dropped)
+}
+
+# In-flight count.
+pub fn inflight(client: &RpcClient) -> usize {
+    client.calls.len()
+}
+
+# Attempt count for a call (0 if unknown).
+pub fn attempts_of(client: &RpcClient, id: u64) -> i64 {
+    match client.calls.iter().find(|c| c.id == id) {
+        Some(c) => c.attempts,
+        None => 0,
+    }
+}

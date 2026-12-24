@@ -1,0 +1,216 @@
+# lib/db/skiplist.nux
+# Deterministic skiplist: ordered map with O(log n) expected operations.
+#
+# Skip levels come from a fixed-seed xorshift RNG, so the shape is a
+# pure function of the insertion sequence: the same inserts always
+# build the same list, satisfying the repo's reproducibility contract.
+# Supports ordered put/get/remove, range scans, and ordered key
+# iteration — the index backbone for db::kv range queries.
+#
+# Invariants maintained by construction:
+# - keys strictly ascending at every level
+# - level 1 (index 0) contains every key
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const MAX_LEVELS: usize = 16;
+
+struct Node {
+    key: i64,
+    value: String,
+    forwards: Vec<i64>,   # node indexes per level, -1 = end
+}
+
+pub const NIL: i64 = -1;
+
+pub struct SkipList {
+    nodes: Vec<Node>,          # node arena; 0 is the head
+    levels: usize,
+    rng_state: u64,
+}
+
+pub fn new_list(seed: u64) -> SkipList {
+    SkipList {
+        nodes: vec![Node { key: i64::MIN, value: String::new(), forwards: vec![NIL; MAX_LEVELS] }],
+        levels: MAX_LEVELS,
+        rng_state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed },
+    }
+}
+
+# xorshift64* — same sequence as ai::bandit, one RNG family for Nux.
+fn rng_next(state: u64) -> u64 {
+    let mut x = state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    x.wrapping_mul(0x2545F4914F6CDD1D)
+}
+
+# Random level in 1..=MAX_LEVELS: count trailing one-bits, deterministic.
+fn random_level(sl: &mut SkipList) -> usize {
+    let r = rng_next(sl.rng_state);
+    sl.rng_state = r;
+    let mut lvl = 1usize;
+    let mut bits = (r >> 1) | 1;  # force at least level 1
+    while lvl < MAX_LEVELS && (bits & 1) == 1 {
+        lvl = lvl + 1;
+        bits = bits >> 1;
+    }
+    lvl
+}
+
+# Insert or update. Returns Ok(true) if inserted, Ok(false) if updated.
+pub fn put(sl: &mut SkipList, key: i64, value: String) -> Result<bool, String> {
+    if key == i64::MIN {
+        return Err("reserved key".to_string());
+    }
+    # per-level "last node before key" trackers
+    let mut update: [i64; MAX_LEVELS] = [0; MAX_LEVELS];
+    let mut cur = 0i64;  # head
+    let mut lvl = sl.levels;
+    while lvl > 0 {
+        lvl = lvl - 1;
+        loop {
+            let fwd = sl.nodes[cur as usize].forwards[lvl];
+            if fwd == NIL || sl.nodes[fwd as usize].key >= key {
+                update[lvl] = cur;
+                break;
+            }
+            cur = fwd;
+        }
+    }
+    let after = sl.nodes[update[0] as usize].forwards[0];
+    if after != NIL && sl.nodes[after as usize].key == key {
+        sl.nodes[after as usize].value = value;
+        return Ok(false);
+    }
+    # insert
+    let height = random_level(sl);
+    let idx = sl.nodes.len() as i64;
+    sl.nodes.push(Node { key: key, value: value, forwards: vec![NIL; height] });
+    let mut l = 0usize;
+    while l < height {
+        let prev = update[l];
+        sl.nodes[idx as usize].forwards[l] = sl.nodes[prev as usize].forwards[l];
+        sl.nodes[prev as usize].forwards[l] = idx;
+        l = l + 1;
+    }
+    Ok(true)
+}
+
+# Lookup.
+pub fn get(sl: &SkipList, key: i64) -> Option<String> {
+    let mut cur = 0i64;
+    let mut lvl = sl.levels;
+    while lvl > 0 {
+        lvl = lvl - 1;
+        loop {
+            let fwd = sl.nodes[cur as usize].forwards[lvl];
+            if fwd == NIL || sl.nodes[fwd as usize].key >= key {
+                break;
+            }
+            cur = fwd;
+        }
+    }
+    let after = sl.nodes[cur as usize].forwards[0];
+    if after != NIL && sl.nodes[after as usize].key == key {
+        return Some(sl.nodes[after as usize].value.clone());
+    }
+    None
+}
+
+# Remove a key. Returns the removed value, or None.
+pub fn remove(sl: &mut SkipList, key: i64) -> Option<String> {
+    let mut update: [i64; MAX_LEVELS] = [0; MAX_LEVELS];
+    let mut cur = 0i64;
+    let mut lvl = sl.levels;
+    while lvl > 0 {
+        lvl = lvl - 1;
+        loop {
+            let fwd = sl.nodes[cur as usize].forwards[lvl];
+            if fwd == NIL || sl.nodes[fwd as usize].key >= key {
+                update[lvl] = cur;
+                break;
+            }
+            cur = fwd;
+        }
+    }
+    let target = sl.nodes[update[0] as usize].forwards[0];
+    if target == NIL || sl.nodes[target as usize].key != key {
+        return None;
+    }
+    let value = sl.nodes[target as usize].value.clone();
+    let height = sl.nodes[target as usize].forwards.len();
+    let mut l = 0usize;
+    while l < height {
+        let prev = update[l];
+        if sl.nodes[prev as usize].forwards[l] == target {
+            sl.nodes[prev as usize].forwards[l] = sl.nodes[target as usize].forwards[l];
+        }
+        l = l + 1;
+    }
+    Some(value)
+}
+
+# All keys in ascending order.
+pub fn keys(sl: &SkipList) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut cur = sl.nodes[0].forwards[0];
+    while cur != NIL {
+        out.push(sl.nodes[cur as usize].key);
+        cur = sl.nodes[cur as usize].forwards[0];
+    }
+    out
+}
+
+# Range scan [lo, hi] inclusive, ascending.
+pub fn range(sl: &SkipList, lo: i64, hi: i64) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    let mut cur = 0i64;
+    let mut lvl = sl.levels;
+    while lvl > 0 {
+        lvl = lvl - 1;
+        loop {
+            let fwd = sl.nodes[cur as usize].forwards[lvl];
+            if fwd == NIL || sl.nodes[fwd as usize].key >= lo {
+                break;
+            }
+            cur = fwd;
+        }
+    }
+    cur = sl.nodes[cur as usize].forwards[0];
+    while cur != NIL {
+        let n = &sl.nodes[cur as usize];
+        if n.key > hi {
+            break;
+        }
+        out.push((n.key, n.value.clone()));
+        cur = n.forwards[0];
+    }
+    out
+}
+
+# Structural check: ascending order at every populated level.
+pub fn check_invariants(sl: &SkipList) -> Result<(), String> {
+    let mut lvl = 0usize;
+    while lvl < MAX_LEVELS {
+        let mut cur = sl.nodes[0].forwards[lvl];
+        let mut prev_key = i64::MIN;
+        while cur != NIL {
+            let k = sl.nodes[cur as usize].key;
+            if k <= prev_key {
+                return Err(format!("order violation at level {}", lvl));
+            }
+            prev_key = k;
+            cur = sl.nodes[cur as usize].forwards[lvl];
+        }
+        lvl = lvl + 1;
+    }
+    Ok(())
+}
+
+# Number of entries.
+pub fn len(sl: &SkipList) -> usize {
+    sl.nodes.len() - 1
+}
