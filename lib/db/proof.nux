@@ -1,0 +1,169 @@
+# lib/db/proof.nux
+# Merkle inclusion proofs for db::merkle ledgers.
+#
+# A proof lets a verifier with only the root digest confirm that a
+# specific event is in the ledger, without downloading the whole
+# history: the sender supplies the event plus the sibling digests along
+# its path (the audit path); the verifier recomputes upward and compares
+# with the root. Partial-history verification for light clients.
+#
+# Same digest family as merkle.nux (FNV-1a 64) so proofs interoperate
+# with the ledger root directly.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+# FNV-1a 64 — identical to db::merkle / tools::lockfile.
+pub fn fnv64(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes().iter() {
+        hash = hash ^ (*b as u64);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+fn leaf_digest(index: u64, key: &str, payload: &str, prev_digest: &str) -> String {
+    fnv64(&format!("{}|{}|{}|{}", index, key, payload, prev_digest))
+}
+
+fn node_digest(left: &str, right: &str) -> String {
+    fnv64(&format!("{}+{}", left, right))
+}
+
+# An audit path: sibling digests from the leaf up to the root, each
+# tagged with its side ("L" sibling is left of us, "R" is right).
+pub struct Proof {
+    pub index: u64,
+    pub siblings: Vec<(char, String)>,  # (side, digest)
+}
+
+# Generate the inclusion proof for event `index` from leaf digests.
+# Odd promoted nodes at each level carry themselves (they are their own
+# sibling, side 'R' with their own digest — mirroring merkle::root).
+pub fn prove(leaves: &Vec<String>, index: u64) -> Result<Proof, String> {
+    if leaves.len() == 0 {
+        return Err("empty ledger".to_string());
+    }
+    if index >= leaves.len() as u64 {
+        return Err(format!("index out of range: {}", index));
+    }
+    let mut level: Vec<String> = leaves.clone();
+    let mut pos = index as usize;
+    let mut siblings: Vec<(char, String)> = Vec::new();
+    while level.len() > 1 {
+        let sib_pos = if pos % 2 == 0 { pos + 1 } else { pos - 1 };
+        let side = if pos % 2 == 0 { 'R' } else { 'L' };
+        let sib = if sib_pos < level.len() {
+            level[sib_pos].clone()
+        } else {
+            # odd count: last node promoted unchanged; its sibling is itself
+            level[pos].clone()
+        };
+        siblings.push((side, sib));
+        # build next level
+        let mut next: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < level.len() {
+            next.push(node_digest(&level[i], &level[i + 1]));
+            i = i + 2;
+        }
+        if i < level.len() {
+            next.push(level[i].clone());
+        }
+        level = next;
+        pos = pos / 2;
+    }
+    Ok(Proof { index: index, siblings: siblings })
+}
+
+# Verify a proof against a root. Recomputes the leaf digest from the
+# event fields, folds the audit path, compares.
+pub fn verify(
+    proof: &Proof,
+    key: &str,
+    payload: &str,
+    prev_digest: &str,
+    claimed_root: &str,
+) -> Result<bool, String> {
+    let mut acc = leaf_digest(proof.index, key, payload, prev_digest);
+    for (side, sib) in proof.siblings.iter() {
+        match side {
+            'L' => acc = node_digest(sib, &acc),
+            'R' => acc = node_digest(&acc, sib),
+            _ => return Err(format!("bad side marker: {}", side)),
+        }
+    }
+    Ok(acc == claimed_root)
+}
+
+# Extract the audit path lengths invariant: path length <= ceil(log2(n))
+# + 1 for a tree with n leaves. Sanity check for wire validation.
+pub fn validate_shape(proof: &Proof, leaf_count: u64) -> Result<(), String> {
+    if leaf_count == 0 {
+        return Err("no leaves".to_string());
+    }
+    if proof.index >= leaf_count {
+        return Err("index out of range".to_string());
+    }
+    let mut depth = 0i64;
+    let mut n = leaf_count;
+    while n > 1 {
+        n = (n + 1) / 2;
+        depth = depth + 1;
+    }
+    if (proof.siblings.len() as i64) > depth {
+        return Err("audit path too long".to_string());
+    }
+    Ok(())
+}
+
+# Batch verify: many proofs against one root (light-client sync).
+# Returns the indexes that failed, sorted ascending.
+pub fn verify_batch(
+    proofs: &Vec<(Proof, String, String, String)>,  # (proof, key, payload, prev)
+    claimed_root: &str,
+) -> Vec<u64> {
+    let mut bad: Vec<u64> = Vec::new();
+    for (p, k, pay, prev) in proofs.iter() {
+        match verify(p, k, pay, prev, claimed_root) {
+            Ok(true) => {}
+            _ => bad.push(p.index),
+        }
+    }
+    bad.sort();
+    bad
+}
+
+# Serialize a proof for the wire: "idx side:digest side:digest ...".
+pub fn serialize(proof: &Proof) -> String {
+    let mut parts = vec![format!("{}", proof.index)];
+    for (side, sib) in proof.siblings.iter() {
+        parts.push(format!("{}:{}", side, sib));
+    }
+    parts.join(" ")
+}
+
+# Parse the wire form.
+pub fn deserialize(text: &str) -> Result<Proof, String> {
+    let mut parts = text.split(' ');
+    let idx: u64 = match parts.next() {
+        Some(p) => match p.parse() {
+            Ok(v) => v,
+            Err(_) => return Err(format!("bad index: {}", p)),
+        },
+        None => return Err("empty proof".to_string()),
+    };
+    let mut siblings: Vec<(char, String)> = Vec::new();
+    for p in parts {
+        if p.len() < 3 || p.as_bytes()[1] != b':' {
+            return Err(format!("bad sibling: {}", p));
+        }
+        let side = p.as_bytes()[0] as char;
+        if side != 'L' && side != 'R' {
+            return Err(format!("bad side: {}", side));
+        }
+        siblings.push((side, p[2..].to_string()));
+    }
+    Ok(Proof { index: idx, siblings: siblings })
+}
