@@ -1,0 +1,262 @@
+# lib/text/diff.nux
+# Myers diff: shortest edit script between two line sequences, with
+# deterministic patch application.
+#
+# Implements the classic Myers O((N+M)D) greedy algorithm with a fixed
+# exploration order (forward V-array, k-lines walked in canonical
+# order), so identical inputs always produce the identical edit script.
+# Diffs are semantic-free line operations: equal / delete / insert.
+#
+# Patches apply cleanly to the exact base they were computed against
+# (verified by context re-check) and carry base/target digests so a
+# mismatched apply fails loudly instead of corrupting text.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_MISMATCH: &str = "patch does not apply to this base";
+
+fn fnv64(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes().iter() {
+        hash = hash ^ (*b as u64);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+#[derive(PartialEq, Clone)]
+enum Edit {
+    Equal(String),
+    Delete(String),
+    Insert(String),
+}
+
+# Myers shortest edit script between two line lists.
+# Bounded by max_d (default-sane: lines.len() sums); exceeding it is an
+# error rather than a fallback to a suboptimal diff.
+pub fn diff_lines(a: &Vec<String>, b: &Vec<String>, max_d: i64) -> Result<Vec<Edit>, String> {
+    let n = a.len() as i64;
+    let m = b.len() as i64;
+    # trim common prefix/suffix first (keeps D small, canonical)
+    let mut pre = 0usize;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre = pre + 1;
+    }
+    let mut suf = 0usize;
+    while suf < (n as usize - pre) && suf < (m as usize - pre)
+        && a[(n as usize) - 1 - suf] == b[(m as usize) - 1 - suf] {
+        suf = suf + 1;
+    }
+    let a_mid: Vec<String> = a[pre..(n as usize - suf)].to_vec();
+    let b_mid: Vec<String> = b[pre..(m as usize - suf)].to_vec();
+
+    let mut script: Vec<Edit> = Vec::new();
+    for i in 0..pre {
+        script.push(Edit::Equal(a[i].clone()));
+    }
+    let mid = myers(&a_mid, &b_mid, max_d)?;
+    for e in mid.into_iter() {
+        script.push(e);
+    }
+    let base = (n as usize) - suf;
+    let mut i = base;
+    while i < a.len() {
+        script.push(Edit::Equal(a[i].clone()));
+        i = i + 1;
+    }
+    Ok(script)
+}
+
+# Core Myers on the middle sections.
+fn myers(a: &Vec<String>, b: &Vec<String>, max_d: i64) -> Result<Vec<Edit>, String> {
+    let n = a.len() as i64;
+    let m = b.len() as i64;
+    if n == 0 && m == 0 {
+        return Ok(Vec::new());
+    }
+    if n == 0 {
+        return Ok(b.iter().map(|s| Edit::Insert(s.clone())).collect());
+    }
+    if m == 0 {
+        return Ok(a.iter().map(|s| Edit::Delete(s.clone())).collect());
+    }
+    # V indexed by k in [-d, d]; store x per k. Offset for negative k.
+    let max_k = (max_d as usize) * 2 + 1;
+    let offset = max_d as usize;
+    let mut v: Vec<i64> = vec![0; max_k + 2];
+    let mut trace: Vec<Vec<i64>> = Vec::new();
+    let mut d_found = -1i64;
+    let mut d = 0i64;
+    while d <= max_d {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let idx = (k + offset as i64) as usize;
+            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]      # down: insertion
+            } else {
+                v[idx - 1] + 1  # right: deletion
+            };
+            let mut y = x - k;
+            # snake: follow diagonal while lines match
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x = x + 1;
+                y = y + 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                d_found = d;
+                break;
+            }
+            k = k + 2;
+        }
+        if d_found >= 0 {
+            break;
+        }
+        d = d + 1;
+    }
+    if d_found < 0 {
+        return Err(format!("edit distance exceeds {}", max_d));
+    }
+    # backtrack through the trace
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut x = n;
+    let mut y = m;
+    let mut dd = d_found;
+    while dd > 0 {
+        let vprev = &trace[dd as usize];
+        let k = x - y;
+        let idx = (k + offset as i64) as usize;
+        # decide predecessor: canonical rule, same as forward pass
+        let prev_k = if k == -dd || (k != dd && vprev[idx - 1] < vprev[idx + 1]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = vprev[(prev_k + offset as i64) as usize];
+        let prev_y = prev_x - prev_k;
+        # snake first (walking back over matches)
+        while x > prev_x && y > prev_y {
+            x = x - 1;
+            y = y - 1;
+            edits.push(Edit::Equal(a[x as usize].clone()));
+        }
+        if prev_k < k {
+            # came via deletion (right move): a[prev_x] deleted
+            x = x - 1;
+            edits.push(Edit::Delete(a[x as usize].clone()));
+        } else {
+            # came via insertion (down move): b[prev_y] inserted
+            y = y - 1;
+            edits.push(Edit::Insert(b[y as usize].clone()));
+        }
+        x = prev_x;
+        y = prev_y;
+        dd = dd - 1;
+    }
+    while x > 0 && y > 0 {
+        x = x - 1;
+        y = y - 1;
+        edits.push(Edit::Equal(a[x as usize].clone()));
+    }
+    edits.reverse();
+    Ok(edits)
+}
+
+# -----------------------------------------------------------------------
+# Patch format and application.
+# -----------------------------------------------------------------------
+
+pub struct Patch {
+    pub base_digest: String,
+    pub target_digest: String,
+    pub ops: Vec<(&'static str, String)>,  # ("=", "|-", "|+") with line
+}
+
+# Build a patch from an edit script plus the digests of base/target.
+pub fn make_patch(a: &Vec<String>, b: &Vec<String>, script: &Vec<Edit>) -> Patch {
+    let mut ops: Vec<(&'static str, String)> = Vec::new();
+    for e in script.iter() {
+        match e {
+            Edit::Equal(s) => ops.push(("=", s.clone())),
+            Edit::Delete(s) => ops.push(("|-", s.clone())),
+            Edit::Insert(s) => ops.push(("|+", s.clone())),
+        }
+    }
+    Patch {
+        base_digest: fnv64(&a.join("\n")),
+        target_digest: fnv64(&b.join("\n")),
+        ops: ops,
+    }
+}
+
+# Apply a patch to a base. Every context line ("=") must match the base
+# exactly at its position, or the apply fails with ERR_MISMATCH.
+pub fn apply_patch(base: &Vec<String>, patch: &Patch) -> Result<Vec<String>, String> {
+    let base_digest = fnv64(&base.join("\n"));
+    if base_digest != patch.base_digest {
+        return Err(ERR_MISMATCH.to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    for (op, line) in patch.ops.iter() {
+        match *op {
+            "=" => {
+                if pos >= base.len() || &base[pos] != line {
+                    return Err(ERR_MISMATCH.to_string());
+                }
+                out.push(base[pos].clone());
+                pos = pos + 1;
+            }
+            "|-" => {
+                if pos >= base.len() || &base[pos] != line {
+                    return Err(ERR_MISMATCH.to_string());
+                }
+                pos = pos + 1;  # skip deleted line
+            }
+            "|+" => {
+                out.push(line.clone());
+            }
+            _ => return Err(ERR_MISMATCH.to_string()),
+        }
+    }
+    if pos != base.len() {
+        return Err(ERR_MISMATCH.to_string());
+    }
+    Ok(out)
+}
+
+# Roundtrip helper: diff -> patch -> apply must reproduce the target.
+pub fn roundtrip(a: &Vec<String>, b: &Vec<String>, max_d: i64) -> Result<bool, String> {
+    let script = diff_lines(a, b, max_d)?;
+    let patch = make_patch(a, b, &script);
+    let out = apply_patch(a, &patch)?;
+    Ok(out == *b)
+}
+
+# Serialize a patch for the wire.
+pub fn serialize_patch(p: &Patch) -> String {
+    let mut out = Vec::new();
+    out.push(format!("base = {}", p.base_digest));
+    out.push(format!("target = {}", p.target_digest));
+    for (op, line) in p.ops.iter() {
+        out.push(format!("{} {}", op, line));
+    }
+    out.join("\n")
+}
+
+# Stats: (equal, deleted, inserted).
+pub fn stats(script: &Vec<Edit>) -> (usize, usize, usize) {
+    let mut eq = 0usize;
+    let mut del = 0usize;
+    let mut ins = 0usize;
+    for e in script.iter() {
+        match e {
+            Edit::Equal(_) => eq = eq + 1,
+            Edit::Delete(_) => del = del + 1,
+            Edit::Insert(_) => ins = ins + 1,
+        }
+    }
+    (eq, del, ins)
+}
