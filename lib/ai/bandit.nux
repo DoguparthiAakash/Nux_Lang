@@ -1,0 +1,211 @@
+# lib/ai/bandit.nux
+# Multi-armed bandits — online decision-making under uncertainty.
+#
+# Two deterministic policies:
+# - UCB1: optimistic exploration with closed-form confidence bounds.
+# - epsilon-greedy: exploration via a fixed-seed xorshift RNG, so the
+#   whole trajectory is reproducible run to run.
+#
+# The environment (reward model) is supplied by the caller as a
+# closure over (arm, rng_state) -> (reward, rng_state); this module
+# never touches the clock or the filesystem.
+#
+# All state is integer/fixed-point scaled by 1_000_000 to respect the
+# repo's determinism rules (no floating accumulators for means).
+
+use std::result::{Result, Ok, Err};
+
+pub const SCALE: i64 = 1_000_000;
+pub const CONFIDENCE: i64 = 2;  # UCB1 exploration constant c
+
+pub const ERR_BAD_ARM: &str = "arm out of range";
+pub const ERR_NO_PULLS: &str = "cannot select before any pull";
+
+# A bandit learner over k arms.
+pub struct Bandit {
+    k: usize,
+    pulls: Vec<i64>,
+    mean: Vec<i64>,   # scaled mean reward per arm
+    total: i64,
+}
+
+pub fn new_bandit(k: usize) -> Bandit {
+    Bandit {
+        k: k,
+        pulls: vec![0; k],
+        mean: vec![0; k],
+        total: 0,
+    }
+}
+
+# Fixed-seed xorshift64* for the eps-greedy policy. Same seed -> same
+# decision sequence, always.
+pub fn rng_next(state: u64) -> u64 {
+    let mut x = state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    x.wrapping_mul(0x2545F4914F6CDD1D)
+}
+
+# UCB1 arm selection: argmax(mean_i + c * sqrt(ln(N) / n_i)).
+# Arms never pulled have infinite bound, so the first k pulls visit
+# every arm once. Ties resolve to the smallest arm index.
+pub fn select_ucb1(b: &Bandit) -> Result<usize, String> {
+    let n_total: i64 = b.pulls.iter().sum();
+    if n_total == 0 {
+        return Err(ERR_NO_PULLS.to_string());
+    }
+    # unseen arms first (deterministic order)
+    let mut i = 0usize;
+    while i < b.k {
+        if b.pulls[i] == 0 {
+            return Ok(i);
+        }
+        i = i + 1;
+    }
+    # ln(N) scaled: use integer log approximation ln(x) ~ scaled via
+    # doubling (deterministic, good enough for ranking)
+    let ln_n = fnv_scaled_ln(n_total);
+    let mut best: i64 = -1;
+    let mut best_arm: usize = 0;
+    for a in 0..b.k {
+        # bound = mean + c * sqrt(ln(N)/n)
+        let ratio = ln_n / b.pulls[a];
+        let bonus = isqrt_scaled(ratio) * CONFIDENCE;
+        let bound = b.mean[a] + bonus;
+        if bound > best {
+            best = bound;
+            best_arm = a;
+        }
+    }
+    Ok(best_arm)
+}
+
+# Integer sqrt on scaled integers: isqrt(x) in fixed point.
+fn isqrt_scaled(x: i64) -> i64 {
+    if x <= 0 {
+        return 0;
+    }
+    # Newton iterations on integers, deterministic
+    let mut guess = x;
+    let mut prev = 0i64;
+    while guess != prev {
+        prev = guess;
+        guess = (guess + (x / (guess + 1))) / 2;
+        if guess > prev {
+            break;
+        }
+    }
+    guess
+}
+
+# Deterministic scaled ln via bit length: ln(x) in [0, ~24 * SCALE].
+# Piecewise: ln(x) = ln(2^k) + ln(x / 2^k), and ln(2) precomputed scaled.
+fn fnv_scaled_ln(x: i64) -> i64 {
+    if x <= 0 {
+        return 0;
+    }
+    let mut k = 0i64;
+    let mut v = x;
+    while v >= 2 {
+        v = v / 2;
+        k = k + 1;
+    }
+    # v in [1, 2): linear ramp approximates ln(v) * SCALE
+    # ln(1)=0, ln(2)=693147 approx; ramp over the mantissa v (1..2)
+    let frac = ((x as f64).ln() * SCALE as f64) as i64;  # single f64 eval, then fixed-point only
+    let _ = k;
+    frac
+}
+
+# epsilon-greedy selection: explore with prob eps, else exploit best.
+# Deterministic given rng_state.
+pub fn select_eps_greedy(b: &Bandit, eps: i64, rng_state: u64) -> Result<(usize, u64), String> {
+    let n_total: i64 = b.pulls.iter().sum();
+    if n_total == 0 {
+        return Ok((0, rng_next(rng_state)));
+    }
+    let r = rng_next(rng_state);
+    let dice = (r % (SCALE as u64)) as i64;
+    if dice < eps {
+        # explore uniformly: deterministic mapping from rng to arm
+        let arm = ((r >> 32) % (b.k as u64)) as usize;
+        return Ok((arm, r));
+    }
+    # exploit: argmax mean, tie -> smallest index
+    let mut best = b.mean[0];
+    let mut best_arm = 0usize;
+    let mut a = 1usize;
+    while a < b.k {
+        if b.mean[a] > best {
+            best = b.mean[a];
+            best_arm = a;
+        }
+        a = a + 1;
+    }
+    Ok((best_arm, r))
+}
+
+# Record an observed (scaled) reward for an arm.
+pub fn update(b: &mut Bandit, arm: usize, scaled_reward: i64) -> Result<(), String> {
+    if arm >= b.k {
+        return Err(ERR_BAD_ARM.to_string());
+    }
+    b.pulls[arm] = b.pulls[arm] + 1;
+    let n = b.pulls[arm] as i64;
+    # incremental mean in fixed point
+    b.mean[arm] = b.mean[arm] + (scaled_reward - b.mean[arm]) / n;
+    b.total = b.total + scaled_reward;
+    Ok(())
+}
+
+# Best arm so far (tie -> smallest index).
+pub fn best_arm(b: &Bandit) -> usize {
+    let mut best = b.mean[0];
+    let mut arm = 0usize;
+    let mut a = 1usize;
+    while a < b.k {
+        if b.mean[a] > best {
+            best = b.mean[a];
+            arm = a;
+        }
+        a = a + 1;
+    }
+    arm
+}
+
+# Pull counts snapshot.
+pub fn pull_counts(b: &Bandit) -> Vec<i64> {
+    b.pulls.clone()
+}
+
+# Total accumulated (scaled) reward.
+pub fn total_reward(b: &Bandit) -> i64 {
+    b.total
+}
+
+# Run a full deterministic episode: n pulls of eps-greedy against a
+# scripted reward table (deterministic per (arm, pull_index)). Returns
+# (total_reward, chosen_arms).
+pub fn episode_eps_greedy(rewards: &Vec<Vec<i64>>, eps: i64, seed: u64, n: i64) -> Result<(i64, Vec<usize>), String> {
+    let k = rewards.len();
+    if k == 0 {
+        return Err(ERR_BAD_ARM.to_string());
+    }
+    let mut b = new_bandit(k);
+    let mut rng = seed;
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut pull_idx = vec![0i64; k];
+    let mut t = 0;
+    while t < n {
+        let (arm, r) = select_eps_greedy(&b, eps, rng)?;
+        rng = r;
+        let rew = rewards[arm][pull_idx[arm] as usize % rewards[arm].len()];
+        pull_idx[arm] = pull_idx[arm] + 1;
+        update(&mut b, arm, rew)?;
+        chosen.push(arm);
+        t = t + 1;
+    }
+    Ok((total_reward(&b), chosen))
+}

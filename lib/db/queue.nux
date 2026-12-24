@@ -1,0 +1,237 @@
+# lib/db/queue.nux
+# Persistent job queue with priorities, leases, retries and dead-letter.
+#
+# Jobs carry a priority (lower = earlier), an attempt counter and an
+# optional lease: a job handed to a worker is invisible until the lease
+# expires, at which point it re-enters the ready set automatically.
+# Jobs exceeding MAX_ATTEMPTS move to the dead-letter queue instead of
+# being retried forever.
+#
+# Ordering is fully deterministic: (priority, enqueue_seq) — FIFO within
+# a priority class, no floating point, no clocks (leases are compared by
+# logical tick supplied by the caller).
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const MAX_ATTEMPTS: i64 = 5;
+pub const DEFAULT_LEASE_TICKS: i64 = 10;
+
+pub const ERR_EMPTY: &str = "queue empty";
+pub const ERR_NO_JOB: &str = "no such job";
+pub const ERR_LEASED: &str = "job lease held by another worker";
+
+#[derive(PartialEq, Clone)]
+enum JobState {
+    Ready,
+    Leased { worker: String, lease_until: i64 },
+    Dead,
+}
+
+pub struct Job {
+    pub id: u64,
+    pub seq: u64,          # enqueue order (FIFO tie-break)
+    pub priority: i64,
+    pub payload: String,
+    pub attempts: i64,
+    state: JobState,
+}
+
+pub struct Queue {
+    jobs: Vec<Job>,
+    next_id: u64,
+    next_seq: u64,
+    dead_letter: Vec<Job>,
+    completed: u64,
+}
+
+pub fn new_queue() -> Queue {
+    Queue { jobs: Vec::new(), next_id: 1, next_seq: 0, dead_letter: Vec::new(), completed: 0 }
+}
+
+# Enqueue a job; priority class is caller-defined, lower runs earlier.
+pub fn enqueue(q: &mut Queue, priority: i64, payload: String) -> u64 {
+    let id = q.next_id;
+    let seq = q.next_seq;
+    q.jobs.push(Job {
+        id: id,
+        seq: seq,
+        priority: priority,
+        payload: payload,
+        attempts: 0,
+        state: JobState::Ready,
+    });
+    q.next_id = q.next_id + 1;
+    q.next_seq = q.next_seq + 1;
+    id
+}
+
+fn ready_key(j: &Job) -> (i64, u64) {
+    (j.priority, j.seq)
+}
+
+# Dequeue the highest-priority ready job for `worker` at logical `tick`.
+# The job becomes leased for DEFAULT_LEASE_TICKS.
+pub fn dequeue(q: &mut Queue, worker: String, tick: i64) -> Result<(u64, String), String> {
+    # find best ready job
+    let mut best: i64 = -1;
+    let mut best_key: Option<(i64, u64)> = None;
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].state == JobState::Ready {
+            let k = ready_key(&q.jobs[i]);
+            match best_key {
+                None => {
+                    best = i as i64;
+                    best_key = Some(k);
+                }
+                Some(cur) => {
+                    if k < cur {
+                        best = i as i64;
+                        best_key = Some(k);
+                    }
+                }
+            }
+        }
+    }
+    if best < 0 {
+        return Err(ERR_EMPTY.to_string());
+    }
+    let i = best as usize;
+    q.jobs[i].attempts = q.jobs[i].attempts + 1;
+    q.jobs[i].state = JobState::Leased { worker: worker, lease_until: tick + DEFAULT_LEASE_TICKS };
+    Ok((q.jobs[i].id, q.jobs[i].payload.clone()))
+}
+
+# Worker finished successfully: remove the job (count as completed).
+pub fn ack(q: &mut Queue, id: u64, worker: &str) -> Result<(), String> {
+    let mut pos: i64 = -1;
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == id {
+            pos = i as i64;
+            break;
+        }
+    }
+    if pos < 0 {
+        return Err(ERR_NO_JOB.to_string());
+    }
+    let j = &mut q.jobs[pos as usize];
+    match &j.state {
+        JobState::Leased { worker: w, .. } if w == worker => {
+            q.completed = q.completed + 1;
+            q.jobs.remove(pos as usize);
+            Ok(())
+        }
+        JobState::Leased { .. } => Err(ERR_LEASED.to_string()),
+        _ => Err(ERR_NO_JOB.to_string()),
+    }
+}
+
+# Worker failed: retry later (re-Ready) or dead-letter on attempt limit.
+pub fn nack(q: &mut Queue, id: u64, worker: &str) -> Result<bool, String> {
+    let mut pos: i64 = -1;
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == id {
+            pos = i as i64;
+            break;
+        }
+    }
+    if pos < 0 {
+        return Err(ERR_NO_JOB.to_string());
+    }
+    let j = &mut q.jobs[pos as usize];
+    match &j.state {
+        JobState::Leased { worker: w, .. } if w == worker => {}
+        JobState::Leased { .. } => return Err(ERR_LEASED.to_string()),
+        _ => return Err(ERR_NO_JOB.to_string()),
+    }
+    if j.attempts >= MAX_ATTEMPTS {
+        let dead = q.jobs.remove(pos as usize);
+        q.dead_letter.push(dead);
+        return Ok(false);
+    }
+    j.state = JobState::Ready;
+    Ok(true)
+}
+
+# Advance time: expire leases, dead-letter jobs that exhausted attempts
+# while leased. Returns ids that returned to Ready.
+pub fn tick(q: &mut Queue, now: i64) -> Vec<u64> {
+    let mut back: Vec<u64> = Vec::new();
+    let mut dead: Vec<usize> = Vec::new();
+    for i in 0..q.jobs.len() {
+        if let JobState::Leased { lease_until, .. } = &q.jobs[i].state {
+            if now >= *lease_until {
+                if q.jobs[i].attempts >= MAX_ATTEMPTS {
+                    dead.push(i);
+                } else {
+                    q.jobs[i].state = JobState::Ready;
+                    back.push(q.jobs[i].id);
+                }
+            }
+        }
+    }
+    # remove dead from highest index down to keep positions valid
+    let mut k = dead.len();
+    while k > 0 {
+        k = k - 1;
+        let d = q.jobs.remove(dead[k]);
+        q.dead_letter.push(d);
+    }
+    back
+}
+
+# Number of ready jobs.
+pub fn ready_count(q: &Queue) -> usize {
+    q.jobs.iter().filter(|j| j.state == JobState::Ready).count()
+}
+
+# Peek at the next ready job without leasing it.
+pub fn peek(q: &Queue) -> Option<(u64, i64, String)> {
+    let mut best: Option<&Job> = None;
+    for j in q.jobs.iter() {
+        if j.state == JobState::Ready {
+            match best {
+                None => best = Some(j),
+                Some(b) => {
+                    if ready_key(j) < ready_key(b) {
+                        best = Some(j);
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Some(j) => Some((j.id, j.priority, j.payload.clone())),
+        None => None,
+    }
+}
+
+# Dead-letter access for inspection/reprocessing.
+pub fn dead_letter(q: &Queue) -> Vec<(u64, String)> {
+    q.dead_letter.iter().map(|j| (j.id, j.payload.clone())).collect()
+}
+
+# Requeue a dead job with a fresh attempt budget.
+pub fn requeue_dead(q: &mut Queue, id: u64) -> Result<(), String> {
+    let mut pos: i64 = -1;
+    for i in 0..q.dead_letter.len() {
+        if q.dead_letter[i].id == id {
+            pos = i as i64;
+            break;
+        }
+    }
+    if pos < 0 {
+        return Err(ERR_NO_JOB.to_string());
+    }
+    let mut j = q.dead_letter.remove(pos as usize);
+    j.attempts = 0;
+    j.state = JobState::Ready;
+    q.jobs.push(j);
+    Ok(())
+}
+
+# Stats snapshot: (ready, leased, dead_letter, completed).
+pub fn stats(q: &Queue) -> (usize, usize, usize, u64) {
+    let leased = q.jobs.iter().filter(|j| matches!(&j.state, JobState::Leased { .. })).count();
+    (ready_count(q), leased, q.dead_letter.len(), q.completed)
+}
