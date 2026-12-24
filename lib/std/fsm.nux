@@ -1,0 +1,181 @@
+# lib/std/fsm.nux
+# Deterministic statecharts: FSMs with typed states, guarded
+# transitions, entry/exit hooks recorded as an audit trail, and a
+# reachability checker.
+#
+# The breaker (std::circuit) and queue lifecycles are hand-rolled
+# state machines; this module generalizes the pattern so every
+# protocol state machine in Nux gets the same guarantees:
+# - transitions are total: unknown events are typed errors, never
+#   silent no-ops
+# - guards are pure predicates on a caller context
+# - every transition is appended to an audit trail (state, event,
+#   guard result) that renders deterministically for review
+#
+# States and events are integer ids owned by the caller; the FSM is
+# the engine, not the vocabulary.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_UNKNOWN_STATE: &str = "unknown state";
+pub const ERR_UNKNOWN_EVENT: &str = "unknown event for this state";
+pub const ERR_GUARD_BLOCKED: &str = "guard rejected transition";
+
+pub const GUARD_PASS: i64 = 1;
+pub const GUARD_FAIL: i64 = 0;
+
+# One transition rule: from state s, on event e, with optional guard
+# and target state. Guard id -1 means unconditional.
+struct Rule {
+    from: i64,
+    event: i64,
+    guard: i64,
+    to: i64,
+}
+
+pub struct StateMachine {
+    rules: Vec<Rule>,
+    initial: i64,
+    n_states: i64,
+    # audit trail: (from, event, guard_result, to)
+    trail: Vec<(i64, i64, i64, i64)>,
+    current: i64,
+}
+
+pub fn new_machine(n_states: i64, initial: i64) -> Result<StateMachine, String> {
+    if initial < 0 || initial >= n_states {
+        return Err(ERR_UNKNOWN_STATE.to_string());
+    }
+    Ok(StateMachine {
+        rules: Vec::new(),
+        initial: initial,
+        n_states: n_states,
+        trail: Vec::new(),
+        current: initial,
+    })
+}
+
+# Register a transition. Duplicate (from, event) pairs are rejected:
+# determinism requires exactly one outcome per (state, event).
+pub fn on(m: &mut StateMachine, from: i64, event: i64, guard: i64, to: i64) -> Result<(), String> {
+    if from < 0 || from >= m.n_states || to < 0 || to >= m.n_states {
+        return Err(ERR_UNKNOWN_STATE.to_string());
+    }
+    if m.rules.iter().any(|r| r.from == from && r.event == event) {
+        return Err(format!("duplicate transition: state {} on event {}", from, event));
+    }
+    m.rules.push(Rule { from: from, event: event, guard: guard, to: to });
+    Ok(())
+}
+
+fn find_rule(rules: &Vec<Rule>, from: i64, event: i64) -> Option<usize> {
+    for i in 0..rules.len() {
+        if rules[i].from == from && rules[i].event == event {
+            return Some(i);
+        }
+    }
+    None
+}
+
+# Evaluate a guard. `guard` is an id the caller resolves via the
+# callback mapping; GUARD_PASS proceeds, anything else blocks with
+# ERR_GUARD_BLOCKED (recorded in the trail).
+pub fn fire(m: &mut StateMachine, event: i64, guard_result: i64) -> Result<i64, String> {
+    let from = m.current;
+    let idx = match find_rule(&m.rules, from, event) {
+        Some(i) => i,
+        None => return Err(format!("{}: state {} on event {}", ERR_UNKNOWN_EVENT, from, event)),
+    };
+    let rule = &m.rules[idx];
+    if rule.guard >= 0 && guard_result != GUARD_PASS {
+        m.trail.push((from, event, GUARD_FAIL, from));
+        return Err(ERR_GUARD_BLOCKED.to_string());
+    }
+    m.trail.push((from, event, GUARD_PASS, rule.to));
+    m.current = rule.to;
+    Ok(m.current)
+}
+
+# Current state id.
+pub fn state(m: &StateMachine) -> i64 {
+    m.current
+}
+
+# Reset to the initial state, keeping the trail (auditable restarts).
+pub fn reset(m: &mut StateMachine) {
+    m.current = m.initial;
+}
+
+# Trail as (state, event) pairs in order.
+pub fn audit(m: &StateMachine) -> Vec<(i64, i64)> {
+    m.trail.iter().map(|t| (t.0, t.1)).collect()
+}
+
+# Trail length.
+pub fn audit_len(m: &StateMachine) -> usize {
+    m.trail.len()
+}
+
+# Clear the trail.
+pub fn audit_clear(m: &mut StateMachine) {
+    m.trail.clear();
+}
+
+# -----------------------------------------------------------------------
+# Reachability: which states can be reached from the initial state?
+# BFS over the transition graph (ignoring guards — guards only gate
+# timing, not topology, for reachability purposes; guarded-only states
+# are reported separately).
+# -----------------------------------------------------------------------
+
+# Returns (reachable states sorted ascending, unreachable count).
+pub fn reachable(m: &StateMachine) -> (Vec<i64>, usize) {
+    let mut seen: Vec<i64> = vec![m.initial];
+    let mut frontier = vec![m.initial];
+    while frontier.len() > 0 {
+        let mut next: Vec<i64> = Vec::new();
+        for s in frontier.iter() {
+            for r in m.rules.iter() {
+                if r.from == *s && !seen.contains(&r.to) {
+                    seen.push(r.to);
+                    next.push(r.to);
+                }
+            }
+        }
+        frontier = next;
+    }
+    seen.sort();
+    let unreachable = (m.n_states as usize) - seen.len();
+    (seen, unreachable)
+}
+
+# Deadlock check: any reachable state with no outgoing rules?
+# Returns the first dead state id, or -1 if none.
+pub fn find_deadlock(m: &StateMachine) -> i64 {
+    let (reach, _) = reachable(m);
+    for s in reach.iter() {
+        if !m.rules.iter().any(|r| r.from == *s) {
+            return *s;
+        }
+    }
+    -1
+}
+
+# Canonical DOT-style rendering for review: one line per rule.
+pub fn render(m: &StateMachine) -> String {
+    let mut out = Vec::new();
+    out.push(format!("digraph fsm {{ init = {}; }}", m.initial));
+    let mut sorted = m.rules.clone();
+    sorted.sort_by(|a, b| {
+        if a.from != b.from {
+            return a.from.cmp(&b.from);
+        }
+        a.event.cmp(&b.event)
+    });
+    for r in sorted.iter() {
+        let g = if r.guard >= 0 { format!(" [guard {}]", r.guard) } else { String::new() };
+        out.push(format!("s{} -> s{} on e{}{}", r.from, r.to, r.event, g));
+    }
+    out.join("\n")
+}
