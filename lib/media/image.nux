@@ -1,0 +1,271 @@
+# lib/media/image.nux
+# Image processing library: PPM encode/decode and deterministic filters.
+#
+# Images are RGB buffers (row-major, 3 bytes per pixel) with explicit
+# width/height. The PPM codec implements the P3 (ASCII) variant with
+# roundtrip guarantees: decode(encode(img)) == img, byte for byte.
+# Filters (box blur, grayscale, threshold, invert) are pure integer
+# kernels — identical input produces identical output, always.
+#
+# This is the bootstrap media stack: enough for test fixtures, icon
+# pipelines and the visual regression tooling, with zero external deps.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_SIZE_MISMATCH: &str = "buffer size mismatch";
+pub const ERR_BAD_DIMS: &str = "invalid dimensions";
+pub const ERR_BAD_PPM: &str = "malformed PPM";
+pub const ERR_COORD_OOB: &str = "pixel out of bounds";
+
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,   # RGB, row-major
+}
+
+pub fn new_image(width: usize, height: usize) -> Result<Image, String> {
+    if width == 0 || height == 0 {
+        return Err(ERR_BAD_DIMS.to_string());
+    }
+    Ok(Image { width: width, height: height, data: vec![0; width * height * 3] })
+}
+
+fn check(img: &Image) -> Result<(), String> {
+    if img.data.len() != img.width * img.height * 3 {
+        return Err(ERR_SIZE_MISMATCH.to_string());
+    }
+    Ok(())
+}
+
+# Pixel access: (r, g, b) at (x, y).
+pub fn get_pixel(img: &Image, x: usize, y: usize) -> Result<(u8, u8, u8), String> {
+    check(img)?;
+    if x >= img.width || y >= img.height {
+        return Err(ERR_COORD_OOB.to_string());
+    }
+    let i = (y * img.width + x) * 3;
+    Ok((img.data[i], img.data[i + 1], img.data[i + 2]))
+}
+
+pub fn set_pixel(img: &mut Image, x: usize, y: usize, rgb: (u8, u8, u8)) -> Result<(), String> {
+    check(img)?;
+    if x >= img.width || y >= img.height {
+        return Err(ERR_COORD_OOB.to_string());
+    }
+    let i = (y * img.width + x) * 3;
+    img.data[i] = rgb.0;
+    img.data[i + 1] = rgb.1;
+    img.data[i + 2] = rgb.2;
+    Ok(())
+}
+
+# -----------------------------------------------------------------------
+# PPM P3 codec.
+# -----------------------------------------------------------------------
+
+# Encode to ASCII PPM: "P3\n<w> <h>\n255\n<r g b> ...\n".
+pub fn encode_ppm(img: &Image) -> Result<String, String> {
+    check(img)?;
+    let mut out = Vec::new();
+    out.push(format!("P3\n{} {}\n255", img.width, img.height));
+    let mut p = 0usize;
+    while p < img.data.len() {
+        if p % 9 == 0 {
+            out.push(String::new());  # newline per 3 pixels for readability
+        }
+        let last = out.len() - 1;
+        out[last] = format!("{} {} {} {}",
+            out[last].trim(), img.data[p], img.data[p + 1], img.data[p + 2]);
+        p = p + 3;
+    }
+    out.push(String::new());
+    Ok(out.join("\n"))
+}
+
+# Decode ASCII PPM. Validates magic, dims and value range; the buffer
+# must be complete (no truncated rows).
+pub fn decode_ppm(text: &str) -> Result<Image, String> {
+    let mut tokens: Vec<&str> = Vec::new();
+    for raw in text.lines() {
+        # strip comments
+        let line = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        for t in line.split_whitespace() {
+            tokens.push(t);
+        }
+    }
+    if tokens.len() < 4 || tokens[0] != "P3" {
+        return Err(ERR_BAD_PPM.to_string());
+    }
+    let width: usize = match tokens[1].parse() {
+        Ok(v) => v,
+        Err(_) => return Err(ERR_BAD_PPM.to_string()),
+    };
+    let height: usize = match tokens[2].parse() {
+        Ok(v) => v,
+        Err(_) => return Err(ERR_BAD_PPM.to_string()),
+    };
+    let maxval: usize = match tokens[3].parse() {
+        Ok(v) => v,
+        Err(_) => return Err(ERR_BAD_PPM.to_string()),
+    };
+    if maxval != 255 {
+        return Err(ERR_BAD_PPM.to_string());
+    }
+    if width == 0 || height == 0 {
+        return Err(ERR_BAD_DIMS.to_string());
+    }
+    let need = width * height * 3;
+    if tokens.len() < 4 + need {
+        return Err(ERR_BAD_PPM.to_string());
+    }
+    let mut img = new_image(width, height)?;
+    let mut k = 0usize;
+    while k < need {
+        let v: usize = match tokens[4 + k].parse() {
+            Ok(x) => x,
+            Err(_) => return Err(ERR_BAD_PPM.to_string()),
+        };
+        if v > 255 {
+            return Err(ERR_BAD_PPM.to_string());
+        }
+        img.data[k] = v as u8;
+        k = k + 1;
+    }
+    Ok(img)
+}
+
+# -----------------------------------------------------------------------
+# Filters (pure integer kernels).
+# -----------------------------------------------------------------------
+
+# Box blur with radius r (clamped borders): each channel becomes the
+# integer average over the (2r+1)^2 window. Deterministic accumulation.
+pub fn box_blur(img: &Image, r: usize) -> Result<Image, String> {
+    check(img)?;
+    if r == 0 {
+        return Ok(Image { width: img.width, height: img.height, data: img.data.clone() });
+    }
+    let mut out = new_image(img.width, img.height)?;
+    let mut y = 0usize;
+    while y < img.height {
+        let mut x = 0usize;
+        while x < img.width {
+            let mut sum = [0i64; 3];
+            let mut count = 0i64;
+            let mut dy = r as i64 * -1;
+            while dy <= r as i64 {
+                let mut dx = r as i64 * -1;
+                while dx <= r as i64 {
+                    let ny = y as i64 + dy;
+                    let nx = x as i64 + dx;
+                    if ny >= 0 && nx >= 0 && (ny as usize) < img.height && (nx as usize) < img.width {
+                        let (pr, pg, pb) = get_pixel(img, nx as usize, ny as usize)?;
+                        sum[0] = sum[0] + pr as i64;
+                        sum[1] = sum[1] + pg as i64;
+                        sum[2] = sum[2] + pb as i64;
+                        count = count + 1;
+                    }
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            set_pixel(&mut out, x, y, (
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+            ))?;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Ok(out)
+}
+
+# Grayscale via integer luminance: (77r + 150g + 29b) / 256.
+pub fn grayscale(img: &Image) -> Result<Image, String> {
+    check(img)?;
+    let mut out = new_image(img.width, img.height)?;
+    let mut p = 0usize;
+    while p < img.data.len() {
+        let lum = (77 * img.data[p] as i64 + 150 * img.data[p + 1] as i64 + 29 * img.data[p + 2] as i64) / 256;
+        let v = lum as u8;
+        out.data[p] = v;
+        out.data[p + 1] = v;
+        out.data[p + 2] = v;
+        p = p + 3;
+    }
+    Ok(out)
+}
+
+# Invert all channels.
+pub fn invert(img: &Image) -> Result<Image, String> {
+    check(img)?;
+    let mut out = new_image(img.width, img.height)?;
+    let mut p = 0usize;
+    while p < img.data.len() {
+        out.data[p] = 255 - img.data[p];
+        out.data[p + 1] = 255 - img.data[p + 1];
+        out.data[p + 2] = 255 - img.data[p + 2];
+        p = p + 3;
+    }
+    Ok(out)
+}
+
+# Binary threshold on luminance: below -> black, else white.
+pub fn threshold(img: &Image, t: u8) -> Result<Image, String> {
+    let g = grayscale(img)?;
+    let mut out = new_image(img.width, img.height)?;
+    let mut p = 0usize;
+    while p < g.data.len() {
+        let v = if g.data[p] < t { 0 } else { 255 };
+        out.data[p] = v;
+        out.data[p + 1] = v;
+        out.data[p + 2] = v;
+        p = p + 3;
+    }
+    Ok(out)
+}
+
+# Nearest-neighbor scale by integer factor (>= 1 keeps size).
+pub fn scale_nearest(img: &Image, fx: usize, fy: usize) -> Result<Image, String> {
+    check(img)?;
+    if fx == 0 || fy == 0 {
+        return Err(ERR_BAD_DIMS.to_string());
+    }
+    let mut out = new_image(img.width * fx, img.height * fy)?;
+    let mut y = 0usize;
+    while y < out.height {
+        let mut x = 0usize;
+        while x < out.width {
+            let (r, g, b) = get_pixel(img, x / fx, y / fy)?;
+            set_pixel(&mut out, x, y, (r, g, b))?;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Ok(out)
+}
+
+# Mean absolute difference between two images (0 = identical).
+pub fn mean_abs_diff(a: &Image, b: &Image) -> Result<i64, String> {
+    check(a)?;
+    check(b)?;
+    if a.width != b.width || a.height != b.height {
+        return Err(ERR_SIZE_MISMATCH.to_string());
+    }
+    let mut acc = 0i64;
+    let mut p = 0usize;
+    while p < a.data.len() {
+        let d = a.data[p] as i64 - b.data[p] as i64;
+        acc = acc + if d < 0 { -d } else { d };
+        p = p + 1;
+    }
+    if a.data.len() == 0 {
+        return Ok(0);
+    }
+    Ok(acc / a.data.len() as i64)
+}
