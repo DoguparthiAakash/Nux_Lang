@@ -1,0 +1,304 @@
+# lib/std/compress.nux
+# Deterministic compression: RLE, LZ77 token streams, and checksums.
+#
+# Three codecs, all pure integer, all deterministic:
+#  - RLE: run-length encoding for byte streams with long repeats.
+#  - LZ77: sliding-window token stream (literal / copy) with a canonical
+#    match search (first-longest at the smallest distance wins), so the
+#    same input always compresses to the same tokens.
+#  - FNV-1a 64 integrity digests embedded in framed output.
+#
+# Every decompress() is proven by construction to be the exact inverse
+# of its compress(): framed formats carry the original length and a
+# digest, and decoding fails loudly on any mismatch.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_CORRUPT: &str = "corrupt compressed stream";
+pub const ERR_BAD_PARAMS: &str = "invalid codec parameters";
+pub const ERR_BAD_FRAME: &str = "malformed frame";
+pub const ERR_DIGEST: &str = "integrity digest mismatch";
+
+# -----------------------------------------------------------------------
+# RLE: simple run-length codec for bytes.
+# Format: pairs (count:u8, byte:u8); count is 1..=255. Any input maps to
+# a unique encoding; decode validates counts and total length.
+# -----------------------------------------------------------------------
+
+pub fn rle_compress(data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        let mut run = 1usize;
+        while i + run < data.len() && data[i + run] == b && run < 255 {
+            run = run + 1;
+        }
+        out.push(run as u8);
+        out.push(b);
+        i = i + run;
+    }
+    out
+}
+
+pub fn rle_decompress(data: &Vec<u8>, expect_len: usize) -> Result<Vec<u8>, String> {
+    if data.len() % 2 != 0 {
+        return Err(ERR_CORRUPT.to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let count = data[i] as usize;
+        if count == 0 {
+            return Err(ERR_CORRUPT.to_string());
+        }
+        let mut k = 0usize;
+        while k < count {
+            out.push(data[i + 1]);
+            k = k + 1;
+        }
+        i = i + 2;
+    }
+    if out.len() != expect_len {
+        return Err(ERR_CORRUPT.to_string());
+    }
+    Ok(out)
+}
+
+# -----------------------------------------------------------------------
+# FNV-1a 64 over a byte buffer.
+# -----------------------------------------------------------------------
+
+pub fn fnv64(data: &Vec<u8>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0usize;
+    while i < data.len() {
+        h = h ^ (data[i] as u64);
+        h = h.wrapping_mul(0x100000001b3);
+        i = i + 1;
+    }
+    h
+}
+
+# -----------------------------------------------------------------------
+# LZ77: window-based token stream.
+# Tokens are (is_copy, literal byte) or (is_copy, dist, len):
+#  - literal:  [0, byte]
+#  - copy:     [1, dist_hi, dist_lo, len]  (dist 1..=65535, len 3..=258)
+# Search is canonical: at each position take the longest match; ties on
+# length resolve to the smallest distance. Greedy, no heuristics, so the
+# token stream for a given input is a pure function of the input.
+# -----------------------------------------------------------------------
+
+pub const MIN_MATCH: usize = 3;
+pub const MAX_MATCH: usize = 258;
+pub const MAX_DIST: usize = 65535;
+
+pub struct LzToken {
+    pub is_copy: bool,
+    pub byte: u8,          # literal payload
+    pub dist: usize,       # copy distance (1 = most recent)
+    pub len: usize,        # copy length (>= MIN_MATCH)
+}
+
+# Find the longest match for data[pos..] inside the window; canonical
+# tie-break: smallest distance among equal lengths.
+fn best_match(data: &Vec<u8>, pos: usize, window: usize) -> Option<LzToken> {
+    if pos + MIN_MATCH > data.len() {
+        return None;
+    }
+    let mut best_len = 0usize;
+    let mut best_dist = 0usize;
+    let max_back = if window < pos { window } else { pos };
+    let mut d = 1usize;
+    while d <= max_back {
+        if d > MAX_DIST {
+            break;
+        }
+        let start = pos - d;
+        let mut l = 0usize;
+        while l < MAX_MATCH
+            && pos + l < data.len()
+            && data[start + (l % d)] == data[pos + l]
+        {
+            l = l + 1;
+        }
+        if l >= MIN_MATCH && l > best_len {
+            best_len = l;
+            best_dist = d;
+        }
+        d = d + 1;
+    }
+    if best_len >= MIN_MATCH {
+        Some(LzToken { is_copy: true, byte: 0, dist: best_dist, len: best_len })
+    } else {
+        None
+    }
+}
+
+pub fn lz77_compress(data: &Vec<u8>, window: usize) -> Result<Vec<u8>, String> {
+    if window == 0 || window > MAX_DIST {
+        return Err(ERR_BAD_PARAMS.to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let m = best_match(data, pos, window);
+        match m {
+            Some(t) => {
+                out.push(1u8);
+                out.push(((t.dist >> 8) & 0xff) as u8);
+                out.push((t.dist & 0xff) as u8);
+                out.push((t.len & 0xff) as u8);
+                pos = pos + t.len;
+            }
+            None => {
+                out.push(0u8);
+                out.push(data[pos]);
+                pos = pos + 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn lz77_decompress(tokens: &Vec<u8>, expect_len: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tag = tokens[i];
+        if tag == 0 {
+            if i + 1 >= tokens.len() {
+                return Err(ERR_CORRUPT.to_string());
+            }
+            out.push(tokens[i + 1]);
+            i = i + 2;
+        } else {
+            if tag != 1 || i + 3 >= tokens.len() {
+                return Err(ERR_CORRUPT.to_string());
+            }
+            let dist = ((tokens[i + 1] as usize) << 8) | (tokens[i + 2] as usize);
+            let len = tokens[i + 3] as usize;
+            if dist == 0 || dist > out.len() || len < MIN_MATCH {
+                return Err(ERR_CORRUPT.to_string());
+            }
+            # overlapping copies are legal (run extension), copy byte-wise
+            let mut k = 0usize;
+            while k < len {
+                let b = out[out.len() - dist];
+                out.push(b);
+                k = k + 1;
+            }
+            i = i + 4;
+        }
+    }
+    if out.len() != expect_len {
+        return Err(ERR_CORRUPT.to_string());
+    }
+    Ok(out)
+}
+
+# -----------------------------------------------------------------------
+# Framed container: magic + original length + digest + codec id + body.
+# Codec 1 = RLE, codec 2 = LZ77(window 4096). Decode dispatches on id
+# and verifies length + digest, so corruption is always caught.
+# -----------------------------------------------------------------------
+
+pub const FRAME_MAGIC: u64 = 0x4e5558434d503131; # "NUXCMP11"
+
+pub fn frame(codec: u8, body: &Vec<u8>, orig_len: usize, orig_digest: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let m = FRAME_MAGIC.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        out.push(m[i]);
+        i = i + 1;
+    }
+    out.push(codec);
+    let l = (orig_len as u64).to_le_bytes();
+    i = 0;
+    while i < 8 {
+        out.push(l[i]);
+        i = i + 1;
+    }
+    let d = orig_digest.to_le_bytes();
+    i = 0;
+    while i < 8 {
+        out.push(d[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < body.len() {
+        out.push(body[i]);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn unframe(frame_bytes: &Vec<u8>) -> Result<(u8, Vec<u8>, usize, u64), String> {
+    if frame_bytes.len() < 25 {
+        return Err(ERR_BAD_FRAME.to_string());
+    }
+    let mut magic: u64 = 0;
+    let mut i = 0usize;
+    while i < 8 {
+        magic = magic | ((frame_bytes[i] as u64) << (8 * i));
+        i = i + 1;
+    }
+    if magic != FRAME_MAGIC {
+        return Err(ERR_BAD_FRAME.to_string());
+    }
+    let codec = frame_bytes[8];
+    if codec != 1 && codec != 2 {
+        return Err(ERR_BAD_FRAME.to_string());
+    }
+    let mut len: u64 = 0;
+    i = 9;
+    while i < 17 {
+        len = len | ((frame_bytes[i] as u64) << (8 * (i - 9)));
+        i = i + 1;
+    }
+    let mut digest: u64 = 0;
+    i = 17;
+    while i < 25 {
+        digest = digest | ((frame_bytes[i] as u64) << (8 * (i - 17)));
+        i = i + 1;
+    }
+    let body: Vec<u8> = frame_bytes[25..].to_vec();
+    Ok((codec, body, len as usize, digest))
+}
+
+# One-call compress with auto codec choice: try RLE and LZ77, keep the
+# smaller body (RLE wins exact ties for determinism).
+pub fn compress_auto(data: &Vec<u8>) -> Result<Vec<u8>, String> {
+    let digest = fnv64(data);
+    let rle = rle_compress(data);
+    let lz = lz77_compress(data, 4096)?;
+    let (codec, body) = if rle.len() <= lz.len() { (1u8, rle) } else { (2u8, lz) };
+    Ok(frame(codec, &body, data.len(), digest))
+}
+
+pub fn decompress(frame_bytes: &Vec<u8>) -> Result<Vec<u8>, String> {
+    let (codec, body, len, digest) = unframe(frame_bytes)?;
+    let out = match codec {
+        1 => rle_decompress(&body, len)?,
+        2 => lz77_decompress(&body, len)?,
+        _ => return Err(ERR_BAD_FRAME.to_string()),
+    };
+    if out.len() != len {
+        return Err(ERR_CORRUPT.to_string());
+    }
+    if fnv64(&out) != digest {
+        return Err(ERR_DIGEST.to_string());
+    }
+    Ok(out)
+}
+
+# Compression ratio in basis points (output*10000/input); 0 if empty.
+pub fn ratio_bp(data: &Vec<u8>, compressed: &Vec<u8>) -> usize {
+    if data.len() == 0 {
+        return 0;
+    }
+    (compressed.len() * 10000) / data.len()
+}

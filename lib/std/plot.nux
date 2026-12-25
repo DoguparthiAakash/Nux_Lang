@@ -1,0 +1,308 @@
+# lib/std/plot.nux
+# ASCII chart rendering: bar charts, line/area sparklines, scatter maps
+# and histogram bins — all pure text output, all deterministic.
+#
+# Rendering is a pure function of the data: no terminal width probing,
+# no wall clock, no locale. Ties (equal values) map to the same visual
+# row. Empty or single-point inputs produce valid (if trivial) output
+# rather than errors, so callers can render unconditionally.
+#
+# Useful for CI logs, reproducible build reports and the docs pipeline.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_GEOM: &str = "invalid chart geometry";
+pub const ERR_DATA_LEN: &str = "series length mismatch";
+
+# -----------------------------------------------------------------------
+# Helpers.
+# -----------------------------------------------------------------------
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn repeat(c: char, n: usize) -> String {
+    let mut s = String::new();
+    let mut i = 0usize;
+    while i < n {
+        s.push(c);
+        i = i + 1;
+    }
+    s
+}
+
+# Linear map of x from [lo, hi] to [0, steps] (clamped, integer math).
+fn bucket(x: i64, lo: i64, hi: i64, steps: usize) -> usize {
+    if hi <= lo {
+        return 0;
+    }
+    let span = hi - lo;
+    let rel = x - lo;
+    let b = ((rel as i128) * (steps as i128) / (span as i128)) as i64;
+    let b = max_i64(0, min_i64(b, steps as i64));
+    b as usize
+}
+
+# -----------------------------------------------------------------------
+# Horizontal bar chart (one bar per point, scaled to width).
+# Output lines: "label |####----| value" with axis endpoints '|'.
+# -----------------------------------------------------------------------
+
+pub fn bar_chart(labels: &Vec<String>, values: &Vec<i64>, width: usize) -> Result<String, String> {
+    if labels.len() != values.len() {
+        return Err(ERR_DATA_LEN.to_string());
+    }
+    if width < 3 {
+        return Err(ERR_BAD_GEOM.to_string());
+    }
+    if values.len() == 0 {
+        return Ok(String::new());
+    }
+    let mut lo = values[0];
+    let mut hi = values[0];
+    let mut i = 1usize;
+    while i < values.len() {
+        lo = min_i64(lo, values[i]);
+        hi = max_i64(hi, values[i]);
+        i = i + 1;
+    }
+    if hi == lo {
+        # all equal: full bar for every point (deterministic convention)
+        hi = lo + 1;
+    }
+    let inner = width - 2;
+    let mut out: Vec<String> = Vec::new();
+    let mut k = 0usize;
+    while k < values.len() {
+        let filled = bucket(values[k], lo, hi, inner);
+        let bar = repeat('#', filled) + &repeat('.', inner - filled);
+        out.push(format!("{:>6} |{}| {}", labels[k], bar, values[k]));
+        k = k + 1;
+    }
+    Ok(out.join("\n"))
+}
+
+# -----------------------------------------------------------------------
+# Vertical sparkline: one character per point, 8 stacked rows rendered
+# bottom-up using the unicode block ramp. Range [lo, hi] maps to rows.
+# -----------------------------------------------------------------------
+
+const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+pub fn sparkline(values: &Vec<i64>) -> String {
+    if values.len() == 0 {
+        return String::new();
+    }
+    let mut lo = values[0];
+    let mut hi = values[0];
+    let mut i = 1usize;
+    while i < values.len() {
+        lo = min_i64(lo, values[i]);
+        hi = max_i64(hi, values[i]);
+        i = i + 1;
+    }
+    if hi == lo {
+        hi = lo + 1;
+    }
+    # per point, a column of stacked blocks up to its height (1..=8)
+    let heights: Vec<usize> = values.iter().map(|v| bucket(*v, lo, hi, 8)).collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut row = 7usize;
+    while row >= 1 {
+        let mut line = String::new();
+        let mut k = 0usize;
+        while k < heights.len() {
+            if heights[k] >= row {
+                line.push_str(BLOCKS[7]);
+            } else {
+                line.push(' ');
+            }
+            k = k + 1;
+        }
+        lines.push(line);
+        row = row - 1;
+    }
+    # bottom row: minimum block for any nonzero height
+    let mut bottom = String::new();
+    let mut k = 0usize;
+    while k < heights.len() {
+        if heights[k] > 0 || values[k] == hi {
+            bottom.push_str(BLOCKS[0]);
+        } else {
+            bottom.push(' ');
+        }
+        k = k + 1;
+    }
+    lines.push(bottom);
+    lines.join("\n")
+}
+
+# Single-line sparkline (all points on one baseline): ▁..█ per point.
+pub fn sparkline_flat(values: &Vec<i64>) -> String {
+    if values.len() == 0 {
+        return String::new();
+    }
+    let mut lo = values[0];
+    let mut hi = values[0];
+    let mut i = 1usize;
+    while i < values.len() {
+        lo = min_i64(lo, values[i]);
+        hi = max_i64(hi, values[i]);
+        i = i + 1;
+    }
+    if hi == lo {
+        hi = lo + 1;
+    }
+    let mut out = String::new();
+    let mut k = 0usize;
+    while k < values.len() {
+        let b = bucket(values[k], lo, hi, 7);
+        out.push_str(BLOCKS[b]);
+        k = k + 1;
+    }
+    out
+}
+
+# -----------------------------------------------------------------------
+# Histogram: fixed bin count over [lo, hi], returns (bin_start, count)
+# pairs plus an ASCII render. Values equal to hi land in the last bin.
+# -----------------------------------------------------------------------
+
+pub fn histogram(values: &Vec<i64>, bins: usize, lo: i64, hi: i64) -> Result<Vec<(i64, usize)>, String> {
+    if bins == 0 || hi < lo {
+        return Err(ERR_BAD_GEOM.to_string());
+    }
+    let mut counts: Vec<usize> = vec![0; bins];
+    let mut v = 0usize;
+    while v < values.len() {
+        let x = values[v];
+        if x >= lo && x <= hi {
+            let b = bucket(x, lo, hi, bins - 1);
+            counts[b] = counts[b] + 1;
+        }
+        v = v + 1;
+    }
+    let span = (hi - lo) / bins as i64;
+    let mut out: Vec<(i64, usize)> = Vec::new();
+    let mut b = 0usize;
+    while b < bins {
+        out.push((lo + span * b as i64, counts[b]));
+        b = b + 1;
+    }
+    Ok(out)
+}
+
+pub fn histogram_render(hist: &Vec<(i64, usize)>, bar_width: usize) -> String {
+    let mut maxc = 0usize;
+    let mut i = 0usize;
+    while i < hist.len() {
+        if hist[i].1 > maxc {
+            maxc = hist[i].1;
+        }
+        i = i + 1;
+    }
+    if maxc == 0 {
+        maxc = 1;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < hist.len() {
+        let filled = (hist[i].1 * bar_width) / maxc;
+        lines.push(format!("{:>8} |{}", hist[i].0, repeat('#', filled)));
+        i = i + 1;
+    }
+    lines.join("\n")
+}
+
+# -----------------------------------------------------------------------
+# Scatter map: points projected into a character grid (x -> column,
+# y -> row, y inverted so up = larger). Multiple points on one cell
+# collapse (deterministic: same glyph regardless of order).
+# -----------------------------------------------------------------------
+
+pub fn scatter(points: &Vec<(i64, i64)>, width: usize, height: usize) -> Result<String, String> {
+    if width < 2 || height < 2 {
+        return Err(ERR_BAD_GEOM.to_string());
+    }
+    if points.len() == 0 {
+        return Ok(repeat('\n', height - 1));
+    }
+    let mut lo_x = points[0].0;
+    let mut hi_x = points[0].0;
+    let mut lo_y = points[0].1;
+    let mut hi_y = points[0].1;
+    let mut i = 1usize;
+    while i < points.len() {
+        lo_x = min_i64(lo_x, points[i].0);
+        hi_x = max_i64(hi_x, points[i].0);
+        lo_y = min_i64(lo_y, points[i].1);
+        hi_y = max_i64(hi_y, points[i].1);
+        i = i + 1;
+    }
+    if hi_x == lo_x {
+        hi_x = lo_x + 1;
+    }
+    if hi_y == lo_y {
+        hi_y = lo_y + 1;
+    }
+    let inner_w = width - 1;
+    let inner_h = height - 1;
+    let mut grid: Vec<Vec<char>> = vec![vec![' '; width]; height];
+    let mut i = 0usize;
+    while i < points.len() {
+        let col = bucket(points[i].0, lo_x, hi_x, inner_w);
+        let row_from_top = inner_h - bucket(points[i].1, lo_y, hi_y, inner_h);
+        grid[row_from_top][col] = '*';
+        i = i + 1;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut r = 0usize;
+    while r < height {
+        lines.push(grid[r].iter().collect());
+        r = r + 1;
+    }
+    Ok(lines.join("\n"))
+}
+
+# -----------------------------------------------------------------------
+# Summary panel: min / max / mean (fixed-point) / range in one line set.
+# Mean uses integer division on micro-units (deterministic truncation).
+# -----------------------------------------------------------------------
+
+pub struct Summary {
+    pub count: usize,
+    pub min: i64,
+    pub max: i64,
+    pub mean_micro: i64,   # mean * 1_000_000
+}
+
+pub fn summarize(values: &Vec<i64>) -> Summary {
+    if values.len() == 0 {
+        return Summary { count: 0, min: 0, max: 0, mean_micro: 0 };
+    }
+    let mut lo = values[0];
+    let mut hi = values[0];
+    let mut sum: i128 = 0;
+    let mut i = 0usize;
+    while i < values.len() {
+        lo = min_i64(lo, values[i]);
+        hi = max_i64(hi, values[i]);
+        sum = sum + values[i] as i128;
+        i = i + 1;
+    }
+    let mean_micro = (sum * 1000000 / values.len() as i128) as i64;
+    Summary { count: values.len(), min: lo, max: hi, mean_micro: mean_micro }
+}
+
+pub fn render_summary(s: &Summary) -> String {
+    let int_part = s.mean_micro / 1000000;
+    let frac = s.mean_micro % 1000000;
+    let frac_abs = if frac < 0 { -frac } else { frac };
+    format!("n={} min={} max={} mean={}.{:06}", s.count, s.min, s.max, int_part, frac_abs)
+}
