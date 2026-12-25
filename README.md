@@ -320,7 +320,7 @@ emulate" before a build.
 
 ## Library status
 
-`lib/` contains Nux, and only Nux. 31 modules that arrived in pull requests written in Rust syntax — `use std::result::…`,
+`lib/` contains Nux, and only Nux. 34 modules that arrived in pull requests written in Rust syntax — `use std::result::…`,
 `pub struct`, `pub fn`, `Vec<T>`, closures — live in [`reference/rust/`](reference/rust/README.md) with a porting list. They
 were never compilable: the lexer knows `pub` and not `fn`, `struct`, `use`, `impl` or `let`. CI now refuses non-Nux syntax in
 the library tree, so the two cannot mix again.
