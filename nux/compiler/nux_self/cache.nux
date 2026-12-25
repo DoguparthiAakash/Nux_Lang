@@ -181,10 +181,10 @@ func index_of(cache, key: &str) -> i32 {
     return -1;
 }
 
-/// Look a key up. Returns the entry on a hit, or zero on a miss.
-///
-/// A miss is not a failure: it means the caller compiles the module and stores the result. The counters are separate so a
-/// build report can say *why* it was slow.
+# Look a key up. Returns the entry on a hit, or zero on a miss.
+#
+# A miss is not a failure: it means the caller compiles the module and stores the result. The counters are separate so a
+# build report can say *why* it was slow.
 func lookup(cache, key: &str) {
     cache.stats.lookups = cache.stats.lookups + 1;
 
@@ -200,10 +200,10 @@ func lookup(cache, key: &str) {
     return entry;
 }
 
-/// Record a compiled artifact under a key.
-///
-/// When the cache is full, the least recently useful entry is evicted: fewest hits, then oldest. A cache that evicted by
-/// insertion order throws away the entry a build uses every time to make room for one it will use once.
+# Record a compiled artifact under a key.
+#
+# When the cache is full, the least recently useful entry is evicted: fewest hits, then oldest. A cache that evicted by
+# insertion order throws away the entry a build uses every time to make room for one it will use once.
 func store(cache, key: &str, artifact: &str, size: u32, now_ms: u32) {
     var existing = index_of(cache, key);
     if (existing >= 0) {
@@ -252,8 +252,8 @@ func evict_one(cache) {
     return;
 }
 
-/// Drop every entry. What a build does when the compiler version changes: an upgrade invalidates everything, and pretending
-/// otherwise serves objects built by a different compiler.
+# Drop every entry. What a build does when the compiler version changes: an upgrade invalidates everything, and pretending
+# otherwise serves objects built by a different compiler.
 func clear(cache) {
     cache.stats.invalidations = cache.stats.invalidations + (cache.entries.length() as u32);
     cache.keys = Vec[&str].new();
@@ -261,7 +261,7 @@ func clear(cache) {
     return;
 }
 
-/// Is this entry still the one this key describes? Used when an artifact on disk may have been replaced underneath the cache.
+# Is this entry still the one this key describes? Used when an artifact on disk may have been replaced underneath the cache.
 func is_current(cache, key: &str, artifact: &str) -> bool {
     var index = index_of(cache, key);
     if (index < 0) { return false; }

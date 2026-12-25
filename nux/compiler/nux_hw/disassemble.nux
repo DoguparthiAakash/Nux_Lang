@@ -105,7 +105,7 @@ func imm_j(word: u32) -> i32 {
     return value;
 }
 
-/// Decode one 32-bit RISC-V instruction.
+# Decode one 32-bit RISC-V instruction.
 func decode_riscv(word: u32) -> Decoded {
     var decoded = Decoded.init();
     decoded.raw = word;
@@ -227,11 +227,11 @@ func decode_riscv(word: u32) -> Decoded {
 
 # ─── Thumb-1 ───────────────────────────────────────────────────────────────
 
-/// Decode one 16-bit Thumb-1 instruction.
-///
-/// The groups are checked from the most specific mask to the least, because Thumb-1's encodings are not disjoint by
-/// pattern — the order here is the correctness argument, and getting it wrong produces an instruction that decodes
-/// as a different, plausible one.
+# Decode one 16-bit Thumb-1 instruction.
+#
+# The groups are checked from the most specific mask to the least, because Thumb-1's encodings are not disjoint by
+# pattern — the order here is the correctness argument, and getting it wrong produces an instruction that decodes
+# as a different, plausible one.
 func decode_thumb(word: u32) -> Decoded {
     var decoded = Decoded.init();
     decoded.raw = word;
@@ -409,11 +409,11 @@ class RoundTrip {
     }
 }
 
-/// Encode an operation, decode the word, and compare the fields.
-///
-/// This is the check that makes the encoder trustworthy without hardware. It is not a proof — both directions come
-/// from the same reading of the specification — but it does catch the class of error that matters: a field placed
-/// in the wrong bits, which decodes to a different plausible instruction.
+# Encode an operation, decode the word, and compare the fields.
+#
+# This is the check that makes the encoder trustworthy without hardware. It is not a proof — both directions come
+# from the same reading of the specification — but it does catch the class of error that matters: a field placed
+# in the wrong bits, which decodes to a different plausible instruction.
 func round_trip(arch: &str, operation: &str, rd: u32, rs1: u32, rs2: u32, imm: i32, encoded_word: u32) -> RoundTrip {
     var decoded = Decoded.init();
 

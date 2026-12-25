@@ -167,11 +167,11 @@ func operation_name_for(arch: &str, op: u8) -> &str {
     return "";
 }
 
-/// Emit one function.
-///
-/// The layout pass runs first and stores every block's byte offset; the encode pass then resolves branches by
-/// subtraction. An operation with no mapping is recorded in `refused` and skipped, so the caller learns exactly what
-/// is missing instead of getting a silently short function.
+# Emit one function.
+#
+# The layout pass runs first and stores every block's byte offset; the encode pass then resolves branches by
+# subtraction. An operation with no mapping is recorded in `refused` and skipped, so the caller learns exactly what
+# is missing instead of getting a silently short function.
 func emit_function(function, arch: &str, alloc) -> EmittedFunction {
     var emitted = EmittedFunction.init(function.name);
 
@@ -246,10 +246,10 @@ func encode_return(arch: &str) -> u32 {
     return 0;
 }
 
-/// Emit a module: every function in order, with its symbol offset.
-///
-/// Functions are laid out in the order the module lists them, not sorted, because a stable order is what makes two
-/// builds comparable — and the stage1/stage2 comparison depends on it.
+# Emit a module: every function in order, with its symbol offset.
+#
+# Functions are laid out in the order the module lists them, not sorted, because a stable order is what makes two
+# builds comparable — and the stage1/stage2 comparison depends on it.
 func emit_module(module, arch: &str) -> EmittedModule {
     var emitted = EmittedModule.init();
     var running_offset: u32 = 0;
@@ -301,7 +301,7 @@ func contains_name(list, name: &str) -> bool {
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// The size of every function, biggest first. This is the report that answers "why is my image 40 KB".
+# The size of every function, biggest first. This is the report that answers "why is my image 40 KB".
 func report(emitted) {
     print("emitted ", u32_text(emitted.functions.length() as u32), " functions, ",
           u32_text(emitted.total_bytes()), " bytes of code\n");

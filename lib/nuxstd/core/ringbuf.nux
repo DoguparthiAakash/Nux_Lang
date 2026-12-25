@@ -96,10 +96,10 @@ func item_address(ring, slot: u32) -> *u8 {
 
 # ─── Producer side ─────────────────────────────────────────────────────────
 
-/// Push one item. Returns false when the buffer is full, and counts the drop.
-///
-/// The check-then-write is safe because only the producer writes `head`: the consumer cannot make the buffer full
-/// between the check and the write, because it only ever removes items.
+# Push one item. Returns false when the buffer is full, and counts the drop.
+#
+# The check-then-write is safe because only the producer writes `head`: the consumer cannot make the buffer full
+# between the check and the write, because it only ever removes items.
 func push(ring, item: *u8) -> bool {
     if (ring.is_full() == true) {
         ring.dropped = ring.dropped + 1;
@@ -123,7 +123,7 @@ func push(ring, item: *u8) -> bool {
     return true;
 }
 
-/// Push a byte. The common case, and worth its own function so an interrupt handler does not pass pointers around.
+# Push a byte. The common case, and worth its own function so an interrupt handler does not pass pointers around.
 func push_byte(ring, value: u8) -> bool {
     if (ring.item_size != 1) {
         # A byte push into a wider ring is a mistake the caller should hear about, but returning false here would look
@@ -148,7 +148,7 @@ func push_byte(ring, value: u8) -> bool {
 
 # ─── Consumer side ─────────────────────────────────────────────────────────
 
-/// Pop one item into the caller's buffer. Returns false when the buffer is empty.
+# Pop one item into the caller's buffer. Returns false when the buffer is empty.
 func pop(ring, destination: *u8) -> bool {
     if (ring.is_empty() == true) {
         return false;
@@ -190,7 +190,7 @@ func pop_byte(ring) -> Result[u8, &str] {
     return Result[u8, &str].ok_val(value);
 }
 
-/// Peek without consuming: useful for a parser that needs two bytes of lookahead.
+# Peek without consuming: useful for a parser that needs two bytes of lookahead.
 func peek(ring, offset: u32) -> Result[u8, &str> {
     if (ring.item_size != 1) {
         return Result[u8, &str].err_val("this ring does not hold bytes");
@@ -205,8 +205,8 @@ func peek(ring, offset: u32) -> Result[u8, &str> {
 
 # ─── Diagnostics ───────────────────────────────────────────────────────────
 
-/// A summary for the boot report. `dropped` is the number that matters: it is data that existed and was not delivered,
-/// and a link whose drop count rises is a link that is being overrun.
+# A summary for the boot report. `dropped` is the number that matters: it is data that existed and was not delivered,
+# and a link whose drop count rises is a link that is being overrun.
 func report(ring, name: &str) {
     print(name, ": ", u32_text(ring.count()), " of ", u32_text(ring.capacity), " held, ",
           u32_text(ring.pushed), " pushed, ", u32_text(ring.popped), " popped, ",

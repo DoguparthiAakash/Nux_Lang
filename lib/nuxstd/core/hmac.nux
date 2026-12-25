@@ -30,10 +30,10 @@ const OPAD: u8 = 0x5c;
 
 # ─── HMAC-SHA256 ───────────────────────────────────────────────────────────
 
-/// HMAC-SHA256 of a message under a key.
-///
-/// The key is padded or hashed into a block-sized buffer on the stack; the message is streamed through the hash, so a
-/// long message costs no memory. Nothing here allocates.
+# HMAC-SHA256 of a message under a key.
+#
+# The key is padded or hashed into a block-sized buffer on the stack; the message is streamed through the hash, so a
+# long message costs no memory. Nothing here allocates.
 func hmac_sha256(key: *u8, key_len: usize, message: *u8, message_len: usize) -> Digest {
     # K': a key longer than the block is hashed first, and a shorter one is zero-padded. Both cases produce 64 bytes,
     # which is what the pads xor against.
@@ -86,27 +86,27 @@ func hmac_sha256(key: *u8, key_len: usize, message: *u8, message_len: usize) -> 
     return outer.finish();
 }
 
-/// Compare a computed MAC against an expected one, in constant time.
-///
-/// A comparison that returns at the first differing byte tells an attacker how many bytes were right, which turns
-/// guessing a 32-byte MAC from impossible into 32 separate guesses. The loop always runs to the end and accumulates the
-/// difference.
+# Compare a computed MAC against an expected one, in constant time.
+#
+# A comparison that returns at the first differing byte tells an attacker how many bytes were right, which turns
+# guessing a 32-byte MAC from impossible into 32 separate guesses. The loop always runs to the end and accumulates the
+# difference.
 func mac_equals(computed: &Digest, expected: &Digest) -> bool {
     return computed.equals(expected);
 }
 
 # ─── Key derivation ────────────────────────────────────────────────────────
 
-/// Derive a subkey from a master key and a label: `HMAC(master, label)`.
-///
-/// This is the smallest useful form of key derivation — one master secret, several purposes, no key used for two
-/// things. A key used for both telemetry authentication and firmware signing is a key whose compromise is twice as
-/// expensive as it needed to be.
+# Derive a subkey from a master key and a label: `HMAC(master, label)`.
+#
+# This is the smallest useful form of key derivation — one master secret, several purposes, no key used for two
+# things. A key used for both telemetry authentication and firmware signing is a key whose compromise is twice as
+# expensive as it needed to be.
 func derive_key(master: *u8, master_len: usize, label: &str) -> Digest {
     return hmac_sha256(master, master_len, label as *u8, label.len);
 }
 
-/// Check a derived key against a label and an expected digest.
+# Check a derived key against a label and an expected digest.
 func derived_key_matches(master: *u8, master_len: usize, label: &str, expected: &Digest) -> bool {
     var computed = derive_key(master, master_len, label);
     return mac_equals(&computed, expected);
@@ -119,11 +119,11 @@ const MAC_OK: u8 = 0;
 const MAC_MISMATCH: u8 = 1;
 const MAC_TOO_SHORT: u8 = 2;
 
-/// Verify that a buffer ends with the MAC of everything before it.
-///
-/// The layout is the one every wire protocol uses: the MAC is the last 32 bytes, and it covers the header and the
-/// payload. Getting the boundary wrong — hashing the payload but not the header — is how a protocol becomes malleable:
-/// an attacker who can change the header without invalidating the MAC can change who a message is from.
+# Verify that a buffer ends with the MAC of everything before it.
+#
+# The layout is the one every wire protocol uses: the MAC is the last 32 bytes, and it covers the header and the
+# payload. Getting the boundary wrong — hashing the payload but not the header — is how a protocol becomes malleable:
+# an attacker who can change the header without invalidating the MAC can change who a message is from.
 func verify_frame_mac(key: *u8, key_len: usize, frame: *u8, frame_len: usize) -> u8 {
     if (frame_len <= 32) {
         return MAC_TOO_SHORT;
@@ -144,10 +144,10 @@ func verify_frame_mac(key: *u8, key_len: usize, frame: *u8, frame_len: usize) ->
     return MAC_MISMATCH;
 }
 
-/// Append a MAC to a frame that is being built: the sender's side of the same layout.
-///
-/// The destination must have room for `length + 32` bytes. Returning the new length rather than writing into a
-/// caller-provided counter keeps the arithmetic in one place.
+# Append a MAC to a frame that is being built: the sender's side of the same layout.
+#
+# The destination must have room for `length + 32` bytes. Returning the new length rather than writing into a
+# caller-provided counter keeps the arithmetic in one place.
 func append_frame_mac(key: *u8, key_len: usize, frame: *u8, length: usize, capacity: usize) -> Result[usize, &str] {
     if (length + 32 > capacity) {
         return Result[usize, &str].err_val("no room for the MAC");
@@ -166,7 +166,7 @@ func append_frame_mac(key: *u8, key_len: usize, frame: *u8, length: usize, capac
 
 # ─── Helpers ───────────────────────────────────────────────────────────────
 
-/// A digest as lower-case hex, into a caller buffer of at least 64 bytes. The form a log line or a config file wants.
+# A digest as lower-case hex, into a caller buffer of at least 64 bytes. The form a log line or a config file wants.
 func digest_hex(digest: &Digest, buffer: *u8) -> &str {
     return digest.to_hex(buffer);
 }

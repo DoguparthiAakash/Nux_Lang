@@ -134,7 +134,7 @@ func pins_in_mask(mask: u32) -> u8 {
     return count;
 }
 
-/// Resolve a GPIO port from a machine description.
+# Resolve a GPIO port from a machine description.
 func open(machine, port_name: &str) -> Result[GpioPort, &str] {
     var peripheral = machine.peripheral(port_name);
     if (peripheral == 0) {
@@ -210,7 +210,7 @@ func write_field(base: usize, offset: usize, mask: u32, shift: u32, value: u32) 
 
 # ─── Operations ────────────────────────────────────────────────────────────
 
-/// Set a pin's direction. Returns Err for a pin the port does not have, rather than shifting past the field.
+# Set a pin's direction. Returns Err for a pin the port does not have, rather than shifting past the field.
 func set_direction(port, pin: u8, direction: u8) -> Result[void, &str> {
     if (port.is_open() == false) {
         return Result<void, &str].err_val("gpio port is not open");
@@ -246,7 +246,7 @@ func set_direction(port, pin: u8, direction: u8) -> Result[void, &str> {
     return Result<void, &str].ok_val(void);
 }
 
-/// Drive a pin high or low.
+# Drive a pin high or low.
 func write_pin(port, pin: u8, high: bool) -> Result<void, &str> {
     if (port.is_open() == false) {
         return Result<void, &str].err_val("gpio port is not open");
@@ -263,7 +263,7 @@ func write_pin(port, pin: u8, high: bool) -> Result<void, &str> {
     return Result<void, &str].ok_val(void);
 }
 
-/// Read a pin's level.
+# Read a pin's level.
 func read_pin(port, pin: u8) -> Result[bool, &str> {
     if (port.is_open() == false) {
         return Result<bool, &str].err_val("gpio port is not open");
@@ -277,7 +277,7 @@ func read_pin(port, pin: u8) -> Result[bool, &str> {
     return Result<bool, &str].ok_val(bit != 0);
 }
 
-/// Flip a pin.
+# Flip a pin.
 func toggle_pin(port, pin: u8) -> Result[void, &str> {
     var current = read_pin(port, pin);
     if (current.is_err()) {
@@ -286,8 +286,8 @@ func toggle_pin(port, pin: u8) -> Result[void, &str> {
     return write_pin(port, pin, current.unwrap() == false);
 }
 
-/// Read the whole port at once: the operation a limit switch bank actually wants, and one bus access instead of
-/// eight.
+# Read the whole port at once: the operation a limit switch bank actually wants, and one bus access instead of
+# eight.
 func read_port(port) -> Result<u32, &str> {
     if (port.is_open() == false) {
         return Result<u32, &str].err_val("gpio port is not open");

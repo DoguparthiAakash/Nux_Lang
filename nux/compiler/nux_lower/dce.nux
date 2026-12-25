@@ -42,10 +42,10 @@ class DceReport {
 
 # ─── The pass ──────────────────────────────────────────────────────────────
 
-/// Eliminate dead values in one function.
-///
-/// Iterated to a fixpoint, because removing one instruction can make another dead: `v3 = v2 + 1` is dead, and once it is
-/// gone `v2 = 1` may be dead too. Two or three rounds is typical; the bound exists so a pathological input terminates.
+# Eliminate dead values in one function.
+#
+# Iterated to a fixpoint, because removing one instruction can make another dead: `v3 = v2 + 1` is dead, and once it is
+# gone `v2 = 1` may be dead too. Two or three rounds is typical; the bound exists so a pathological input terminates.
 func eliminate_function(function) -> DceReport {
     var report = DceReport.init();
     var changed = true;
@@ -131,7 +131,7 @@ func contains_id(list, id: i64) -> bool {
     return false;
 }
 
-/// Eliminate dead values across a module.
+# Eliminate dead values across a module.
 func eliminate(module) -> DceReport {
     var total = DceReport.init();
 
@@ -149,8 +149,8 @@ func eliminate(module) -> DceReport {
     return total;
 }
 
-/// The order a build uses: fold first, then eliminate. Folding turns arithmetic into constants, and some of those constants
-/// are then dead — doing it the other way round misses them.
+# The order a build uses: fold first, then eliminate. Folding turns arithmetic into constants, and some of those constants
+# are then dead — doing it the other way round misses them.
 func optimise(module) -> &str {
     var folded = fold_module(module);
     var eliminated = eliminate(module);

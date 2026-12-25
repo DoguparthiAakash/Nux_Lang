@@ -139,7 +139,7 @@ const ACCESS_WRITE_ONLY: u8 = 1;
 const ACCESS_READ_WRITE: u8 = 2;
 const ACCESS_WRITE_ONE_TO_CLEAR: u8 = 3;
 
-/// Check one access against the description.
+# Check one access against the description.
 func check_access(machine, access) -> Vec[Finding] {
     var findings = Vec[Finding].new();
 
@@ -184,7 +184,7 @@ func check_access(machine, access) -> Vec[Finding] {
     return findings;
 }
 
-/// Audit a whole program's access list.
+# Audit a whole program's access list.
 func audit(machine, accesses) -> AuditReport {
     var report = AuditReport.init();
 
@@ -211,8 +211,8 @@ func audit(machine, accesses) -> AuditReport {
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// The report. Totals first, then the findings by severity, because a program with one error and forty warnings
-/// needs the error at the top of the list.
+# The report. Totals first, then the findings by severity, because a program with one error and forty warnings
+# needs the error at the top of the list.
 func report(audit_report) {
     print("device audit: ", u32_text(audit_report.device_accesses), " device accesses of ",
           u32_text(audit_report.accesses_checked), " checked, ",

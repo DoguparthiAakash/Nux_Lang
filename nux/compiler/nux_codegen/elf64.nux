@@ -124,10 +124,10 @@ class Elf64Options {
     }
 }
 
-/// Write a 64-bit ELF around a code blob.
-///
-/// The entry point and the load address are both required: a loader that guesses either produces an image that runs at the
-/// wrong address, which on a bare part means executing whatever the vector table happens to point at.
+# Write a 64-bit ELF around a code blob.
+#
+# The entry point and the load address are both required: a loader that guesses either produces an image that runs at the
+# wrong address, which on a bare part means executing whatever the vector table happens to point at.
 func write_elf64(code, options) -> Result[Vec[u8], &str] {
     if (code.length() == 0) {
         return Result[Vec[u8], &str].err_val("an image with no code is not an image");
@@ -232,8 +232,8 @@ func read_u64(bytes, offset: usize) -> u64 {
     return value;
 }
 
-/// Parse the header this module writes. Returns a structure with `valid` false and a reason rather than failing, because a
-/// caller inspecting a file wants to know what is wrong with it.
+# Parse the header this module writes. Returns a structure with `valid` false and a reason rather than failing, because a
+# caller inspecting a file wants to know what is wrong with it.
 func parse_elf64(bytes) -> Elf64Header {
     var header = Elf64Header {
         is_64_bit: false, is_little_endian: false, machine: 0, entry: 0,

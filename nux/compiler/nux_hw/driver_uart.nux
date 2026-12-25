@@ -68,11 +68,11 @@ class UartDriver {
     }
 }
 
-/// Resolve a UART from a machine description.
-///
-/// The failures are the interesting part, because they are what a port to a new part actually produces: no
-/// peripheral by that name, no status register with a recognised ready field, no data register. Each names what was
-/// looked for and what the description has, so the fix is a description edit rather than a debugging session.
+# Resolve a UART from a machine description.
+#
+# The failures are the interesting part, because they are what a port to a new part actually produces: no
+# peripheral by that name, no status register with a recognised ready field, no data register. Each names what was
+# looked for and what the description has, so the fix is a description edit rather than a debugging session.
 func open(machine, peripheral_name: &str) -> Result[UartDriver, &str> {
     var peripheral = machine.peripheral(peripheral_name);
     if (peripheral == 0) {
@@ -171,7 +171,7 @@ func write_register(base: usize, offset: usize, value: u32) {
     return;
 }
 
-/// Is the transmitter ready? Reads the status register and tests the mask that came from the description.
+# Is the transmitter ready? Reads the status register and tests the mask that came from the description.
 func is_ready(driver) -> bool {
     var status = read_register(driver.base, driver.status_offset);
     var bit = (status & driver.ready_mask) != 0;
@@ -180,11 +180,11 @@ func is_ready(driver) -> bool {
     return bit == false;
 }
 
-/// Write one byte, waiting a bounded number of polls.
-///
-/// The bound is the caller's, because only the caller knows the clock: a million polls is a millisecond at 16 MHz
-/// and a second at 16 kHz. A UART that never becomes ready is reported rather than spun on, which on a part with a
-/// watchdog is the difference between a diagnostic and a reset loop.
+# Write one byte, waiting a bounded number of polls.
+#
+# The bound is the caller's, because only the caller knows the clock: a million polls is a millisecond at 16 MHz
+# and a second at 16 kHz. A UART that never becomes ready is reported rather than spun on, which on a part with a
+# watchdog is the difference between a diagnostic and a reset loop.
 func write_byte(driver, byte: u8, max_polls: u32) -> Result[void, &str> {
     if (driver.is_open() == false) {
         return Result<void, &str].err_val("uart is not open");
@@ -202,7 +202,7 @@ func write_byte(driver, byte: u8, max_polls: u32) -> Result[void, &str> {
     return Result<void, &str].ok_val(void);
 }
 
-/// Write a string, stopping at the first failure.
+# Write a string, stopping at the first failure.
 func write_str(driver, text: &str, max_polls: u32) -> Result<usize, &str> {
     var written: usize = 0;
 
@@ -218,8 +218,8 @@ func write_str(driver, text: &str, max_polls: u32) -> Result<usize, &str> {
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// What the driver resolved. Printed once at boot, because "which registers did you actually decide to use" is the
-/// first question when a UART produces nothing.
+# What the driver resolved. Printed once at boot, because "which registers did you actually decide to use" is the
+# first question when a UART produces nothing.
 func describe(driver) {
     print("uart ", driver.peripheral_name, ": base 0x", hex(driver.base as u32),
           ", status +", u32_text(driver.status_offset as u32),

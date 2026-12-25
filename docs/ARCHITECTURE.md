@@ -54,6 +54,11 @@ source text
 | Bootstrap | `nux_self/{build,compiler,doctor,ci}.nux` | the toolchain builds itself, and says when it cannot |
 | Support | `nux_support/support.nux` | one file that replays a failure |
 
+## One syntax, one tree
+
+`lib/` is Nux and nothing else. CI checks it on every push: a module in another syntax is code no tool here can read, so it is
+a library in name only. Modules that arrive in another dialect go to `reference/rust/` with an entry on the porting list.
+
 ## Where the self-hosting lives
 
 `nux_self/compiler.nux` is the pipeline above, written as one function, and it is the program the bootstrap produces. That

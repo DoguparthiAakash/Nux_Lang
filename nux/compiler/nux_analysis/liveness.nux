@@ -144,10 +144,10 @@ func is_escaping(inst) -> bool {
     return false;
 }
 
-/// Compute liveness for a function.
-///
-/// The fixpoint starts with everything dead and grows the live sets until they stop changing, which is the safe direction:
-/// a value is live only once something is found that needs it.
+# Compute liveness for a function.
+#
+# The fixpoint starts with everything dead and grows the live sets until they stop changing, which is the safe direction:
+# a value is live only once something is found that needs it.
 func analyse(function) -> Liveness {
     var blocks = function.blocks.length() as u32;
     var liveness = Liveness.init(blocks, function.next_value_id as u32);
@@ -262,10 +262,10 @@ class DeadValue {
     }
 }
 
-/// Every value whose definition is never used.
-///
-/// This is what dead-code elimination removes, and it is worth computing rather than guessing: a value defined by a
-/// folded constant that nothing reads is flash the image does not need.
+# Every value whose definition is never used.
+#
+# This is what dead-code elimination removes, and it is worth computing rather than guessing: a value defined by a
+# folded constant that nothing reads is flash the image does not need.
 func dead_values(function, liveness) -> Vec[DeadValue] {
     var dead = Vec[DeadValue].new();
 
@@ -311,10 +311,10 @@ func dead_values(function, liveness) -> Vec[DeadValue] {
 
 # ─── Interference ──────────────────────────────────────────────────────────
 
-/// Do two values ever need to be in registers at the same time? The question register allocation is built on.
-///
-/// Computed from liveness rather than from intervals, because two values whose intervals overlap but whose live sets do
-/// not can share a register, and that difference is a spill in a tight function.
+# Do two values ever need to be in registers at the same time? The question register allocation is built on.
+#
+# Computed from liveness rather than from intervals, because two values whose intervals overlap but whose live sets do
+# not can share a register, and that difference is a spill in a tight function.
 func interfere(liveness, first: i64, second: i64) -> bool {
     if (first == second) { return false; }
 

@@ -42,8 +42,8 @@ class Graph {
     }
 }
 
-/// Add an edge. A self-loop is refused: in a build graph it is a dependency on yourself, and in a call graph it is a
-/// function that calls itself, and both are errors that should be caught where they are created.
+# Add an edge. A self-loop is refused: in a build graph it is a dependency on yourself, and in a call graph it is a
+# function that calls itself, and both are errors that should be caught where they are created.
 func add_edge(graph, source: u32, target: u32) -> Result[u32, &str] {
     if (source >= graph.node_count) {
         return Result[u32, &str].err_val("edge source is not a node");
@@ -64,7 +64,7 @@ func add_edge(graph, source: u32, target: u32) -> Result[u32, &str] {
     return Result<u32, &str].ok_val(graph.edge_count - 1);
 }
 
-/// The neighbours of a node, written into the caller's buffer. Returns how many were written.
+# The neighbours of a node, written into the caller's buffer. Returns how many were written.
 func neighbours(graph, node: u32, out: *u32, capacity: u32) -> u32 {
     var count: u32 = 0;
     var i: u32 = 0;
@@ -102,10 +102,10 @@ func clear_visited(visited: *u8, nodes: u32) {
     return;
 }
 
-/// Breadth-first from a node, writing the visit order.
-///
-/// The queue is the caller's buffer, which is the whole graph's worth of nodes: a BFS queue can never hold more than
-/// that, so sizing it to the node count is exact rather than a guess.
+# Breadth-first from a node, writing the visit order.
+#
+# The queue is the caller's buffer, which is the whole graph's worth of nodes: a BFS queue can never hold more than
+# that, so sizing it to the node count is exact rather than a guess.
 func bfs(graph, start: u32, visited: *u8, order: *u32, queue: *u32) -> u32 {
     clear_visited(visited, graph.node_count);
 
@@ -143,8 +143,8 @@ func bfs(graph, start: u32, visited: *u8, order: *u32, queue: *u32) -> u32 {
     return count;
 }
 
-/// Depth-first from a node, with an explicit stack — the same reason the compiler passes use one: a recursive traversal
-/// has a depth that depends on the input, and this project does not allow that.
+# Depth-first from a node, with an explicit stack — the same reason the compiler passes use one: a recursive traversal
+# has a depth that depends on the input, and this project does not allow that.
 func dfs(graph, start: u32, visited: *u8, order: *u32, stack: *u32) -> u32 {
     clear_visited(visited, graph.node_count);
 
@@ -184,7 +184,7 @@ func dfs(graph, start: u32, visited: *u8, order: *u32, stack: *u32) -> u32 {
     return count;
 }
 
-/// Is `target` reachable from `source`?
+# Is `target` reachable from `source`?
 func is_reachable(graph, source: u32, target: u32, visited: *u8, queue: *u32) -> bool {
     clear_visited(visited, graph.node_count);
 
@@ -222,11 +222,11 @@ func is_reachable(graph, source: u32, target: u32, visited: *u8, queue: *u32) ->
 
 # ─── Ordering ──────────────────────────────────────────────────────────────
 
-/// Topological order by Kahn's algorithm: repeatedly take a node with no remaining incoming edges.
-///
-/// The failure mode is the useful part. A graph with a cycle has no topological order, and this returns the nodes that
-/// *could* be ordered plus a count of those that could not — so a build error can name the cycle rather than saying "the
-/// graph is not a DAG", which is a sentence that helps nobody.
+# Topological order by Kahn's algorithm: repeatedly take a node with no remaining incoming edges.
+#
+# The failure mode is the useful part. A graph with a cycle has no topological order, and this returns the nodes that
+# *could* be ordered plus a count of those that could not — so a build error can name the cycle rather than saying "the
+# graph is not a DAG", which is a sentence that helps nobody.
 func topological_sort(graph, order: *u32, in_degree: *u32, queue: *u32) -> Result[u32, &str] {
     var i: u32 = 0;
     while (i < graph.node_count) {
@@ -288,16 +288,16 @@ func topological_sort(graph, order: *u32, in_degree: *u32, queue: *u32) -> Resul
     return Result<u32, &str].ok_val(count);
 }
 
-/// Does the graph contain a cycle?
-///
-/// Answered by the topological sort rather than by a separate traversal: two implementations of "is this acyclic" would
-/// eventually disagree, and the one a build depends on should be the one that is tested.
+# Does the graph contain a cycle?
+#
+# Answered by the topological sort rather than by a separate traversal: two implementations of "is this acyclic" would
+# eventually disagree, and the one a build depends on should be the one that is tested.
 func has_cycle(graph, order: *u32, in_degree: *u32, queue: *u32) -> bool {
     var result = topological_sort(graph, order, in_degree, queue);
     return result.is_err();
 }
 
-/// The nodes that could not be ordered — in or downstream of a cycle. This is the list a diagnostic should print.
+# The nodes that could not be ordered — in or downstream of a cycle. This is the list a diagnostic should print.
 func cycle_nodes(graph, order: *u32, in_degree: *u32, queue: *u32, out: *u32) -> u32 {
     var sorted = topological_sort(graph, order, in_degree, queue);
     if (sorted.is_ok()) { return 0; }

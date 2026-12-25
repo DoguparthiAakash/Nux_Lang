@@ -99,7 +99,7 @@ func fold_value(inst) -> i64 {
 
 # ─── The pass ──────────────────────────────────────────────────────────────
 
-/// Fold a function's constants and remove its unreachable blocks.
+# Fold a function's constants and remove its unreachable blocks.
 func fold_function(function) -> FoldReport {
     var report = FoldReport.init();
     var touched = false;
@@ -144,10 +144,10 @@ func fold_function(function) -> FoldReport {
     return report;
 }
 
-/// Remove blocks no branch reaches.
-///
-/// Reachability is computed from the entry block by following the successors each block records. A block that is not
-/// reached is removed, and the remaining blocks keep their order so the output stays comparable between builds.
+# Remove blocks no branch reaches.
+#
+# Reachability is computed from the entry block by following the successors each block records. A block that is not
+# reached is removed, and the remaining blocks keep their order so the output stays comparable between builds.
 func remove_unreachable(function) -> u32 {
     if (function.blocks.length() == 0) { return 0; }
 
@@ -206,7 +206,7 @@ func remove_unreachable(function) -> u32 {
     return removed;
 }
 
-/// Fold a whole module.
+# Fold a whole module.
 func fold_module(module) -> FoldReport {
     var total = FoldReport.init();
 

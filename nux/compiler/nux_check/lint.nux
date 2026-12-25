@@ -73,10 +73,10 @@ const REPEATED_LITERAL_THRESHOLD: u32 = 4;
 
 # ─── Checks ────────────────────────────────────────────────────────────────
 
-/// NX0801: a parameter that the function never reads.
-///
-/// A parameter nothing reads is usually a signature that changed while a call site did not, and on a flight system it is
-/// how a value the caller believes it passed gets silently ignored.
+# NX0801: a parameter that the function never reads.
+#
+# A parameter nothing reads is usually a signature that changed while a call site did not, and on a flight system it is
+# how a value the caller believes it passed gets silently ignored.
 func check_unused_parameters(function, report) {
     var i: usize = 0;
     while (i < function.params.length()) {
@@ -118,11 +118,11 @@ func check_unused_parameters(function, report) {
     return;
 }
 
-/// NX0802: a block with no instructions other than its terminator.
-///
-/// An empty block is not always wrong — a branch target that only exists to join two paths is legitimate. It is reported as a
-/// note rather than a warning for exactly that reason, and the count in a build report is what tells a developer whether
-/// their program has many of them.
+# NX0802: a block with no instructions other than its terminator.
+#
+# An empty block is not always wrong — a branch target that only exists to join two paths is legitimate. It is reported as a
+# note rather than a warning for exactly that reason, and the count in a build report is what tells a developer whether
+# their program has many of them.
 func check_empty_blocks(function, report) {
     var b: usize = 0;
     while (b < function.blocks.length()) {
@@ -138,7 +138,7 @@ func check_empty_blocks(function, report) {
     return;
 }
 
-/// NX0803: a function over the instruction budget.
+# NX0803: a function over the instruction budget.
 func check_length(function, report) {
     var total: u32 = 0;
 
@@ -156,10 +156,10 @@ func check_length(function, report) {
     return;
 }
 
-/// NX0804: a block no branch reaches.
-///
-/// The constant folder already removes these; this check exists for the case where it was not run, and because a reviewer
-/// reading source needs to know that a block is dead rather than trusting the optimiser to have noticed.
+# NX0804: a block no branch reaches.
+#
+# The constant folder already removes these; this check exists for the case where it was not run, and because a reviewer
+# reading source needs to know that a block is dead rather than trusting the optimiser to have noticed.
 func check_unreachable(function, report) {
     if (function.blocks.length() == 0) { return; }
 
@@ -214,10 +214,10 @@ func check_unreachable(function, report) {
     return;
 }
 
-/// NX0805: the same literal repeated.
-///
-/// Counted per value rather than per instruction: `0xFF` used as a mask in five places is a mask that deserves a name, and
-/// the day somebody changes one of them is the day the driver breaks.
+# NX0805: the same literal repeated.
+#
+# Counted per value rather than per instruction: `0xFF` used as a mask in five places is a mask that deserves a name, and
+# the day somebody changes one of them is the day the driver breaks.
 func check_repeated_literals(function, report) {
     var seen = Vec[i64].new();
     var counts = Vec[u32].new();
@@ -271,7 +271,7 @@ func index_of_value(list, value: i64) -> i32 {
 
 # ─── The pass ──────────────────────────────────────────────────────────────
 
-/// Lint a module.
+# Lint a module.
 func lint_module(module) -> LintReport {
     var report = LintReport.init();
 
@@ -291,7 +291,7 @@ func lint_module(module) -> LintReport {
     return report;
 }
 
-/// The report. Warnings first, then notes, because a list that mixes them gets read as a single severity.
+# The report. Warnings first, then notes, because a list that mixes them gets read as a single severity.
 func report(lint_report) {
     print("lint: ", u32_text(lint_report.warnings), " warnings, ",
           u32_text(lint_report.notes), " notes\n");

@@ -109,8 +109,8 @@ func skip_spaces(reader) {
     return;
 }
 
-/// Read the next entry. Blank lines, comments and section headers are consumed on the way, so a caller sees only
-/// key/value pairs and can stop at the end of the file without understanding the format.
+# Read the next entry. Blank lines, comments and section headers are consumed on the way, so a caller sees only
+# key/value pairs and can stop at the end of the file without understanding the format.
 func next_entry(reader) -> Result[Entry, &str] {
     while (true) {
         skip_spaces(reader);
@@ -243,10 +243,10 @@ func parse_pair(reader) -> Result[Entry, &str] {
     return Result[Entry, &str].ok_val(entry);
 }
 
-/// Find one value by section and key. The common case: a caller wants three settings and not a parse loop.
-///
-/// Returns Err when the key is absent rather than an empty string, because a missing setting and a setting that is
-/// deliberately empty are different, and a config reader that conflates them makes the second impossible to express.
+# Find one value by section and key. The common case: a caller wants three settings and not a parse loop.
+#
+# Returns Err when the key is absent rather than an empty string, because a missing setting and a setting that is
+# deliberately empty are different, and a config reader that conflates them makes the second impossible to express.
 func lookup(data: *u8, length: usize, section: &str, key: &str, section_buffer: *u8, section_size: usize) -> Result[Entry, &str> {
     var reader = IniReader.init(data, length, section_buffer, section_size);
 
@@ -302,8 +302,8 @@ func put_text(writer, text: &str) {
     return;
 }
 
-/// Write a section header. A blank line before it, unless it is the first thing in the file: a config that is one
-/// undifferentiated block of keys is a config nobody reads.
+# Write a section header. A blank line before it, unless it is the first thing in the file: a config that is one
+# undifferentiated block of keys is a config nobody reads.
 func write_section(writer, name: &str) {
     if (writer.has_section == true) { put(writer, 10); }
 
@@ -316,7 +316,7 @@ func write_section(writer, name: &str) {
     return;
 }
 
-/// Write a key and a value, quoting the value when it needs it.
+# Write a key and a value, quoting the value when it needs it.
 func write_pair(writer, key: &str, value: &str) {
     put_text(writer, key);
     put_text(writer, " = ");
@@ -341,8 +341,8 @@ func write_comment(writer, text: &str) {
     return;
 }
 
-/// A value needs quoting when it would otherwise be read back differently: leading or trailing space, a comment
-/// character after a space, or a quote inside it.
+# A value needs quoting when it would otherwise be read back differently: leading or trailing space, a comment
+# character after a space, or a quote inside it.
 func needs_quotes(value: &str) -> bool {
     if (value.len == 0) { return true; }
 

@@ -318,6 +318,13 @@ Adding a part is a description, not a port: memory map, peripherals with their r
 operations the part executes natively. `nux_hw/portability.nux` then answers "will this program run there, and what will it
 emulate" before a build.
 
+## Library status
+
+`lib/` contains Nux, and only Nux. 31 modules that arrived in pull requests written in Rust syntax — `use std::result::…`,
+`pub struct`, `pub fn`, `Vec<T>`, closures — live in [`reference/rust/`](reference/rust/README.md) with a porting list. They
+were never compilable: the lexer knows `pub` and not `fn`, `struct`, `use`, `impl` or `let`. CI now refuses non-Nux syntax in
+the library tree, so the two cannot mix again.
+
 ## Installing
 
 Five packages, one payload — the tree is identical everywhere because the standard library and compiler sources are

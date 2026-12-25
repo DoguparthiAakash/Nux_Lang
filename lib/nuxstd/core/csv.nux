@@ -75,10 +75,10 @@ func advance(reader) {
     return;
 }
 
-/// Read the next field.
-///
-/// The parse is a small state machine over the byte stream, and the states are the interesting part: outside a quoted
-/// field a comma ends the field, inside one it does not, and a quote inside an unquoted field is data.
+# Read the next field.
+#
+# The parse is a small state machine over the byte stream, and the states are the interesting part: outside a quoted
+# field a comma ends the field, inside one it does not, and a quote inside an unquoted field is data.
 func next_field(reader, scratch: *u8, scratch_capacity: usize) -> Result[Field, &str] {
     var field = Field.init();
     field.row = reader.row;
@@ -170,7 +170,7 @@ func next_field(reader, scratch: *u8, scratch_capacity: usize) -> Result[Field, 
     return Result[Field, &str].ok_val(field);
 }
 
-/// Count the rows and columns without materialising anything: what a caller checks before allocating a table.
+# Count the rows and columns without materialising anything: what a caller checks before allocating a table.
 func measure(reader) {
     var rows: u32 = 1;
     var columns: u32 = 1;
@@ -245,7 +245,7 @@ func put_byte(writer, byte: u8) {
     return;
 }
 
-/// Does this field need quoting? Only when it contains a character that would otherwise end it.
+# Does this field need quoting? Only when it contains a character that would otherwise end it.
 func needs_quotes(text: &str) -> bool {
     var i: usize = 0;
     while (i < text.len) {
@@ -256,7 +256,7 @@ func needs_quotes(text: &str) -> bool {
     return false;
 }
 
-/// Write one field, quoting it only when it has to be. Quoting everything is valid CSV and unreadable in a diff.
+# Write one field, quoting it only when it has to be. Quoting everything is valid CSV and unreadable in a diff.
 func write_field(writer, text: &str) {
     if (writer.fields_in_row > 0) { put_byte(writer, 44); }
 
@@ -286,8 +286,8 @@ func write_field(writer, text: &str) {
     return;
 }
 
-/// End the row. LF, always: a writer that emitted CRLF on one platform and LF on another produces files that diff
-/// differently depending on who wrote them.
+# End the row. LF, always: a writer that emitted CRLF on one platform and LF on another produces files that diff
+# differently depending on who wrote them.
 func end_row(writer) {
     put_byte(writer, 10);
     writer.fields_in_row = 0;

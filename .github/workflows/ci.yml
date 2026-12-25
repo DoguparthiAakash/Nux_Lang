@@ -58,12 +58,35 @@ jobs:
           set -eu
           # `#` is the language's only comment character. `///` was retired, and a file that still uses it documents
           # itself in a form the doc generator no longer reads.
-          if grep -rn --include='*.nux' --include='*.nuxh' '///' \
-               lib/nuxstd lib/nuxml lib/std nux/compiler boards frameworks examples nux/targets 2>/dev/null; then
+          #
+          # The scan covers every directory a `.nux` file can live in, not a list of the ones we remembered. A check that
+          # names its own scope stops seeing whatever is added outside it.
+          #
+          # A `///` inside a string is a mention rather than a marker — the doc generator has to name the legacy form to
+          # keep reading it — so quoted occurrences are filtered out.
+          if grep -rn --include='*.nux' --include='*.nuxh' --exclude-dir=native '///' \
+               lib nux/compiler nux/targets boards frameworks examples 2>/dev/null \
+               | grep -vE '"[^"]*///[^"]*"' ; then
             echo "::error::files still use the retired /// comment marker"
             exit 1
           fi
           echo "no retired comment markers"
+
+      - name: Only Nux syntax in the library tree
+        run: |
+          set -eu
+          # The language has one syntax. A module written in another one is code no tool in this repository can read:
+          # it is not compiled, not tested, and not linked, so it is a library in name only.
+          #
+          # This check exists because 31 such files accumulated across nine pull requests without anything noticing. A
+          # dialect guard is cheaper than an audit.
+          if grep -rnE '^[[:space:]]*(pub )?(fn |struct |impl |use |enum |trait |mod |let )' \
+               --include='*.nux' --exclude-dir=native \
+               lib nux/compiler nux/targets boards frameworks examples 2>/dev/null; then
+            echo "::error::files above are not in Nux syntax (fn/struct/use/impl/let are not Nux keywords)"
+            exit 1
+          fi
+          echo "the library tree is one dialect"
 
       - name: Braces and parentheses balance
         run: |
@@ -71,8 +94,11 @@ jobs:
           # A cheap structural check that catches a truncated file or a bad merge. Strings and comments are stripped
           # first, because a brace inside a string is not a brace.
           fail=0
-          for f in $(git ls-files '*.nux' '*.nuxh'); do
-            stripped=$(sed -e 's/\\"//g' -e 's/"[^"]*"//g' -e 's/#.*//' "$f")
+          # `find` rather than `git ls-files`: git's pathspecs union, so `*.nux -- lib/` returns every .nux in the
+          # repository rather than the ones under lib. The legacy Rust tree is excluded by path.
+          for f in $(find lib nux/compiler nux/targets boards frameworks examples \
+                         \( -name '*.nux' -o -name '*.nuxh' \) -not -path '*/native/*'); do
+            stripped=$(sed -e 's/\\"//g' -e 's/"[^"]*"//g' -e "s/'[^']'//g" -e 's/#.*//' "$f")
             open=$(printf '%s' "$stripped" | tr -cd '{' | wc -c)
             close=$(printf '%s' "$stripped" | tr -cd '}' | wc -c)
             if [ "$open" -ne "$close" ]; then
@@ -98,11 +124,16 @@ jobs:
       - name: Installers are present and executable
         run: |
           set -eu
-          for script in installers/build.sh installers/install.sh installers/uninstall.sh; do
+          # Every script a user is expected to run, checked as it will be run. The list is the directories on disk rather
+          # than a fixed set of names: a per-platform installer that nobody remembered to add to a list is exactly the kind
+          # of file this check exists to notice.
+          for script in installers/build.sh installers/lib.sh \
+                        installers/*/build.sh installers/*/install.sh installers/*/uninstall.sh \
+                        installers/launcher/build-launcher.sh; do
             test -f "$script" || { echo "::error::missing $script"; exit 1; }
             test -x "$script" || { echo "::error::$script is not executable"; exit 1; }
           done
-          echo "installers present"
+          echo "installers present and executable"
 
   # ─────────────────────────────────────────────────────────────────────────
   # 2. Seed: build the bootstrap compiler. Allowed to fail, and said so.
@@ -121,9 +152,15 @@ jobs:
           set -eu
           if [ -d nux/nux_oleg/nux_dist ]; then
             cargo build --release --manifest-path nux/nux_oleg/nux_dist/Cargo.toml
+
             mkdir -p bootstrap/stage0
-            cp target/release/nuxc bootstrap/stage0/nuxc 2>/dev/null || true
-            ls -l bootstrap/stage0 || true
+
+            # The crate's binary is named `nux`; `bootstrap/stage0/nuxc` is the name the lock file expects. Copying the wrong
+            # name produced an empty artifact and a green job for two days, so the copy is checked rather than assumed.
+            cp target/release/nux bootstrap/stage0/nuxc
+            test -x bootstrap/stage0/nuxc
+            ls -l bootstrap/stage0
+            bootstrap/stage0/nuxc --version || true
           else
             echo "no seed tree in this checkout; nothing to build"
           fi

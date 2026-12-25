@@ -117,8 +117,8 @@ func outcome_name(outcome: u8) -> &str {
     return "skip";
 }
 
-/// The human summary. Failures first, because a developer reading a red build wants the failures at the top and not
-/// alphabetically buried.
+# The human summary. Failures first, because a developer reading a red build wants the failures at the top and not
+# alphabetically buried.
 func print_summary(run) {
     print("\nsuites:\n");
 
@@ -148,10 +148,10 @@ func print_summary(run) {
     return;
 }
 
-/// JUnit XML, into a caller buffer.
-///
-/// One `<testsuite>` per Nux suite, with one `<testcase>` each — the shape every CI system understands. The counts are
-/// attributes on the root because that is what the summary widgets read without parsing the body.
+# JUnit XML, into a caller buffer.
+#
+# One `<testsuite>` per Nux suite, with one `<testcase>` each — the shape every CI system understands. The counts are
+# attributes on the root because that is what the summary widgets read without parsing the body.
 func write_junit(run, out: *u8, capacity: usize) -> Result[usize, &str] {
     var position: usize = 0;
 
@@ -202,10 +202,10 @@ func write_junit(run, out: *u8, capacity: usize) -> Result[usize, &str] {
 
 # ─── XML escaping ──────────────────────────────────────────────────────────
 
-/// Escape the five characters XML cares about.
-///
-/// The list is five and not four: a single quote matters inside an attribute, and a failure message that contains one is
-/// common enough — `can't parse` — that a report which breaks on it is a report that fails the build twice.
+# Escape the five characters XML cares about.
+#
+# The list is five and not four: a single quote matters inside an attribute, and a failure message that contains one is
+# common enough — `can't parse` — that a report which breaks on it is a report that fails the build twice.
 func escape_xml(text: &str) -> &str {
     var buffer = Vec[u8].new();
 

@@ -68,11 +68,11 @@ func bit_at(reader, position: usize) -> u8 {
     return (byte >> bit_index) & 1;
 }
 
-/// Read `count` bits as an unsigned value, up to 32.
-///
-/// The accumulator shifts left in MSB-first order and right-to-left in LSB-first order, because those are the two
-/// conventions: MSB-first builds the number from the top, LSB-first from the bottom. Getting this backwards produces a
-/// value that is bit-reversed within each field, which looks plausible in a log and is completely wrong.
+# Read `count` bits as an unsigned value, up to 32.
+#
+# The accumulator shifts left in MSB-first order and right-to-left in LSB-first order, because those are the two
+# conventions: MSB-first builds the number from the top, LSB-first from the bottom. Getting this backwards produces a
+# value that is bit-reversed within each field, which looks plausible in a log and is completely wrong.
 func read_bits(reader, count: u8) -> Result[u32, &str] {
     if (count == 0) { return Result[u32, &str].ok_val(0); }
     if (count > 32) { return Result[u32, &str].err_val("cannot read more than 32 bits at once"); }
@@ -102,10 +102,10 @@ func read_bits(reader, count: u8) -> Result[u32, &str] {
     return Result[u32, &str].ok_val(value);
 }
 
-/// Read `count` bits as a two's-complement signed value.
-///
-/// Sign extension is done by hand rather than by casting, because the width is not a type: a 12-bit signed field is neither
-/// an i16 nor an i8, and the cast that looks right for one is wrong for the other.
+# Read `count` bits as a two's-complement signed value.
+#
+# Sign extension is done by hand rather than by casting, because the width is not a type: a 12-bit signed field is neither
+# an i16 nor an i8, and the cast that looks right for one is wrong for the other.
 func read_signed(reader, count: u8) -> Result[i32, &str> {
     var raw = read_bits(reader, count);
     if (raw.is_err()) { return Result[i32, &str].err_val("read past the end of the buffer"); }
@@ -187,7 +187,7 @@ func set_bit(writer, position: usize, value: u8) {
     return;
 }
 
-/// Write the low `count` bits of `value`.
+# Write the low `count` bits of `value`.
 func write_bits(writer, value: u32, count: u8) -> Result[usize, &str] {
     if (count == 0) { return Result[usize, &str].ok_val(writer.bit_position); }
     if (count > 32) { return Result<usize, &str].err_val("cannot write more than 32 bits at once"); }
@@ -218,8 +218,8 @@ func write_bits(writer, value: u32, count: u8) -> Result[usize, &str] {
     return Result<usize, &str].ok_val(writer.bit_position);
 }
 
-/// Write a signed value into `count` bits, two's complement. Refuses a value that does not fit, rather than truncating it:
-/// a truncated field is a value the other end will decode as something else entirely.
+# Write a signed value into `count` bits, two's complement. Refuses a value that does not fit, rather than truncating it:
+# a truncated field is a value the other end will decode as something else entirely.
 func write_signed(writer, value: i32, count: u8) -> Result[usize, &str> {
     if (count == 0 || count > 32) {
         return Result[usize, &str].err_val("a signed field must be between 1 and 32 bits");
@@ -240,8 +240,8 @@ func write_signed(writer, value: i32, count: u8) -> Result[usize, &str> {
 
 # ─── Round trip ────────────────────────────────────────────────────────────
 
-/// Copy `count` bits from one reader to one writer. The operation a protocol translator needs, and the one that catches a
-/// field-boundary mistake: the bits are copied by value, so a wrong offset shows up as a wrong value rather than as a crash.
+# Copy `count` bits from one reader to one writer. The operation a protocol translator needs, and the one that catches a
+# field-boundary mistake: the bits are copied by value, so a wrong offset shows up as a wrong value rather than as a crash.
 func copy_bits(reader, writer, count: u8) -> Result[usize, &str> {
     var value = read_bits(reader, count);
     if (value.is_err()) { return Result<usize, &str].err_val("source ended before the field did"); }

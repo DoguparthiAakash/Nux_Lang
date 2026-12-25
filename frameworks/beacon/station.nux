@@ -84,10 +84,10 @@ class Station {
     }
 }
 
-/// Feed bytes from the radio. Every complete frame in the stream is decoded, and the partial tail is kept.
-///
-/// Returns how many frames were decoded from this chunk, which may be zero, one, or several: a radio that delivers three
-/// frames in one read is normal, and a decoder that assumed one frame per read would lose two thirds of the telemetry.
+# Feed bytes from the radio. Every complete frame in the stream is decoded, and the partial tail is kept.
+#
+# Returns how many frames were decoded from this chunk, which may be zero, one, or several: a radio that delivers three
+# frames in one read is normal, and a decoder that assumed one frame per read would lose two thirds of the telemetry.
 func feed(station, data: *u8, length: usize) -> u32 {
     var decoded: u32 = 0;
     var i: usize = 0;
@@ -120,12 +120,12 @@ func feed(station, data: *u8, length: usize) -> u32 {
     return decoded;
 }
 
-/// Try to decode one frame from the head of the buffer. Returns the bytes consumed, or 0 when a whole frame is not yet
-/// available.
-///
-/// The frame length comes from the header, and it is validated against the buffer *before* it is used — a header that
-/// claims more bytes than the buffer holds is rejected rather than trusted, because a length field is the first thing a
-/// corrupt frame corrupts.
+# Try to decode one frame from the head of the buffer. Returns the bytes consumed, or 0 when a whole frame is not yet
+# available.
+#
+# The frame length comes from the header, and it is validated against the buffer *before* it is used — a header that
+# claims more bytes than the buffer holds is rejected rather than trusted, because a length field is the first thing a
+# corrupt frame corrupts.
 func try_decode(station) -> usize {
     # The smallest possible frame: the fixed header plus a checksum.
     if (station.held < 16) { return 0; }

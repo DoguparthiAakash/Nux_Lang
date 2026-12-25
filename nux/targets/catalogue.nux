@@ -101,8 +101,8 @@ func full_32bit_operations() {
 
 # ─── 8-bit ─────────────────────────────────────────────────────────────────
 
-/// ATtiny25: 2 KB of flash and 128 bytes of RAM. The smallest entry, and the one that decides whether "runs on anything" is
-/// a claim or a slogan.
+# ATtiny25: 2 KB of flash and 128 bytes of RAM. The smallest entry, and the one that decides whether "runs on anything" is
+# a claim or a slogan.
 func attiny25() -> MachineDescription {
     var machine = base_machine("attiny25", "avr8", 8, 1000000,
         0x0000, 2048,
@@ -120,7 +120,7 @@ func attiny25() -> MachineDescription {
     return with_operations(machine, operations);
 }
 
-/// ATmega328P: 32 KB of flash, 2 KB of RAM. Adds the multiply instruction and 16-bit accesses.
+# ATmega328P: 32 KB of flash, 2 KB of RAM. Adds the multiply instruction and 16-bit accesses.
 func atmega328p() -> MachineDescription {
     var machine = base_machine("atmega328p", "avr8", 8, 16000000,
         0x0000, 32768,
@@ -147,7 +147,7 @@ func atmega328p() -> MachineDescription {
 
 # ─── 16-bit ────────────────────────────────────────────────────────────────
 
-/// MSP430G2553: 16-bit, 512 bytes of RAM. No hardware divide, and compare-and-swap does not exist.
+# MSP430G2553: 16-bit, 512 bytes of RAM. No hardware divide, and compare-and-swap does not exist.
 func msp430g2553() -> MachineDescription {
     var machine = base_machine("msp430g2553", "msp430", 16, 1000000,
         0xC000, 16384,
@@ -173,7 +173,7 @@ func msp430g2553() -> MachineDescription {
 
 # ─── 32-bit microcontrollers ───────────────────────────────────────────────
 
-/// Cortex-M0: the part this project was designed against. No divide, no compare-and-swap, 4 KB of RAM.
+# Cortex-M0: the part this project was designed against. No divide, no compare-and-swap, 4 KB of RAM.
 func cortex_m0() -> MachineDescription {
     var machine = base_machine("cortex-m0", "armv6m", 32, 48000000,
         0x00000000, 65536,
@@ -197,7 +197,7 @@ func cortex_m0() -> MachineDescription {
     return with_operations(machine, filtered);
 }
 
-/// Cortex-M3: divide, single-cycle multiply, exclusive access. The first entry where everything is native.
+# Cortex-M3: divide, single-cycle multiply, exclusive access. The first entry where everything is native.
 func cortex_m3() -> MachineDescription {
     var machine = base_machine("cortex-m3", "armv7m", 32, 72000000,
         0x00000000, 262144,
@@ -212,8 +212,8 @@ func cortex_m3() -> MachineDescription {
     return with_operations(machine, operations);
 }
 
-/// Cortex-M4F: the M3 plus an FPU. The FPU is described and deliberately not used — a float context save alone costs more
-/// stack than the tiny runtime has.
+# Cortex-M4F: the M3 plus an FPU. The FPU is described and deliberately not used — a float context save alone costs more
+# stack than the tiny runtime has.
 func cortex_m4f() -> MachineDescription {
     var machine = base_machine("cortex-m4f", "armv7m", 32, 168000000,
         0x00000000, 1048576,
@@ -230,8 +230,8 @@ func cortex_m4f() -> MachineDescription {
     return with_operations(machine, operations);
 }
 
-/// Cortex-M33: ARMv8-M with TrustZone. The instruction set is the M4's; what is new is a hardware security boundary, which
-/// is a memory-map concern — the description says so by naming the secure region separately.
+# Cortex-M33: ARMv8-M with TrustZone. The instruction set is the M4's; what is new is a hardware security boundary, which
+# is a memory-map concern — the description says so by naming the secure region separately.
 func cortex_m33() -> MachineDescription {
     var machine = base_machine("cortex-m33", "armv8m", 32, 200000000,
         0x00000000, 2097152,
@@ -253,7 +253,7 @@ func cortex_m33() -> MachineDescription {
 
 # ─── RISC-V ────────────────────────────────────────────────────────────────
 
-/// RV32EC: the smallest RISC-V. Sixteen registers, no multiply, no atomics, 4 KB of RAM.
+# RV32EC: the smallest RISC-V. Sixteen registers, no multiply, no atomics, 4 KB of RAM.
 func rv32ec() -> MachineDescription {
     var machine = base_machine("rv32ec", "riscv32", 32, 32000000,
         0x80000000, 65536,
@@ -279,7 +279,7 @@ func rv32ec() -> MachineDescription {
     return with_operations(machine, operations);
 }
 
-/// RV32IMAC: multiply, atomics and compressed instructions — everything a microcontroller RISC-V has.
+# RV32IMAC: multiply, atomics and compressed instructions — everything a microcontroller RISC-V has.
 func rv32imac() -> MachineDescription {
     var machine = base_machine("rv32imac", "riscv32", 32, 100000000,
         0x80000000, 1048576,
@@ -294,7 +294,7 @@ func rv32imac() -> MachineDescription {
     return with_operations(machine, operations);
 }
 
-/// RV64GC: a 64-bit application core. A thousand times the memory of the first entry, and the same program.
+# RV64GC: a 64-bit application core. A thousand times the memory of the first entry, and the same program.
 func rv64gc() -> MachineDescription {
     var machine = base_machine("rv64gc", "rv64", 64, 1500000000,
         0x80000000, 16777216,
@@ -311,8 +311,8 @@ func rv64gc() -> MachineDescription {
 
 # ─── The catalogue ─────────────────────────────────────────────────────────
 
-/// Every part, smallest first. The order is the argument: the list starts at 128 bytes of RAM and ends at 16 MB, and the
-/// same source is expected to run on all of them.
+# Every part, smallest first. The order is the argument: the list starts at 128 bytes of RAM and ends at 16 MB, and the
+# same source is expected to run on all of them.
 func all() -> Vec[MachineDescription] {
     var machines = Vec[MachineDescription].new();
 
@@ -330,7 +330,7 @@ func all() -> Vec[MachineDescription] {
     return machines;
 }
 
-/// Look a part up by name, or zero.
+# Look a part up by name, or zero.
 func find(name: &str) {
     var machines = all();
 
@@ -342,7 +342,7 @@ func find(name: &str) {
     return 0;
 }
 
-/// The families, for a list that groups rather than enumerates.
+# The families, for a list that groups rather than enumerates.
 func families() -> Vec[&str] {
     var names = Vec[&str].new();
     var ignored = names.push("avr8");
@@ -355,8 +355,8 @@ func families() -> Vec[&str] {
     return names;
 }
 
-/// A table of the catalogue: name, word size, RAM, and how many of the required operations the part runs natively. The
-/// number is what makes the range visible in one screen.
+# A table of the catalogue: name, word size, RAM, and how many of the required operations the part runs natively. The
+# number is what makes the range visible in one screen.
 func list() {
     print("catalogue: ", u32_text(all().length() as u32), " parts\n");
 

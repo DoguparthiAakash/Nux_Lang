@@ -255,7 +255,7 @@ func read_byte(master, acknowledge: bool) -> u8 {
 
 # ── transactions ───────────────────────────────────────────────────────────
 
-/// Write one byte to a register: START, address+W, register, value, STOP.
+# Write one byte to a register: START, address+W, register, value, STOP.
 func write_register(master, register: u8, value: u8) -> Result[u8, &str] {
     if (start(master) == false) { return Result[u8, &str].err_val(error_text(master.last_error)); }
 
@@ -279,10 +279,10 @@ func write_register(master, register: u8, value: u8) -> Result[u8, &str] {
     return Result[u8, &str].ok_val(I2C_OK);
 }
 
-/// Read one byte from a register: START, address+W, register, repeated START, address+R, read, NACK, STOP.
-///
-/// The repeated START is not decoration: it is what tells the device to switch direction without another master taking the
-/// bus in between.
+# Read one byte from a register: START, address+W, register, repeated START, address+R, read, NACK, STOP.
+#
+# The repeated START is not decoration: it is what tells the device to switch direction without another master taking the
+# bus in between.
 func read_register(master, register: u8) -> Result[u8, &str] {
     if (start(master) == false) { return Result[u8, &str].err_val(error_text(master.last_error)); }
 
@@ -310,7 +310,7 @@ func read_register(master, register: u8) -> Result[u8, &str] {
     return Result[u8, &str].ok_val(value);
 }
 
-/// Is there a device at this address? The check a bring-up does before it trusts anything else.
+# Is there a device at this address? The check a bring-up does before it trusts anything else.
 func probe(master) -> bool {
     if (start(master) == false) { return false; }
 

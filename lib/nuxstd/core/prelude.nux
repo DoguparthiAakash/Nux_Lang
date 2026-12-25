@@ -34,10 +34,10 @@ const FAULT_ENSURE: u32 = 0x0103;
 var ASSERTIONS_PASSED: u32 = 0;
 var ASSERTIONS_FAILED: u32 = 0;
 
-/// Stop unless `condition` holds.
-///
-/// The message is a fixed string rather than a formatted one: formatting allocates or needs a buffer, and an assertion that
-/// can fail to run is not an assertion. Callers who want detail pass a string literal that names the invariant.
+# Stop unless `condition` holds.
+#
+# The message is a fixed string rather than a formatted one: formatting allocates or needs a buffer, and an assertion that
+# can fail to run is not an assertion. Callers who want detail pass a string literal that names the invariant.
 func assert(condition: bool, message: &str) {
     if (condition == true) {
         ASSERTIONS_PASSED = ASSERTIONS_PASSED + 1;
@@ -48,10 +48,10 @@ func assert(condition: bool, message: &str) {
     panic_with(FAULT_ASSERTION, message);
 }
 
-/// Assert a postcondition the verifier could not prove.
-///
-/// Same mechanism, different code, because "the program is wrong" and "the proof did not go through" are different facts in
-/// a crash log and the response to them differs.
+# Assert a postcondition the verifier could not prove.
+#
+# Same mechanism, different code, because "the program is wrong" and "the proof did not go through" are different facts in
+# a crash log and the response to them differs.
 func ensure(condition: bool, message: &str) {
     if (condition == true) {
         ASSERTIONS_PASSED = ASSERTIONS_PASSED + 1;
@@ -62,23 +62,23 @@ func ensure(condition: bool, message: &str) {
     panic_with(FAULT_ENSURE, message);
 }
 
-/// State that control cannot arrive here.
-///
-/// This is the one function whose *success* is a fault: reaching it means an earlier assumption was wrong, so it stops with
-/// a code that says so rather than returning a value nobody chose.
+# State that control cannot arrive here.
+#
+# This is the one function whose *success* is a fault: reaching it means an earlier assumption was wrong, so it stops with
+# a code that says so rather than returning a value nobody chose.
 func unreachable() {
     panic_with(FAULT_UNREACHABLE, "reached unreachable code");
 }
 
-/// A stub that says it is a stub.
+# A stub that says it is a stub.
 func todo(what: &str) {
     panic_with(FAULT_TODO, what);
 }
 
 # ─── Reporting ─────────────────────────────────────────────────────────────
 
-/// How many assertions ran. A test harness prints this, because a suite that checks nothing is indistinguishable from a
-/// suite that passes otherwise.
+# How many assertions ran. A test harness prints this, because a suite that checks nothing is indistinguishable from a
+# suite that passes otherwise.
 func assertion_counts() {
     return Counts { passed: ASSERTIONS_PASSED, failed: ASSERTIONS_FAILED };
 }
