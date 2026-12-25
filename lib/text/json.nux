@@ -1,0 +1,572 @@
+# lib/text/json.nux
+# JSON subset: parser, serializer, and structural queries.
+#
+# Supports objects, arrays, strings (with the standard escapes),
+# integers, floats-as-strings-free fixed decimals (stored as i64 scaled
+# by 1e6), booleans and null. Serializer emits keys in sorted order and
+# numbers in canonical form, so identical values always serialize to
+# identical bytes — the property the module-format and lockfile tooling
+# depend on. No duplicate-key objects on parse; no NaN/Inf at all.
+#
+# Decimal note: floats are parsed to i64 micro-units (value * 1e6,
+# truncated). "1.5" becomes 1500000. Round-trip prints with 6 decimal
+# places trimmed of trailing zeros, so "1.5" round-trips exactly.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_JSON: &str = "malformed JSON";
+pub const ERR_DEPTH: &str = "nesting too deep";
+pub const ERR_BAD_TYPE: &str = "unexpected value type";
+pub const ERR_BAD_INDEX: &str = "index out of range";
+pub const ERR_NO_KEY: &str = "missing key";
+
+pub const MAX_DEPTH: usize = 64;
+pub const SCALE: i64 = 1000000; # fixed 6 decimal places
+
+#[derive(PartialEq, Clone)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Dec(i64),                     # value * SCALE
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),     # kept sorted by key, unique
+}
+
+# -----------------------------------------------------------------------
+# Parser (recursive descent over chars).
+# -----------------------------------------------------------------------
+
+struct Parser {
+    src: Vec<char>,
+    pos: usize,
+}
+
+pub fn parse(text: &str) -> Result<Json, String> {
+    let mut p = Parser { src: text.chars().collect(), pos: 0 };
+    p.skip_ws();
+    let v = p.value(0)?;
+    p.skip_ws();
+    if p.pos != p.src.len() {
+        return Err(ERR_BAD_JSON.to_string());
+    }
+    Ok(v)
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        if self.pos < self.src.len() { Some(self.src[self.pos]) } else { None }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos];
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                self.pos = self.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, c: char) -> Result<(), String> {
+        if self.pos < self.src.len() && self.src[self.pos] == c {
+            self.pos = self.pos + 1;
+            Ok(())
+        } else {
+            Err(ERR_BAD_JSON.to_string())
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err(ERR_DEPTH.to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            None => Err(ERR_BAD_JSON.to_string()),
+            Some('{') => self.object(depth),
+            Some('[') => self.array(depth),
+            Some('"') => Ok(Json::Str(self.string()?)),
+            Some('t') => self.lit("true", Json::Bool(true)),
+            Some('f') => self.lit("false", Json::Bool(false)),
+            Some('n') => self.lit("null", Json::Null),
+            Some(_) => self.number(),
+        }
+    }
+
+    fn lit(&mut self, word: &str, v: Json) -> Result<Json, String> {
+        let w: Vec<char> = word.chars().collect();
+        if self.pos + w.len() <= self.src.len() {
+            let mut i = 0usize;
+            let mut ok = true;
+            while i < w.len() {
+                if self.src[self.pos + i] != w[i] {
+                    ok = false;
+                    break;
+                }
+                i = i + 1;
+            }
+            if ok {
+                self.pos = self.pos + w.len();
+                return Ok(v);
+            }
+        }
+        Err(ERR_BAD_JSON.to_string())
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Json, String> {
+        self.expect('{')?;
+        let mut pairs: Vec<(String, Json)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.pos = self.pos + 1;
+            return Ok(Json::Obj(pairs));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some('"') {
+                return Err(ERR_BAD_JSON.to_string());
+            }
+            let k = self.string()?;
+            self.skip_ws();
+            self.expect(':')?;
+            let v = self.value(depth + 1)?;
+            if pairs.iter().any(|(ek, _)| *ek == k) {
+                return Err(ERR_BAD_JSON.to_string());
+            }
+            pairs.push((k, v));
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos = self.pos + 1;
+                }
+                Some('}') => {
+                    self.pos = self.pos + 1;
+                    break;
+                }
+                _ => return Err(ERR_BAD_JSON.to_string()),
+            }
+        }
+        # canonical order: sort by key
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Json::Obj(pairs))
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Json, String> {
+        self.expect('[')?;
+        let mut items: Vec<Json> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos = self.pos + 1;
+            return Ok(Json::Arr(items));
+        }
+        loop {
+            let v = self.value(depth + 1)?;
+            items.push(v);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos = self.pos + 1;
+                }
+                Some(']') => {
+                    self.pos = self.pos + 1;
+                    break;
+                }
+                _ => return Err(ERR_BAD_JSON.to_string()),
+            }
+        }
+        Ok(Json::Arr(items))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            if self.pos >= self.src.len() {
+                return Err(ERR_BAD_JSON.to_string());
+            }
+            let c = self.src[self.pos];
+            self.pos = self.pos + 1;
+            if c == '"' {
+                break;
+            }
+            if c == '\\' {
+                if self.pos >= self.src.len() {
+                    return Err(ERR_BAD_JSON.to_string());
+                }
+                let e = self.src[self.pos];
+                self.pos = self.pos + 1;
+                match e {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        # exactly 4 hex digits
+                        if self.pos + 4 > self.src.len() {
+                            return Err(ERR_BAD_JSON.to_string());
+                        }
+                        let mut cp: u32 = 0;
+                        let mut k = 0usize;
+                        while k < 4 {
+                            let h = self.src[self.pos + k];
+                            let d = match h.to_digit(16) {
+                                Some(v) => v,
+                                None => return Err(ERR_BAD_JSON.to_string()),
+                            };
+                            cp = cp * 16 + d;
+                            k = k + 1;
+                        }
+                        self.pos = self.pos + 4;
+                        match char::from_u32(cp) {
+                            Some(ch) => out.push(ch),
+                            None => return Err(ERR_BAD_JSON.to_string()),
+                        }
+                    }
+                    _ => return Err(ERR_BAD_JSON.to_string()),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.pos = self.pos + 1;
+        }
+        let mut saw_digit = false;
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos];
+            if c.is_ascii_digit() {
+                saw_digit = true;
+                self.pos = self.pos + 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            return Err(ERR_BAD_JSON.to_string());
+        }
+        let mut is_dec = false;
+        if self.peek() == Some('.') {
+            is_dec = true;
+            self.pos = self.pos + 1;
+            let mut frac_digits = 0usize;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos = self.pos + 1;
+                frac_digits = frac_digits + 1;
+            }
+            if frac_digits == 0 {
+                return Err(ERR_BAD_JSON.to_string());
+            }
+        }
+        if self.peek() == Some('e') || self.peek() == Some('E') {
+            return Err(ERR_BAD_JSON.to_string()); # exponents rejected (subset)
+        }
+        let text: String = self.src[start..self.pos].iter().collect();
+        if !is_dec {
+            match text.parse::<i64>() {
+                Ok(v) => return Ok(Json::Int(v)),
+                Err(_) => return Err(ERR_BAD_JSON.to_string()),
+            }
+        }
+        # fixed-point: parse integer and fraction parts into micro-units
+        let neg = text.starts_with("-");
+        let body = if neg { &text[1..] } else { &text };
+        let parts: Vec<&str> = body.split('.').collect();
+        let int_part: i64 = match parts[0].parse() {
+            Ok(v) => v,
+            Err(_) => return Err(ERR_BAD_JSON.to_string()),
+        };
+        let frac = parts[1];
+        let mut micro: i64 = 0;
+        let mut k = 0usize;
+        while k < 6 && k < frac.len() {
+            let d = frac.as_bytes()[k] - 48;
+            micro = micro * 10 + d as i64;
+            k = k + 1;
+        }
+        while k < 6 {
+            micro = micro * 10;
+            k = k + 1;
+        }
+        # digits beyond 6 places are truncated (deterministic)
+        let mut v = int_part * SCALE + micro;
+        if neg {
+            v = -v;
+        }
+        Ok(Json::Dec(v))
+    }
+}
+
+# -----------------------------------------------------------------------
+# Serializer: canonical output — sorted keys, trimmed decimals, no spaces.
+# -----------------------------------------------------------------------
+
+pub fn serialize(v: &Json) -> String {
+    let mut out = String::new();
+    write_value(v, &mut out);
+    out
+}
+
+fn write_value(v: &Json, out: &mut String) {
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Int(i) => out.push_str(&i.to_string()),
+        Json::Dec(micro) => out.push_str(&fmt_dec(*micro)),
+        Json::Str(s) => write_string(s, out),
+        Json::Arr(items) => {
+            out.push('[');
+            let mut i = 0usize;
+            while i < items.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(&items[i], out);
+                i = i + 1;
+            }
+            out.push(']');
+        }
+        Json::Obj(pairs) => {
+            out.push('{');
+            let mut i = 0usize;
+            while i < pairs.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(&pairs[i].0, out);
+                out.push(':');
+                write_value(&pairs[i].1, out);
+                i = i + 1;
+            }
+            out.push('}');
+        }
+    }
+}
+
+# Fixed-decimal formatting: 6 places, trailing zeros trimmed, "-0" -> "0".
+fn fmt_dec(micro: i64) -> String {
+    let neg = micro < 0;
+    let a = if neg { -micro } else { micro };
+    let int_part = a / SCALE;
+    let frac = a % SCALE;
+    let mut s = if neg { String::from("-") } else { String::new() };
+    s.push_str(&int_part.to_string());
+    if frac != 0 {
+        let mut f = format!("{:06}", frac);
+        while f.ends_with("0") {
+            f.pop();
+        }
+        s.push('.');
+        s.push_str(&f);
+    }
+    s
+}
+
+fn write_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+# Roundtrip helper: parse(serialize(v)) == v for canonical values.
+pub fn roundtrip(v: &Json) -> Result<bool, String> {
+    let text = serialize(v);
+    let back = parse(&text)?;
+    Ok(back == *v)
+}
+
+# -----------------------------------------------------------------------
+# Accessors.
+# -----------------------------------------------------------------------
+
+pub fn get<'a>(v: &'a Json, key: &str) -> Result<&'a Json, String> {
+    match v {
+        Json::Obj(pairs) => {
+            for (k, val) in pairs.iter() {
+                if k == key {
+                    return Ok(val);
+                }
+            }
+            Err(ERR_NO_KEY.to_string())
+        }
+        _ => Err(ERR_BAD_TYPE.to_string()),
+    }
+}
+
+pub fn get_int(v: &Json, key: &str) -> Result<i64, String> {
+    match get(v, key)? {
+        Json::Int(i) => Ok(*i),
+        _ => Err(ERR_BAD_TYPE.to_string()),
+    }
+}
+
+pub fn get_str(v: &Json, key: &str) -> Result<String, String> {
+    match get(v, key)? {
+        Json::Str(s) => Ok(s.clone()),
+        _ => Err(ERR_BAD_TYPE.to_string()),
+    }
+}
+
+pub fn get_bool(v: &Json, key: &str) -> Result<bool, String> {
+    match get(v, key)? {
+        Json::Bool(b) => Ok(*b),
+        _ => Err(ERR_BAD_TYPE.to_string()),
+    }
+}
+
+pub fn at<'a>(v: &'a Json, idx: usize) -> Result<&'a Json, String> {
+    match v {
+        Json::Arr(items) => {
+            if idx >= items.len() {
+                return Err(ERR_BAD_INDEX.to_string());
+            }
+            Ok(&items[idx])
+        }
+        _ => Err(ERR_BAD_TYPE.to_string()),
+    }
+}
+
+# Constructors for common shapes.
+pub fn obj(pairs: Vec<(String, Json)>) -> Json {
+    let mut p = pairs;
+    p.sort_by(|a, b| a.0.cmp(&b.0));
+    Json::Obj(p)
+}
+
+pub fn arr(items: Vec<Json>) -> Json {
+    Json::Arr(items)
+}
+
+pub fn s(v: &str) -> Json {
+    Json::Str(v.to_string())
+}
+
+# Structural digest: FNV-1a 64 over the canonical serialization bytes.
+pub fn digest(v: &Json) -> u64 {
+    let text = serialize(v);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes().iter() {
+        h = h ^ (*b as u64);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+# -----------------------------------------------------------------------
+# CSV: RFC-4180-style subset (comma-separated, quoted fields, CRLF or
+# LF rows). Parser is total for well-formed input; serializer always
+# quotes fields containing comma/quote/newline. Deterministic roundtrip.
+# -----------------------------------------------------------------------
+
+pub const ERR_BAD_CSV: &str = "malformed CSV";
+
+pub fn csv_parse(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    if chars.len() == 0 {
+        return Ok(rows);
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quotes {
+            if c == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    field.push('"');
+                    i = i + 2;
+                    continue;
+                }
+                in_quotes = false;
+                i = i + 1;
+            } else {
+                field.push(c);
+                i = i + 1;
+            }
+        } else {
+            if c == '"' {
+                if field.len() != 0 {
+                    return Err(ERR_BAD_CSV.to_string());
+                }
+                in_quotes = true;
+                i = i + 1;
+            } else {
+                if c == ',' {
+                    row.push(field.clone());
+                    field.clear();
+                    i = i + 1;
+                } else {
+                    if c == '\n' {
+                        row.push(field.clone());
+                        field.clear();
+                        rows.push(row.clone());
+                        row.clear();
+                        i = i + 1;
+                        # tolerate \r\n
+                        if rows.len() > 0 && rows[rows.len() - 1].len() > 0 {
+                            let last = rows[rows.len() - 1].len() - 1;
+                            let lf = &mut rows[rows.len() - 1];
+                            let f0 = lf[last].clone();
+                            if f0.ends_with("\r") {
+                                let trimmed = f0[..f0.len() - 1].to_string();
+                                lf[last] = trimmed;
+                            }
+                        }
+                    } else {
+                        field.push(c);
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+    }
+    if in_quotes {
+        return Err(ERR_BAD_CSV.to_string());
+    }
+    if field.len() != 0 || row.len() != 0 {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+pub fn csv_serialize(rows: &Vec<Vec<String>>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for row in rows.iter() {
+        let mut fields: Vec<String> = Vec::new();
+        for f in row.iter() {
+            let needs_quote = f.contains(",") || f.contains("\"") || f.contains("\n") || f.contains("\r");
+            if needs_quote {
+                fields.push(format!("\"{}\"", f.replace("\"", "\"\"")));
+            } else {
+                fields.push(f.clone());
+            }
+        }
+        out.push(fields.join(","));
+    }
+    out.join("\n")
+}
