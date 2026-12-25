@@ -157,7 +157,20 @@ jobs:
 
             # The crate's binary is named `nux`; `bootstrap/stage0/nuxc` is the name the lock file expects. Copying the wrong
             # name produced an empty artifact and a green job for two days, so the copy is checked rather than assumed.
-            cp target/release/nux bootstrap/stage0/nuxc
+            #
+            # Cargo puts the output under the manifest's directory, not the checkout root, so both places are tried and the
+            # job fails if neither has it. A seed job that succeeds without producing a seed is worse than one that fails.
+            seed=""
+            for candidate in target/release/nux nux/nux_oleg/nux_dist/target/release/nux; do
+              if [ -x "$candidate" ]; then seed="$candidate"; break; fi
+            done
+
+            if [ -z "$seed" ]; then
+              echo "::error::cargo built nothing at target/release/nux or nux/nux_oleg/nux_dist/target/release/nux"
+              exit 1
+            fi
+
+            cp "$seed" bootstrap/stage0/nuxc
             test -x bootstrap/stage0/nuxc
             ls -l bootstrap/stage0
             bootstrap/stage0/nuxc --version || true
@@ -270,7 +283,9 @@ jobs:
           for f in dist/*.tar.gz; do
             [ -e "$f" ] || continue
             echo "--- $f"
-            tar tzf "$f" | head -12
+            # `sed -n '1,12p'` rather than `head -12`: head closes the pipe, tar gets a write error, and under
+            # `set -o pipefail` that fails a step whose only job is to print a listing.
+            tar tzf "$f" | sed -n '1,12p'
           done
 
       - name: Verify the binary in the package runs
