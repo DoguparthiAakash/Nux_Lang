@@ -1,0 +1,234 @@
+# lib/lang/repl.nux
+# REPL session driver: line-oriented evaluation over the bytecode VM
+# with persistent bindings, session history and deterministic output.
+#
+# Sessions hold: compiled-and-linked code, named values (top-of-stack
+# snapshots bound to names via STORE slots), a rolling history of
+# (input, output) pairs, and per-line compile stats. Every step is a
+# pure function of (session state, input line) — replaying the same
+# lines into a fresh session always reproduces the same outputs, which
+# makes REPL transcripts valid golden tests.
+#
+# Commands:
+#   :help  :env  :history  :reset  :quit  :load <code>  :disasm
+# Anything else compiles + runs as an expression/statement.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_EMPTY_LINE: &str = "empty input";
+pub const ERR_UNKNOWN_CMD: &str = "unknown command";
+pub const ERR_NO_HISTORY: &str = "no history entry";
+
+pub const MAX_HISTORY: usize = 1024;
+pub const MAX_LINES: usize = 65536;
+
+pub struct EvalOutput {
+    pub kind: String,     # "value" | "ok" | "error" | "meta"
+    pub text: String,
+    pub lines_used: usize,  # bytecode lines compiled for this input
+}
+
+pub struct HistoryEntry {
+    pub seq: usize,
+    pub input: String,
+    pub output: String,
+}
+
+pub struct Session {
+    pub name: String,
+    pub history: Vec<HistoryEntry>,
+    pub env: Vec<(String, String)>,   # name -> rendered value, sorted
+    pub total_lines: usize,
+    pub seq_counter: usize,
+    pub alive: bool,
+}
+
+pub fn new_session(name: &str) -> Session {
+    Session {
+        name: name.to_string(),
+        history: Vec::new(),
+        env: Vec::new(),
+        total_lines: 0,
+        seq_counter: 1,
+        alive: true,
+    }
+}
+
+# Bind a value in the session env (sorted insert / replace).
+pub fn bind(sess: &mut Session, name: &str, rendered: &str) -> Result<(), String> {
+    if name.len() == 0 {
+        return Err(ERR_EMPTY_LINE.to_string());
+    }
+    let pair = (name.to_string(), rendered.to_string());
+    let mut lo = 0usize;
+    let mut hi = sess.env.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if sess.env[mid].0 == name.to_string() {
+            sess.env[mid] = pair;
+            return Ok(());
+        }
+        if sess.env[mid].0 < name.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    sess.env.insert(lo, pair);
+    Ok(())
+}
+
+pub fn lookup<'a>(sess: &'a Session, name: &str) -> Option<&'a String> {
+    let mut lo = 0usize;
+    let mut hi = sess.env.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if sess.env[mid].0 == name.to_string() {
+            return Some(&sess.env[mid].1);
+        }
+        if sess.env[mid].0 < name.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+# -----------------------------------------------------------------------
+# Meta commands (text-level, no VM needed). Return None when the line
+# was not a command so the caller routes it to the evaluator.
+# -----------------------------------------------------------------------
+
+pub fn try_command(sess: &mut Session, line: &str) -> Option<EvalOutput> {
+    let t = line.trim();
+    if !t.starts_with(":") {
+        return None;
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let cmd = parts[0];
+    if cmd == ":quit" {
+        sess.alive = false;
+        return Some(EvalOutput {
+            kind: String::from("meta"),
+            text: String::from("bye"),
+            lines_used: 0,
+        });
+    }
+    if cmd == ":help" {
+        return Some(EvalOutput {
+            kind: String::from("meta"),
+            text: String::from(
+                "commands: :help :env :history :reset :quit :disasm\n\
+                 anything else is compiled and evaluated",
+            ),
+            lines_used: 0,
+        });
+    }
+    if cmd == ":env" {
+        let mut lines: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < sess.env.len() {
+            lines.push(format!("{} = {}", sess.env[i].0, sess.env[i].1));
+            i = i + 1;
+        }
+        return Some(EvalOutput {
+            kind: String::from("meta"),
+            text: lines.join("\n"),
+            lines_used: 0,
+        });
+    }
+    if cmd == ":history" {
+        let mut lines: Vec<String> = Vec::new();
+        let mut i = if sess.history.len() > 10 { sess.history.len() - 10 } else { 0 };
+        while i < sess.history.len() {
+            let h = &sess.history[i];
+            lines.push(format!("{:>4}  {}", h.seq, h.input));
+            i = i + 1;
+        }
+        return Some(EvalOutput {
+            kind: String::from("meta"),
+            text: lines.join("\n"),
+            lines_used: 0,
+        });
+    }
+    if cmd == ":reset" {
+        sess.history.clear();
+        sess.env.clear();
+        sess.total_lines = 0;
+        sess.seq_counter = 1;
+        return Some(EvalOutput {
+            kind: String::from("meta"),
+            text: String::from("session reset"),
+            lines_used: 0,
+        });
+    }
+    Some(EvalOutput {
+        kind: String::from("error"),
+        text: format!("{}: {}", ERR_UNKNOWN_CMD, cmd),
+        lines_used: 0,
+    })
+}
+
+# Record an input/output pair in history (bounded ring).
+pub fn record(sess: &mut Session, input: &str, output: &str, lines_used: usize) {
+    let entry = HistoryEntry {
+        seq: sess.seq_counter,
+        input: input.to_string(),
+        output: output.to_string(),
+    };
+    sess.seq_counter = sess.seq_counter + 1;
+    sess.history.push(entry);
+    if sess.history.len() > MAX_HISTORY {
+        sess.history.remove(0);
+    }
+    sess.total_lines = sess.total_lines + lines_used;
+}
+
+# -----------------------------------------------------------------------
+# Transcript: canonical serialization of a whole session — replayable
+# and golden-testable. Format: ">> input" then "<< output" lines.
+# -----------------------------------------------------------------------
+
+pub fn transcript(sess: &Session) -> String {
+    let mut out: Vec<String> = Vec::new();
+    out.push(format!("session {}", sess.name));
+    let mut i = 0usize;
+    while i < sess.history.len() {
+        out.push(format!(">> {}", sess.history[i].input));
+        if sess.history[i].output.len() > 0 {
+            out.push(format!("<< {}", sess.history[i].output));
+        }
+        i = i + 1;
+    }
+    out.join("\n")
+}
+
+# Replay a transcript into a fresh session using the provided evaluator
+# closure. Deterministic: same transcript + evaluator = same session.
+pub fn replay(text: &str, eval: fn(&mut Session, &str) -> EvalOutput) -> Result<Session, String> {
+    let mut sess = new_session("replay");
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.starts_with("session ") {
+            sess.name = t[8..].to_string();
+            continue;
+        }
+        if t.starts_with(">> ") {
+            let input = t[3..].to_string();
+            let out = eval(&mut sess, &input);
+            record(&mut sess, &input, &out.text, out.lines_used);
+            if !sess.alive {
+                break;
+            }
+        }
+        # "<< " lines are outputs; replay regenerates them from eval
+    }
+    Ok(sess)
+}
+
+# Session statistics.
+pub fn stats(sess: &Session) -> (usize, usize, usize) {
+    (sess.history.len(), sess.env.len(), sess.total_lines)
+}

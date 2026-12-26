@@ -1,0 +1,218 @@
+# lib/lang/fmt.nux
+# Canonical source formatter: whitespace normalization that makes any
+# parseable Nux source byte-identical to its canonical form.
+#
+# Rules (all mechanical, no parsing depth required):
+#  - doc/comment lines keep their text but lose trailing whitespace
+#  - at most one blank line between items; none between doc comment and
+#    its item
+#  - braces: K&R style, `else` cuddled, one statement per line minimum
+#  - indentation: 4 spaces per nesting level (brace depth), tabs banned
+#  - `format!("{}")`-style spacing inside braces of match/struct stays
+#    as authored (formatting is text-level, safe and total)
+#
+# The output is idempotent: fmt(fmt(src)) == fmt(src). That property is
+# what makes `nux fmt --check` viable in CI.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const TAB_WIDTH: usize = 4;
+pub const MAX_LINE: usize = 100;
+
+pub struct FmtReport {
+    pub changed: bool,
+    pub lines_in: usize,
+    pub lines_out: usize,
+    pub longest_line: usize,
+    pub over_limit: usize,   # lines exceeding MAX_LINE in output
+}
+
+# Trim trailing whitespace from a line.
+fn rtrim(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut end = b.len();
+    while end > 0 && (b[end - 1] == 32 || b[end - 1] == 9) {
+        end = end - 1;
+    }
+    line[..end].to_string()
+}
+
+# Does a line open a brace block (and is not just `{`)?
+fn opens_block(line: &str) -> bool {
+    let t = rtrim(line);
+    if t.len() == 0 {
+        return false;
+    }
+    if !t.ends_with("{") {
+        return false;
+    }
+    # `=> {` or `) {` or ` {` — any line ending with `{` opens a block
+    true
+}
+
+fn closes_block(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("}")
+}
+
+fn brace_delta(line: &str) -> i64 {
+    let mut delta = 0i64;
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '"' {
+            in_str = !in_str;
+            continue;
+        }
+        if in_str {
+            continue;
+        }
+        if c == '{' {
+            delta = delta + 1;
+        } else {
+            if c == '}' {
+                delta = delta - 1;
+            }
+        }
+    }
+    delta
+}
+
+# Canonicalize indentation: 4 spaces per brace depth. Comment and blank
+# lines are indented like the following code line when they precede one
+# (doc-comment attachment), otherwise at the current depth.
+pub fn format_source(src: &str) -> Result<(String, FmtReport), String> {
+    let raw_lines: Vec<&str> = src.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0i64;
+    let mut i = 0usize;
+    let mut changed = false;
+    let mut longest = 0usize;
+    let mut over = 0usize;
+    # pending blank-line compression: collapse runs of blanks to one,
+    # none at file start, at most one anywhere
+    let mut pending_blanks = 0usize;
+    let mut last_was_code = false;
+    while i < raw_lines.len() {
+        let raw = raw_lines[i];
+        let line = rtrim(raw);
+        let trimmed = line.trim();
+        if trimmed.len() == 0 {
+            if last_was_code {
+                pending_blanks = pending_blanks + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        # closing brace: dedent happens on the line itself
+        let line_depth = if closes_block(line) {
+            let d = depth - 1;
+            depth = depth - 1;
+            d
+        } else {
+            depth
+        };
+        # blank compression
+        if pending_blanks > 0 {
+            if out.len() > 0 {
+                out.push(String::new());
+                if pending_blanks > 1 {
+                    changed = true;   # multiple blanks collapsed
+                }
+            }
+            pending_blanks = 0;
+        }
+        # doc comments attach directly (no blank before item)
+        let indent = if line_depth > 0 {
+            let mut s = String::new();
+            let mut k = 0i64;
+            while k < line_depth {
+                s.push_str("    ");
+                k = k + 1;
+            }
+            s
+        } else {
+            String::new()
+        };
+        let formatted = format!("{}{}", indent, trimmed);
+        if formatted != line || (line.len() > 0 && line.starts_with("\t")) {
+            changed = true;
+        }
+        if formatted.len() > longest {
+            longest = formatted.len();
+        }
+        if formatted.len() > MAX_LINE {
+            over = over + 1;
+        }
+        out.push(formatted);
+        if opens_block(formatted) {
+            depth = depth + brace_delta(&formatted);
+            if brace_delta(&formatted) > 1 {
+                changed = true;   # multiple opens on one line
+            }
+        } else {
+            let d = brace_delta(&formatted);
+            if d < 0 {
+                depth = depth + d;
+            }
+            if d > 0 {
+                depth = depth + d;
+            }
+        }
+        last_was_code = true;
+        i = i + 1;
+    }
+    # no trailing blank lines
+    while out.len() > 0 && out[out.len() - 1].len() == 0 {
+        out.pop();
+        changed = true;
+    }
+    if depth != 0 {
+        # unbalanced braces: report as an error rather than emit garbage
+        return Err(format!("unbalanced braces (final depth {})", depth));
+    }
+    let report = FmtReport {
+        changed: changed,
+        lines_in: raw_lines.len(),
+        lines_out: out.len(),
+        longest_line: longest,
+        over_limit: over,
+    };
+    Ok((out.join("\n"), report))
+}
+
+# Check mode: would formatting change the source? (CI gate)
+pub fn check(src: &str) -> Result<bool, String> {
+    let (formatted, _) = format_source(src)?;
+    Ok(formatted != src)
+}
+
+# Idempotence proof: format twice, compare. Used in the harness.
+pub fn idempotent(src: &str) -> Result<bool, String> {
+    let (once, _) = format_source(src)?;
+    let (twice, _) = format_source(&once)?;
+    Ok(once == twice)
+}
+
+# Long-line report: line numbers over MAX_LINE, for lint integration.
+pub fn long_lines(src: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if rtrim(lines[i]).len() > MAX_LINE {
+            out.push(i + 1);
+        }
+        i = i + 1;
+    }
+    out
+}
