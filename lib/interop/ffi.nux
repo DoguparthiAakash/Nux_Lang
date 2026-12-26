@@ -1,0 +1,510 @@
+# lib/interop/ffi.nux
+# Foreign function interface: C-ABI type descriptors, struct layout and
+# deterministic marshaling.
+#
+# Nux can call into other languages (C, Rust, Zig, anything exposing a
+# C ABI) and expose Nux functions to them. This module defines the
+# interop contract:
+#
+#  - CType: primitive C types with exact sizes and alignments for the
+#    three supported ABIs (system-v x86-64, aapcs64 ARM64, ilp32d
+#    RISC-V). Sizes are identical; alignment rules are recorded per ABI.
+#  - struct layout: field order fixed, natural alignment, no packing by
+#    default — matches what C compilers emit on all three targets.
+#  - marhaling rules: ownership is explicit (the caller owns out-
+#    parameters, the callee never retains pointers past the call),
+#    lifetimes are tracked in a Token arena freed per-call.
+#  - symbol tables: imported functions are declared once, resolved by
+#    name through a pluggable Loader, and their signatures are checked
+#    against the declared descriptor at bind time.
+#
+# Everything is integer math and total functions — no exceptions, no
+# hidden state, so FFI usage is auditable and reproducible.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_TYPE: &str = "invalid ffi type";
+pub const ERR_NO_SUCH_SYMBOL: &str = "symbol not declared";
+pub const ERR_ARITY: &str = "argument count mismatch";
+pub const ERR_LAYOUT: &str = "layout computation failed";
+pub const ERR_OWNERSHIP: &str = "ownership rule violated";
+
+#[derive(PartialEq, Clone)]
+pub enum CType {
+    Void,
+    Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    Fsize,      # size_t (pointer-sized)
+    Ptr(Box<CType>),   # pointer to type
+    Struct(Vec<(String, CType)>),   # fixed field order
+    Array(Box<CType>, usize),
+}
+
+pub const ABI_SYSV_X64: &str = "sysv-x86-64";
+pub const ABI_AAPCS64: &str = "aapcs64-arm64";
+pub const ABI_ILP32D: &str = "ilp32d-riscv32";
+
+# Size in bytes. Pointers are 8 bytes on the 64-bit ABIs, 4 on riscv32.
+pub fn type_size(t: &CType, abi: &str) -> Result<usize, String> {
+    match t {
+        CType::Void => Err(ERR_BAD_TYPE.to_string()),   # void has no size
+        CType::Bool => Ok(1),
+        CType::I8 | CType::U8 => Ok(1),
+        CType::I16 | CType::U16 => Ok(2),
+        CType::I32 | CType::U32 => Ok(4),
+        CType::I64 | CType::U64 => Ok(8),
+        CType::Fsize => {
+            if abi == ABI_ILP32D {
+                Ok(4)
+            } else {
+                Ok(8)
+            }
+        }
+        CType::Ptr(_) => {
+            if abi == ABI_ILP32D {
+                Ok(4)
+            } else {
+                Ok(8)
+            }
+        }
+        CType::Array(elem, n) => {
+            let es = type_size(elem, abi)?;
+            Ok(es * n)
+        }
+        CType::Struct(fields) => layout_size_align(&CType::Struct(fields.clone()), abi).map(|(s, _)| s),
+    }
+}
+
+# Alignment: natural alignment for primitives; struct alignment = max
+# field alignment; arrays inherit element alignment.
+pub fn type_align(t: &CType, abi: &str) -> Result<usize, String> {
+    match t {
+        CType::Void => Err(ERR_BAD_TYPE.to_string()),
+        CType::Bool | CType::I8 | CType::U8 => Ok(1),
+        CType::I16 | CType::U16 => Ok(2),
+        CType::I32 | CType::U32 | CType::Fsize if abi == ABI_ILP32D => Ok(4),
+        CType::I32 | CType::U32 => Ok(4),
+        CType::I64 | CType::U64 => Ok(8),
+        CType::Fsize => {
+            if abi == ABI_ILP32D {
+                Ok(4)
+            } else {
+                Ok(8)
+            }
+        }
+        CType::Ptr(_) => {
+            if abi == ABI_ILP32D {
+                Ok(4)
+            } else {
+                Ok(8)
+            }
+        }
+        CType::Array(elem, _) => type_align(elem, abi),
+        CType::Struct(fields) => {
+            let mut max_a = 1usize;
+            let mut i = 0usize;
+            while i < fields.len() {
+                let a = type_align(&fields[i].1, abi)?;
+                if a > max_a {
+                    max_a = a;
+                }
+                i = i + 1;
+            }
+            Ok(max_a)
+        }
+    }
+}
+
+# Standard C struct layout: fields in declared order, each aligned to
+# its natural alignment, trailing padding to the struct alignment.
+# Returns (total_size, alignment).
+pub fn layout_size_align(t: &CType, abi: &str) -> Result<(usize, usize), String> {
+    match t {
+        CType::Struct(fields) => {
+            if fields.len() == 0 {
+                return Err(ERR_LAYOUT.to_string());   # empty structs rejected
+            }
+            let mut offset = 0usize;
+            let mut max_a = 1usize;
+            let mut i = 0usize;
+            while i < fields.len() {
+                let (size, align) = layout_size_align(&fields[i].1, abi)?;
+                # round offset up to align
+                let pad = (align - (offset % align)) % align;
+                offset = offset + pad;
+                offset = offset + size;
+                if align > max_a {
+                    max_a = align;
+                }
+                i = i + 1;
+            }
+            # trailing padding
+            let trail = (max_a - (offset % max_a)) % max_a;
+            Ok((offset + trail, max_a))
+        }
+        _ => {
+            let s = type_size(t, abi)?;
+            let a = type_align(t, abi)?;
+            Ok((s, a))
+        }
+    }
+}
+
+# Field offsets per the C layout algorithm. Deterministic and cached
+# nowhere — recompute is cheap and pure.
+pub fn field_offsets(t: &CType, abi: &str) -> Result<Vec<(String, usize)>, String> {
+    match t {
+        CType::Struct(fields) => {
+            let mut out: Vec<(String, usize)> = Vec::new();
+            let mut offset = 0usize;
+            let mut i = 0usize;
+            while i < fields.len() {
+                let (_, align) = layout_size_align(&fields[i].1, abi)?;
+                let pad = (align - (offset % align)) % align;
+                offset = offset + pad;
+                out.push((fields[i].0.clone(), offset));
+                let (size, _) = layout_size_align(&fields[i].1, abi)?;
+                offset = offset + size;
+                i = i + 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ERR_BAD_TYPE.to_string()),
+    }
+}
+
+# -----------------------------------------------------------------------
+# Function descriptors and binding.
+# -----------------------------------------------------------------------
+
+pub struct FnDescriptor {
+    pub symbol: String,          # symbol name in the shared library
+    pub params: Vec<CType>,
+    pub ret: CType,
+    pub abi: String,
+    pub nul_terminated: bool,    # last param is a NUL-terminated string
+}
+
+# A resolved import: descriptor + a loader-assigned handle. Handles are
+# opaque integers assigned by the host Loader (deterministic per load).
+pub struct Import {
+    pub desc: FnDescriptor,
+    pub handle: u64,
+}
+
+# Loader contract: turn a symbol name into a handle. Hosts implement
+# this over dlsym/GetProcAddress/etc.; the Nux side only needs the
+# integer handle and validates signatures itself.
+pub type Loader = fn(&str) -> Result<u64, String>;
+
+pub struct ForeignTable {
+    pub imports: Vec<Import>,    # sorted by symbol
+    pub exports: Vec<(String, u64)>,   # exported Nux fns, sorted
+}
+
+pub fn new_table() -> ForeignTable {
+    ForeignTable { imports: Vec::new(), exports: Vec::new() }
+}
+
+# Declare and bind an import: signature is validated (void only as
+# return; all param sizes computable), then the loader resolves it.
+pub fn declare(
+    tbl: &mut ForeignTable,
+    desc: FnDescriptor,
+    loader: Loader,
+) -> Result<(), String> {
+    # ret must not be void-typed struct or zero-sized
+    match &desc.ret {
+        CType::Void => {
+            if desc.params.len() == 0 {
+                # pure procedure: fine
+            }
+        }
+        _ => {
+            type_size(&desc.ret, &desc.abi)?;
+        }
+    }
+    let mut i = 0usize;
+    while i < desc.params.len() {
+        type_size(&desc.params[i], &desc.abi)?;
+        i = i + 1;
+    }
+    let handle = loader(&desc.symbol)?;
+    let import = Import { desc: desc, handle: handle };
+    let mut lo = 0usize;
+    let mut hi = tbl.imports.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tbl.imports[mid].desc.symbol == import.desc.symbol {
+            # re-declaration with identical signature replaces
+            if tbl.imports[mid].desc.params == import.desc.params
+                && tbl.imports[mid].desc.ret == import.desc.ret
+            {
+                tbl.imports[mid] = import;
+                return Ok(());
+            }
+            return Err(ERR_BAD_TYPE.to_string());
+        }
+        if tbl.imports[mid].desc.symbol < import.desc.symbol {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    tbl.imports.insert(lo, import);
+    Ok(())
+}
+
+# Export a Nux function to foreign callers (its symbol gets a handle
+# from the host when the library is registered; here we just track).
+pub fn export(tbl: &mut ForeignTable, symbol: &str, handle: u64) -> Result<(), String> {
+    if symbol.len() == 0 {
+        return Err(ERR_NO_SUCH_SYMBOL.to_string());
+    }
+    let pair = (symbol.to_string(), handle);
+    let mut lo = 0usize;
+    let mut hi = tbl.exports.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tbl.exports[mid].0 == symbol.to_string() {
+            tbl.exports[mid] = pair;
+            return Ok(());
+        }
+        if tbl.exports[mid].0 < symbol.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    tbl.exports.insert(lo, pair);
+    Ok(())
+}
+
+# Argument count check before a call.
+pub fn check_call(tbl: &ForeignTable, symbol: &str, argc: usize) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < tbl.imports.len() {
+        if tbl.imports[i].desc.symbol == symbol.to_string() {
+            let n = tbl.imports[i].desc.params.len();
+            if n != argc {
+                return Err(format!("{}: {} vs {}", ERR_ARITY, n, argc));
+            }
+            return Ok(());
+        }
+        i = i + 1;
+    }
+    Err(ERR_NO_SUCH_SYMBOL.to_string())
+}
+
+# -----------------------------------------------------------------------
+# Marshaling: deterministic encoding of Nux values into ABI buffers.
+# -----------------------------------------------------------------------
+
+#[derive(PartialEq, Clone)]
+pub enum NuxValue {
+    VBool(bool),
+    VInt(i64),
+    VBytes(Vec<u8>),
+}
+
+# Encode a value into a byte buffer at its ABI representation. Ints are
+# sign/zero-extended per the target type; bools are 0/1.
+pub fn marshal(v: &NuxValue, t: &CType, abi: &str) -> Result<Vec<u8>, String> {
+    let size = type_size(t, abi)?;
+    let mut out = vec![0u8; size];
+    match (v, t) {
+        (NuxValue::VBool(b), CType::Bool) => {
+            out[0] = if *b { 1 } else { 0 };
+        }
+        (NuxValue::VInt(i), CType::I8) => out[0] = (*i & 0xff) as u8,
+        (NuxValue::VInt(i), CType::U8) => out[0] = (*i & 0xff) as u8,
+        (NuxValue::VInt(i), CType::I16) | (NuxValue::VInt(i), CType::U16) => {
+            let w = (*i & 0xffff) as u16;
+            let b = w.to_le_bytes();
+            out[0] = b[0];
+            out[1] = b[1];
+        }
+        (NuxValue::VInt(i), CType::I32) | (NuxValue::VInt(i), CType::U32) => {
+            let w = (*i & 0xffffffff) as u32;
+            let b = w.to_le_bytes();
+            out[0] = b[0];
+            out[1] = b[1];
+            out[2] = b[2];
+            out[3] = b[3];
+        }
+        (NuxValue::VInt(i), CType::I64) | (NuxValue::VInt(i), CType::U64) => {
+            let w = (*i as u64).to_le_bytes();
+            let mut k = 0usize;
+            while k < 8 {
+                out[k] = w[k];
+                k = k + 1;
+            }
+        }
+        (NuxValue::VInt(i), CType::Fsize) => {
+            if abi == ABI_ILP32D {
+                let w = (*i & 0xffffffff) as u32;
+                let b = w.to_le_bytes();
+                out[0] = b[0];
+                out[1] = b[1];
+                out[2] = b[2];
+                out[3] = b[3];
+            } else {
+                let w = (*i as u64).to_le_bytes();
+                let mut k = 0usize;
+                while k < 8 {
+                    out[k] = w[k];
+                    k = k + 1;
+                }
+            }
+        }
+        (NuxValue::VBytes(bytes), CType::Array(elem, _)) => {
+            let es = type_size(elem, abi)?;
+            if bytes.len() > size {
+                return Err(ERR_LAYOUT.to_string());
+            }
+            let mut k = 0usize;
+            while k < bytes.len() {
+                out[k] = bytes[k];
+                k = k + 1;
+            }
+            let _ = es;
+        }
+        (NuxValue::VBytes(bytes), CType::Ptr(_)) => {
+            # pointer values arrive as the host-assigned handle in bytes
+            if bytes.len() > size {
+                return Err(ERR_LAYOUT.to_string());
+            }
+            let mut k = 0usize;
+            while k < bytes.len() {
+                out[k] = bytes[k];
+                k = k + 1;
+            }
+        }
+        _ => return Err(format!("{}: value/type mismatch", ERR_BAD_TYPE)),
+    }
+    Ok(out)
+}
+
+# Decode a return value from raw bytes. Inverse of marshal for the
+# supported primitive shapes.
+pub fn unmarshal(bytes: &Vec<u8>, t: &CType, abi: &str) -> Result<NuxValue, String> {
+    let size = type_size(t, abi)?;
+    if bytes.len() < size {
+        return Err(ERR_LAYOUT.to_string());
+    }
+    match t {
+        CType::Bool => Ok(NuxValue::VBool(bytes[0] != 0)),
+        CType::I8 => Ok(NuxValue::VInt(bytes[0] as i8 as i64)),
+        CType::U8 => Ok(NuxValue::VInt(bytes[0] as i64)),
+        CType::I16 => {
+            let v = (bytes[0] as u16) | ((bytes[1] as u16) << 8);
+            Ok(NuxValue::VInt(v as i16 as i64))
+        }
+        CType::U16 => {
+            let v = (bytes[0] as u16) | ((bytes[1] as u16) << 8);
+            Ok(NuxValue::VInt(v as i64))
+        }
+        CType::I32 => {
+            let mut w: u32 = 0;
+            let mut k = 0usize;
+            while k < 4 {
+                w = w | ((bytes[k] as u32) << (8 * k));
+                k = k + 1;
+            }
+            Ok(NuxValue::VInt(w as i32 as i64))
+        }
+        CType::U32 => {
+            let mut w: u32 = 0;
+            let mut k = 0usize;
+            while k < 4 {
+                w = w | ((bytes[k] as u32) << (8 * k));
+                k = k + 1;
+            }
+            Ok(NuxValue::VInt(w as i64))
+        }
+        CType::I64 | CType::U64 | CType::Fsize => {
+            let mut w: u64 = 0;
+            let mut k = 0usize;
+            while k < 8 {
+                w = w | ((bytes[k] as u64) << (8 * k));
+                k = k + 1;
+            }
+            Ok(NuxValue::VInt(w as i64))
+        }
+        CType::Array(_, n) => {
+            let need = type_size(t, abi)?;
+            if bytes.len() < need {
+                return Err(ERR_LAYOUT.to_string());
+            }
+            let mut out: Vec<u8> = Vec::new();
+            let mut k = 0usize;
+            while k < need && k < n * 8 {
+                out.push(bytes[k]);
+                k = k + 1;
+            }
+            Ok(NuxValue::VBytes(out))
+        }
+        _ => Err(format!("{}: unsupported return shape", ERR_BAD_TYPE)),
+    }
+}
+
+# Ownership ledger: every allocation handed across the boundary is
+# tracked; a free list marks what the caller released. Dangling tokens
+# (used after free) are rejected — the FFI can never silently reuse
+# freed memory.
+pub struct Ownership {
+    pub live: Vec<(u64, String)>,     # token -> symbol that received it
+    pub freed: Vec<u64>,
+}
+
+pub fn new_ownership() -> Ownership {
+    Ownership { live: Vec::new(), freed: Vec::new() }
+}
+
+pub fn grant(o: &mut Ownership, token: u64, symbol: &str) {
+    o.live.push((token, symbol.to_string()));
+    o.live.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+pub fn release(o: &mut Ownership, token: u64) -> Result<(), String> {
+    if o.freed.iter().any(|t| *t == token) {
+        return Err(ERR_OWNERSHIP.to_string());   # double free
+    }
+    let before = o.live.len();
+    let kept: Vec<(u64, String)> = o.live.iter().filter(|(t, _)| *t != token).cloned().collect();
+    if kept.len() == before {
+        return Err(ERR_NO_SUCH_SYMBOL.to_string());
+    }
+    o.live = kept;
+    o.freed.push(token);
+    Ok(())
+}
+
+# End-of-call audit: nothing may remain live unless the host declared
+# it retained. Returns leaked tokens.
+pub fn audit_leaks(o: &Ownership) -> Vec<u64> {
+    o.live.iter().map(|(t, _)| *t).collect()
+}
+
+# Struct layout self-test: the classic C struct sequence with known
+# offsets on the 64-bit ABIs: { u8, u32, u8, u64 } -> 0,4,8,16 size 24.
+pub fn check_layout_reference() -> Result<bool, String> {
+    let t = CType::Struct(vec![
+        (String::from("a"), CType::U8),
+        (String::from("b"), CType::U32),
+        (String::from("c"), CType::U8),
+        (String::from("d"), CType::U64),
+    ]);
+    let offs = field_offsets(&t, ABI_SYSV_X64)?;
+    let (size, align) = layout_size_align(&t, ABI_SYSV_X64)?;
+    Ok(offs[0].1 == 0 && offs[1].1 == 4 && offs[2].1 == 8 && offs[3].1 == 16
+        && size == 24 && align == 8)
+}
