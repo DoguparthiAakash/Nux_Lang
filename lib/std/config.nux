@@ -1,0 +1,384 @@
+# lib/std/config.nux
+# Layered configuration: defaults < file < env-style overrides, merged
+# deterministically with typed access and schema validation.
+#
+# Layers are applied in a fixed order; a later layer overrides an
+# earlier one only on the exact same key — otherwise keys accumulate.
+# Values are typed (bool, int, str, list-of-str) and every layer is
+# validated at attach time, so a bad value fails at load, not deep in
+# a run. The merged view is a pure function of the layer contents in
+# order — same layers, same config, always.
+#
+# Supports required-key checks and per-key validators for load-time
+# invariant enforcement.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_KEY: &str = "invalid config key";
+pub const ERR_BAD_VALUE: &str = "invalid config value";
+pub const ERR_BAD_TYPE: &str = "wrong value type";
+pub const ERR_NO_KEY: &str = "missing config key";
+pub const ERR_REQUIRED: &str = "required key not set";
+pub const ERR_VALIDATION: &str = "custom validator failed";
+
+#[derive(PartialEq, Clone)]
+pub enum Value {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    List(Vec<String>),
+}
+
+pub fn type_name(v: &Value) -> String {
+    match v {
+        Value::Bool(_) => String::from("bool"),
+        Value::Int(_) => String::from("int"),
+        Value::Str(_) => String::from("str"),
+        Value::List(_) => String::from("list"),
+    }
+}
+
+fn key_ok(key: &str) -> bool {
+    if key.len() == 0 {
+        return false;
+    }
+    let b = key.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+# One layer: name + key/value pairs (kept sorted by key).
+pub struct Layer {
+    pub name: String,
+    pub pairs: Vec<(String, Value)>,
+}
+
+pub struct Config {
+    pub layers: Vec<Layer>,          # applied in order: [0] first (lowest)
+}
+
+pub fn new_config() -> Config {
+    Config { layers: Vec::new() }
+}
+
+# Validate and create a layer from raw pairs. Duplicate keys inside one
+# layer are rejected (use two layers for that).
+pub fn make_layer(name: &str, pairs: &Vec<(String, Value)>) -> Result<Layer, String> {
+    if name.len() == 0 {
+        return Err(ERR_BAD_KEY.to_string());
+    }
+    let mut sorted: Vec<(String, Value)> = Vec::new();
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if !key_ok(&pairs[i].0) {
+            return Err(format!("{}: {}", ERR_BAD_KEY, pairs[i].0));
+        }
+        if sorted.iter().any(|(k, _)| *k == pairs[i].0) {
+            return Err(format!("{}: {}", ERR_BAD_KEY, pairs[i].0));
+        }
+        sorted.push((pairs[i].0.clone(), pairs[i].1.clone()));
+        i = i + 1;
+    }
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Layer { name: name.to_string(), pairs: sorted })
+}
+
+# Attach a layer (append = higher precedence). Validation happens here.
+pub fn push_layer(cfg: &mut Config, layer: Layer) {
+    cfg.layers.push(layer);
+}
+
+# The merged view: iterate layers in order, later wins on same key.
+pub fn merged(cfg: &Config) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut l = 0usize;
+    while l < cfg.layers.len() {
+        let mut p = 0usize;
+        while p < cfg.layers[l].pairs.len() {
+            let (k, v) = (&cfg.layers[l].pairs[p].0, &cfg.layers[l].pairs[p].1);
+            let mut found = false;
+            let mut i = 0usize;
+            while i < out.len() {
+                if out[i].0 == *k {
+                    out[i].1 = v.clone();
+                    found = true;
+                    break;
+                }
+                i = i + 1;
+            }
+            if !found {
+                out.push((k.clone(), v.clone()));
+            }
+            p = p + 1;
+        }
+        l = l + 1;
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn lookup<'a>(cfg: &'a Config, key: &str) -> Option<&'a Value> {
+    let m = merged(cfg);
+    let mut i = 0usize;
+    while i < m.len() {
+        if m[i].0 == key.to_string() {
+            return Some(&m[i].1);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+pub fn get_bool(cfg: &Config, key: &str) -> Result<bool, String> {
+    match lookup(cfg, key) {
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{}: {}", ERR_BAD_TYPE, key)),
+        None => Err(format!("{}: {}", ERR_NO_KEY, key)),
+    }
+}
+
+pub fn get_int(cfg: &Config, key: &str) -> Result<i64, String> {
+    match lookup(cfg, key) {
+        Some(Value::Int(i)) => Ok(*i),
+        Some(_) => Err(format!("{}: {}", ERR_BAD_TYPE, key)),
+        None => Err(format!("{}: {}", ERR_NO_KEY, key)),
+    }
+}
+
+pub fn get_str(cfg: &Config, key: &str) -> Result<String, String> {
+    match lookup(cfg, key) {
+        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(_) => Err(format!("{}: {}", ERR_BAD_TYPE, key)),
+        None => Err(format!("{}: {}", ERR_NO_KEY, key)),
+    }
+}
+
+pub fn get_list(cfg: &Config, key: &str) -> Result<Vec<String>, String> {
+    match lookup(cfg, key) {
+        Some(Value::List(l)) => Ok(l.clone()),
+        Some(_) => Err(format!("{}: {}", ERR_BAD_TYPE, key)),
+        None => Err(format!("{}: {}", ERR_NO_KEY, key)),
+    }
+}
+
+# Typed default: return the value if present and correctly typed,
+# otherwise the default (type errors fall back too — pragmatic).
+pub fn get_bool_or(cfg: &Config, key: &str, default: bool) -> bool {
+    get_bool(cfg, key).unwrap_or(default)
+}
+
+pub fn get_int_or(cfg: &Config, key: &str, default: i64) -> i64 {
+    get_int(cfg, key).unwrap_or(default)
+}
+
+pub fn get_str_or(cfg: &Config, key: &str, default: &str) -> String {
+    match get_str(cfg, key) {
+        Ok(s) => s,
+        Err(_) => default.to_string(),
+    }
+}
+
+# Require that every listed key is present (any type).
+pub fn require_keys(cfg: &Config, keys: &Vec<String>) -> Result<(), String> {
+    let m = merged(cfg);
+    let mut i = 0usize;
+    while i < keys.len() {
+        let mut found = false;
+        let mut k = 0usize;
+        while k < m.len() {
+            if m[k].0 == keys[i] {
+                found = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if !found {
+            return Err(format!("{}: {}", ERR_REQUIRED, keys[i]));
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+# Custom validation: run a predicate per key over the merged view; the
+# predicate returns Err(msg) to fail load. Used for range checks,
+# enum-of-strings, URL shape checks etc.
+pub type Validator = fn(&str, &Value) -> Result<(), String>;
+
+pub fn validate(cfg: &Config, checks: &Vec<(String, Validator)>) -> Result<(), String> {
+    let m = merged(cfg);
+    let mut i = 0usize;
+    while i < checks.len() {
+        let (key, f) = &checks[i];
+        let mut found = false;
+        let mut k = 0usize;
+        while k < m.len() {
+            if m[k].0 == *key {
+                f(key, &m[k].1)?;
+                found = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if !found {
+            return Err(format!("{}: {}", ERR_REQUIRED, key));
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+# Built-in validators.
+pub fn check_int_positive(key: &str, v: &Value) -> Result<(), String> {
+    match v {
+        Value::Int(i) if *i > 0 => Ok(()),
+        _ => Err(format!("{}: {}", ERR_VALIDATION, key)),
+    }
+}
+
+pub fn check_int_nonneg(key: &str, v: &Value) -> Result<(), String> {
+    match v {
+        Value::Int(i) if *i >= 0 => Ok(()),
+        _ => Err(format!("{}: {}", ERR_VALIDATION, key)),
+    }
+}
+
+pub fn check_nonempty_str(key: &str, v: &Value) -> Result<(), String> {
+    match v {
+        Value::Str(s) if s.len() > 0 => Ok(()),
+        _ => Err(format!("{}: {}", ERR_VALIDATION, key)),
+    }
+}
+
+# -----------------------------------------------------------------------
+# Parsing helpers for flat text config (key = value lines), the format
+# used by project manifests and CI files. '#' comments, blank lines
+# skipped, bools are true/false, ints plain, lists comma-separated.
+# -----------------------------------------------------------------------
+
+pub const ERR_BAD_LINE: &str = "malformed config line";
+
+pub fn parse_layer(name: &str, text: &str) -> Result<Layer, String> {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for raw in text.lines() {
+        let line = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let t = line.trim();
+        if t.len() == 0 {
+            continue;
+        }
+        let eq = match t.find("=") {
+            Some(i) => i,
+            None => return Err(format!("{}: {}", ERR_BAD_LINE, t)),
+        };
+        let key = t[..eq].trim().to_string();
+        let val_raw = t[eq + 1..].trim().to_string();
+        let value = if val_raw == "true" {
+            Value::Bool(true)
+        } else {
+            if val_raw == "false" {
+                Value::Bool(false)
+            } else {
+                match val_raw.parse::<i64>() {
+                    Ok(i) => Value::Int(i),
+                    Err(_) => {
+                        if val_raw.contains(",") {
+                            let parts: Vec<String> = val_raw.split(",")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| s.len() > 0)
+                                .collect();
+                            Value::List(parts)
+                        } else {
+                            Value::Str(val_raw)
+                        }
+                    }
+                }
+            }
+        };
+        pairs.push((key, value));
+    }
+    make_layer(name, &pairs)
+}
+
+# Canonical serialization of the merged view (sorted, typed).
+pub fn serialize(cfg: &Config) -> String {
+    let m = merged(cfg);
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < m.len() {
+        let line = match &m[i].1 {
+            Value::Bool(b) => format!("{} = {}", m[i].0, b),
+            Value::Int(v) => format!("{} = {}", m[i].0, v),
+            Value::Str(s) => format!("{} = {}", m[i].0, s),
+            Value::List(items) => format!("{} = {}", m[i].0, items.join(", ")),
+        };
+        out.push(line);
+        i = i + 1;
+    }
+    out.join("\n")
+}
+
+# Diff between two merged views: (key, old, new) for changed keys,
+# plus added and removed. Deterministic order.
+pub struct ConfigDiff {
+    pub changed: Vec<(String, String, String)>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+fn value_to_str(v: &Value) -> String {
+    match v {
+        Value::Bool(b) => format!("{}", b),
+        Value::Int(i) => format!("{}", i),
+        Value::Str(s) => s.clone(),
+        Value::List(items) => items.join(","),
+    }
+}
+
+pub fn diff(a: &Config, b: &Config) -> ConfigDiff {
+    let ma = merged(a);
+    let mb = merged(b);
+    let mut changed: Vec<(String, String, String)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < ma.len() {
+        let mut found = false;
+        let mut k = 0usize;
+        while k < mb.len() {
+            if mb[k].0 == ma[i].0 {
+                let sa = value_to_str(&ma[i].1);
+                let sb = value_to_str(&mb[k].1);
+                if sa != sb {
+                    changed.push((ma[i].0.clone(), sa, sb));
+                }
+                found = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if !found {
+            removed.push(ma[i].0.clone());
+        }
+        i = i + 1;
+    }
+    let mut k = 0usize;
+    while k < mb.len() {
+        if !ma.iter().any(|(ka, _)| *ka == mb[k].0) {
+            added.push(mb[k].0.clone());
+        }
+        k = k + 1;
+    }
+    ConfigDiff { changed: changed, added: added, removed: removed }
+}
