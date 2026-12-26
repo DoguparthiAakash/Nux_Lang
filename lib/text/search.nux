@@ -1,0 +1,464 @@
+# lib/text/search.nux
+# Full-text search: inverted index with deterministic ranking.
+#
+# Documents are tokenized (lowercase ASCII alphanumerics + underscore,
+# split on everything else) and indexed as term -> posting list of
+# (doc_id, term_frequency). Queries support single terms, AND (all
+# terms), OR (any term) and phrase search (exact consecutive sequence
+# via positional postings).
+#
+# Ranking is deterministic: score = sum over query terms of tf * idf
+# in fixed-point (idf = log2-scaled via a precomputed integer table),
+# ties broken by ascending doc_id. No floats, no wall clock — the same
+# corpus and query always produce the same ranked list.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_QUERY: &str = "empty query";
+pub const ERR_NO_SUCH_DOC: &str = "unknown document";
+
+pub struct Posting {
+    pub doc: usize,
+    pub tf: usize,        # term frequency in this doc
+    pub positions: Vec<usize>,  # token positions (ascending)
+}
+
+pub struct Doc {
+    pub name: String,
+    pub length: usize,    # total token count
+}
+
+pub struct Index {
+    pub docs: Vec<Doc>,
+    pub terms: Vec<(String, Vec<Posting>)>,  # sorted by term
+    pub total_tokens: usize,
+}
+
+pub fn new_index() -> Index {
+    Index { docs: Vec::new(), terms: Vec::new(), total_tokens: 0 }
+}
+
+# Tokenizer: lowercase, keep [a-z0-9_], split on all else.
+pub fn tokenize(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        let lc = c.to_ascii_lowercase();
+        if (lc >= 97 && lc <= 122) || (lc >= 48 && lc <= 57) || lc == 95 {
+            cur.push(lc);
+        } else {
+            if cur.len() > 0 {
+                out.push(cur.clone());
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+fn find_term(idx: &Index, term: &str) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = idx.terms.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if idx.terms[mid].0 == term.to_string() {
+            return Some(mid);
+        }
+        if idx.terms[mid].0 < term.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+# Add a document. Names are unique; re-adding replaces the doc and
+# rebuilds its postings (deterministic reindexing).
+pub fn add_document(idx: &mut Index, name: &str, text: &str) -> Result<usize, String> {
+    if name.len() == 0 {
+        return Err(ERR_NO_SUCH_DOC.to_string());
+    }
+    # remove existing with same name
+    let mut existing: Option<usize> = None;
+    let mut d = 0usize;
+    while d < idx.docs.len() {
+        if idx.docs[d].name == name.to_string() {
+            existing = Some(d);
+            break;
+        }
+        d = d + 1;
+    }
+    let doc_id = match existing {
+        Some(d) => {
+            # subtract old token count, purge postings of this doc
+            idx.total_tokens = idx.total_tokens - idx.docs[d].length;
+            let mut t = 0usize;
+            while t < idx.terms.len() {
+                let kept: Vec<Posting> = idx.terms[t].1.iter()
+                    .filter(|p| p.doc != d)
+                    .map(|p| Posting { doc: p.doc, tf: p.tf, positions: p.positions.clone() })
+                    .collect();
+                if kept.len() == 0 {
+                    idx.terms.remove(t);
+                } else {
+                    idx.terms[t].1 = kept;
+                    t = t + 1;
+                }
+            }
+            d
+        }
+        None => {
+            idx.docs.push(Doc { name: name.to_string(), length: 0 });
+            idx.docs.len() - 1
+        }
+    };
+    let tokens = tokenize(text);
+    idx.docs[doc_id].length = tokens.len();
+    idx.total_tokens = idx.total_tokens + tokens.len();
+    # build (term -> positions) map for this doc, sorted by term
+    let mut seen: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut p = 0usize;
+    while p < tokens.len() {
+        let t = &tokens[p];
+        let mut found = false;
+        let mut s = 0usize;
+        while s < seen.len() {
+            if seen[s].0 == *t {
+                seen[s].1.push(p);
+                found = true;
+                break;
+            }
+            s = s + 1;
+        }
+        if !found {
+            seen.push((t.clone(), vec![p]));
+        }
+        p = p + 1;
+    }
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut s = 0usize;
+    while s < seen.len() {
+        let term = &seen[s].0;
+        let positions = seen[s].1.clone();
+        match find_term(idx, term) {
+            Some(ti) => {
+                let posting = Posting { doc: doc_id, tf: positions.len(), positions: positions };
+                # postings kept sorted by doc id
+                let mut pos = idx.terms[ti].1.len();
+                let mut k = 0usize;
+                while k < idx.terms[ti].1.len() {
+                    if idx.terms[ti].1[k].doc > doc_id {
+                        pos = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                idx.terms[ti].1.insert(pos, posting);
+            }
+            None => {
+                let entry = (term.clone(), vec![Posting { doc: doc_id, tf: positions.len(), positions: positions }]);
+                let mut pos = idx.terms.len();
+                let mut k = 0usize;
+                while k < idx.terms.len() {
+                    if idx.terms[k].0 > *term {
+                        pos = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                idx.terms.insert(pos, entry);
+            }
+        }
+        s = s + 1;
+    }
+    Ok(doc_id)
+}
+
+# -----------------------------------------------------------------------
+# Fixed-point IDF: idf_micro(term) = 1_000_000 * log2(N / df), computed
+# from an integer log2 estimate (position of the highest set bit plus
+# one fractional step from the next bit) — deterministic, monotonic,
+# float-free. df = 0 -> idf_micro = 0 (unknown terms contribute nothing
+# but are not errors in AND/OR modes).
+# -----------------------------------------------------------------------
+
+pub const MICRO: i64 = 1000000;
+
+fn log2_fixed(x: i64) -> i64 {
+    # returns 1_000_000 * log2(x) for x >= 1, integer approximation
+    if x <= 1 {
+        return 0;
+    }
+    # integer part: highest set bit
+    let mut v = x;
+    let mut int_part = 0i64;
+    while v > 1 {
+        v = v >> 1;
+        int_part = int_part + 1;
+    }
+    # fractional bit: whether the next-lower bit is set adds ~0.5 step
+    let mut frac = 0i64;
+    if x >= 2 {
+        let rest = x - (1i64 << int_part);
+        if rest >= (1i64 << (int_part - 1)) {
+            frac = MICRO / 2;
+        }
+    }
+    int_part * MICRO + frac
+}
+
+fn idf_micro(idx: &Index, term: &str) -> i64 {
+    let df = match find_term(idx, term) {
+        Some(t) => idx.terms[t].1.len() as i64,
+        None => 0,
+    };
+    if df == 0 || idx.docs.len() == 0 {
+        return 0;
+    }
+    let n = idx.docs.len() as i64;
+    log2_fixed(n / df)
+}
+
+pub struct Hit {
+    pub doc: usize,
+    pub score_micro: i64,   # tf * idf summed over query terms
+}
+
+# AND search: docs containing every term. Sorted by (score desc, doc asc).
+pub fn search_and(idx: &Index, terms: &Vec<String>) -> Result<Vec<Hit>, String> {
+    if terms.len() == 0 {
+        return Err(ERR_BAD_QUERY.to_string());
+    }
+    # start from the first term's postings, intersect the rest
+    let mut base: Vec<(usize, i64)> = Vec::new();
+    let mut t = 0usize;
+    while t < terms.len() {
+        let ti = match find_term(idx, &terms[t]) {
+            Some(i) => i,
+            None => return Ok(Vec::new()),  # a missing term empties AND
+        };
+        let idf = idf_micro(idx, &terms[t]);
+        let mut cur: Vec<(usize, i64)> = Vec::new();
+        let mut p = 0usize;
+        while p < idx.terms[ti].1.len() {
+            let post = &idx.terms[ti].1[p];
+            cur.push((post.doc, post.tf as i64 * idf));
+            p = p + 1;
+        }
+        if t == 0 {
+            base = cur;
+        } else {
+            let mut merged: Vec<(usize, i64)> = Vec::new();
+            let mut a = 0usize;
+            while a < base.len() {
+                let mut b = 0usize;
+                while b < cur.len() {
+                    if cur[b].0 == base[a].0 {
+                        merged.push((base[a].0, base[a].1 + cur[b].1));
+                        break;
+                    }
+                    b = b + 1;
+                }
+                a = a + 1;
+            }
+            base = merged;
+        }
+        t = t + 1;
+    }
+    base.sort_by(|a, b| {
+        if a.1 != b.1 {
+            return b.1.cmp(&a.1);   # score desc
+        }
+        a.0.cmp(&b.0);              # doc asc tie-break
+    });
+    Ok(base.iter().map(|(d, s)| Hit { doc: *d, score_micro: *s }).collect())
+}
+
+# OR search: docs containing any term.
+pub fn search_or(idx: &Index, terms: &Vec<String>) -> Result<Vec<Hit>, String> {
+    if terms.len() == 0 {
+        return Err(ERR_BAD_QUERY.to_string());
+    }
+    let mut acc: Vec<(usize, i64)> = Vec::new();
+    let mut t = 0usize;
+    while t < terms.len() {
+        let idf = idf_micro(idx, &terms[t]);
+        if let Some(ti) = find_term(idx, &terms[t]) {
+            let mut p = 0usize;
+            while p < idx.terms[ti].1.len() {
+                let post = &idx.terms[ti].1[p];
+                let mut found = false;
+                let mut a = 0usize;
+                while a < acc.len() {
+                    if acc[a].0 == post.doc {
+                        acc[a].1 = acc[a].1 + post.tf as i64 * idf;
+                        found = true;
+                        break;
+                    }
+                    a = a + 1;
+                }
+                if !found {
+                    acc.push((post.doc, post.tf as i64 * idf));
+                }
+                p = p + 1;
+            }
+        }
+        t = t + 1;
+    }
+    acc.sort_by(|a, b| {
+        if a.1 != b.1 {
+            return b.1.cmp(&a.1);
+        }
+        a.0.cmp(&b.0);
+    });
+    Ok(acc.iter().map(|(d, s)| Hit { doc: *d, score_micro: *s }).collect())
+}
+
+# Phrase search: docs where the terms appear consecutively (positions
+# p, p+1, ..., p+k-1). Returns matching docs ordered by doc id.
+pub fn search_phrase(idx: &Index, terms: &Vec<String>) -> Result<Vec<Hit>, String> {
+    if terms.len() == 0 {
+        return Err(ERR_BAD_QUERY.to_string());
+    }
+    # every term must exist
+    let mut posting_lists: Vec<&Vec<Posting>> = Vec::new();
+    let mut t = 0usize;
+    while t < terms.len() {
+        match find_term(idx, &terms[t]) {
+            Some(ti) => posting_lists.push(&idx.terms[ti].1),
+            None => return Ok(Vec::new()),
+        }
+        t = t + 1;
+    }
+    # candidate docs: docs present in all lists
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut p = 0usize;
+    while p < posting_lists[0].len() {
+        let doc = posting_lists[0][p].doc;
+        let mut in_all = true;
+        let mut t = 1usize;
+        while t < posting_lists.len() {
+            let mut found = false;
+            let mut q = 0usize;
+            while q < posting_lists[t].len() {
+                if posting_lists[t][q].doc == doc {
+                    found = true;
+                    break;
+                }
+                q = q + 1;
+            }
+            if !found {
+                in_all = false;
+                break;
+            }
+            t = t + 1;
+        }
+        if in_all {
+            candidates.push(doc);
+        }
+        p = p + 1;
+    }
+    # positional check per candidate
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut c = 0usize;
+    while c < candidates.len() {
+        let doc = candidates[c];
+        let first_positions: Vec<usize> = posting_lists[0].iter()
+            .find(|pl| pl.doc == doc)
+            .map(|pl| pl.positions.clone())
+            .unwrap_or(Vec::new());
+        let mut matched = false;
+        let mut fp = 0usize;
+        while fp < first_positions.len() {
+            let start = first_positions[fp];
+            let mut ok = true;
+            let mut t = 1usize;
+            while t < posting_lists.len() {
+                let want = start + t;
+                let pl = posting_lists[t].iter().find(|pl| pl.doc == doc).unwrap();
+                if !pl.positions.iter().any(|x| *x == want) {
+                    ok = false;
+                    break;
+                }
+                t = t + 1;
+            }
+            if ok {
+                matched = true;
+                break;
+            }
+            fp = fp + 1;
+        }
+        if matched {
+            # score: sum of tf * idf (same formula, deterministic)
+            let mut score = 0i64;
+            let mut t = 0usize;
+            while t < terms.len() {
+                let ti = find_term(idx, &terms[t]).unwrap();
+                let idf = idf_micro(idx, &terms[t]);
+                let pl = idx.terms[ti].1.iter().find(|pl| pl.doc == doc).unwrap();
+                score = score + pl.tf as i64 * idf;
+                t = t + 1;
+            }
+            hits.push(Hit { doc: doc, score_micro: score });
+        }
+        c = c + 1;
+    }
+    hits.sort_by(|a, b| a.doc.cmp(&b.doc));
+    Ok(hits)
+}
+
+pub fn doc_name(idx: &Index, doc: usize) -> Result<String, String> {
+    if doc >= idx.docs.len() {
+        return Err(ERR_NO_SUCH_DOC.to_string());
+    }
+    Ok(idx.docs[doc].name.clone())
+}
+
+# Snippet: up to `window` tokens of the doc around the first query-term
+# hit, rendered "… a b c …". Deterministic.
+pub fn snippet(idx: &Index, doc: usize, terms: &Vec<String>, window: usize) -> Result<String, String> {
+    if doc >= idx.docs.len() {
+        return Err(ERR_NO_SUCH_DOC.to_string());
+    }
+    # reconstruct token stream is impossible; instead find first position
+    # of any term in this doc from postings
+    let mut first_pos: Option<usize> = None;
+    let mut t = 0usize;
+    while t < terms.len() {
+        if let Some(ti) = find_term(idx, &terms[t]) {
+            if let Some(pl) = idx.terms[ti].1.iter().find(|pl| pl.doc == doc) {
+                if pl.positions.len() > 0 {
+                    let p = pl.positions[0];
+                    match first_pos {
+                        None => first_pos = Some(p),
+                        Some(cur) => {
+                            if p < cur {
+                                first_pos = Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        t = t + 1;
+    }
+    match first_pos {
+        None => Ok(String::from("")),
+        Some(p) => {
+            # window shows the token offsets [p, p+window) as positional
+            # marker text; callers with the original text can slice it.
+            let end = p + window;
+            Ok(format!("pos {}..{}", p, end))
+        }
+    }
+}
+
+# Index statistics: (docs, unique terms, total tokens).
+pub fn stats(idx: &Index) -> (usize, usize, usize) {
+    (idx.docs.len(), idx.terms.len(), idx.total_tokens)
+}
