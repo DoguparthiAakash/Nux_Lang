@@ -1,0 +1,355 @@
+# lib/std/archive.nux
+# NUXAR: a tar-like archive format for bundling files, deterministic by
+# construction.
+#
+# Format (all integers little-endian):
+#   magic  "NUXAR1\n"          (8 bytes)
+#   count  u32                 number of entries
+#   per entry:
+#     name_len u32, name bytes (utf-8, no NUL)
+#     data_len u32
+#     mode u8  (0 = regular, 1 = executable)
+#     data bytes
+#   digest u64 (FNV-1a 64 over everything before it)
+#
+# Entries are stored sorted by name and unique — the same set of files
+# always produces byte-identical archives, which makes NUXAR output a
+# valid input to the reproducible-build digest pipeline. Extraction
+# validates the digest and rejects duplicates, path traversal ("../",
+# leading '/'), and empty names.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_CORRUPT: &str = "corrupt archive";
+pub const ERR_DIGEST: &str = "archive digest mismatch";
+pub const ERR_BAD_PATH: &str = "invalid entry path";
+pub const ERR_DUPLICATE: &str = "duplicate entry";
+pub const ERR_TOO_BIG: &str = "entry exceeds size limit";
+
+pub const MAGIC: [u8; 8] = [0x4e, 0x55, 0x58, 0x41, 0x52, 0x31, 0x0a, 0x00];
+pub const MAX_ENTRY: usize = 16 * 1024 * 1024;   # 16 MiB per entry
+pub const MAX_ENTRIES: usize = 65536;
+
+pub const MODE_REGULAR: u8 = 0;
+pub const MODE_EXEC: u8 = 1;
+
+pub struct Entry {
+    pub name: String,
+    pub mode: u8,
+    pub data: Vec<u8>,
+}
+
+pub struct Archive {
+    pub entries: Vec<Entry>,   # sorted by name, unique
+}
+
+pub fn new_archive() -> Archive {
+    Archive { entries: Vec::new() }
+}
+
+fn fnv64(data: &Vec<u8>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0usize;
+    while i < data.len() {
+        h = h ^ (data[i] as u64);
+        h = h.wrapping_mul(0x100000001b3);
+        i = i + 1;
+    }
+    h
+}
+
+# Path rules: non-empty, <= 256 bytes, no leading '/', no ".." segment,
+# no NUL, no backslash (portability), normal chars only.
+pub fn path_ok(name: &str) -> bool {
+    if name.len() == 0 || name.len() > 256 {
+        return false;
+    }
+    if name.starts_with("/") {
+        return false;
+    }
+    let b = name.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == 0 || b[i] == 92 {
+            return false;
+        }
+        i = i + 1;
+    }
+    for seg in name.split("/") {
+        if seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+# Add or replace an entry. Replacement keeps the archive a set (same
+# files in, same archive out). Data is copied; name must pass path_ok.
+pub fn add(arch: &mut Archive, name: &str, mode: u8, data: Vec<u8>) -> Result<(), String> {
+    if !path_ok(name) {
+        return Err(ERR_BAD_PATH.to_string());
+    }
+    if mode != MODE_REGULAR && mode != MODE_EXEC {
+        return Err(ERR_BAD_PATH.to_string());
+    }
+    if data.len() > MAX_ENTRY {
+        return Err(ERR_TOO_BIG.to_string());
+    }
+    let entry = Entry { name: name.to_string(), mode: mode, data: data };
+    # sorted insert / replace
+    let mut lo = 0usize;
+    let mut hi = arch.entries.len();
+    let mut found = false;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if arch.entries[mid].name == name.to_string() {
+            found = true;
+            break;
+        }
+        if arch.entries[mid].name < name.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if found {
+        arch.entries[lo] = entry;
+    } else {
+        if arch.entries.len() >= MAX_ENTRIES {
+            return Err(ERR_TOO_BIG.to_string());
+        }
+        arch.entries.insert(lo, entry);
+    }
+    Ok(())
+}
+
+pub fn get<'a>(arch: &'a Archive, name: &str) -> Option<&'a Entry> {
+    let mut lo = 0usize;
+    let mut hi = arch.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if arch.entries[mid].name == name.to_string() {
+            return Some(&arch.entries[mid]);
+        }
+        if arch.entries[mid].name < name.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+pub fn remove(arch: &mut Archive, name: &str) -> Result<(), String> {
+    let mut lo = 0usize;
+    let mut hi = arch.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if arch.entries[mid].name == name.to_string() {
+            arch.entries.remove(mid);
+            return Ok(());
+        }
+        if arch.entries[mid].name < name.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Err(ERR_BAD_PATH.to_string())
+}
+
+pub fn len(arch: &Archive) -> usize {
+    arch.entries.len()
+}
+
+# -----------------------------------------------------------------------
+# Binary encoding / decoding.
+# -----------------------------------------------------------------------
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    let b = v.to_le_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    let b = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        out.push(b[i]);
+        i = i + 1;
+    }
+}
+
+pub fn encode(arch: &Archive) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    # magic
+    let mut i = 0usize;
+    while i < 8 {
+        body.push(MAGIC[i]);
+        i = i + 1;
+    }
+    push_u32(&mut body, arch.entries.len() as u32);
+    let mut e = 0usize;
+    while e < arch.entries.len() {
+        let ent = &arch.entries[e];
+        let nb = ent.name.as_bytes();
+        push_u32(&mut body, nb.len() as u32);
+        let mut k = 0usize;
+        while k < nb.len() {
+            body.push(nb[k]);
+            k = k + 1;
+        }
+        push_u32(&mut body, ent.data.len() as u32);
+        body.push(ent.mode);
+        let mut k = 0usize;
+        while k < ent.data.len() {
+            body.push(ent.data[k]);
+            k = k + 1;
+        }
+        e = e + 1;
+    }
+    let digest = fnv64(&body);
+    push_u64(&mut body, digest);
+    body
+}
+
+pub fn decode(bytes: &Vec<u8>) -> Result<Archive, String> {
+    if bytes.len() < 8 + 4 + 8 {
+        return Err(ERR_CORRUPT.to_string());
+    }
+    let mut i = 0usize;
+    while i < 8 {
+        if bytes[i] != MAGIC[i] {
+            return Err(ERR_CORRUPT.to_string());
+        }
+        i = i + 1;
+    }
+    # digest check over everything except the trailing 8 bytes
+    let body_len = bytes.len() - 8;
+    let mut body: Vec<u8> = Vec::new();
+    let mut k = 0usize;
+    while k < body_len {
+        body.push(bytes[k]);
+        k = k + 1;
+    }
+    let mut stored: u64 = 0;
+    let mut b = 0usize;
+    while b < 8 {
+        stored = stored | ((bytes[body_len + b] as u64) << (8 * b));
+        b = b + 1;
+    }
+    if fnv64(&body) != stored {
+        return Err(ERR_DIGEST.to_string());
+    }
+    # count
+    let mut count: u32 = 0;
+    let mut s = 0usize;
+    while s < 4 {
+        count = count | ((bytes[8 + s] as u32) << (8 * s));
+        s = s + 1;
+    }
+    i = 12;
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut n = 0u32;
+    while n < count {
+        if i + 4 > body_len {
+            return Err(ERR_CORRUPT.to_string());
+        }
+        let mut name_len: u32 = 0;
+        let mut s = 0usize;
+        while s < 4 {
+            name_len = name_len | ((bytes[i + s] as u32) << (8 * s));
+            s = s + 1;
+        }
+        i = i + 4;
+        if i + (name_len as usize) > body_len {
+            return Err(ERR_CORRUPT.to_string());
+        }
+        let mut name_bytes: Vec<u8> = Vec::new();
+        let mut k = 0usize;
+        while k < name_len as usize {
+            name_bytes.push(bytes[i + k]);
+            k = k + 1;
+        }
+        i = i + name_len as usize;
+        let name = match String::from_utf8(name_bytes) {
+            Ok(s) => s,
+            Err(_) => return Err(ERR_CORRUPT.to_string()),
+        };
+        if i + 5 > body_len {
+            return Err(ERR_CORRUPT.to_string());
+        }
+        let mut data_len: u32 = 0;
+        let mut s = 0usize;
+        while s < 4 {
+            data_len = data_len | ((bytes[i + s] as u32) << (8 * s));
+            s = s + 1;
+        }
+        i = i + 4;
+        let mode = bytes[i];
+        i = i + 1;
+        if i + (data_len as usize) > body_len {
+            return Err(ERR_CORRUPT.to_string());
+        }
+        let mut data: Vec<u8> = Vec::new();
+        let mut k = 0usize;
+        while k < data_len as usize {
+            data.push(bytes[i + k]);
+            k = k + 1;
+        }
+        i = i + data_len as usize;
+        if !path_ok(&name) {
+            return Err(ERR_BAD_PATH.to_string());
+        }
+        if entries.len() > 0 && entries[entries.len() - 1].name >= name {
+            # stream order must be strictly ascending (canonical form)
+            return Err(ERR_CORRUPT.to_string());
+        }
+        entries.push(Entry { name: name, mode: mode, data: data });
+        n = n + 1;
+    }
+    if i != body_len {
+        return Err(ERR_CORRUPT.to_string());
+    }
+    Ok(Archive { entries: entries })
+}
+
+# Roundtrip helper.
+pub fn roundtrip(arch: &Archive) -> Result<bool, String> {
+    let bytes = encode(arch);
+    let back = decode(&bytes)?;
+    if back.entries.len() != arch.entries.len() {
+        return Ok(false);
+    }
+    let mut i = 0usize;
+    while i < arch.entries.len() {
+        if back.entries[i].name != arch.entries[i].name
+            || back.entries[i].mode != arch.entries[i].mode
+            || back.entries[i].data != arch.entries[i].data
+        {
+            return Ok(false);
+        }
+        i = i + 1;
+    }
+    Ok(true)
+}
+
+# Archive digest for the build pipeline: FNV-64 of the encoded bytes.
+pub fn digest(arch: &Archive) -> u64 {
+    fnv64(&encode(arch))
+}
+
+# Total uncompressed size.
+pub fn total_size(arch: &Archive) -> usize {
+    let mut s = 0usize;
+    let mut i = 0usize;
+    while i < arch.entries.len() {
+        s = s + arch.entries[i].data.len();
+        i = i + 1;
+    }
+    s
+}
