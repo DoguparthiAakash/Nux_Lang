@@ -1,0 +1,274 @@
+# lib/std/scheduler.nux
+# Deterministic cooperative scheduler: logical-tick driven task queues
+# with priorities, deadlines, recurring jobs and fair rotation.
+#
+# Tasks run when the caller advances the logical tick — no wall clock,
+# no threads, no preemption. Within a tick, ready tasks run in priority
+# order (lower number = more urgent), ties broken by insertion sequence
+# (FIFO fairness). Recurring tasks re-arm with a fixed period; deadline
+# misses are recorded, not hidden. The run order for any tick sequence
+# is a pure function of the schedule — ideal for simulation, tests and
+# the deterministic VM runtime.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_PERIOD: &str = "period must be >= 1";
+pub const ERR_BAD_DELAY: &str = "delay must be >= 0";
+pub const ERR_NO_SUCH_TASK: &str = "unknown task";
+pub const ERR_CANCELLED: &str = "task cancelled";
+
+# A scheduled task.
+pub struct Task {
+    pub id: u64,
+    pub name: String,
+    pub priority: usize,    # lower runs first within a tick
+    pub period: usize,      # >= 1: recurring; run every `period` ticks
+    pub delay: usize,       # first run at (schedule_tick + delay)
+    pub seq: u64,           # insertion sequence (FIFO tie-break)
+    pub cancelled: bool,
+    # bookkeeping
+    pub runs: u64,
+    pub missed_deadlines: u64,
+    pub last_run_tick: Option<usize>,
+}
+
+pub struct RunRecord {
+    pub tick: usize,
+    pub task_id: u64,
+    pub name: String,
+}
+
+pub struct Scheduler {
+    tasks: Vec<Task>,        # kept sorted by id
+    next_id: u64,
+    seq_counter: u64,
+    tick: usize,
+    history: Vec<RunRecord>,
+}
+
+pub fn new_scheduler() -> Scheduler {
+    Scheduler {
+        tasks: Vec::new(),
+        next_id: 1,
+        seq_counter: 1,
+        tick: 0,
+        history: Vec::new(),
+    }
+}
+
+# Schedule a recurring task. Priority 0 = most urgent. First run at
+# current tick + delay, then every `period` ticks.
+pub fn schedule(
+    sched: &mut Scheduler,
+    name: &str,
+    priority: usize,
+    period: usize,
+    delay: usize,
+) -> Result<u64, String> {
+    if period == 0 {
+        return Err(ERR_BAD_PERIOD.to_string());
+    }
+    let id = sched.next_id;
+    sched.next_id = sched.next_id + 1;
+    let task = Task {
+        id: id,
+        name: name.to_string(),
+        priority: priority,
+        period: period,
+        delay: delay,
+        seq: sched.seq_counter,
+        cancelled: false,
+        runs: 0,
+        missed_deadlines: 0,
+        last_run_tick: None,
+    };
+    sched.seq_counter = sched.seq_counter + 1;
+    sched.tasks.push(task);
+    Ok(id)
+}
+
+# One-shot: period 1 with a delay, auto-cancelled after first run
+# (tracked via the runs counter in tick(); see below).
+pub fn schedule_once(sched: &mut Scheduler, name: &str, priority: usize, delay: usize) -> Result<u64, String> {
+    if delay == 0 {
+        return Err(ERR_BAD_DELAY.to_string());
+    }
+    schedule(sched, name, priority, 1, delay)
+}
+
+pub fn cancel(sched: &mut Scheduler, id: u64) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        if sched.tasks[i].id == id {
+            sched.tasks[i].cancelled = true;
+            return Ok(());
+        }
+        i = i + 1;
+    }
+    Err(ERR_NO_SUCH_TASK.to_string())
+}
+
+pub fn tick_now(sched: &Scheduler) -> usize {
+    sched.tick
+}
+
+# Due predicate: task fires at ticks where (t - delay) % period == 0
+# and t >= delay. A one-shot (period 1 with delay d) fires only once
+# because it is cancelled after its first run.
+fn is_due(task: &Task, t: usize) -> bool {
+    if task.cancelled {
+        return false;
+    }
+    if (task.period == 1 && task.delay == 0) && task.runs >= 1 {
+        return false;   # one-shot guard for immediate tasks
+    }
+    if t < task.delay {
+        return false;
+    }
+    (t - task.delay) % task.period == 0
+}
+
+# Advance one tick: run all due tasks in (priority asc, seq asc) order.
+# Returns the run records for this tick. A one-shot task is cancelled
+# automatically after its first run.
+pub fn tick(sched: &mut Scheduler) -> Vec<RunRecord> {
+    let t = sched.tick;
+    # collect due tasks, sort by (priority, seq)
+    let mut due: Vec<(usize, u64, usize)> = Vec::new();   # (priority, seq, index)
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        if is_due(&sched.tasks[i], t) {
+            # one-shot (delay >= 1, period 1): will be cancelled after run
+            due.push((sched.tasks[i].priority, sched.tasks[i].seq, i));
+        }
+        i = i + 1;
+    }
+    due.sort_by(|a, b| {
+        if a.0 != b.0 {
+            return a.0.cmp(&b.0);
+        }
+        a.1.cmp(&b.1);
+    });
+    let mut records: Vec<RunRecord> = Vec::new();
+    let mut d = 0usize;
+    while d < due.len() {
+        let idx = due[d].2;
+        let name = sched.tasks[idx].name.clone();
+        let id = sched.tasks[idx].id;
+        sched.tasks[idx].runs = sched.tasks[idx].runs + 1;
+        sched.tasks[idx].last_run_tick = Some(t);
+        # one-shot auto-cancel: delay >= 1 and period == 1
+        if sched.tasks[idx].delay >= 1 && sched.tasks[idx].period == 1 {
+            sched.tasks[idx].cancelled = true;
+        }
+        let rec = RunRecord { tick: t, task_id: id, name: name };
+        sched.history.push(rec.clone());
+        records.push(rec);
+        d = d + 1;
+    }
+    sched.tick = t + 1;
+    records
+}
+
+# Deadline check: a task whose (period, delay) says it should have run
+# by now but hasn't (because a higher-priority task starved it in some
+# tick is impossible here — everything due runs), so a "miss" is only
+# recorded when a task is cancelled before ever running.
+pub fn audit_deadlines(sched: &mut Scheduler) -> u64 {
+    let mut misses = 0u64;
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        if sched.tasks[i].cancelled && sched.tasks[i].runs == 0 {
+            sched.tasks[i].missed_deadlines = 1;
+            misses = misses + 1;
+        }
+        i = i + 1;
+    }
+    misses
+}
+
+pub fn task_info(sched: &Scheduler, id: u64) -> Result<(String, usize, usize, u64, bool), String> {
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        if sched.tasks[i].id == id {
+            let t = &sched.tasks[i];
+            return Ok((t.name.clone(), t.priority, t.period, t.runs, t.cancelled));
+        }
+        i = i + 1;
+    }
+    Err(ERR_NO_SUCH_TASK.to_string())
+}
+
+# Full run history (oldest first).
+pub fn history(sched: &Scheduler) -> Vec<RunRecord> {
+    sched.history.clone()
+}
+
+# Fairness report: per-task share of total runs in parts-per-myriad.
+pub fn fairness(sched: &Scheduler) -> Vec<(u64, usize)> {
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        total = total + sched.tasks[i].runs;
+        i = i + 1;
+    }
+    let mut out: Vec<(u64, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        let bp = if total == 0 {
+            0
+        } else {
+            ((sched.tasks[i].runs * 10000) / total) as usize
+        };
+        out.push((sched.tasks[i].id, bp));
+        i = i + 1;
+    }
+    out
+}
+
+# Dry-run projection: which task ids would run over the next `n` ticks
+# without mutating the scheduler. Deterministic lookahead for tests.
+pub fn project(sched: &Scheduler, n: usize) -> Vec<Vec<u64>> {
+    let mut out: Vec<Vec<u64>> = Vec::new();
+    let mut off = 0usize;
+    while off < n {
+        let t = sched.tick + off;
+        let mut due: Vec<(usize, u64)> = Vec::new();
+        let mut i = 0usize;
+        while i < sched.tasks.len() {
+            let task = &sched.tasks[i];
+            if !task.cancelled && t >= task.delay && (t - task.delay) % task.period == 0 {
+                # one-shot fires once in projection too
+                if !(task.period == 1 && task.delay >= 1) || off == 0 {
+                    due.push((task.priority, task.id));
+                }
+            }
+            i = i + 1;
+        }
+        due.sort_by(|a, b| {
+            if a.0 != b.0 {
+                return a.0.cmp(&b.0);
+            }
+            a.1.cmp(&b.1);
+        });
+        out.push(due.iter().map(|(_, id)| *id).collect());
+        off = off + 1;
+    }
+    out
+}
+
+# Scheduler statistics.
+pub fn stats(sched: &Scheduler) -> (usize, usize, u64, usize) {
+    let mut active = 0usize;
+    let mut runs = 0u64;
+    let mut i = 0usize;
+    while i < sched.tasks.len() {
+        if !sched.tasks[i].cancelled {
+            active = active + 1;
+        }
+        runs = runs + sched.tasks[i].runs;
+        i = i + 1;
+    }
+    (sched.tasks.len(), active, runs, sched.history.len())
+}
