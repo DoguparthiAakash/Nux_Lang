@@ -1,0 +1,306 @@
+# lib/tools/docs.nux
+# Documentation generator: doc-comment extraction, symbol indexing and
+# deterministic markdown rendering.
+#
+# Parses `# doc comment blocks (immediately above an item) from Nux
+# source text and builds a DocIndex: per-module symbol tables (fn,
+# struct, const) with their signatures and doc text. The renderer emits
+# markdown with sections sorted alphabetically — the same source always
+# produces byte-identical docs, so docs can participate in the
+# reproducible-build digest pipeline.
+#
+# This is the tool that keeps the stdlib's ~45 modules documented from
+# source, with zero external dependencies.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_SOURCE: &str = "unparseable source";
+
+pub const KIND_FN: &str = "fn";
+pub const KIND_STRUCT: &str = "struct";
+pub const KIND_CONST: &str = "const";
+pub const KIND_ENUM: &str = "enum";
+
+pub struct Symbol {
+    pub kind: String,       # fn / struct / const / enum
+    pub name: String,
+    pub signature: String,  # first line of the declaration
+    pub doc: String,        # joined doc-comment lines
+    pub line: usize,
+}
+
+pub struct ModuleDocs {
+    pub path: String,       # e.g. "lib/std/vm.nux"
+    pub module_doc: String, # leading block of `# comments before any item
+    pub symbols: Vec<Symbol>,   # sorted by name
+}
+
+pub struct DocIndex {
+    pub modules: Vec<ModuleDocs>,   # sorted by path
+}
+
+# -----------------------------------------------------------------------
+# Extraction.
+# -----------------------------------------------------------------------
+
+# Is this line a doc/comment line? (`# ...` including bare `#`)
+fn is_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("#")
+}
+
+fn strip_hash(line: &str) -> String {
+    let t = line.trim_start();
+    if t.len() > 1 {
+        # strip leading '#' and one optional space
+        let rest = &t[1..];
+        if rest.starts_with(" ") {
+            rest[1..].to_string()
+        } else {
+            rest.to_string()
+        }
+    } else {
+        String::new()
+    }
+}
+
+# What kind of item does this line declare (if any)?
+fn decl_kind(line: &str) -> Option<(String, String, String)> {
+    let t = line.trim_start();
+    let kinds = [KIND_FN, KIND_STRUCT, KIND_ENUM, KIND_CONST];
+    let mut k = 0usize;
+    while k < kinds.len() {
+        let prefix = format!("{} ", kinds[k]);
+        # strip pub
+        let body = if t.starts_with("pub ") { &t[4..] } else { t };
+        if body.starts_with(&prefix) {
+            let rest = &body[prefix.len()..];
+            # name = identifier up to non-ident char
+            let mut name = String::new();
+            let cb = rest.as_bytes();
+            let mut i = 0usize;
+            while i < cb.len() {
+                let c = cb[i] as char;
+                if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 {
+                    name.push(c);
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            if name.len() > 0 {
+                # signature: up to opening brace or end of line
+                let sig_end = rest.find("{").unwrap_or(rest.len());
+                let sig = rest[..sig_end].trim_end().to_string();
+                return Some((kinds[k].to_string(), name, format!("{} {}", kinds[k], sig)));
+            }
+        }
+        k = k + 1;
+    }
+    None
+}
+
+# Extract docs from one source file. Unparseable lines never error —
+# extraction is best-effort and total, so partial sources still yield
+# partial docs (the compiler is the authority; this is the indexer).
+pub fn extract(path: &str, source: &str) -> ModuleDocs {
+    let mut module_doc_lines: Vec<String> = Vec::new();
+    let mut symbols: Vec<Symbol> = Vec::new();
+    let mut pending_doc: Vec<String> = Vec::new();
+    let mut module_doc_done = false;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut ln = 0usize;
+    while ln < lines.len() {
+        let line = lines[ln];
+        if is_comment(line) {
+            let text = strip_hash(line);
+            if !module_doc_done {
+                module_doc_lines.push(text);
+            } else {
+                pending_doc.push(text);
+            }
+        } else {
+            let trimmed = line.trim_start();
+            if trimmed.len() == 0 {
+                # blank line: pending doc stays attached (item may follow);
+                # module doc closes at first blank after content started
+                if module_doc_lines.len() > 0 && ln > 0 {
+                    let prev = lines[ln - 1];
+                    if !is_comment(prev) {
+                        module_doc_done = true;
+                    }
+                }
+            } else {
+                match decl_kind(line) {
+                    Some((kind, name, sig)) => {
+                        let doc = pending_doc.join("\n");
+                        symbols.push(Symbol {
+                            kind: kind,
+                            name: name,
+                            signature: sig,
+                            doc: doc,
+                            line: ln + 1,
+                        });
+                        module_doc_done = true;
+                    }
+                    None => {
+                        # use/attribute/impl lines etc.: close module doc,
+                        # keep pending doc (attribute lines can precede item)
+                        if trimmed.starts_with("use ") || trimmed.starts_with("impl ") {
+                            module_doc_done = true;
+                        }
+                    }
+                }
+                pending_doc.clear();
+            }
+        }
+        ln = ln + 1;
+    }
+    symbols.sort_by(|a, b| a.name.cmp(&b.name));
+    ModuleDocs {
+        path: path.to_string(),
+        module_doc: module_doc_lines.join("\n").trim().to_string(),
+        symbols: symbols,
+    }
+}
+
+# Add a module to the index (keeps modules sorted by path; replacing an
+# existing path re-extracts — deterministic reindexing).
+pub fn add_module(idx: &mut DocIndex, path: &str, source: &str) {
+    let docs = extract(path, source);
+    let mut pos = idx.modules.len();
+    let mut i = 0usize;
+    while i < idx.modules.len() {
+        if idx.modules[i].path == path.to_string() {
+            idx.modules[i] = docs;
+            return;
+        }
+        if idx.modules[i].path > path.to_string() {
+            pos = i;
+            break;
+        }
+        i = i + 1;
+    }
+    idx.modules.insert(pos, docs);
+}
+
+# -----------------------------------------------------------------------
+# Markdown rendering (canonical, sorted, stable).
+# -----------------------------------------------------------------------
+
+pub fn render_markdown(idx: &DocIndex) -> String {
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from("# Nux Standard Library Documentation"));
+    out.push(String::new());
+    let mut m = 0usize;
+    while m < idx.modules.len() {
+        let mod_docs = &idx.modules[m];
+        out.push(format!("## {}", mod_docs.path));
+        out.push(String::new());
+        if mod_docs.module_doc.len() > 0 {
+            out.push(mod_docs.module_doc.clone());
+            out.push(String::new());
+        }
+        let mut s = 0usize;
+        while s < mod_docs.symbols.len() {
+            let sym = &mod_docs.symbols[s];
+            out.push(format!("### `{}`", sym.signature));
+            out.push(String::new());
+            if sym.doc.len() > 0 {
+                out.push(sym.doc.clone());
+                out.push(String::new());
+            }
+            out.push(format!("_{} at line {}_", sym.kind, sym.line));
+            out.push(String::new());
+            s = s + 1;
+        }
+        m = m + 1;
+    }
+    out.join("\n")
+}
+
+# Plain-text summary for terminal use: path + symbol count + names.
+pub fn render_summary(idx: &DocIndex) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut m = 0usize;
+    while m < idx.modules.len() {
+        let mod_docs = &idx.modules[m];
+        let mut names: Vec<String> = Vec::new();
+        let mut s = 0usize;
+        while s < mod_docs.symbols.len() {
+            names.push(format!("{} {}", mod_docs.symbols[s].kind, mod_docs.symbols[s].name));
+            s = s + 1;
+        }
+        out.push(format!("{} ({} symbols)", mod_docs.path, names.len()));
+        if names.len() > 0 {
+            out.push(format!("  {}", names.join(", ")));
+        }
+        m = m + 1;
+    }
+    out.join("\n")
+}
+
+# Documentation coverage: fraction (basis points) of symbols that carry
+# any doc text. Useful as a CI gate: require >= threshold.
+pub fn coverage_bp(idx: &DocIndex) -> usize {
+    let mut total = 0usize;
+    let mut documented = 0usize;
+    let mut m = 0usize;
+    while m < idx.modules.len() {
+        let mut s = 0usize;
+        while s < idx.modules[m].symbols.len() {
+            total = total + 1;
+            if idx.modules[m].symbols[s].doc.trim().len() > 0 {
+                documented = documented + 1;
+            }
+            s = s + 1;
+        }
+        m = m + 1;
+    }
+    if total == 0 {
+        return 10000;
+    }
+    (documented * 10000) / total
+}
+
+# Cross-reference digest: FNV-1a 64 over the rendered markdown — two
+# source trees with equal digests have identical generated docs.
+pub fn digest(idx: &DocIndex) -> u64 {
+    let text = render_markdown(idx);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes().iter() {
+        h = h ^ (*b as u64);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+# Search the index by substring (case-sensitive, sorted results).
+pub fn find_symbols(idx: &DocIndex, needle: &str) -> Vec<(String, Symbol)> {
+    let mut out: Vec<(String, Symbol)> = Vec::new();
+    let mut m = 0usize;
+    while m < idx.modules.len() {
+        let mut s = 0usize;
+        while s < idx.modules[m].symbols.len() {
+            let sym = &idx.modules[m].symbols[s];
+            if sym.name.contains(needle) || sym.doc.contains(needle) {
+                out.push((idx.modules[m].path.clone(), sym.clone()));
+            }
+            s = s + 1;
+        }
+        m = m + 1;
+    }
+    out
+}
+
+# Index statistics: (modules, symbols).
+pub fn stats(idx: &DocIndex) -> (usize, usize) {
+    let mut syms = 0usize;
+    let mut m = 0usize;
+    while m < idx.modules.len() {
+        syms = syms + idx.modules[m].symbols.len();
+        m = m + 1;
+    }
+    (idx.modules.len(), syms)
+}
