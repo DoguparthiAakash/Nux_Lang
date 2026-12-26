@@ -1,0 +1,236 @@
+# lib/net/backoff.nux
+# Retry and backoff policies for network operations, deterministic by
+# design: all delays are computed from the attempt number and a seeded
+# xorshift jitter stream — never from the wall clock.
+#
+# Policies:
+#  - Fixed: constant delay.
+#  - Linear: attempt * increment.
+#  - Exponential: base * growth^attempt, capped at max_delay.
+#  - Decorrelated jitter: each attempt's delay is random within
+#    [base, previous * growth], the AWS-style scheme that avoids
+#    thundering herds without a shared clock.
+#
+# The RetryState machine classifies outcomes (ok / retryable /
+# permanent), counts attempts, enforces max attempts and a total
+# deterministic "deadline" measured in policy ticks (callers map ticks
+# to whatever real timeout they want).
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_POLICY: &str = "invalid backoff policy";
+pub const ERR_EXHAUSTED: &str = "retry attempts exhausted";
+
+#[derive(PartialEq, Clone)]
+pub enum Policy {
+    Fixed(usize),
+    Linear(usize),                    # increment per attempt
+    Exponential(usize, usize, usize), # (base, growth_percent, max)
+    Decorrelated(usize, usize),       # (base, growth_percent)
+}
+
+fn clamp_delay(d: usize, max: usize) -> usize {
+    if d > max {
+        max
+    } else {
+        d
+    }
+}
+
+# Delay before the given attempt (0-indexed) with no jitter.
+pub fn base_delay(policy: &Policy, attempt: usize) -> Result<usize, String> {
+    match policy {
+        Policy::Fixed(d) => Ok(*d),
+        Policy::Linear(inc) => {
+            if *inc == 0 {
+                return Err(ERR_BAD_POLICY.to_string());
+            }
+            Ok(attempt * inc)
+        }
+        Policy::Exponential(base, growth, max) => {
+            if *base == 0 || *growth == 0 {
+                return Err(ERR_BAD_POLICY.to_string());
+            }
+            let mut d = *base;
+            let mut i = 0usize;
+            while i < attempt {
+                d = d * *growth / 100;
+                if d == 0 {
+                    d = 1;
+                }
+                if d > *max {
+                    break;
+                }
+                i = i + 1;
+            }
+            Ok(clamp_delay(d, *max))
+        }
+        Policy::Decorrelated(base, growth) => {
+            if *base == 0 || *growth == 0 {
+                return Err(ERR_BAD_POLICY.to_string());
+            }
+            # base * growth^attempt, uncapped (decorrelation caps via range)
+            let mut d = *base;
+            let mut i = 0usize;
+            while i < attempt {
+                d = d * *growth / 100;
+                if d == 0 {
+                    d = 1;
+                }
+                i = i + 1;
+            }
+            Ok(d)
+        }
+    }
+}
+
+# Jittered delay: exponential scales uniformly in [delay/2, delay];
+# decorrelated picks uniformly in [base, previous * growth]. Uses the
+# seeded stream so replays are identical.
+pub fn jittered_delay(policy: &Policy, attempt: usize, prev_delay: usize, state: &mut u64) -> Result<usize, String> {
+    match policy {
+        Policy::Decorrelated(base, growth) => {
+            let ceiling = prev_delay * *growth / 100;
+            let hi = if ceiling > *base { ceiling } else { *base };
+            let r = (xorshift(state) % (hi as u64 + 1)) as usize;
+            Ok(if r < *base { *base } else { r })
+        }
+        _ => {
+            let d = base_delay(policy, attempt)?;
+            if d <= 1 {
+                return Ok(d);
+            }
+            let half = d / 2;
+            let r = (xorshift(state) % ((d - half) as u64 + 1)) as usize;
+            Ok(half + r)
+        }
+    }
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    *state = x;
+    x.wrapping_mul(0x2545F4914F6CDD1D)
+}
+
+# -----------------------------------------------------------------------
+# Retry state machine.
+# -----------------------------------------------------------------------
+
+#[derive(PartialEq, Clone)]
+pub enum Outcome {
+    Ok,           # success, stop
+    Retryable,    # transient, sleep and retry
+    Permanent,    # non-retryable, stop
+}
+
+pub struct RetryState {
+    pub policy: Policy,
+    pub max_attempts: usize,
+    pub max_ticks: usize,        # deterministic deadline in delay-units
+    pub attempt: usize,          # attempts made so far
+    pub spent_ticks: usize,      # total delay consumed
+    pub last_delay: usize,
+    pub jitter_state: u64,
+    pub stopped: bool,
+    pub stop_reason: Option<String>,
+}
+
+pub fn new_retry(policy: Policy, max_attempts: usize, max_ticks: usize, seed: u64) -> Result<RetryState, String> {
+    if max_attempts == 0 {
+        return Err(ERR_BAD_POLICY.to_string());
+    }
+    # validate the policy up front
+    base_delay(&policy, 0)?;
+    Ok(RetryState {
+        policy: policy,
+        max_attempts: max_attempts,
+        max_ticks: max_ticks,
+        attempt: 0,
+        spent_ticks: 0,
+        last_delay: 0,
+        jitter_state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed },
+        stopped: false,
+        stop_reason: None,
+    })
+}
+
+# Report an outcome for the current attempt. Returns Ok(true) when the
+# caller may retry (after sleeping `next_delay` ticks), Ok(false) when
+# the loop must stop. Err on policy violations.
+pub fn observe(st: &mut RetryState, outcome: Outcome) -> Result<bool, String> {
+    if st.stopped {
+        return Ok(false);
+    }
+    match outcome {
+        Outcome::Ok => {
+            st.stopped = true;
+            st.stop_reason = Some(String::from("success"));
+            Ok(false)
+        }
+        Outcome::Permanent => {
+            st.stopped = true;
+            st.stop_reason = Some(String::from("permanent failure"));
+            Ok(false)
+        }
+        Outcome::Retryable => {
+            st.attempt = st.attempt + 1;
+            if st.attempt >= st.max_attempts {
+                st.stopped = true;
+                st.stop_reason = Some(ERR_EXHAUSTED.to_string());
+                return Ok(false);
+            }
+            let d = jittered_delay(&st.policy, st.attempt, st.last_delay, &mut st.jitter_state)?;
+            st.last_delay = d;
+            st.spent_ticks = st.spent_ticks + d;
+            if st.spent_ticks > st.max_ticks {
+                st.stopped = true;
+                st.stop_reason = Some(String::from("deadline exceeded"));
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+}
+
+# The delay the caller should wait before the next attempt (valid after
+# observe returned Ok(true)).
+pub fn next_delay(st: &RetryState) -> usize {
+    st.last_delay
+}
+
+pub fn stop_reason(st: &RetryState) -> Option<String> {
+    st.stop_reason.clone()
+}
+
+# Schedule preview: the delay sequence for `n` retryable attempts with
+# a fixed seed — lets tests assert exact backoff timelines.
+pub fn preview(policy: &Policy, n: usize, seed: u64) -> Result<Vec<usize>, String> {
+    let mut st = new_retry(policy.clone(), n + 1, usize::MAX as usize, seed)?;
+    let mut out: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let may = observe(&mut st, Outcome::Retryable)?;
+        if !may {
+            break;
+        }
+        out.push(next_delay(&st));
+        i = i + 1;
+    }
+    Ok(out)
+}
+
+# Circuit-breaker integration: classify by consecutive retryable runs.
+pub fn should_trip(consecutive_retryable: usize, threshold: usize) -> bool {
+    threshold > 0 && consecutive_retryable >= threshold
+}
+
+# Deterministic "elapsed" estimate for a completed run: attempts made
+# and ticks spent, for logs and SLA math.
+pub fn summary(st: &RetryState) -> (usize, usize, Option<String>) {
+    (st.attempt, st.spent_ticks, st.stop_reason.clone())
+}
