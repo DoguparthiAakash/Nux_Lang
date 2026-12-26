@@ -1,0 +1,524 @@
+# lib/lang/runtime.nux
+# Runtime configuration: choose HOW a Nux program runs.
+#
+# A RunProfile is the single source of truth for execution behavior:
+#   - pipeline mode   : interpret / compile-to-target / repl / check / run tests
+#   - optimization    : -O0 / -O1 / -O2 (deterministic passes, no dynamic opts)
+#   - sandbox budgets : step budget, memory budget, call-depth limit
+#   - I/O policy      : closed (pure) / replay (deterministic stdin) / direct
+#   - failure mode    : trap-on-overflow vs wrap, panic-on-assert, verbose logs
+#   - target          : x86_64 / aarch64 / riscv32 (via lang::target)
+#
+# Profiles are validated and given a stable digest so builds are
+# reproducible and comparable across machines. CLI flags are parsed
+# into a profile with deterministic conflict resolution.
+
+# ---------------------------------------------------------------------------
+# Pipeline modes
+# ---------------------------------------------------------------------------
+
+const MODE_INTERPRET: i64 = 0;  # tree-walk / bytecode interpretation
+const MODE_COMPILE: i64 = 1;    # lower to target codegen
+const MODE_REPL: i64 = 2;       # interactive, transcript-recorded
+const MODE_CHECK: i64 = 3;      # typecheck + lint only, no execution
+const MODE_TEST: i64 = 4;       # run std::test harness on the crate
+const MODE_RUN: i64 = 5;        # compile then execute (JIT-less: build, run)
+const MODE_DOC: i64 = 6;        # emit docs (tools::docs), no execution
+
+fn mode_name(mode: i64) -> String {
+    if mode == MODE_INTERPRET { return "interpret"; }
+    if mode == MODE_COMPILE { return "compile"; }
+    if mode == MODE_REPL { return "repl"; }
+    if mode == MODE_CHECK { return "check"; }
+    if mode == MODE_TEST { return "test"; }
+    if mode == MODE_RUN { return "run"; }
+    if mode == MODE_DOC { return "doc"; }
+    return "unknown";
+}
+
+fn mode_from_name(name: String) -> i64 {
+    if name == "interpret" { return MODE_INTERPRET; }
+    if name == "compile" { return MODE_COMPILE; }
+    if name == "repl" { return MODE_REPL; }
+    if name == "check" { return MODE_CHECK; }
+    if name == "test" { return MODE_TEST; }
+    if name == "run" { return MODE_RUN; }
+    if name == "doc" { return MODE_DOC; }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Optimization levels (fixed deterministic pass lists)
+# ---------------------------------------------------------------------------
+
+const O0: i64 = 0;  # no optimization, fastest build, best debug fidelity
+const O1: i64 = 1;  # local passes: constant fold, dead-block elim, reg promote
+const O2: i64 = 2;  # O1 + inlining, loop-invariant code motion, tail merge
+
+fn opt_passes(level: i64) -> Result<Vec<String>, String> {
+    let mut v = Vec::new();
+    if level == O0 {
+        return Ok(v);  # empty pass list
+    }
+    if level == O1 {
+        v.push("const-fold");
+        v.push("dead-block");
+        v.push("reg-promote");
+        return Ok(v);
+    }
+    if level == O2 {
+        v.push("const-fold");
+        v.push("dead-block");
+        v.push("reg-promote");
+        v.push("inline");
+        v.push("licm");
+        v.push("tail-merge");
+        return Ok(v);
+    }
+    return Err("invalid optimization level (use 0, 1, 2)");
+}
+
+# ---------------------------------------------------------------------------
+# I/O policy
+# ---------------------------------------------------------------------------
+
+const IO_CLOSED: i64 = 0;   # pure: no stdin/stdout/fs access at runtime
+const IO_REPLAY: i64 = 1;   # deterministic: stdin from recorded log, stdout buffered
+const IO_DIRECT: i64 = 2;   # interactive: real stdin/stdout (REPL and CLI only)
+
+fn io_name(io: i64) -> String {
+    if io == IO_CLOSED { return "closed"; }
+    if io == IO_REPLAY { return "replay"; }
+    if io == IO_DIRECT { return "direct"; }
+    return "unknown";
+}
+
+# ---------------------------------------------------------------------------
+# RunProfile
+# ---------------------------------------------------------------------------
+
+struct RunProfile {
+    mode: i64,
+    opt: i64,
+    target: i64,            # TARGET_* id from lang::target
+    io: i64,
+    step_budget: i64,       # interpreter / VM step limit
+    mem_budget: i64,        # max heap bytes (0 = until OOM trap)
+    max_call_depth: i64,    # recursion guard
+    trap_on_overflow: bool,# true: arithmetic overflow traps; false: wraps
+    panic_on_assert: bool,  # true: failed assert aborts; false: returns Result
+    verbose: bool,          # pass timing + phase logs on stderr
+    seed: i64,              # xorshift64* seed for determinism
+}
+
+# ---------------------------------------------------------------------------
+# Presets: canonical profiles (deterministic, named)
+# ---------------------------------------------------------------------------
+
+const DEFAULT_STEP_BUDGET: i64 = 100000000;   # 1e8 steps
+const DEFAULT_MEM_BUDGET: i64 = 268435456;    # 256 MiB
+const DEFAULT_CALL_DEPTH: i64 = 1024;
+const DEFAULT_SEED: i64 = 0x9E3779B97F4A7C15;
+
+fn profile_dev() -> RunProfile {
+    return RunProfile {
+        mode: MODE_INTERPRET,
+        opt: O0,
+        target: 1,               # x86_64
+        io: IO_DIRECT,
+        step_budget: DEFAULT_STEP_BUDGET,
+        mem_budget: DEFAULT_MEM_BUDGET,
+        max_call_depth: DEFAULT_CALL_DEPTH,
+        trap_on_overflow: true,
+        panic_on_assert: true,
+        verbose: true,
+        seed: DEFAULT_SEED,
+    };
+}
+
+fn profile_release() -> RunProfile {
+    return RunProfile {
+        mode: MODE_COMPILE,
+        opt: O2,
+        target: 1,
+        io: IO_REPLAY,
+        step_budget: DEFAULT_STEP_BUDGET,
+        mem_budget: DEFAULT_MEM_BUDGET,
+        max_call_depth: DEFAULT_CALL_DEPTH,
+        trap_on_overflow: false,
+        panic_on_assert: false,
+        verbose: false,
+        seed: DEFAULT_SEED,
+    };
+}
+
+fn profile_hermetic() -> RunProfile {
+    # fully deterministic CI profile: no I/O, fixed seed, traps on
+    return RunProfile {
+        mode: MODE_TEST,
+        opt: O1,
+        target: 1,
+        io: IO_CLOSED,
+        step_budget: 10000000,   # 1e7: CI-friendly
+        mem_budget: 67108864,    # 64 MiB
+        max_call_depth: 512,
+        trap_on_overflow: true,
+        panic_on_assert: true,
+        verbose: false,
+        seed: DEFAULT_SEED,
+    };
+}
+
+fn profile_embedded() -> RunProfile {
+    # riscv32 bare-metal: tight budgets, no I/O, no heap slack
+    return RunProfile {
+        mode: MODE_COMPILE,
+        opt: O2,
+        target: 3,               # riscv32
+        io: IO_CLOSED,
+        step_budget: 1000000,
+        mem_budget: 1048576,     # 1 MiB
+        max_call_depth: 128,
+        trap_on_overflow: true,
+        panic_on_assert: true,
+        verbose: false,
+        seed: DEFAULT_SEED,
+    };
+}
+
+fn profile_from_preset(name: String) -> Result<RunProfile, String> {
+    if name == "dev" { return Ok(profile_dev()); }
+    if name == "release" { return Ok(profile_release()); }
+    if name == "hermetic" { return Ok(profile_hermetic()); }
+    if name == "embedded" { return Ok(profile_embedded()); }
+    return Err("unknown preset: " + name);
+}
+
+fn preset_names() -> Vec<String> {
+    let mut v = Vec::new();
+    v.push("dev");
+    v.push("embedded");
+    v.push("hermetic");
+    v.push("release");
+    v.sort();
+    return v;
+}
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+fn validate_profile(p: &RunProfile) -> Result<(), String> {
+    if mode_from_name(mode_name(p.mode).clone()) != p.mode && p.mode != MODE_RUN {
+        return Err("unknown mode");
+    }
+    if p.mode < MODE_INTERPRET || p.mode > MODE_DOC {
+        return Err("unknown mode");
+    }
+    if p.opt < O0 || p.opt > O2 {
+        return Err("invalid optimization level");
+    }
+    if p.target < 1 || p.target > 3 {
+        return Err("unknown target");
+    }
+    if p.io < IO_CLOSED || p.io > IO_DIRECT {
+        return Err("unknown io policy");
+    }
+    if p.step_budget <= 0 { return Err("step budget must be positive"); }
+    if p.max_call_depth <= 0 { return Err("call depth must be positive"); }
+    if p.mem_budget < 0 { return Err("memory budget must be non-negative"); }
+    # IO_DIRECT is only meaningful for interpret/repl/run; closed programs
+    # cannot be compiled for direct I/O targets.
+    if p.io == IO_DIRECT && p.mode == MODE_CHECK {
+        return Err("check mode never executes; use io=closed or io=replay");
+    }
+    # compile modes need a real target (all of 1..3 are real, so ok here)
+    if p.opt == O2 && p.mode == MODE_CHECK {
+        return Err("O2 passes require codegen; use -O0 or -O1 for check mode");
+    }
+    return Ok(());
+}
+
+# ---------------------------------------------------------------------------
+# CLI flag parsing (deterministic conflict resolution: last flag wins,
+# except preset which acts as a base and is overridden by later flags)
+# ---------------------------------------------------------------------------
+
+# Parse a flag list like ["--preset=release", "-O1", "--target=aarch64"].
+# Returns the composed profile or Err with the first bad flag.
+fn profile_from_flags(flags: Vec<String>) -> Result<RunProfile, String> {
+    let mut p = profile_dev();
+    let mut preset_applied = false;
+    let mut i: i64 = 0;
+    while i < (flags.len() as i64) {
+        let f = flags[i].clone();
+        if f == "--preset=dev" || f == "--preset=release"
+            || f == "--preset=hermetic" || f == "--preset=embedded" {
+            let nm = substring_after_eq(f.clone())?;
+            p = profile_from_preset(nm)?;
+            preset_applied = true;
+        }
+        else if f == "-O0" { p.opt = O0; }
+        else if f == "-O1" { p.opt = O1; }
+        else if f == "-O2" { p.opt = O2; }
+        else if starts_with(f.clone(), "--mode=") {
+            let nm = substring_after_eq(f.clone())?;
+            let m = mode_from_name(nm);
+            if m < 0 { return Err("unknown mode: " + substring_after_eq(f.clone())?); }
+            p.mode = m;
+        }
+        else if starts_with(f.clone(), "--target=") {
+            let nm = substring_after_eq(f.clone())?;
+            let t = target_from_name(nm);
+            if t == 0 { return Err("unknown target: " + substring_after_eq(f.clone())?); }
+            p.target = t;
+        }
+        else if starts_with(f.clone(), "--io=") {
+            let nm = substring_after_eq(f.clone())?;
+            if nm == "closed" { p.io = IO_CLOSED; }
+            else if nm == "replay" { p.io = IO_REPLAY; }
+            else if nm == "direct" { p.io = IO_DIRECT; }
+            else { return Err("unknown io policy: " + nm); }
+        }
+        else if starts_with(f.clone(), "--budget-steps=") {
+            let nm = substring_after_eq(f.clone())?;
+            p.step_budget = string_to_int(nm)?;
+        }
+        else if starts_with(f.clone(), "--budget-mem=") {
+            let nm = substring_after_eq(f.clone())?;
+            p.mem_budget = string_to_int(nm)?;
+        }
+        else if starts_with(f.clone(), "--depth=") {
+            let nm = substring_after_eq(f.clone())?;
+            p.max_call_depth = string_to_int(nm)?;
+        }
+        else if starts_with(f.clone(), "--seed=") {
+            let nm = substring_after_eq(f.clone())?;
+            p.seed = string_to_int(nm)?;
+        }
+        else if f == "--trap-overflow" { p.trap_on_overflow = true; }
+        else if f == "--wrap-overflow" { p.trap_on_overflow = false; }
+        else if f == "--panic-assert" { p.panic_on_assert = true; }
+        else if f == "--result-assert" { p.panic_on_assert = false; }
+        else if f == "--verbose" { p.verbose = true; }
+        else if f == "--quiet" { p.verbose = false; }
+        else {
+            return Err("unrecognized flag: " + f);
+        }
+        i = i + 1;
+    }
+    let _ = preset_applied;
+    validate_profile(&p)?;
+    return Ok(p);
+}
+
+# ---------------------------------------------------------------------------
+# Digest: stable fingerprint of the effective configuration
+# ---------------------------------------------------------------------------
+
+# FNV-1a 64 over a canonical "k=v" listing. Deterministic across runs.
+fn fnv1a64(data: String) -> i64 {
+    let mut h: i64 = -3750763034362895579;  # 0xcbf29ce484222325 as i64
+    let mut i: i64 = 0;
+    while i < (data.len() as i64) {
+        let b = char_code_at(data.clone(), i);
+        h = h ^ (b as i64);
+        h = h * -2128831035;                # low 32 bits of the prime work
+        h = h & 0x7FFFFFFFFFFFFFFF;         # keep positive for stability
+        i = i + 1;
+    }
+    return h;
+}
+
+fn profile_digest(p: &RunProfile) -> String {
+    let mut s = String::new();
+    s = s + "mode=" + mode_name(p.mode).clone();
+    s = s + " opt=" + int_to_string(p.opt);
+    s = s + " target=" + target_name(p.target).clone();
+    s = s + " io=" + io_name(p.io).clone();
+    s = s + " steps=" + int_to_string(p.step_budget);
+    s = s + " mem=" + int_to_string(p.mem_budget);
+    s = s + " depth=" + int_to_string(p.max_call_depth);
+    if p.trap_on_overflow { s = s + " ovf=trap"; } else { s = s + " ovf=wrap"; }
+    if p.panic_on_assert { s = s + " assert=panic"; } else { s = s + " assert=result"; }
+    if p.verbose { s = s + " log=verbose"; } else { s = s + " log=quiet"; }
+    s = s + " seed=" + int_to_string(p.seed);
+    let h = fnv1a64(s.clone());
+    return int_to_string(h) + " " + s;
+}
+
+# Effective pass list for the profile, joined for display.
+fn profile_passes(p: &RunProfile) -> Result<String, String> {
+    let passes = opt_passes(p.opt)?;
+    let mut s = String::new();
+    let mut i: i64 = 0;
+    while i < (passes.len() as i64) {
+        if i > 0 { s = s + ","; }
+        s = s + passes[i].clone();
+        i = i + 1;
+    }
+    return Ok(s);
+}
+
+# Human-readable summary printed by `nuxc --show-profile`.
+fn profile_summary(p: &RunProfile) -> String {
+    let mut s = String::new();
+    s = s + "mode:    " + mode_name(p.mode).clone() + "\n";
+    s = s + "opt:     O" + int_to_string(p.opt);
+    match profile_passes(p) {
+        Ok(passes) => {
+            if passes.len() as i64 > 0 { s = s + " (" + passes + ")"; }
+        }
+        Err(_) => {}
+    }
+    s = s + "\n";
+    s = s + "target:  " + target_name(p.target).clone() + "\n";
+    s = s + "io:      " + io_name(p.io).clone() + "\n";
+    s = s + "budgets: steps=" + int_to_string(p.step_budget)
+        + " mem=" + int_to_string(p.mem_budget)
+        + " depth=" + int_to_string(p.max_call_depth) + "\n";
+    if p.trap_on_overflow { s = s + "overflow: trap\n"; } else { s = s + "overflow: wrap\n"; }
+    if p.panic_on_assert { s = s + "assert:  panic\n"; } else { s = s + "assert:  result\n"; }
+    s = s + "log:     ";
+    if p.verbose { s = s + "verbose"; } else { s = s + "quiet"; }
+    s = s + "\n";
+    s = s + "seed:    " + int_to_string(p.seed) + "\n";
+    return s;
+}
+
+# ---------------------------------------------------------------------------
+# String helpers
+# ---------------------------------------------------------------------------
+
+fn starts_with(s: String, prefix: String) -> bool {
+    if (s.len() as i64) < (prefix.len() as i64) { return false; }
+    let mut i: i64 = 0;
+    while i < (prefix.len() as i64) {
+        if char_code_at(s.clone(), i) != char_code_at(prefix.clone(), i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn substring_after_eq(s: String) -> Result<String, String> {
+    let n = s.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        if char_code_at(s.clone(), i) == '=' as i64 {
+            return Ok(substring(s.clone(), i + 1, n));
+        }
+        i = i + 1;
+    }
+    return Err("no '=' in flag: " + s);
+}
+
+fn string_to_int(s: String) -> Result<i64, String> {
+    if s.len() as i64 == 0 { return Err("empty number"); }
+    let mut v: i64 = 0;
+    let mut i: i64 = 0;
+    let mut neg = false;
+    if char_code_at(s.clone(), 0) == '-' as i64 {
+        neg = true;
+        i = 1;
+    }
+    while i < (s.len() as i64) {
+        let c = char_code_at(s.clone(), i);
+        if c < '0' as i64 || c > '9' as i64 {
+            return Err("not a number: " + s);
+        }
+        v = v * 10 + (c - '0' as i64);
+        i = i + 1;
+    }
+    if neg { v = -v; }
+    return Ok(v);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests (deterministic, no I/O)
+# ---------------------------------------------------------------------------
+
+fn run_runtime_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # presets validate and digest stably
+    let mut pi: i64 = 0;
+    while pi < (preset_names().len() as i64) {
+        match profile_from_preset(preset_names()[pi].clone()) {
+            Ok(p) => {
+                if validate_profile(&p).is_err() { fails = fails + 1; }
+                let d1 = profile_digest(&p);
+                let d2 = profile_digest(&p);
+                if d1 != d2 { fails = fails + 1; }
+            }
+            Err(_) => { fails = fails + 1; }
+        }
+        pi = pi + 1;
+    }
+
+    # preset names sorted
+    let names = preset_names();
+    if names[0] != "dev" || names[3] != "release" { fails = fails + 1; }
+
+    # flag parsing: preset + overrides
+    let mut flags = Vec::new();
+    flags.push("--preset=release".to_string());
+    flags.push("-O1".to_string());
+    flags.push("--target=aarch64".to_string());
+    flags.push("--io=closed".to_string());
+    match profile_from_flags(flags) {
+        Ok(p) => {
+            if p.mode != MODE_COMPILE { fails = fails + 1; }
+            if p.opt != O1 { fails = fails + 1; }
+            if p.target != 2 { fails = fails + 1; }
+            if p.io != IO_CLOSED { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # explicit mode selection
+    let mut flags2 = Vec::new();
+    flags2.push("--mode=check".to_string());
+    flags2.push("-O0".to_string());
+    flags2.push("--io=replay".to_string());
+    match profile_from_flags(flags2) {
+        Ok(p) => {
+            if p.mode != MODE_CHECK { fails = fails + 1; }
+            if p.opt != O0 { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # invalid combos rejected
+    let mut bad1 = Vec::new();
+    bad1.push("--mode=check".to_string());
+    bad1.push("-O2".to_string());
+    if profile_from_flags(bad1).is_ok() { fails = fails + 1; }
+
+    let mut bad2 = Vec::new();
+    bad2.push("--target=mips".to_string());
+    if profile_from_flags(bad2).is_ok() { fails = fails + 1; }
+
+    let mut bad3 = Vec::new();
+    bad3.push("--budget-steps=0".to_string());
+    if profile_from_flags(bad3).is_ok() { fails = fails + 1; }
+
+    # embedded preset targets riscv32
+    let emb = profile_embedded();
+    if emb.target != 3 { fails = fails + 1; }
+    if emb.io != IO_CLOSED { fails = fails + 1; }
+
+    # opt pass lists deterministic and increasing
+    let p1 = opt_passes(O1).unwrap();
+    let p2 = opt_passes(O2).unwrap();
+    if (p2.len() as i64) <= (p1.len() as i64) { fails = fails + 1; }
+    if opt_passes(7).is_ok() { fails = fails + 1; }
+
+    # digest depends on config
+    let a = profile_digest(&profile_dev());
+    let b = profile_digest(&profile_release());
+    if a == b { fails = fails + 1; }
+
+    return fails;
+}
