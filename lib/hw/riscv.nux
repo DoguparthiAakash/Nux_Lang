@@ -1,0 +1,697 @@
+# lib/hw/riscv.nux
+# RISC-V RV32I assembler and deterministic emulator.
+#
+# Brings hardware integration to Nux: assemble RV32I instruction
+# mnemonics into 32-bit encodings, and emulate them register-for-
+# register. The emulator is a pure integer machine — no wall clock, no
+# floats, and execution terminates via an explicit step budget, so any
+# program either halts or is stopped deterministically.
+#
+# Covered base ISA (RV32I):
+#   arithmetic: add, sub, addi, lui, auipc
+#   logic/shift: and, or, xor, andi, ori, xori, sll, srl, sra,
+#                slli, srli, srai, slt, sltu, slti, sltiu
+#   branch: beq, bne, blt, bge, bltu, bgeu
+#   memory: lw, sw, lb, sb
+#   jal / jalr, ecall-style halt
+#
+# Endianness is little (RISC-V standard). x0 is hardwired zero.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_REG: &str = "invalid register";
+pub const ERR_BAD_IMM: &str = "immediate out of range";
+pub const ERR_UNKNOWN_INSN: &str = "unknown instruction";
+pub const ERR_MISALIGNED: &str = "misaligned memory access";
+pub const ERR_OOB_MEM: &str = "memory access out of bounds";
+pub const ERR_STEP_LIMIT: &str = "step budget exhausted";
+pub const ERR_BAD_ENCODNG: &str = "malformed encoding";
+
+pub const NUM_REGS: usize = 32;
+pub const MEM_SIZE: usize = 1 << 20;   # 1 MiB RAM
+pub const STEP_BUDGET: usize = 10_000_000;
+pub const STACK_TOP: usize = MEM_SIZE - 4;
+
+# Register name table x0..x31 (abi names included).
+fn reg_index(name: &str) -> Result<usize, String> {
+    # xN form
+    if name.len() >= 2 && name.as_bytes()[0] == 120 {   # 'x'
+        let rest = &name[1..];
+        match rest.parse::<usize>() {
+            Ok(n) if n < NUM_REGS => return Ok(n),
+            _ => return Err(ERR_BAD_REG.to_string()),
+        }
+    }
+    let abi = [
+        "zero", "ra", "sp", "gp", "tp",
+        "t0", "t1", "t2",
+        "s0", "s1",
+        "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+        "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+        "t3", "t4", "t5", "t6",
+    ];
+    let mut i = 0usize;
+    while i < abi.len() {
+        if abi[i] == name {
+            return Ok(i);
+        }
+        i = i + 1;
+    }
+    # sp alias: fp == s0
+    if name == "fp" {
+        return Ok(8);
+    }
+    Err(ERR_BAD_REG.to_string())
+}
+
+# -----------------------------------------------------------------------
+# Encoding: R/I/S/B/U/J type fields. All ranges validated at assemble.
+# -----------------------------------------------------------------------
+
+fn enc_r(opcode: u32, rd: usize, funct3: u32, rs1: usize, rs2: usize, funct7: u32) -> u32 {
+    opcode | (rd as u32) << 7 | funct3 << 12 | (rs1 as u32) << 15 | (rs2 as u32) << 20 | funct7 << 25
+}
+
+fn enc_i(opcode: u32, rd: usize, funct3: u32, rs1: usize, imm: i32) -> u32 {
+    let imm12 = (imm & 0xfff) as u32;
+    opcode | (rd as u32) << 7 | funct3 << 12 | (rs1 as u32) << 15 | imm12 << 20
+}
+
+fn enc_s(opcode: u32, funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
+    let imm12 = (imm & 0xfff) as u32;
+    let lo = imm12 & 0x1f;
+    let hi = (imm12 >> 5) & 0x7f;
+    opcode | lo << 7 | funct3 << 12 | (rs1 as u32) << 15 | (rs2 as u32) << 20 | hi << 25
+}
+
+fn enc_b(opcode: u32, funct3: u32, rs1: usize, rs2: usize, imm: i32) -> u32 {
+    let imm12 = (imm & 0x1ffe) as u32;
+    let b1 = (imm12 >> 1) & 0xf;
+    let b5 = (imm12 >> 5) & 0x3f;
+    let b11 = (imm12 >> 11) & 0x1;
+    let b12 = (imm12 >> 12) & 0x1;
+    opcode | b1 << 8 | funct3 << 12 | (rs1 as u32) << 15 | (rs2 as u32) << 20
+        | b5 << 25 | b11 << 7 | b12 << 31
+}
+
+fn enc_u(opcode: u32, rd: usize, imm20: i32) -> u32 {
+    opcode | (rd as u32) << 7 | ((imm20 & 0xfffff) as u32) << 12
+}
+
+fn enc_j(opcode: u32, rd: usize, imm: i32) -> u32 {
+    let imm21 = (imm & 0x1ffffe) as u32;
+    let j1 = (imm21 >> 1) & 0x3ff;
+    let j11 = (imm21 >> 11) & 0x1;
+    let j12 = (imm21 >> 12) & 0xff;
+    let j20 = (imm21 >> 20) & 0x1;
+    opcode | (rd as u32) << 7 | j1 << 21 | j11 << 20 | j12 << 12 | j20 << 31
+}
+
+# Parse an integer literal: decimal or hex 0x..., range-checked.
+pub fn parse_imm(text: &str) -> Result<i32, String> {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        match i32::from_str_radix(&text[2..], 16) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(ERR_BAD_IMM.to_string()),
+        }
+    } else {
+        match text.parse::<i32>() {
+            Ok(v) => Ok(v),
+            Err(_) => Err(ERR_BAD_IMM.to_string()),
+        }
+    }
+}
+
+# Assemble one instruction line, e.g. "addi a0, zero, 5" or
+# "lw t0, 8(sp)". PC-relative targets (branches/jal) take a byte offset.
+pub fn assemble_line(line: &str, pc: usize) -> Result<u32, String> {
+    let t = line.trim();
+    if t.len() == 0 {
+        return Err(ERR_UNKNOWN_INSN.to_string());
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let mnem = parts[0];
+    let ops: Vec<&str> = if parts.len() > 1 {
+        parts[1].split(",").map(|s| s.trim()).filter(|s| s.len() > 0).collect()
+    } else {
+        Vec::new()
+    };
+    # helper: parse "imm(reg)" or bare imm / reg
+    let parse_mem = |op: &str| -> Result<(i32, usize), String> {
+        if let Some(l) = op.find("(") {
+            if !op.ends_with(")") {
+                return Err(ERR_UNKNOWN_INSN.to_string());
+            }
+            let imm = parse_imm(&op[..l])?;
+            let reg = reg_index(&op[l + 1..op.len() - 1])?;
+            Ok((imm, reg))
+        } else {
+            Ok((parse_imm(op)?, 0))
+        }
+    };
+    match mnem {
+        "add" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 0, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "sub" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 0, reg_index(ops[1])?, reg_index(ops[2])?, 0x20))
+        }
+        "addi" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[2])?;
+            if imm < -2048 || imm > 2047 { return Err(ERR_BAD_IMM.to_string()); }
+            Ok(enc_i(0x13, reg_index(ops[0])?, 0, reg_index(ops[1])?, imm))
+        }
+        "andi" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[2])?;
+            Ok(enc_i(0x13, reg_index(ops[0])?, 7, reg_index(ops[1])?, imm))
+        }
+        "ori" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[2])?;
+            Ok(enc_i(0x13, reg_index(ops[0])?, 6, reg_index(ops[1])?, imm))
+        }
+        "xori" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[2])?;
+            Ok(enc_i(0x13, reg_index(ops[0])?, 4, reg_index(ops[1])?, imm))
+        }
+        "slti" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[2])?;
+            Ok(enc_i(0x13, reg_index(ops[0])?, 2, reg_index(ops[1])?, imm))
+        }
+        "slli" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let sh = parse_imm(ops[2])?;
+            if sh < 0 || sh > 31 { return Err(ERR_BAD_IMM.to_string()); }
+            Ok(enc_i(0x13, reg_index(ops[0])?, 1, reg_index(ops[1])?, sh))
+        }
+        "srli" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let sh = parse_imm(ops[2])?;
+            if sh < 0 || sh > 31 { return Err(ERR_BAD_IMM.to_string()); }
+            Ok(enc_i(0x13, reg_index(ops[0])?, 5, reg_index(ops[1])?, sh))
+        }
+        "srai" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let sh = parse_imm(ops[2])?;
+            if sh < 0 || sh > 31 { return Err(ERR_BAD_IMM.to_string()); }
+            Ok(enc_i(0x13, reg_index(ops[0])?, 5, reg_index(ops[1])?, sh | 0x400))
+        }
+        "and" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 7, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "or" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 6, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "xor" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 4, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "sll" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 1, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "srl" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 5, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "sra" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 5, reg_index(ops[1])?, reg_index(ops[2])?, 0x20))
+        }
+        "slt" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 2, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "sltu" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            Ok(enc_r(0x33, reg_index(ops[0])?, 3, reg_index(ops[1])?, reg_index(ops[2])?, 0))
+        }
+        "sltiu" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[2])?;
+            Ok(enc_i(0x13, reg_index(ops[0])?, 3, reg_index(ops[1])?, imm))
+        }
+        "lui" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[1])?;
+            Ok(enc_u(0x37, reg_index(ops[0])?, imm))
+        }
+        "auipc" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let imm = parse_imm(ops[1])?;
+            Ok(enc_u(0x17, reg_index(ops[0])?, imm))
+        }
+        "beq" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[2])?;
+            Ok(enc_b(0x63, 0, reg_index(ops[0])?, reg_index(ops[1])?, off))
+        }
+        "bne" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[2])?;
+            Ok(enc_b(0x63, 1, reg_index(ops[0])?, reg_index(ops[1])?, off))
+        }
+        "blt" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[2])?;
+            Ok(enc_b(0x63, 4, reg_index(ops[0])?, reg_index(ops[1])?, off))
+        }
+        "bge" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[2])?;
+            Ok(enc_b(0x63, 5, reg_index(ops[0])?, reg_index(ops[1])?, off))
+        }
+        "bltu" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[2])?;
+            Ok(enc_b(0x63, 6, reg_index(ops[0])?, reg_index(ops[1])?, off))
+        }
+        "bgeu" => {
+            if ops.len() != 3 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[2])?;
+            Ok(enc_b(0x63, 7, reg_index(ops[0])?, reg_index(ops[1])?, off))
+        }
+        "lw" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let (imm, rs1) = parse_mem(ops[1])?;
+            Ok(enc_i(0x03, reg_index(ops[0])?, 2, rs1, imm))
+        }
+        "lb" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let (imm, rs1) = parse_mem(ops[1])?;
+            Ok(enc_i(0x03, reg_index(ops[0])?, 0, rs1, imm))
+        }
+        "sw" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let (imm, rs1) = parse_mem(ops[1])?;
+            Ok(enc_s(0x23, 2, rs1, reg_index(ops[0])?, imm))
+        }
+        "sb" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let (imm, rs1) = parse_mem(ops[1])?;
+            Ok(enc_s(0x23, 0, rs1, reg_index(ops[0])?, imm))
+        }
+        "jal" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let off = parse_imm(ops[1])?;
+            Ok(enc_j(0x6f, 1, off))   # rd defaults to ra
+        }
+        "jalr" => {
+            if ops.len() != 2 { return Err(ERR_UNKNOWN_INSN.to_string()); }
+            let (imm, rs1) = parse_mem(ops[1])?;
+            Ok(enc_i(0x67, 1, 0, rs1, imm))   # rd defaults to ra
+        }
+        "nop" => Ok(enc_i(0x13, 0, 0, 0, 0)),
+        "halt" => Ok(0x00000073),   # ecall as halt sentinel
+        _ => Err(format!("{}: {}", ERR_UNKNOWN_INSN, mnem)),
+    }
+}
+
+# Assemble a program: one instruction per line, '#' comments allowed.
+# Returns 4-byte little-endian words in order. Symbol-free (offsets in
+# raw bytes); callers use labels resolved by their own tooling.
+pub fn assemble(src: &str) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pc = 0usize;
+    for raw in src.lines() {
+        let line = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let t = line.trim();
+        if t.len() == 0 {
+            continue;
+        }
+        let word = assemble_line(t, pc)?;
+        let b = word.to_le_bytes();
+        out.push(b[0]);
+        out.push(b[1]);
+        out.push(b[2]);
+        out.push(b[3]);
+        pc = pc + 4;
+    }
+    Ok(out)
+}
+
+# Disassemble one 32-bit word back to a mnemonic line (canonical form).
+pub fn disassemble_word(word: u32, pc: usize) -> Result<String, String> {
+    let opcode = word & 0x7f;
+    let rd = ((word >> 7) & 0x1f) as usize;
+    let funct3 = (word >> 12) & 0x7;
+    let rs1 = ((word >> 15) & 0x1f) as usize;
+    let rs2 = ((word >> 20) & 0x1f) as usize;
+    let funct7 = (word >> 25) & 0x7f;
+    let imm_i = ((word as i32) >> 20) as i32;
+    if word == 0x00000073 {
+        return Ok(String::from("halt"));
+    }
+    if word == 0x00000013 {
+        return Ok(String::from("nop"));
+    }
+    match opcode {
+        0x33 => {
+            let op = match (funct3, funct7) {
+                (0, 0) => "add",
+                (0, 0x20) => "sub",
+                (7, 0) => "and",
+                (6, 0) => "or",
+                (4, 0) => "xor",
+                (1, 0) => "sll",
+                (5, 0) => "srl",
+                (5, 0x20) => "sra",
+                (2, 0) => "slt",
+                (3, 0) => "sltu",
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            Ok(format!("{} x{}, x{}, x{}", op, rd, rs1, rs2))
+        }
+        0x13 => {
+            let op = match funct3 {
+                0 => "addi",
+                7 => "andi",
+                6 => "ori",
+                4 => "xori",
+                2 => "slti",
+                3 => "sltiu",
+                1 => "slli",
+                5 => {
+                    if (word >> 26) & 0x20 != 0 { "srai" } else { "srli" }
+                }
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            Ok(format!("{} x{}, x{}, {}", op, rd, rs1, imm_i))
+        }
+        0x63 => {
+            let op = match funct3 {
+                0 => "beq",
+                1 => "bne",
+                4 => "blt",
+                5 => "bge",
+                6 => "bltu",
+                7 => "bgeu",
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            # decode B immediate
+            let b1 = (word >> 8) & 0xf;
+            let b5 = (word >> 25) & 0x3f;
+            let b11 = (word >> 7) & 0x1;
+            let b12 = (word >> 31) & 0x1;
+            let imm = (((b12 << 12) | (b11 << 11) | (b5 << 5) | (b1 << 1)) as u32) as i32;
+            Ok(format!("{} x{}, x{}, {}", op, rs1, rs2, imm as i64 + pc as i64))
+        }
+        0x03 => {
+            let op = match funct3 {
+                2 => "lw",
+                0 => "lb",
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            Ok(format!("{} x{}, {}(x{})", op, rd, imm_i, rs1))
+        }
+        0x23 => {
+            let op = match funct3 {
+                2 => "sw",
+                0 => "sb",
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            let lo = (word >> 7) & 0x1f;
+            let hi = (word >> 25) & 0x7f;
+            let imm = (((hi << 5) | lo) as u32) as i32;
+            Ok(format!("{} x{}, {}(x{})", op, rs2, imm, rs1))
+        }
+        0x37 => Ok(format!("lui x{}, {}", rd, (word >> 12) & 0xfffff)),
+        0x17 => Ok(format!("auipc x{}, {}", rd, (word >> 12) & 0xfffff)),
+        0x6f => {
+            let j1 = (word >> 21) & 0x3ff;
+            let j11 = (word >> 20) & 0x1;
+            let j12 = (word >> 12) & 0xff;
+            let j20 = (word >> 31) & 0x1;
+            let imm = (((j20 << 20) | (j12 << 12) | (j11 << 11) | (j1 << 1)) as u32) as i32;
+            Ok(format!("jal x{}, {}", rd, imm as i64 + pc as i64))
+        }
+        0x67 => Ok(format!("jalr x{}, {}(x{})", rd, imm_i, rs1)),
+        _ => Err(ERR_UNKNOWN_INSN.to_string()),
+    }
+}
+
+# -----------------------------------------------------------------------
+# Emulator.
+# -----------------------------------------------------------------------
+
+pub struct Machine {
+    pub regs: [i32; NUM_REGS],
+    pub pc: usize,
+    pub mem: Vec<u8>,
+    pub halted: bool,
+    pub steps: usize,
+}
+
+pub fn new_machine(code: &Vec<u8>) -> Result<Machine, String> {
+    if code.len() % 4 != 0 {
+        return Err(ERR_BAD_ENCODNG.to_string());
+    }
+    if code.len() > MEM_SIZE {
+        return Err(ERR_OOB_MEM.to_string());
+    }
+    let mut mem = vec![0u8; MEM_SIZE];
+    let mut i = 0usize;
+    while i < code.len() {
+        mem[i] = code[i];
+        i = i + 1;
+    }
+    let mut regs = [0i32; NUM_REGS];
+    regs[2] = STACK_TOP as i32;   # sp
+    Ok(Machine {
+        regs: regs,
+        pc: 0,
+        mem: mem,
+        halted: false,
+        steps: 0,
+    })
+}
+
+fn load_word(m: &Machine, addr: usize) -> Result<i32, String> {
+    if addr % 4 != 0 || addr + 4 > m.mem.len() {
+        return Err(ERR_MISALIGNED.to_string());
+    }
+    let mut w: u32 = 0;
+    let mut k = 0usize;
+    while k < 4 {
+        w = w | ((m.mem[addr + k] as u32) << (8 * k));
+        k = k + 1;
+    }
+    Ok(w as i32)
+}
+
+fn store_word(m: &mut Machine, addr: usize, v: i32) -> Result<(), String> {
+    if addr % 4 != 0 || addr + 4 > m.mem.len() {
+        return Err(ERR_MISALIGNED.to_string());
+    }
+    let b = (v as u32).to_le_bytes();
+    let mut k = 0usize;
+    while k < 4 {
+        m.mem[addr + k] = b[k];
+        k = k + 1;
+    }
+    Ok(())
+}
+
+fn load_byte(m: &Machine, addr: usize) -> Result<i32, String> {
+    if addr >= m.mem.len() {
+        return Err(ERR_OOB_MEM.to_string());
+    }
+    m.mem[addr] as i8 as i32
+}
+
+fn store_byte(m: &mut Machine, addr: usize, v: i32) -> Result<(), String> {
+    if addr >= m.mem.len() {
+        return Err(ERR_OOB_MEM.to_string());
+    }
+    m.mem[addr] = (v & 0xff) as u8;
+    Ok(())
+}
+
+# Write a register; x0 stays zero.
+fn wr(m: &mut Machine, rd: usize, v: i32) {
+    if rd != 0 {
+        m.regs[rd] = v;
+    }
+}
+
+# Execute one instruction. Returns Ok(false) when the machine halted.
+pub fn step(m: &mut Machine) -> Result<bool, String> {
+    if m.halted {
+        return Ok(false);
+    }
+    if m.steps >= STEP_BUDGET {
+        return Err(ERR_STEP_LIMIT.to_string());
+    }
+    let pc = m.pc;
+    if pc % 4 != 0 || pc + 4 > m.mem.len() {
+        return Err(ERR_MISALIGNED.to_string());
+    }
+    let word = load_word(m, pc)?;
+    m.steps = m.steps + 1;
+    let opcode = word & 0x7f;
+    let rd = ((word >> 7) & 0x1f) as usize;
+    let funct3 = (word >> 12) & 0x7;
+    let rs1 = ((word >> 15) & 0x1f) as usize;
+    let rs2 = ((word >> 20) & 0x1f) as usize;
+    let funct7 = (word >> 25) & 0x7f;
+    let imm_i = ((word as i32) >> 20) as i32;
+    let a = m.regs[rs1];
+    let b = m.regs[rs2];
+    if word == 0x00000073 {
+        m.halted = true;
+        return Ok(false);
+    }
+    match opcode {
+        0x33 => {
+            let v = match (funct3, funct7) {
+                (0, 0) => a.wrapping_add(b),
+                (0, 0x20) => a.wrapping_sub(b),
+                (7, 0) => a & b,
+                (6, 0) => a | b,
+                (4, 0) => a ^ b,
+                (1, 0) => a.wrapping_shl((b as u32) & 31),
+                (5, 0) => ((a as u32) >> ((b as u32) & 31)) as i32,
+                (5, 0x20) => a.wrapping_shr((b as u32) & 31),
+                (2, 0) => if a < b { 1 } else { 0 },
+                (3, 0) => if (a as u32) < (b as u32) { 1 } else { 0 },
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            wr(m, rd, v);
+            m.pc = pc + 4;
+        }
+        0x13 => {
+            let sh = (imm_i & 31) as u32;
+            let v = match funct3 {
+                0 => a.wrapping_add(imm_i),
+                7 => a & imm_i,
+                6 => a | imm_i,
+                4 => a ^ imm_i,
+                2 => if a < imm_i { 1 } else { 0 },
+                3 => if (a as u32) < (imm_i as u32) { 1 } else { 0 },
+                1 => a.wrapping_shl(sh),
+                5 => {
+                    if (imm_i & 0x400) != 0 {
+                        a.wrapping_shr(sh)
+                    } else {
+                        ((a as u32) >> sh) as i32
+                    }
+                }
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            wr(m, rd, v);
+            m.pc = pc + 4;
+        }
+        0x63 => {
+            let take = match funct3 {
+                0 => a == b,
+                1 => a != b,
+                4 => a < b,
+                5 => a >= b,
+                6 => (a as u32) < (b as u32),
+                7 => (a as u32) >= (b as u32),
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            if take {
+                let b1 = (word >> 8) & 0xf;
+                let b5 = (word >> 25) & 0x3f;
+                let b11 = (word >> 7) & 0x1;
+                let b12 = (word >> 31) & 0x1;
+                let off = (((b12 << 12) | (b11 << 11) | (b5 << 5) | (b1 << 1)) as u32) as i32;
+                let target = (pc as i64 + off as i64) as usize;
+                if target % 4 != 0 || target + 4 > m.mem.len() {
+                    return Err(ERR_MISALIGNED.to_string());
+                }
+                m.pc = target;
+            } else {
+                m.pc = pc + 4;
+            }
+        }
+        0x03 => {
+            let addr = (a + imm_i) as usize;
+            let v = match funct3 {
+                2 => load_word(m, addr)?,
+                0 => load_byte(m, addr)?,
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            };
+            wr(m, rd, v);
+            m.pc = pc + 4;
+        }
+        0x23 => {
+            let addr = (a + imm_i) as usize;
+            match funct3 {
+                2 => store_word(m, addr, b)?,
+                0 => store_byte(m, addr, b)?,
+                _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+            }
+            m.pc = pc + 4;
+        }
+        0x37 => {
+            wr(m, rd, (imm_i & 0xfffff000u32 as i32));
+            m.pc = pc + 4;
+        }
+        0x17 => {
+            wr(m, rd, (pc + ((imm_i & 0xfffff000u32 as i32) as usize)) as i32);
+            m.pc = pc + 4;
+        }
+        0x6f => {
+            let j1 = (word >> 21) & 0x3ff;
+            let j11 = (word >> 20) & 0x1;
+            let j12 = (word >> 12) & 0xff;
+            let j20 = (word >> 31) & 0x1;
+            let off = (((j20 << 20) | (j12 << 12) | (j11 << 11) | (j1 << 1)) as u32) as i32;
+            wr(m, rd, (pc + 4) as i32);
+            let target = (pc as i64 + off as i64) as usize;
+            if target % 4 != 0 || target + 4 > m.mem.len() {
+                return Err(ERR_MISALIGNED.to_string());
+            }
+            m.pc = target;
+        }
+        0x67 => {
+            let addr = (a + imm_i) & 0xfffffffeu32 as i32;
+            wr(m, rd, (pc + 4) as i32);
+            let target = addr as usize;
+            if target % 4 != 0 || target + 4 > m.mem.len() {
+                return Err(ERR_MISALIGNED.to_string());
+            }
+            m.pc = target;
+        }
+        _ => return Err(ERR_UNKNOWN_INSN.to_string()),
+    }
+    Ok(true)
+}
+
+# Run until halt or step budget. Returns steps executed.
+pub fn run(m: &mut Machine) -> Result<usize, String> {
+    let mut executed = 0usize;
+    while !m.halted {
+        let alive = step(m)?;
+        executed = executed + 1;
+        if !alive {
+            break;
+        }
+    }
+    Ok(executed)
+}
+
+# Convenience: register dump (x0..x15) for logs.
+pub fn reg_dump(m: &Machine) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < 16 {
+        lines.push(format!("x{} = {}", i, m.regs[i]));
+        i = i + 1;
+    }
+    lines.join("\n")
+}

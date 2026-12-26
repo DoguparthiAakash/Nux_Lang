@@ -1,0 +1,487 @@
+# lib/lang/target.nux
+# Multi-target backend tables: x86-64 / ARM64 (AArch64) / RISC-V RV32I.
+# Deterministic target metadata: register files, calling conventions,
+# ISA feature flags, and code-model parameters. Pure tables + queries;
+# no side effects, no clock, sorted outputs everywhere.
+
+# ---------------------------------------------------------------------------
+# Target identifier (stable numeric ids for serialization)
+# ---------------------------------------------------------------------------
+
+const TARGET_X86_64: i64 = 1;      # AMD64 / Intel 64, SysV ABI
+const TARGET_AARCH64: i64 = 2;     # ARM64, AAPCS64
+const TARGET_RISCV32: i64 = 3;     # RV32I, ILP32 ABI
+
+const TARGET_COUNT: i64 = 3;
+
+# Pointer width in bytes per target.
+fn pointer_width(target: i64) -> i64 {
+    if target == TARGET_RISCV32 { return 4; }
+    if target == TARGET_X86_64 { return 8; }
+    if target == TARGET_AARCH64 { return 8; }
+    return 0; # unknown target
+}
+
+fn target_name(target: i64) -> String {
+    if target == TARGET_X86_64 { return "x86_64"; }
+    if target == TARGET_AARCH64 { return "aarch64"; }
+    if target == TARGET_RISCV32 { return "riscv32"; }
+    return "unknown";
+}
+
+fn target_from_name(name: String) -> i64 {
+    if name == "x86_64" { return TARGET_X86_64; }
+    if name == "aarch64" { return TARGET_AARCH64; }
+    if name == "riscv32" { return TARGET_RISCV32; }
+    return 0;
+}
+
+fn is_known_target(target: i64) -> bool {
+    return target >= 1 && target <= TARGET_COUNT;
+}
+
+# ---------------------------------------------------------------------------
+# Register classes (shared vocabulary across targets)
+# ---------------------------------------------------------------------------
+
+const REG_INT: i64 = 1;   # general purpose integer registers
+const REG_FLOAT: i64 = 2; # floating point / vector registers
+
+# Register descriptor: one hardware register.
+# fields: name, class, is_callee_saved, is_reserved, id
+struct Reg {
+    name: String,
+    class: i64,
+    callee_saved: bool,
+    reserved: bool,
+    id: i64,
+}
+
+# ---------------------------------------------------------------------------
+# x86-64 register file (SysV AMD64)
+# ---------------------------------------------------------------------------
+
+fn x86_64_gprs() -> Vec<Reg> {
+    let mut v = Vec::new();
+    # caller-saved first (argument + temp registers)
+    v.push(Reg { name: "rdi", class: REG_INT, callee_saved: false, reserved: false, id: 0 });
+    v.push(Reg { name: "rsi", class: REG_INT, callee_saved: false, reserved: false, id: 1 });
+    v.push(Reg { name: "rdx", class: REG_INT, callee_saved: false, reserved: false, id: 2 });
+    v.push(Reg { name: "rcx", class: REG_INT, callee_saved: false, reserved: false, id: 3 });
+    v.push(Reg { name: "r8",  class: REG_INT, callee_saved: false, reserved: false, id: 4 });
+    v.push(Reg { name: "r9",  class: REG_INT, callee_saved: false, reserved: false, id: 5 });
+    # r10/r11 scratch
+    v.push(Reg { name: "r10", class: REG_INT, callee_saved: false, reserved: false, id: 6 });
+    v.push(Reg { name: "r11", class: REG_INT, callee_saved: false, reserved: false, id: 7 });
+    # callee-saved
+    v.push(Reg { name: "rbx", class: REG_INT, callee_saved: true,  reserved: false, id: 8 });
+    v.push(Reg { name: "r12", class: REG_INT, callee_saved: true,  reserved: false, id: 9 });
+    v.push(Reg { name: "r13", class: REG_INT, callee_saved: true,  reserved: false, id: 10 });
+    v.push(Reg { name: "r14", class: REG_INT, callee_saved: true,  reserved: false, id: 11 });
+    v.push(Reg { name: "r15", class: REG_INT, callee_saved: true,  reserved: false, id: 12 });
+    v.push(Reg { name: "rbp", class: REG_INT, callee_saved: true,  reserved: false, id: 13 });
+    # reserved: stack pointer, rax implicit return
+    v.push(Reg { name: "rsp", class: REG_INT, callee_saved: true,  reserved: true,  id: 14 });
+    v.push(Reg { name: "rax", class: REG_INT, callee_saved: false, reserved: true,  id: 15 });
+    return v;
+}
+
+# SysV argument order for integer args.
+fn x86_64_arg_regs() -> Vec<String> {
+    let mut v = Vec::new();
+    v.push("rdi"); v.push("rsi"); v.push("rdx");
+    v.push("rcx"); v.push("r8"); v.push("r9");
+    return v;
+}
+
+# ---------------------------------------------------------------------------
+# AArch64 register file (AAPCS64)
+# ---------------------------------------------------------------------------
+
+fn aarch64_gprs() -> Vec<Reg> {
+    let mut v = Vec::new();
+    # x0..x7: arguments / results, caller-saved
+    let mut i: i64 = 0;
+    while i < 8 {
+        let nm = "x" + int_to_string(i);
+        v.push(Reg { name: nm, class: REG_INT, callee_saved: false, reserved: false, id: i });
+        i = i + 1;
+    }
+    # x8: indirect result location; treated as scratch here
+    v.push(Reg { name: "x8", class: REG_INT, callee_saved: false, reserved: false, id: 8 });
+    # x9..x15: caller-saved temps
+    let mut j: i64 = 9;
+    while j < 16 {
+        let nm = "x" + int_to_string(j);
+        v.push(Reg { name: nm, class: REG_INT, callee_saved: false, reserved: false, id: j });
+        j = j + 1;
+    }
+    # x16/x17: platform reserved (IP0/IP1)
+    v.push(Reg { name: "x16", class: REG_INT, callee_saved: false, reserved: true, id: 16 });
+    v.push(Reg { name: "x17", class: REG_INT, callee_saved: false, reserved: true, id: 17 });
+    # x18: platform register, reserved
+    v.push(Reg { name: "x18", class: REG_INT, callee_saved: false, reserved: true, id: 18 });
+    # x19..x28: callee-saved
+    let mut k: i64 = 19;
+    while k < 29 {
+        let nm = "x" + int_to_string(k);
+        v.push(Reg { name: nm, class: REG_INT, callee_saved: true, reserved: false, id: k });
+        k = k + 1;
+    }
+    # x29 FP, x30 LR, x31 SP (encoded as xzr in insn space)
+    v.push(Reg { name: "x29", class: REG_INT, callee_saved: true,  reserved: false, id: 29 });
+    v.push(Reg { name: "x30", class: REG_INT, callee_saved: false, reserved: false, id: 30 });
+    v.push(Reg { name: "sp",  class: REG_INT, callee_saved: true,  reserved: true,  id: 31 });
+    return v;
+}
+
+fn aarch64_arg_regs() -> Vec<String> {
+    let mut v = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        v.push("x" + int_to_string(i));
+        i = i + 1;
+    }
+    return v;
+}
+
+# ---------------------------------------------------------------------------
+# RISC-V RV32I register file (ILP32 ABI)
+# ---------------------------------------------------------------------------
+
+fn riscv32_gprs() -> Vec<Reg> {
+    let mut v = Vec::new();
+    v.push(Reg { name: "zero", class: REG_INT, callee_saved: false, reserved: true,  id: 0 });
+    v.push(Reg { name: "ra",   class: REG_INT, callee_saved: false, reserved: false, id: 1 });
+    v.push(Reg { name: "sp",   class: REG_INT, callee_saved: true,  reserved: true,  id: 2 });
+    v.push(Reg { name: "gp",   class: REG_INT, callee_saved: false, reserved: true,  id: 3 });
+    v.push(Reg { name: "tp",   class: REG_INT, callee_saved: false, reserved: true,  id: 4 });
+    # t0-t2: caller-saved temps
+    v.push(Reg { name: "t0", class: REG_INT, callee_saved: false, reserved: false, id: 5 });
+    v.push(Reg { name: "t1", class: REG_INT, callee_saved: false, reserved: false, id: 6 });
+    v.push(Reg { name: "t2", class: REG_INT, callee_saved: false, reserved: false, id: 7 });
+    # s0/fp, s1: callee-saved
+    v.push(Reg { name: "s0", class: REG_INT, callee_saved: true, reserved: false, id: 8 });
+    v.push(Reg { name: "s1", class: REG_INT, callee_saved: true, reserved: false, id: 9 });
+    # a0-a7: arguments, caller-saved
+    v.push(Reg { name: "a0", class: REG_INT, callee_saved: false, reserved: false, id: 10 });
+    v.push(Reg { name: "a1", class: REG_INT, callee_saved: false, reserved: false, id: 11 });
+    v.push(Reg { name: "a2", class: REG_INT, callee_saved: false, reserved: false, id: 12 });
+    v.push(Reg { name: "a3", class: REG_INT, callee_saved: false, reserved: false, id: 13 });
+    v.push(Reg { name: "a4", class: REG_INT, callee_saved: false, reserved: false, id: 14 });
+    v.push(Reg { name: "a5", class: REG_INT, callee_saved: false, reserved: false, id: 15 });
+    v.push(Reg { name: "a6", class: REG_INT, callee_saved: false, reserved: false, id: 16 });
+    v.push(Reg { name: "a7", class: REG_INT, callee_saved: false, reserved: false, id: 17 });
+    # s2-s11: callee-saved
+    v.push(Reg { name: "s2",  class: REG_INT, callee_saved: true, reserved: false, id: 18 });
+    v.push(Reg { name: "s3",  class: REG_INT, callee_saved: true, reserved: false, id: 19 });
+    v.push(Reg { name: "s4",  class: REG_INT, callee_saved: true, reserved: false, id: 20 });
+    v.push(Reg { name: "s5",  class: REG_INT, callee_saved: true, reserved: false, id: 21 });
+    v.push(Reg { name: "s6",  class: REG_INT, callee_saved: true, reserved: false, id: 22 });
+    v.push(Reg { name: "s7",  class: REG_INT, callee_saved: true, reserved: false, id: 23 });
+    v.push(Reg { name: "s8",  class: REG_INT, callee_saved: true, reserved: false, id: 24 });
+    v.push(Reg { name: "s9",  class: REG_INT, callee_saved: true, reserved: false, id: 25 });
+    v.push(Reg { name: "s10", class: REG_INT, callee_saved: true, reserved: false, id: 26 });
+    v.push(Reg { name: "s11", class: REG_INT, callee_saved: true, reserved: false, id: 27 });
+    # t3-t6: caller-saved temps
+    v.push(Reg { name: "t3", class: REG_INT, callee_saved: false, reserved: false, id: 28 });
+    v.push(Reg { name: "t4", class: REG_INT, callee_saved: false, reserved: false, id: 29 });
+    v.push(Reg { name: "t5", class: REG_INT, callee_saved: false, reserved: false, id: 30 });
+    v.push(Reg { name: "t6", class: REG_INT, callee_saved: false, reserved: false, id: 31 });
+    return v;
+}
+
+fn riscv32_arg_regs() -> Vec<String> {
+    let mut v = Vec::new();
+    v.push("a0"); v.push("a1"); v.push("a2"); v.push("a3");
+    v.push("a4"); v.push("a5"); v.push("a6"); v.push("a7");
+    return v;
+}
+
+# ---------------------------------------------------------------------------
+# Target descriptor and unified queries
+# ---------------------------------------------------------------------------
+
+struct Target {
+    id: i64,
+    name: String,
+    ptr_width: i64,
+    gprs: Vec<Reg>,
+    arg_regs: Vec<String>,
+    ret_reg: String,
+    stack_align: i64,        # mandatory stack alignment in bytes
+    red_zone: i64,           # bytes below sp usable by leaf fns (0 if none)
+}
+
+fn make_target(target: i64) -> Result<Target, String> {
+    if target == TARGET_X86_64 {
+        return Ok(Target {
+            id: target,
+            name: "x86_64",
+            ptr_width: 8,
+            gprs: x86_64_gprs(),
+            arg_regs: x86_64_arg_regs(),
+            ret_reg: "rax",
+            stack_align: 16,
+            red_zone: 128,
+        });
+    }
+    if target == TARGET_AARCH64 {
+        return Ok(Target {
+            id: target,
+            name: "aarch64",
+            ptr_width: 8,
+            gprs: aarch64_gprs(),
+            arg_regs: aarch64_arg_regs(),
+            ret_reg: "x0",
+            stack_align: 16,
+            red_zone: 0,
+        });
+    }
+    if target == TARGET_RISCV32 {
+        return Ok(Target {
+            id: target,
+            name: "riscv32",
+            ptr_width: 4,
+            gprs: riscv32_gprs(),
+            arg_regs: riscv32_arg_regs(),
+            ret_reg: "a0",
+            stack_align: 16,
+            red_zone: 0,
+        });
+    }
+    return Err("unknown target id");
+}
+
+# Count of argument registers usable for integer args.
+fn arg_reg_count(t: &Target) -> i64 {
+    return t.arg_regs.len() as i64;
+}
+
+# Find a register by name (exact match). Returns Ok(id) or Err.
+fn find_reg(t: &Target, name: String) -> Result<i64, String> {
+    let mut i: i64 = 0;
+    while i < (t.gprs.len() as i64) {
+        if t.gprs[i].name == name { return Ok(t.gprs[i].id); }
+        i = i + 1;
+    }
+    return Err("no such register: " + name);
+}
+
+# Caller-saved allocatable registers (not reserved), sorted by id.
+fn allocatable_caller_saved(t: &Target) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut i: i64 = 0;
+    while i < (t.gprs.len() as i64) {
+        let r = &t.gprs[i];
+        if !r.reserved && !r.callee_saved {
+            names.push(r.name.clone());
+        }
+        i = i + 1;
+    }
+    names.sort();
+    return names;
+}
+
+# Callee-saved allocatable registers (not reserved), sorted by id.
+fn allocatable_callee_saved(t: &Target) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut i: i64 = 0;
+    while i < (t.gprs.len() as i64) {
+        let r = &t.gprs[i];
+        if !r.reserved && r.callee_saved {
+            names.push(r.name.clone());
+        }
+        i = i + 1;
+    }
+    names.sort();
+    return names;
+}
+
+# ---------------------------------------------------------------------------
+# Calling convention: argument assignment (integer args, stack fallback)
+# ---------------------------------------------------------------------------
+
+# How one argument is passed.
+# kind: 0 = register, 1 = stack slot
+struct ArgAssignment {
+    kind: i64,
+    reg: String,     # valid when kind == 0
+    offset: i64,     # stack offset in bytes from sp at call (kind == 1)
+}
+
+# Assign `nargs` integer arguments for a call on target `t`.
+# Deterministic: first arg gets arg_regs[0], overflow goes to stack
+# slots at 0, ptr_width, 2*ptr_width, ...
+fn assign_call_args(t: &Target, nargs: i64) -> Result<Vec<ArgAssignment>, String> {
+    if nargs < 0 { return Err("negative argument count"); }
+    let nregs = arg_reg_count(t);
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < nargs {
+        if i < nregs {
+            out.push(ArgAssignment { kind: 0, reg: t.arg_regs[i].clone(), offset: 0 });
+        } else {
+            let slot = i - nregs;
+            out.push(ArgAssignment {
+                kind: 1,
+                reg: "",
+                offset: slot * t.ptr_width,
+            });
+        }
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+# Stack frame size needed to hold overflow args, rounded up to stack alignment.
+fn overflow_stack_bytes(t: &Target, nargs: i64) -> Result<i64, String> {
+    if nargs < 0 { return Err("negative argument count"); }
+    let nregs = arg_reg_count(t);
+    if nargs <= nregs { return Ok(0); }
+    let raw = (nargs - nregs) * t.ptr_width;
+    let a = t.stack_align;
+    let rem = raw % a;
+    if rem == 0 { return Ok(raw); }
+    return Ok(raw + (a - rem));
+}
+
+# ---------------------------------------------------------------------------
+# ISA feature flags (deterministic capability table)
+# ---------------------------------------------------------------------------
+
+# Feature names per target, sorted alphabetically for stable output.
+fn isa_features(target: i64) -> Vec<String> {
+    let mut v = Vec::new();
+    if target == TARGET_X86_64 {
+        v.push("cmov");
+        v.push("cx8");
+        v.push("sse2");
+    } else if target == TARGET_AARCH64 {
+        v.push("aes");
+        v.push("asimd");
+        v.push("crc32");
+        v.push("fp");
+    } else if target == TARGET_RISCV32 {
+        v.push("i");  # RV32I base
+        v.push("m");  # integer mul/div extension
+        v.push("zicsr");
+    }
+    v.sort();
+    return v;
+}
+
+fn has_feature(target: i64, feature: String) -> bool {
+    let feats = isa_features(target);
+    let mut i: i64 = 0;
+    while i < (feats.len() as i64) {
+        if feats[i] == feature { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# Code model parameters (deterministic layout knobs)
+# ---------------------------------------------------------------------------
+
+# Jump/branch reach per target in bytes; used to decide far-branch thunks.
+fn branch_reach(target: i64) -> Result<i64, String> {
+    if target == TARGET_X86_64 {
+        return Ok(2147483647); # rel32 conditional reach (i32 max, approx)
+    }
+    if target == TARGET_AARCH64 {
+        return Ok(1048576);    # B/BL +/-1MiB
+    }
+    if target == TARGET_RISCV32 {
+        return Ok(4096);       # B-type +/-4KiB
+    }
+    return Err("unknown target id");
+}
+
+# Immediate range check for add-immediate style encodings.
+fn imm_fits(target: i64, value: i64) -> Result<bool, String> {
+    if target == TARGET_X86_64 {
+        # imm32 sign-extended
+        return Ok(value >= -2147483648 && value <= 2147483647);
+    }
+    if target == TARGET_AARCH64 {
+        # add/sub imm12 (0..4095) after encoding tricks; conservative raw range
+        return Ok(value >= 0 && value <= 4095);
+    }
+    if target == TARGET_RISCV32 {
+        # addi imm12 signed
+        return Ok(value >= -2048 && value <= 2047);
+    }
+    return Err("unknown target id");
+}
+
+# ---------------------------------------------------------------------------
+# Reference layout self-check (deterministic, no state)
+# ---------------------------------------------------------------------------
+
+# Verify internal consistency of each target's tables.
+# Returns Ok(()) per target or Err with the first inconsistency found.
+fn verify_target(target: i64) -> Result<String, String> {
+    let t = make_target(target)?;
+    if !is_known_target(target) { return Err("unknown target"); }
+    if t.ptr_width != pointer_width(target) {
+        return Err("ptr width mismatch");
+    }
+    if t.name != target_name(target) {
+        return Err("name mismatch");
+    }
+    # arg regs must exist in the register file and be unreserved
+    let mut i: i64 = 0;
+    let nargs = arg_reg_count(&t);
+    while i < nargs {
+        let id = find_reg(&t, t.arg_regs[i].clone())?;
+        if t.gprs[id].reserved {
+            return Err("arg register reserved: " + t.arg_regs[i]);
+        }
+        i = i + 1;
+    }
+    # ret register must exist
+    let _rid = find_reg(&t, t.ret_reg.clone())?;
+    # stack alignment must be a positive power of two
+    if t.stack_align <= 0 || (t.stack_align & (t.stack_align - 1)) != 0 {
+        return Err("stack align not power of two");
+    }
+    # register ids must be unique
+    let mut seen = Vec::new();
+    let mut k: i64 = 0;
+    while k < (t.gprs.len() as i64) {
+        let mut m: i64 = 0;
+        while m < (seen.len() as i64) {
+            if seen[m] == t.gprs[k].id { return Err("duplicate reg id"); }
+            m = m + 1;
+        }
+        seen.push(t.gprs[k].id);
+        k = k + 1;
+    }
+    return Ok("ok: " + t.name);
+}
+
+# Full table digest: stable string summarizing a target for golden tests.
+fn target_digest(target: i64) -> Result<String, String> {
+    let t = make_target(target)?;
+    let ncaller = allocatable_caller_saved(&t).len() as i64;
+    let ncallee = allocatable_callee_saved(&t).len() as i64;
+    let mut feats = String::new();
+    let flist = isa_features(target);
+    let mut i: i64 = 0;
+    while i < (flist.len() as i64) {
+        if i > 0 { feats = feats + ","; }
+        feats = feats + flist[i].clone();
+        i = i + 1;
+    }
+    return Ok(target_name(target)
+        + " ptr=" + int_to_string(t.ptr_width)
+        + " gprs=" + int_to_string(t.gprs.len() as i64)
+        + " argregs=" + int_to_string(arg_reg_count(&t))
+        + " caller=" + int_to_string(ncaller)
+        + " callee=" + int_to_string(ncallee)
+        + " align=" + int_to_string(t.stack_align)
+        + " rz=" + int_to_string(t.red_zone)
+        + " isa=" + feats);
+}
