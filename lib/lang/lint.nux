@@ -1,0 +1,330 @@
+# lib/lang/lint.nux
+# Style linter: mechanical checks over source text with a canonical,
+# stable diagnostic format.
+#
+# Rules (all deterministic, no semantic analysis needed):
+#   L001 trailing whitespace
+#   L002 tab indentation (spaces only in canonical form)
+#   L003 line exceeds 100 chars
+#   L004 TODO / FIXME / XXX markers left in code
+#   L005 multiple consecutive blank lines
+#   L006 file does not end with exactly one newline
+#   L007 `unwrap()` on a Result/Option (use match / ?)
+#   L008 TODO-style placeholder brackets 【...】
+#   L009 mixed quote styles on string literals (single quotes banned
+#        outside char literals)
+#   L010 function longer than 80 lines (rough heuristic: brace span)
+#
+# Every diagnostic carries (rule, line, col, message) sorted by (line,
+# col, rule). `nux lint` exits nonzero when any error-level rule fires;
+# warnings do not gate CI.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const SEV_ERROR: &str = "error";
+pub const SEV_WARN: &str = "warning";
+
+pub const RULE_TRAILING_WS: &str = "L001";
+pub const RULE_TABS: &str = "L002";
+pub const RULE_LONG_LINE: &str = "L003";
+pub const RULE_TODO: &str = "L004";
+pub const RULE_BLANK_RUN: &str = "L005";
+pub const RULE_FINAL_NEWLINE: &str = "L006";
+pub const RULE_UNWRAP: &str = "L007";
+pub const RULE_PLACEHOLDER: &str = "L008";
+pub const RULE_SINGLE_QUOTES: &str = "L009";
+pub const RULE_LONG_FN: &str = "L010";
+
+pub const MAX_LINE: usize = 100;
+pub const MAX_FN_LINES: usize = 80;
+
+pub struct Diagnostic {
+    pub rule: String,
+    pub severity: String,
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+pub struct LintReport {
+    pub diagnostics: Vec<Diagnostic>,   # sorted (line, col, rule)
+    pub errors: usize,
+    pub warnings: usize,
+}
+
+# Lint a source file. Total: unparseable input still yields useful
+# text-level diagnostics; it cannot panic.
+pub fn lint(src: &str) -> LintReport {
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut prev_blank = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let n = i + 1;
+        # L001 trailing whitespace
+        let b = line.as_bytes();
+        if b.len() > 0 && (b[b.len() - 1] == 32 || b[b.len() - 1] == 9) {
+            diags.push(Diagnostic {
+                rule: RULE_TRAILING_WS.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: n,
+                col: b.len(),
+                message: String::from("trailing whitespace"),
+            });
+        }
+        # L002 tab indentation
+        let mut col = 0usize;
+        while col < b.len() && b[col] == 9 {
+            col = col + 1;
+        }
+        if col > 0 {
+            diags.push(Diagnostic {
+                rule: RULE_TABS.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: n,
+                col: 1,
+                message: String::from("tab indentation; canonical form uses 4 spaces"),
+            });
+        }
+        # L003 long line
+        if line.len() > MAX_LINE {
+            diags.push(Diagnostic {
+                rule: RULE_LONG_LINE.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: n,
+                col: MAX_LINE + 1,
+                message: format!("line exceeds {} chars ({})", MAX_LINE, line.len()),
+            });
+        }
+        # L004 TODO/FIXME/XXX markers (comment or code)
+        let up = line.to_uppercase();
+        let mut found_todo = false;
+        for marker in ["TODO", "FIXME", "XXX"] {
+            if up.contains(marker) {
+                found_todo = true;
+                break;
+            }
+        }
+        if found_todo {
+            let pos = up.find("TODO").or_else(|| up.find("FIXME")).unwrap_or(up.find("XXX").unwrap_or(0));
+            diags.push(Diagnostic {
+                rule: RULE_TODO.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: n,
+                col: pos + 1,
+                message: String::from("unresolved marker (TODO/FIXME/XXX)"),
+            });
+        }
+        # L005 consecutive blank lines
+        let blank = line.trim().len() == 0;
+        if blank && prev_blank {
+            diags.push(Diagnostic {
+                rule: RULE_BLANK_RUN.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: n,
+                col: 1,
+                message: String::from("more than one consecutive blank line"),
+            });
+        }
+        prev_blank = blank;
+        # L007 unwrap()
+        let t = line.trim();
+        if t.contains(".unwrap()") {
+            let pos = line.find(".unwrap()").unwrap_or(0);
+            diags.push(Diagnostic {
+                rule: RULE_UNWRAP.to_string(),
+                severity: SEV_ERROR.to_string(),
+                line: n,
+                col: pos + 1,
+                message: String::from("unwrap() banned; use match or ? (Nux has no exceptions)"),
+            });
+        }
+        # L008 placeholder brackets
+        if line.contains("【") {
+            let pos = line.find("【").unwrap_or(0);
+            diags.push(Diagnostic {
+                rule: RULE_PLACEHOLDER.to_string(),
+                severity: SEV_ERROR.to_string(),
+                line: n,
+                col: pos + 1,
+                message: String::from("placeholder bracket left in source"),
+            });
+        }
+        # L009 single-quoted string literal (chars use b'x' or 'x' single
+        # glyph — a quote pair longer than one glyph is a string)
+        let mut k = 0usize;
+        while k + 1 < b.len() {
+            if b[k] == 39 {   # '
+                # find closing quote
+                let mut e = k + 1;
+                while e < b.len() && b[e] != 39 {
+                    e = e + 1;
+                }
+                if e < b.len() && e - k - 1 > 1 {
+                    diags.push(Diagnostic {
+                        rule: RULE_SINGLE_QUOTES.to_string(),
+                        severity: SEV_WARN.to_string(),
+                        line: n,
+                        col: k + 1,
+                        message: String::from("single-quoted string literal; use double quotes"),
+                    });
+                    k = e;
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    # L006 final newline: src must end with exactly one \n
+    if src.len() > 0 {
+        let bs = src.as_bytes();
+        if bs[bs.len() - 1] != 10 {
+            diags.push(Diagnostic {
+                rule: RULE_FINAL_NEWLINE.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: lines.len(),
+                col: 1,
+                message: String::from("file should end with a newline"),
+            });
+        } else {
+            if bs.len() >= 2 && bs[bs.len() - 2] == 10 {
+                diags.push(Diagnostic {
+                    rule: RULE_FINAL_NEWLINE.to_string(),
+                    severity: SEV_WARN.to_string(),
+                    line: lines.len(),
+                    col: 1,
+                    message: String::from("file ends with multiple newlines"),
+                });
+            }
+        }
+    }
+    # L010 long functions (brace span heuristic)
+    let fn_spans = find_fn_spans(&lines);
+    let mut s = 0usize;
+    while s < fn_spans.len() {
+        let (start, end, name) = fn_spans[s];
+        let span = end - start + 1;
+        if span > MAX_FN_LINES {
+            diags.push(Diagnostic {
+                rule: RULE_LONG_FN.to_string(),
+                severity: SEV_WARN.to_string(),
+                line: start + 1,
+                col: 1,
+                message: format!("function '{}' spans {} lines (limit {})", name, span, MAX_FN_LINES),
+            });
+        }
+        s = s + 1;
+    }
+    diags.sort_by(|a, b| {
+        if a.line != b.line {
+            return a.line.cmp(&b.line);
+        }
+        if a.col != b.col {
+            return a.col.cmp(&b.col);
+        }
+        a.rule.cmp(&b.rule);
+    });
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut i = 0usize;
+    while i < diags.len() {
+        if diags[i].severity == SEV_ERROR {
+            errors = errors + 1;
+        } else {
+            warnings = warnings + 1;
+        }
+        i = i + 1;
+    }
+    LintReport { diagnostics: diags, errors: errors, warnings: warnings }
+}
+
+# Find (start_line_idx, end_line_idx, name) for top-level-ish `fn`
+# declarations by brace matching (text-level heuristic).
+fn find_fn_spans(lines: &Vec<&str>) -> Vec<(usize, usize, String)> {
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        let is_fn = t.starts_with("fn ") || t.starts_with("pub fn ");
+        if is_fn {
+            # extract name
+            let rest = if t.starts_with("pub ") { &t[7..] } else { &t[3..] };
+            let mut name = String::new();
+            let cb = rest.as_bytes();
+            let mut k = 0usize;
+            while k < cb.len() {
+                let c = cb[k] as char;
+                if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 {
+                    name.push(c);
+                    k = k + 1;
+                } else {
+                    break;
+                }
+            }
+            # brace match
+            let mut depth = 0i64;
+            let mut opened = false;
+            let mut j = i;
+            let mut end = i;
+            while j < lines.len() {
+                for c in lines[j].chars() {
+                    if c == '{' {
+                        depth = depth + 1;
+                        opened = true;
+                    } else {
+                        if c == '}' {
+                            depth = depth - 1;
+                        }
+                    }
+                }
+                if opened && depth <= 0 {
+                    end = j;
+                    break;
+                }
+                j = j + 1;
+            }
+            out.push((i, end, name));
+            i = end + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    out
+}
+
+# Canonical report rendering: "rule:line:col: sev: message".
+pub fn render(report: &LintReport) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < report.diagnostics.len() {
+        let d = &report.diagnostics[i];
+        lines.push(format!("{}:{}:{}: {}: {}", d.rule, d.line, d.col, d.severity, d.message));
+        i = i + 1;
+    }
+    lines.push(format!("{} errors, {} warnings", report.errors, report.warnings));
+    lines.join("\n")
+}
+
+# CI gate: pass only when no error-severity diagnostics.
+pub fn gate(report: &LintReport) -> Result<(), String> {
+    if report.errors == 0 {
+        Ok(())
+    } else {
+        Err(format!("lint gate failed: {} error(s)", report.errors))
+    }
+}
+
+# Filter diagnostics by rule id.
+pub fn by_rule(report: &LintReport, rule: &str) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = Vec::new();
+    let mut i = 0usize;
+    while i < report.diagnostics.len() {
+        if report.diagnostics[i].rule == rule.to_string() {
+            out.push(report.diagnostics[i].clone());
+        }
+        i = i + 1;
+    }
+    out
+}
