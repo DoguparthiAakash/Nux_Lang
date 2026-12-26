@@ -1,0 +1,282 @@
+# lib/std/test.nux
+# Test harness: registration, assertion tracking, property runners and
+# deterministic reports.
+#
+# Tests register with a name and a body; the harness runs them in
+# registration order, records pass/fail with the first failing
+# assertion, and renders a canonical report. Since Nux has no
+# exceptions, assertions are plain boolean checks recorded against a
+# per-test context; the first failure is kept and the test aborts via
+# early returns in the body.
+#
+# Includes a seeded property runner: generate pseudo-random inputs from
+# the repo-standard xorshift64* RNG, run a predicate N times, and shrink
+# the first failing input by binary search toward smaller cases.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub struct Assertion {
+    pub ok: bool,
+    pub message: String,
+}
+
+pub struct TestResult {
+    pub name: String,
+    pub passed: bool,
+    pub checks: usize,
+    pub failure: Option<Assertion>,
+}
+
+pub struct TestCase {
+    pub name: String,
+    pub body: fn(&mut Ctx) -> Result<(), String>,
+}
+
+# Test context: assertion recorder handed to test bodies.
+pub struct Ctx {
+    checks: usize,
+    failures: Vec<Assertion>,
+}
+
+impl Ctx {
+    # Core assertion: record and remember the first failure.
+    pub fn assert(&mut self, ok: bool, message: &str) -> bool {
+        self.checks = self.checks + 1;
+        if !ok {
+            self.failures.push(Assertion { ok: false, message: message.to_string() });
+        }
+        ok
+    }
+
+    pub fn eq_i64(&mut self, a: i64, b: i64, label: &str) -> bool {
+        self.assert(a == b, &format!("{}: {} != {}", label, a, b))
+    }
+
+    pub fn eq_str(&mut self, a: &String, b: &String, label: &str) -> bool {
+        self.assert(*a == *b, &format!("{}: '{}' != '{}'", label, a, b))
+    }
+
+    pub fn true_(&mut self, ok: bool, label: &str) -> bool {
+        self.assert(ok, &format!("expected true: {}", label))
+    }
+
+    pub fn checks(&self) -> usize {
+        self.checks
+    }
+
+    pub fn failure(&self) -> Option<Assertion> {
+        match self.failures.len() {
+            0 => None,
+            _ => Some(self.failures[0].clone()),
+        }
+    }
+}
+
+pub struct Harness {
+    tests: Vec<TestCase>,
+}
+
+pub fn new_harness() -> Harness {
+    Harness { tests: Vec::new() }
+}
+
+pub fn register(h: &mut Harness, name: &str, body: fn(&mut Ctx) -> Result<(), String>) {
+    h.tests.push(TestCase { name: name.to_string(), body: body });
+}
+
+# Run all tests in registration order. A body returning Err is a
+# hard failure (setup error); assertion failures come through Ctx.
+pub fn run_all(h: &Harness) -> Vec<TestResult> {
+    let mut out: Vec<TestResult> = Vec::new();
+    let mut i = 0usize;
+    while i < h.tests.len() {
+        let mut ctx = Ctx { checks: 0, failures: Vec::new() };
+        let hard = (h.tests[i].body)(&mut ctx);
+        let passed = match &hard {
+            Ok(_) => ctx.failures.len() == 0,
+            Err(_) => false,
+        };
+        let failure = match &hard {
+            Err(e) => Some(Assertion { ok: false, message: e.clone() }),
+            None => ctx.failure(),
+        };
+        out.push(TestResult {
+            name: h.tests[i].name.clone(),
+            passed: passed,
+            checks: ctx.checks,
+            failure: failure,
+        });
+        i = i + 1;
+    }
+    out
+}
+
+# Run only tests whose name contains the filter substring.
+pub fn run_filtered(h: &Harness, filter: &str) -> Vec<TestResult> {
+    let mut sub = new_harness();
+    let mut i = 0usize;
+    while i < h.tests.len() {
+        if h.tests[i].name.contains(filter) {
+            sub.tests.push(h.tests[i].clone());
+        }
+        i = i + 1;
+    }
+    run_all(&sub)
+}
+
+# Canonical report: "PASS name (n checks)" / "FAIL name (n checks): msg".
+pub fn report(results: &Vec<TestResult>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut checks = 0usize;
+    let mut i = 0usize;
+    while i < results.len() {
+        let r = &results[i];
+        checks = checks + r.checks;
+        if r.passed {
+            passed = passed + 1;
+            lines.push(format!("PASS {} ({} checks)", r.name, r.checks));
+        } else {
+            failed = failed + 1;
+            let msg = match &r.failure {
+                Some(a) => a.message.clone(),
+                None => String::from("unknown failure"),
+            };
+            lines.push(format!("FAIL {} ({} checks): {}", r.name, r.checks, msg));
+        }
+        i = i + 1;
+    }
+    lines.push(format!("{} passed, {} failed, {} checks", passed, failed, checks));
+    lines.join("\n")
+}
+
+# Exit-style verdict: 0 = all green, 1 = failures (for CI integration).
+pub fn verdict(results: &Vec<TestResult>) -> usize {
+    let mut i = 0usize;
+    while i < results.len() {
+        if !results[i].passed {
+            return 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+# -----------------------------------------------------------------------
+# Seeded property runner.
+# -----------------------------------------------------------------------
+
+# xorshift64* (repo-standard multiplier).
+pub fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    *state = x;
+    x.wrapping_mul(0x2545F4914F6CDD1D)
+}
+
+# Generate a pseudo-random i64 in [lo, hi] from the stream.
+pub fn gen_range(state: &mut u64, lo: i64, hi: i64) -> i64 {
+    if hi <= lo {
+        return lo;
+    }
+    let span = (hi - lo) as u64;
+    let r = xorshift64(state) % span;
+    lo + r as i64
+}
+
+pub struct PropertyResult {
+    pub passed: bool,
+    pub iterations_run: usize,
+    pub failing_input: Option<i64>,
+    pub shrunk_input: Option<i64>,
+}
+
+# Property runner: generate `iterations` inputs in [lo, hi], run the
+# predicate, and on the first failure shrink the input toward `lo` by
+# binary search (classic delta debugging on one dimension): find the
+# smallest input (closest to lo) that still fails. Deterministic for a
+# given seed, lo, hi and predicate.
+pub fn check_property(
+    seed: u64,
+    lo: i64,
+    hi: i64,
+    iterations: usize,
+    pred: fn(i64) -> bool,
+) -> PropertyResult {
+    let mut state = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+    let mut it = 0usize;
+    while it < iterations {
+        let x = gen_range(&mut state, lo, hi);
+        if !pred(x) {
+            # shrink: binary search smallest failing value in [lo, x]
+            let mut bad = x;
+            let mut a = lo;
+            let mut b = x;
+            while a < b {
+                let mid = a + (b - a) / 2;
+                if !pred(mid) {
+                    bad = mid;
+                    b = mid;
+                } else {
+                    a = mid + 1;
+                }
+            }
+            # also test lo itself
+            if !pred(lo) {
+                bad = lo;
+            }
+            return PropertyResult {
+                passed: false,
+                iterations_run: it + 1,
+                failing_input: Some(x),
+                shrunk_input: Some(bad),
+            };
+        }
+        it = it + 1;
+    }
+    PropertyResult {
+        passed: true,
+        iterations_run: iterations,
+        failing_input: None,
+        shrunk_input: None,
+    }
+}
+
+# Multi-iteration stress: run a predicate over a fixed sweep of edge
+# values plus seeded randoms — catches boundary bugs deterministically.
+pub fn check_edges_and_random(
+    seed: u64,
+    edges: &Vec<i64>,
+    lo: i64,
+    hi: i64,
+    iterations: usize,
+    pred: fn(i64) -> bool,
+) -> PropertyResult {
+    let mut e = 0usize;
+    while e < edges.len() {
+        if !pred(edges[e]) {
+            return PropertyResult {
+                passed: false,
+                iterations_run: e,
+                failing_input: Some(edges[e]),
+                shrunk_input: Some(edges[e]),
+            };
+        }
+        e = e + 1;
+    }
+    check_property(seed, lo, hi, iterations, pred)
+}
+
+# Golden-file comparison helper: exact string match with a canonical
+# diff message showing both sides.
+pub fn golden(actual: &String, expected: &String) -> Result<(), String> {
+    if *actual == *expected {
+        Ok(())
+    } else {
+        Err(format!("golden mismatch:\n--- expected\n{}\n--- actual\n{}", expected, actual))
+    }
+}
