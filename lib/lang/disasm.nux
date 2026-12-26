@@ -1,0 +1,375 @@
+# lib/lang/disasm.nux
+# Bytecode disassembler and source-map tools for the Nux VM.
+#
+# Mirrors the opcode constants of lib/lang/module.nux (OP_* = 0..31) and
+# renders human-readable listings: one instruction per line with operand
+# decoding (PUSHI immediate, stack ops, jumps with resolved targets,
+# memory load/store with address). Also builds and queries source maps:
+# instruction index -> (line, column) so runtime errors can point back
+# at source, and a coverage pass that lists never-executed instructions
+# from an execution trace.
+#
+# The listing format is canonical (fixed column widths, sorted output)
+# so disassembly is byte-stable for docs and golden tests.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_OPCODE: &str = "unknown opcode";
+pub const ERR_BAD_STREAM: &str = "malformed bytecode stream";
+pub const ERR_NO_MAP: &str = "no source map entry";
+
+# Opcode constants (must stay in sync with lib/lang/module.nux).
+pub const OP_PUSHI: usize = 0;
+pub const OP_POP: usize = 1;
+pub const OP_DUP: usize = 2;
+pub const OP_SWAP: usize = 3;
+pub const OP_ADD: usize = 4;
+pub const OP_SUB: usize = 5;
+pub const OP_MUL: usize = 6;
+pub const OP_DIV: usize = 7;
+pub const OP_NEG: usize = 8;
+pub const OP_EQ: usize = 9;
+pub const OP_LT: usize = 10;
+pub const OP_GT: usize = 11;
+pub const OP_AND: usize = 12;
+pub const OP_OR: usize = 13;
+pub const OP_NOT: usize = 14;
+pub const OP_JMP: usize = 15;
+pub const OP_JZ: usize = 16;
+pub const OP_JNZ: usize = 17;
+pub const OP_LOAD: usize = 18;
+pub const OP_STORE: usize = 19;
+pub const OP_CALL: usize = 20;
+pub const OP_RET: usize = 21;
+pub const OP_HALT: usize = 31;
+
+# Operand shape per opcode.
+enum Operand {
+    None,        # 0 extra bytes
+    Imm,         # 8-byte little-endian i64 immediate
+    Target,      # 8-byte little-endian jump target (instruction index)
+    Addr,        # 8-byte little-endian memory address
+}
+
+fn operand_shape(op: usize) -> Operand {
+    match op {
+        OP_PUSHI => Operand::Imm,
+        OP_JMP | OP_JZ | OP_JNZ => Operand::Target,
+        OP_LOAD | OP_STORE => Operand::Addr,
+        _ => Operand::None,
+    }
+}
+
+fn opcode_name(op: usize) -> Option<String> {
+    let names = [
+        "pushi", "pop", "dup", "swap", "add", "sub", "mul", "div", "neg",
+        "eq", "lt", "gt", "and", "or", "not", "jmp", "jz", "jnz",
+        "load", "store", "call", "ret", "op22", "op23", "op24", "op25",
+        "op26", "op27", "op28", "op29", "op30", "halt",
+    ];
+    if op < names.len() {
+        Some(names[op].to_string())
+    } else {
+        None
+    }
+}
+
+pub struct Instr {
+    pub op: usize,
+    pub operand: i64,     # meaningful only when shape != None
+    pub size: usize,      # bytes consumed in the stream
+}
+
+# Decode the next instruction at byte offset `pos`.
+fn decode_next(code: &Vec<u8>, pos: usize) -> Result<Instr, String> {
+    if pos >= code.len() {
+        return Err(ERR_BAD_STREAM.to_string());
+    }
+    let op = code[pos] as usize;
+    if opcode_name(op).is_none() {
+        return Err(format!("{}: {}", ERR_BAD_OPCODE, op));
+    }
+    let extra = match operand_shape(op) {
+        Operand::None => 0usize,
+        _ => 8usize,
+    };
+    if pos + 1 + extra > code.len() {
+        return Err(ERR_BAD_STREAM.to_string());
+    }
+    let mut operand: i64 = 0;
+    if extra == 8 {
+        let mut k = 0usize;
+        while k < 8 {
+            operand = operand | ((code[pos + 1 + k] as i64) << (8 * k));
+            k = k + 1;
+        }
+    }
+    Ok(Instr { op: op, operand: operand, size: 1 + extra })
+}
+
+# Decode a whole stream into instruction list.
+pub fn decode(code: &Vec<u8>) -> Result<Vec<Instr>, String> {
+    let mut out: Vec<Instr> = Vec::new();
+    let mut pos = 0usize;
+    while pos < code.len() {
+        let ins = decode_next(code, pos)?;
+        out.push(ins);
+        pos = pos + ins.size;
+    }
+    Ok(out)
+}
+
+# Canonical listing: "  12  pushi        42" style, fixed columns.
+# Jump targets show both raw operand and resolved instruction index.
+pub fn render(code: &Vec<u8>) -> Result<String, String> {
+    let instrs = decode(code)?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < instrs.len() {
+        let ins = &instrs[i];
+        let name = opcode_name(ins.op).unwrap();
+        let line = match operand_shape(ins.op) {
+            Operand::None => format!("{:>4}  {}", pos, name),
+            Operand::Imm => format!("{:>4}  {:<10} {}", pos, name, ins.operand),
+            Operand::Addr => format!("{:>4}  {:<10} @{}", pos, name, ins.operand),
+            Operand::Target => {
+                # resolve target: byte offset of instruction index
+                let mut acc = 0usize;
+                let mut k = 0usize;
+                let mut byte_at = 0usize;
+                while k < instrs.len() {
+                    if k as i64 == ins.operand {
+                        byte_at = acc;
+                        break;
+                    }
+                    acc = acc + instrs[k].size;
+                    k = k + 1;
+                }
+                format!("{:>4}  {:<10} {} (byte {})", pos, name, ins.operand, byte_at)
+            }
+        };
+        lines.push(line);
+        pos = pos + ins.size;
+        i = i + 1;
+    }
+    Ok(lines.join("\n"))
+}
+
+# Stream statistics: instruction counts per opcode, sorted by opcode.
+pub fn opcode_histogram(code: &Vec<u8>) -> Result<Vec<(usize, usize)>, String> {
+    let instrs = decode(code)?;
+    let mut counts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < instrs.len() {
+        let op = instrs[i].op;
+        let mut found = false;
+        let mut k = 0usize;
+        while k < counts.len() {
+            if counts[k].0 == op {
+                counts[k].1 = counts[k].1 + 1;
+                found = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if !found {
+            counts.push((op, 1));
+        }
+        i = i + 1;
+    }
+    counts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(counts)
+}
+
+# -----------------------------------------------------------------------
+# Source maps.
+# -----------------------------------------------------------------------
+
+pub struct SourceMap {
+    pub entries: Vec<(usize, usize, usize)>,   # (instr_index, line, col)
+}
+
+pub fn new_map() -> SourceMap {
+    SourceMap { entries: Vec::new() }
+}
+
+# Record a mapping. Keeps entries sorted by instruction index; later
+# records for the same index overwrite (deterministic re-emission).
+pub fn map_record(m: &mut SourceMap, instr_index: usize, line: usize, col: usize) {
+    let entry = (instr_index, line, col);
+    let mut lo = 0usize;
+    let mut hi = m.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if m.entries[mid].0 == instr_index {
+            m.entries[mid] = entry;
+            return;
+        }
+        if m.entries[mid].0 < instr_index {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    m.entries.insert(lo, entry);
+}
+
+# Look up the source position of an instruction index.
+pub fn map_lookup(m: &SourceMap, instr_index: usize) -> Result<(usize, usize), String> {
+    let mut lo = 0usize;
+    let mut hi = m.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if m.entries[mid].0 == instr_index {
+            return Ok((m.entries[mid].1, m.entries[mid].2));
+        }
+        if m.entries[mid].0 < instr_index {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Err(ERR_NO_MAP.to_string())
+}
+
+# Serialize: "instr:line:col" per line, sorted (canonical form).
+pub fn map_serialize(m: &SourceMap) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < m.entries.len() {
+        let e = m.entries[i];
+        lines.push(format!("{}:{}:{}", e.0, e.1, e.2));
+        i = i + 1;
+    }
+    lines.join("\n")
+}
+
+pub fn map_parse(text: &str) -> Result<SourceMap, String> {
+    let mut m = new_map();
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.len() == 0 {
+            continue;
+        }
+        let parts: Vec<&str> = t.split(":").collect();
+        if parts.len() != 3 {
+            return Err(ERR_BAD_STREAM.to_string());
+        }
+        let a: usize = match parts[0].parse() {
+            Ok(v) => v,
+            Err(_) => return Err(ERR_BAD_STREAM.to_string()),
+        };
+        let b: usize = match parts[1].parse() {
+            Ok(v) => v,
+            Err(_) => return Err(ERR_BAD_STREAM.to_string()),
+        };
+        let c: usize = match parts[2].parse() {
+            Ok(v) => v,
+            Err(_) => return Err(ERR_BAD_STREAM.to_string()),
+        };
+        map_record(&mut m, a, b, c);
+    }
+    Ok(m)
+}
+
+# -----------------------------------------------------------------------
+# Coverage from an execution trace.
+# -----------------------------------------------------------------------
+
+# Execution trace: the byte offsets actually executed, in order.
+# Overhead-free representation: sorted set of visited instruction
+# indices (caller records during VM runs).
+pub struct Trace {
+    pub visited: Vec<usize>,    # instruction indices, sorted unique
+}
+
+pub fn new_trace() -> Trace {
+    Trace { visited: Vec::new() }
+}
+
+pub fn trace_record(t: &mut Trace, instr_index: usize) {
+    let mut lo = 0usize;
+    let mut hi = t.visited.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if t.visited[mid] == instr_index {
+            return;
+        }
+        if t.visited[mid] < instr_index {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    t.visited.insert(lo, instr_index);
+}
+
+# Never-executed instructions, as (index, source line) pairs where a
+# map exists. The classic "unreachable branch" report.
+pub fn uncovered(code: &Vec<u8>, t: &Trace, m: &SourceMap) -> Result<Vec<(usize, usize)>, String> {
+    let instrs = decode(code)?;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < instrs.len() {
+        let mut visited = false;
+        let mut k = 0usize;
+        while k < t.visited.len() {
+            if t.visited[k] == i {
+                visited = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if !visited {
+            match map_lookup(m, i) {
+                Ok((line, _)) => out.push((i, line)),
+                Err(_) => out.push((i, 0)),
+            }
+        }
+        i = i + 1;
+    }
+    Ok(out)
+}
+
+# Coverage in basis points (visited / total instructions).
+pub fn coverage_bp(code: &Vec<u8>, t: &Trace) -> Result<usize, String> {
+    let instrs = decode(code)?;
+    if instrs.len() == 0 {
+        return Ok(10000);
+    }
+    Ok((t.visited.len() * 10000) / instrs.len())
+}
+
+# Annotate the listing with coverage markers: '*' for executed lines.
+pub fn render_coverage(code: &Vec<u8>, t: &Trace) -> Result<String, String> {
+    let instrs = decode(code)?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < instrs.len() {
+        let ins = &instrs[i];
+        let name = opcode_name(ins.op).unwrap();
+        let mut hit = false;
+        let mut k = 0usize;
+        while k < t.visited.len() {
+            if t.visited[k] == i {
+                hit = true;
+                break;
+            }
+            k = k + 1;
+        }
+        let marker = if hit { "*" } else { " " };
+        let operand_txt = match operand_shape(ins.op) {
+            Operand::None => String::new(),
+            Operand::Imm => format!("{}", ins.operand),
+            Operand::Addr => format!("@{}", ins.operand),
+            Operand::Target => format!("{}", ins.operand),
+        };
+        lines.push(format!("{} {:>4}  {:<10} {}", marker, pos, name, operand_txt));
+        pos = pos + ins.size;
+        i = i + 1;
+    }
+    Ok(lines.join("\n"))
+}
