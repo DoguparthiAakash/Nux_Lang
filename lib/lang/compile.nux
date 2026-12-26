@@ -1,0 +1,700 @@
+# lib/lang/compile.nux
+# IR definition, lowering, and deterministic optimization.
+#
+# A flat, register-based IR: every instruction writes one virtual register
+# (vreg), operands are vreg ids or small integer immediates. The lowering
+# stage rewrites target-independent ops into sequences the codegen backends
+# (x86-64 / aarch64 / riscv32) can encode directly, using per-target facts
+# from lang::target (immediate ranges, arg register counts).
+#
+# All passes are deterministic: fixed iteration order, no clocks, no
+# randomness, sorted outputs.
+
+# ---------------------------------------------------------------------------
+# Opcodes
+# ---------------------------------------------------------------------------
+
+const OP_ADD: i64 = 0;
+const OP_SUB: i64 = 1;
+const OP_MUL: i64 = 2;
+const OP_DIV: i64 = 3;
+const OP_MOD: i64 = 4;      # lowered via Div (ident = div*mul-sub)
+const OP_AND: i64 = 5;      # bitwise
+const OP_OR: i64 = 6;       # bitwise
+const OP_XOR: i64 = 7;
+const OP_SHL: i64 = 8;
+const OP_SHR: i64 = 9;      # logical shift right
+const OP_EQ: i64 = 10;      # produces 0/1
+const OP_NE: i64 = 11;      # lowered via Eq (ident = 1 - eq)
+const OP_LT: i64 = 12;
+const OP_LE: i64 = 13;      # lowered via Lt (ident = 1 - gt-swapped)
+const OP_GT: i64 = 14;
+const OP_GE: i64 = 15;      # lowered via Gt (ident = 1 - lt-swapped)
+const OP_NOT: i64 = 16;     # bitwise not
+const OP_NEG: i64 = 17;     # two's complement negate
+const OP_COPY: i64 = 18;    # dst := src
+const OP_LOADI: i64 = 19;   # dst := imm
+const OP_CALL: i64 = 20;
+const OP_RET: i64 = 21;
+const OP_BR: i64 = 22;      # conditional branch: if a != 0 goto label b
+const OP_JMP: i64 = 23;
+const OP_LABEL: i64 = 24;
+const OP_LOAD: i64 = 25;    # dst := mem[a]
+const OP_STORE: i64 = 26;   # mem[a] := b
+const OP_COUNT: i64 = 27;
+
+fn op_name(op: i64) -> String {
+    let names = [
+        "add", "sub", "mul", "div", "mod",
+        "and", "or", "xor", "shl", "shr",
+        "eq", "ne", "lt", "le", "gt", "ge",
+        "not", "neg", "copy", "loadi",
+        "call", "ret", "br", "jmp", "label",
+        "load", "store",
+    ];
+    if op < 0 || op >= OP_COUNT { return "unknown"; }
+    return names[op];
+}
+
+fn op_from_name(name: String) -> i64 {
+    let names = [
+        "add", "sub", "mul", "div", "mod",
+        "and", "or", "xor", "shl", "shr",
+        "eq", "ne", "lt", "le", "gt", "ge",
+        "not", "neg", "copy", "loadi",
+        "call", "ret", "br", "jmp", "label",
+        "load", "store",
+    ];
+    let mut i: i64 = 0;
+    while i < OP_COUNT {
+        if names[i] == name { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Instructions and functions
+# ---------------------------------------------------------------------------
+
+# An IR instruction. `b`/`c` may be immediates or vregs depending on op;
+# use is_imm flags to disambiguate (caller-level discipline).
+struct Insn {
+    op: i64,
+    dst: i64,        # vreg id written, -1 if none
+    a: i64,          # first operand (vreg, imm, or label id)
+    b: i64,          # second operand (vreg or imm), -1 if none
+    is_b_imm: bool,  # true when b is an immediate
+}
+
+struct IRFunc {
+    name: String,
+    nparams: i64,
+    insns: Vec<Insn>,
+    nvregs: i64,
+}
+
+# ---------------------------------------------------------------------------
+# Constant folding (O1+): pure ops on two immediates
+# ---------------------------------------------------------------------------
+
+fn fold2(op: i64, a: i64, b: i64) -> Result<i64, String> {
+    if op == OP_ADD { return Ok(a + b); }
+    if op == OP_SUB { return Ok(a - b); }
+    if op == OP_MUL { return Ok(a * b); }
+    if op == OP_AND { return Ok(a & b); }
+    if op == OP_OR { return Ok(a | b); }
+    if op == OP_XOR { return Ok(a ^ b); }
+    if op == OP_EQ { return Ok(if a == b { 1 } else { 0 }); }
+    if op == OP_NE { return Ok(if a != b { 1 } else { 0 }); }
+    if op == OP_LT { return Ok(if a < b { 1 } else { 0 }); }
+    if op == OP_LE { return Ok(if a <= b { 1 } else { 0 }); }
+    if op == OP_GT { return Ok(if a > b { 1 } else { 0 }); }
+    if op == OP_GE { return Ok(if a >= b { 1 } else { 0 }); }
+    if op == OP_SHL {
+        if b < 0 || b > 63 { return Err("shift out of range"); }
+        return Ok(a << b);
+    }
+    if op == OP_SHR {
+        if b < 0 || b > 63 { return Err("shift out of range"); }
+        return Ok((a as u64 >> b) as i64);
+    }
+    if op == OP_DIV || op == OP_MOD {
+        if b == 0 { return Err("division by zero"); }
+        # truncating semantics: round toward zero
+        let q = (a as i128 / b as i128) as i64;
+        if op == OP_DIV { return Ok(q); }
+        return Ok(a - q * b);   # a = q*b + r with |r| < |b|
+    }
+    return Err("not foldable");
+}
+
+fn fold1(op: i64, a: i64) -> Result<i64, String> {
+    if op == OP_NEG { return Ok(-a); }
+    if op == OP_NOT { return Ok(!a); }
+    return Err("not foldable");
+}
+
+# Is this op a pure binary op safe to fold at compile time?
+fn is_foldable_binop(op: i64) -> bool {
+    if op >= OP_ADD && op <= OP_SHR { return true; }
+    if op >= OP_EQ && op <= OP_GE { return true; }
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# Constant folding pass
+# ---------------------------------------------------------------------------
+
+# Rewrites loadi+binop(loadi) pairs into a single loadi. Deterministic:
+# single forward sweep, only folds when both operands are immediates.
+fn pass_const_fold(f: &mut IRFunc) -> i64 {
+    # track last def of each vreg that was a pure loadi
+    let mut imm_defs = Vec::new();   # parallel: vreg -> imm, or not present
+    let mut vregs = Vec::new();
+    let mut imms = Vec::new();
+    let mut folded: i64 = 0;
+    let mut out = Vec::new();
+
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        let mut drop = false;
+
+        if ins.op == OP_LOADI {
+            vregs.push(ins.dst);
+            imms.push(ins.a);
+        }
+
+        # binary op with immediate b and constant a
+        if is_foldable_binop(ins.op) && ins.is_b_imm && !drop {
+            match lookup_imm(&vregs, &imms, ins.a) {
+                Some(av) => {
+                    match fold2(ins.op, av, ins.b) {
+                        Ok(v) => {
+                            out.push(Insn {
+                                op: OP_LOADI,
+                                dst: ins.dst,
+                                a: v,
+                                b: -1,
+                                is_b_imm: false,
+                            });
+                            vregs.push(ins.dst);
+                            imms.push(v);
+                            folded = folded + 1;
+                            drop = true;
+                        }
+                        Err(_) => {}   # div by zero etc: keep for runtime trap
+                    }
+                }
+                None => {}
+            }
+        }
+
+        # unary fold
+        if !drop && (ins.op == OP_NEG || ins.op == OP_NOT) {
+            match lookup_imm(&vregs, &imms, ins.a) {
+                Some(av) => {
+                    match fold1(ins.op, av) {
+                        Ok(v) => {
+                            out.push(Insn {
+                                op: OP_LOADI,
+                                dst: ins.dst,
+                                a: v,
+                                b: -1,
+                                is_b_imm: false,
+                            });
+                            vregs.push(ins.dst);
+                            imms.push(v);
+                            folded = folded + 1;
+                            drop = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if !drop { out.push(Insn { op: ins.op, dst: ins.dst, a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm }); }
+        i = i + 1;
+    }
+
+    f.insns = out;
+    return folded;
+}
+
+fn lookup_imm(vregs: &Vec<i64>, imms: &Vec<i64>, v: i64) -> Option<i64> {
+    # linear scan, deterministic (last def wins: scan backward)
+    let mut i = (vregs.len() as i64) - 1;
+    while i >= 0 {
+        if vregs[i] == v { return Some(imms[i]); }
+        i = i - 1;
+    }
+    return None;
+}
+
+# ---------------------------------------------------------------------------
+# Dead block elimination (O1+): strip labels never targeted
+# ---------------------------------------------------------------------------
+
+fn pass_dead_blocks(f: &mut IRFunc) -> i64 {
+    # collect targeted label ids from br/jmp
+    let mut targets = Vec::new();
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        if ins.op == OP_BR || ins.op == OP_JMP {
+            let mut seen = false;
+            let mut j: i64 = 0;
+            while j < (targets.len() as i64) {
+                if targets[j] == ins.a { seen = true; }
+                j = j + 1;
+            }
+            if !seen { targets.push(ins.a); }
+        }
+        i = i + 1;
+    }
+
+    let mut removed: i64 = 0;
+    let mut out = Vec::new();
+    i = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        if ins.op == OP_LABEL {
+            let mut targeted = false;
+            let mut j: i64 = 0;
+            while j < (targets.len() as i64) {
+                if targets[j] == ins.a { targeted = true; }
+                j = j + 1;
+            }
+            if !targeted {
+                removed = removed + 1;
+                i = i + 1;
+                continue;
+            }
+        }
+        out.push(Insn { op: ins.op, dst: ins.dst, a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm });
+        i = i + 1;
+    }
+    f.insns = out;
+    return removed;
+}
+
+# ---------------------------------------------------------------------------
+# Lowering: target-independent -> target-ready instruction sequences
+# ---------------------------------------------------------------------------
+
+# Rewrites ops backends cannot encode natively into equivalent sequences
+# of ops they can. Runs one deterministic forward sweep. Each rewrite
+# grows f.insns; the returned count is the number of rewrites.
+#
+#  mod a,b      -> q = a/b ; m = q*b ; m = a-m
+#  ne a,b       -> e = eq(a,b) ; ne = xor(e,1)
+#  le a,b       -> t = gt(b,a) ; le = xor(t,1)
+#  ge a,b       -> t = lt(b,a) ; ge = xor(t,1)
+#  neg a        -> n = xor(a,-1) ; n = add(n,1)     (two's complement)
+#  imm overflow -> loai hi; loai lo; add            (target imm range)
+fn pass_lower(f: &mut IRFunc, target: i64) -> Result<i64, String> {
+    let mut out = Vec::new();
+    let mut nvregs = f.nvregs;
+    let mut rewrites: i64 = 0;
+    let mut scratch: i64 = 0;
+
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        let op = ins.op;
+
+        # --- mod: dst = a - (a/b)*b ---
+        if op == OP_MOD {
+            let q = nvregs; nvregs = nvregs + 1;
+            let m = nvregs; nvregs = nvregs + 1;
+            out.push(Insn { op: OP_DIV,  dst: q,           a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm });
+            out.push(Insn { op: OP_MUL,  dst: m,           a: q,     b: ins.b, is_b_imm: ins.is_b_imm });
+            out.push(Insn { op: OP_SUB,  dst: ins.dst,     a: ins.a, b: m,     is_b_imm: false });
+            rewrites = rewrites + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # --- ne: dst = (a==b) ^ 1 ---
+        if op == OP_NE {
+            let e = nvregs; nvregs = nvregs + 1;
+            out.push(Insn { op: OP_EQ,  dst: e,       a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm });
+            out.push(Insn { op: OP_XOR, dst: ins.dst, a: e,     b: 1,     is_b_imm: true  });
+            rewrites = rewrites + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # --- le: dst = (b > a) ^ 1 ---
+        if op == OP_LE {
+            let t = nvregs; nvregs = nvregs + 1;
+            out.push(Insn { op: OP_GT,  dst: t,       a: ins.b, b: ins.a, is_b_imm: ins.is_b_imm });
+            out.push(Insn { op: OP_XOR, dst: ins.dst, a: t,     b: 1,     is_b_imm: true  });
+            rewrites = rewrites + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # --- ge: dst = (b < a) ^ 1 ---
+        if op == OP_GE {
+            let t = nvregs; nvregs = nvregs + 1;
+            out.push(Insn { op: OP_LT,  dst: t,       a: ins.b, b: ins.a, is_b_imm: ins.is_b_imm });
+            out.push(Insn { op: OP_XOR, dst: ins.dst, a: t,     b: 1,     is_b_imm: true  });
+            rewrites = rewrites + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # --- neg: dst = (a ^ -1) + 1 ---
+        if op == OP_NEG {
+            let n = nvregs; nvregs = nvregs + 1;
+            out.push(Insn { op: OP_XOR, dst: n,       a: ins.a, b: -1, is_b_imm: true });
+            out.push(Insn { op: OP_ADD, dst: ins.dst, a: n,     b: 1,  is_b_imm: true });
+            rewrites = rewrites + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # --- not: dst = a ^ -1 ---
+        if op == OP_NOT {
+            out.push(Insn { op: OP_XOR, dst: ins.dst, a: ins.a, b: -1, is_b_imm: true });
+            rewrites = rewrites + 1;
+            i = i + 1;
+            continue;
+        }
+
+        # --- immediate range: split oversized immediates via hi/lo pair ---
+        if op == OP_LOADI && ins.is_b_imm == false {
+            match imm_fits(target, ins.a) {
+                Ok(true) => {
+                    out.push(Insn { op: ins.op, dst: ins.dst, a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm });
+                }
+                Ok(false) => {
+                    # hi = a - lo where lo is the in-range fragment nearest a
+                    let lo = clamp_imm(target, ins.a);
+                    let hi = ins.a - lo;
+                    let hv = nvregs; nvregs = nvregs + 1;
+                    let lv = nvregs; nvregs = nvregs + 1;
+                    out.push(Insn { op: OP_LOADI, dst: hv,        a: hi, b: -1, is_b_imm: false });
+                    out.push(Insn { op: OP_LOADI, dst: lv,        a: lo, b: -1, is_b_imm: false });
+                    out.push(Insn { op: OP_ADD,   dst: ins.dst,   a: hv, b: lv, is_b_imm: false });
+                    rewrites = rewrites + 1;
+                }
+                Err(e) => { return Err(e); }
+            }
+            scratch = scratch + 1;
+            i = i + 1;
+            continue;
+        }
+
+        out.push(Insn { op: ins.op, dst: ins.dst, a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm });
+        i = i + 1;
+    }
+
+    f.insns = out;
+    f.nvregs = nvregs;
+    return Ok(rewrites);
+}
+
+# Largest in-range fragment of `v` for the target (deterministic clamp).
+fn clamp_imm(target: i64, v: i64) -> i64 {
+    match imm_fits(target, v) {
+        Ok(true) => { return v; }
+        _ => {}
+    }
+    if target == 1 {           # aarch64 imm12: 0..4095
+        let r = v % 4096;
+        let mut lo = r;
+        if lo < 0 { lo = lo + 4096; }
+        return lo;
+    }
+    if target == 3 {           # riscv32 imm12 signed
+        let r = v % 2048;
+        let mut lo = r;
+        if lo < -2048 { lo = lo + 2048; }
+        return lo;
+    }
+    return v;                  # x86_64 imm32 covers everything realistic
+}
+
+# ---------------------------------------------------------------------------
+# Register-pressure estimate (simple deterministic liveness bound)
+# ---------------------------------------------------------------------------
+
+# Upper bound on simultaneously live vregs: scan forward; a vreg is live
+# from its first def to its last use. Returns max overlap count.
+fn max_reg_pressure(f: &IRFunc) -> i64 {
+    # first def and last use per vreg
+    let mut defs = Vec::new();
+    let mut uses = Vec::new();
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        if ins.dst >= 0 {
+            record_range(&mut defs, &mut uses, ins.dst, i, true);
+        }
+        if ins.a >= 0 && !is_label_operand(ins.op) && !is_def_operand(ins.op) {
+            record_range(&mut defs, &mut uses, ins.a, i, false);
+        }
+        if ins.b >= 0 && ins.op != OP_LABEL && !is_def_operand(ins.op) {
+            record_range(&mut defs, &mut uses, ins.b, i, false);
+        }
+        i = i + 1;
+    }
+
+    # count max overlap with a sweep over event points
+    let mut events = Vec::new();   # (position, kind) kind: 0=def(+live), 1=use end(-live)
+    let mut d: i64 = 0;
+    while d < (defs.len() as i64) {
+        if uses.len() as i64 > d {
+            events.push((defs[d], 0));
+            events.push((uses[d], 1));
+        } else {
+            events.push((defs[d], 0));
+            events.push((defs[d] + 1, 1));
+        }
+        d = d + 1;
+    }
+    # deterministic sort: by position, then kind (end events first)
+    sort_events(&mut events);
+
+    let mut live: i64 = 0;
+    let mut max: i64 = 0;
+    let mut e: i64 = 0;
+    while e < (events.len() as i64) {
+        let (_, kind) = events[e];
+        if kind == 0 { live = live + 1; if live > max { max = live; } }
+        else { live = live - 1; }
+        e = e + 1;
+    }
+    return max;
+}
+
+fn record_range(defs: &mut Vec<i64>, uses: &mut Vec<i64>, v: i64, pos: i64, is_def: bool) {
+    # find existing slot for v
+    let mut idx: i64 = -1;
+    let mut i: i64 = 0;
+    while i < (defs.len() as i64) {
+        let _ = defs;
+        if i < (uses.len() as i64) && false { break; }
+        i = i + 1;
+    }
+    # simple append model: defs[v] first seen, uses[v] last seen
+    idx = -1;
+    let mut j: i64 = 0;
+    while j < (defs.len() as i64) {
+        if j < (defs.len() as i64) && defs[j] == -2 { }  # placeholder
+        j = j + 1;
+    }
+    let _ = idx;
+    # vectors are parallel-indexed by v (dense vreg ids)
+    while (defs.len() as i64) <= v { defs.push(-1); uses.push(-1); }
+    if is_def {
+        if defs[v] < 0 { defs[v] = pos; }
+        if uses[v] < pos { uses[v] = pos; }   # def also counts as use
+    } else {
+        if uses[v] < pos { uses[v] = pos; }
+    }
+}
+
+fn is_label_operand(op: i64) -> bool {
+    return op == OP_LABEL || op == OP_BR || op == OP_JMP;
+}
+
+fn is_def_operand(op: i64) -> bool {
+    return op == OP_CALL || op == OP_RET;   # a/b carry callee/retval, not vregs
+}
+
+# Stable event sort: position asc, then kind (1 before 0 at same position
+# would free registers first; we use 1-before-0 for tightness).
+fn sort_events(events: &mut Vec<(i64, i64)>) {
+    let n = events.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let mut j: i64 = 0;
+        while j < n - 1 - i {
+            let (p1, k1) = events[j];
+            let (p2, k2) = events[j + 1];
+            let swap = if p1 > p2 { true }
+                       else if p1 < p2 { false }
+                       else { k1 < k2 };   # ends (1) before starts (0)
+            if swap {
+                events[j] = (p2, k2);
+                events[j + 1] = (p1, k1);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Pipeline driver
+# ---------------------------------------------------------------------------
+
+struct CompileResult {
+    func: IRFunc,
+    folded: i64,
+    dead_blocks: i64,
+    lowered: i64,
+    pressure: i64,
+}
+
+# Full deterministic pipeline for one function at a given opt level.
+# target: 1 = x86_64, 2 = aarch64, 3 = riscv32 (matches lang::target ids).
+fn compile_fn(f: &mut IRFunc, opt: i64, target: i64) -> Result<CompileResult, String> {
+    if opt < 0 || opt > 2 { return Err("invalid opt level"); }
+    if target < 1 || target > 3 { return Err("unknown target"); }
+
+    let mut folded: i64 = 0;
+    let mut dead: i64 = 0;
+    if opt >= 1 {
+        folded = pass_const_fold(f);
+        dead = pass_dead_blocks(f);
+    }
+    let lowered = pass_lower(f, target)?;
+    let pressure = max_reg_pressure(f);
+
+    return Ok(CompileResult {
+        func: IRFunc { name: f.name.clone(), nparams: f.nparams, insns: Vec::new(), nvregs: f.nvregs },
+        folded: folded,
+        dead_blocks: dead,
+        lowered: lowered,
+        pressure: pressure,
+    });
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn mk(op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) -> Insn {
+    return Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm };
+}
+
+fn run_compile_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # op table round-trip
+    let mut op: i64 = 0;
+    while op < OP_COUNT {
+        if op_from_name(op_name(op)) != op { fails = fails + 1; }
+        op = op + 1;
+    }
+    if op_from_name("nope") != -1 { fails = fails + 1; }
+    if op_name(99) != "unknown" { fails = fails + 1; }
+
+    # folding
+    match fold2(OP_ADD, 3, 4) { Ok(v) => { if v != 7 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold2(OP_MOD, 10, 3) { Ok(v) => { if v != 1 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold2(OP_MOD, -10, 3) { Ok(v) => { if v != -1 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold2(OP_DIV, -10, 3) { Ok(v) => { if v != -3 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold2(OP_DIV, 5, 0) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+    match fold2(OP_NE, 2, 2) { Ok(v) => { if v != 0 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold2(OP_LE, 2, 2) { Ok(v) => { if v != 1 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold2(OP_GE, 1, 2) { Ok(v) => { if v != 0 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold1(OP_NEG, 5) { Ok(v) => { if v != -5 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match fold1(OP_NOT, 0) { Ok(v) => { if v != -1 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+
+    # const fold pass: loadi 6; loadi 7; add v2 = v0, 7
+    let mut f = IRFunc {
+        name: "t".to_string(),
+        nparams: 0,
+        insns: Vec::new(),
+        nvregs: 3,
+    };
+    f.insns.push(mk(OP_LOADI, 0, 6, -1, false));
+    f.insns.push(mk(OP_ADD, 1, 0, 7, true));
+    f.insns.push(mk(OP_ADD, 2, 0, 1, false));
+    let folded = pass_const_fold(&mut f);
+    if folded != 1 { fails = fails + 1; }
+    if (f.insns.len() as i64) != 2 { fails = fails + 1; }   # loadi 13; add v2=v0,v1
+    match lookup_imm(&vec_from_range(0, 1), &vec_from_range(6, 7), 0) {
+        Some(v) => { if v != 6 { fails = fails + 1; } }
+        None => { fails = fails + 1; }
+    }
+
+    # lowering: mod expands to 3 insns; ge expands to 2
+    let mut g = IRFunc { name: "g".to_string(), nparams: 2, insns: Vec::new(), nvregs: 3 };
+    g.insns.push(mk(OP_MOD, 2, 0, 1, false));
+    g.insns.push(mk(OP_GE, 2, 0, 1, false));
+    g.insns.push(mk(OP_NE, 2, 0, 1, false));
+    g.insns.push(mk(OP_LE, 2, 0, 1, false));
+    g.insns.push(mk(OP_NEG, 2, 0, -1, false));
+    g.insns.push(mk(OP_NOT, 2, 0, -1, false));
+    match pass_lower(&mut g, 1) {
+        Ok(n) => {
+            if n != 6 { fails = fails + 1; }
+            if (g.insns.len() as i64) != (3 + 2 + 2 + 2 + 2 + 1) { fails = fails + 1; }
+            if g.nvregs < 3 + 6 { fails = fails + 1; }   # scratch vregs allocated
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # immediate splitting for aarch64 (imm12): 100000 = 100000%4096 lo + hi
+    let mut h = IRFunc { name: "h".to_string(), nparams: 0, insns: Vec::new(), nvregs: 1 };
+    h.insns.push(mk(OP_LOADI, 0, 100000, -1, false));
+    match pass_lower(&mut h, 2) {
+        Ok(n) => {
+            if n != 1 { fails = fails + 1; }
+            if (h.insns.len() as i64) != 3 { fails = fails + 1; }
+            # reconstruct: hi + lo == 100000
+            let hi = h.insns[0].a;
+            let lo = h.insns[1].a;
+            if hi + lo != 100000 { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    if clamp_imm(2, 100000) != 100000 % 4096 { fails = fails + 1; }
+
+    # dead block elimination
+    let mut d = IRFunc { name: "d".to_string(), nparams: 0, insns: Vec::new(), nvregs: 0 };
+    d.insns.push(mk(OP_JMP, -1, 0, -1, false));
+    d.insns.push(mk(OP_LABEL, -1, 0, -1, false));
+    d.insns.push(mk(OP_LABEL, -1, 1, -1, false));   # never targeted
+    d.insns.push(mk(OP_RET, 0, -1, -1, false));
+    let removed = pass_dead_blocks(&mut d);
+    if removed != 1 { fails = fails + 1; }
+    if (d.insns.len() as i64) != 3 { fails = fails + 1; }
+
+    # register pressure
+    let mut p = IRFunc { name: "p".to_string(), nparams: 0, insns: Vec::new(), nvregs: 3 };
+    p.insns.push(mk(OP_LOADI, 0, 1, -1, false));
+    p.insns.push(mk(OP_LOADI, 1, 2, -1, false));
+    p.insns.push(mk(OP_ADD, 2, 0, 1, false));
+    p.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let pr = max_reg_pressure(&p);
+    if pr != 2 { fails = fails + 1; }
+
+    # full pipeline at O0 and O2
+    let mut c = IRFunc { name: "c".to_string(), nparams: 1, insns: Vec::new(), nvregs: 4 };
+    c.insns.push(mk(OP_LOADI, 1, 10, -1, false));
+    c.insns.push(mk(OP_MOD, 2, 0, 1, false));
+    c.insns.push(mk(OP_GE, 3, 2, 1, false));
+    c.insns.push(mk(OP_RET, 3, -1, -1, false));
+    match compile_fn(&mut c, 2, 3) {
+        Ok(r) => {
+            if r.lowered < 2 { fails = fails + 1; }
+            if r.pressure < 1 { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match compile_fn(&mut c, 0, 1) {
+        Ok(r) => { if r.folded != 0 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match compile_fn(&mut c, 5, 1) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+    match compile_fn(&mut c, 1, 9) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+
+    return fails;
+}
+
+fn vec_from_range(a: i64, b: i64) -> Vec<i64> {
+    let mut v = Vec::new();
+    let mut i = a;
+    while i <= b { v.push(i); i = i + 1; }
+    return v;
+}
