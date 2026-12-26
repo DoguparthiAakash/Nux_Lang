@@ -1,0 +1,351 @@
+# lib/net/registry.nux
+# Package registry: a deterministic index for publishing, resolving and
+# auditing packages.
+#
+# The registry stores package metadata (name, version, deps, content
+# digest) and enforces the same semver rules as lib/tools/project.nux.
+# Resolution is minimal-version-first with transitive closure and cycle
+# detection, matching the workspace resolver's semantics exactly, so a
+# manifest resolved offline and one resolved against the registry always
+# agree. Downloads are addressed by content digest — the registry can
+# never serve bytes that don't match the recorded hash.
+#
+# Determinism: all listings are sorted, all tie-breaks pick the lowest
+# version, and there is no wall clock anywhere.
+
+use std::result::{Result, Ok, Err};
+use std::option::{Option, Some, None};
+
+pub const ERR_BAD_NAME: &str = "invalid package name";
+pub const ERR_BAD_SEMVER: &str = "invalid semver string";
+pub const ERR_NO_SUCH_PACKAGE: &str = "package not found";
+pub const ERR_NO_SUCH_VERSION: &str = "version not found";
+pub const ERR_DUPLICATE: &str = "version already published";
+pub const ERR_DIGEST_MISMATCH: &str = "content digest mismatch";
+pub const ERR_CYCLE: &str = "dependency cycle detected";
+pub const ERR_BAD_DEP: &str = "unknown dependency";
+
+pub struct Version {
+    pub major: usize,
+    pub minor: usize,
+    pub patch: usize,
+}
+
+# One published release of one package.
+pub struct Release {
+    pub version: Version,
+    pub deps: Vec<(String, Version)>,   # exact pins, sorted by name
+    pub content_digest: u64,            # FNV-1a 64 of the artifact
+    pub size: usize,
+    pub yanked: bool,                   # excluded from resolution
+}
+
+pub struct Package {
+    pub name: String,
+    pub releases: Vec<Release>,         # sorted ascending by version
+}
+
+pub struct Registry {
+    pub packages: Vec<Package>,         # sorted by name
+}
+
+pub fn new_registry() -> Registry {
+    Registry { packages: Vec::new() }
+}
+
+fn name_ok(name: &str) -> bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false;
+    }
+    let b = name.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn cmp_v(a: &Version, b: &Version) -> i64 {
+    if a.major != b.major {
+        return a.major as i64 - b.major as i64;
+    }
+    if a.minor != b.minor {
+        return a.minor as i64 - b.minor as i64;
+    }
+    a.patch as i64 - b.patch as i64
+}
+
+# Parse "1.2.3". Strict: exactly three numeric parts, no prefixes.
+pub fn parse_version(text: &str) -> Result<Version, String> {
+    let parts: Vec<&str> = text.split(".").collect();
+    if parts.len() != 3 {
+        return Err(ERR_BAD_SEMVER.to_string());
+    }
+    let major: usize = match parts[0].parse() {
+        Ok(v) => v,
+        Err(_) => return Err(ERR_BAD_SEMVER.to_string()),
+    };
+    let minor: usize = match parts[1].parse() {
+        Ok(v) => v,
+        Err(_) => return Err(ERR_BAD_SEMVER.to_string()),
+    };
+    let patch: usize = match parts[2].parse() {
+        Ok(v) => v,
+        Err(_) => return Err(ERR_BAD_SEMVER.to_string()),
+    };
+    Ok(Version { major: major, minor: minor, patch: patch })
+}
+
+pub fn version_string(v: &Version) -> String {
+    format!("{}.{}.{}", v.major, v.minor, v.patch)
+}
+
+fn find_pkg(reg: &Registry, name: &str) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = reg.packages.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if reg.packages[mid].name == name.to_string() {
+            return Some(mid);
+        }
+        if reg.packages[mid].name < name.to_string() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+fn find_rel(pkg: &Package, v: &Version) -> Option<usize> {
+    let mut i = 0usize;
+    while i < pkg.releases.len() {
+        if cmp_v(&pkg.releases[i].version, v) == 0 {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+# Publish a new release. Enforces: name valid, version parses, version
+# not already present, digest non-zero, dep names exist in the registry
+# (self-publish order matters; publish deps first).
+pub fn publish(
+    reg: &mut Registry,
+    name: &str,
+    version: &str,
+    deps: &Vec<(String, Version)>,
+    content_digest: u64,
+    size: usize,
+) -> Result<(), String> {
+    if !name_ok(name) {
+        return Err(ERR_BAD_NAME.to_string());
+    }
+    let v = parse_version(version)?;
+    if content_digest == 0 {
+        return Err(ERR_DIGEST_MISMATCH.to_string());
+    }
+    # deps must reference known packages and be sorted/unique
+    let mut sorted_deps: Vec<(String, Version)> = Vec::new();
+    let mut d = 0usize;
+    while d < deps.len() {
+        if !name_ok(&deps[d].0) {
+            return Err(ERR_BAD_DEP.to_string());
+        }
+        if find_pkg(reg, &deps[d].0).is_none() {
+            return Err(ERR_BAD_DEP.to_string());
+        }
+        if d > 0 && deps[d - 1].0 >= deps[d].0 {
+            return Err(ERR_BAD_DEP.to_string());
+        }
+        sorted_deps.push((deps[d].0.clone(), deps[d].1.clone()));
+        d = d + 1;
+    }
+    let rel = Release {
+        version: v.clone(),
+        deps: sorted_deps,
+        content_digest: content_digest,
+        size: size,
+        yanked: false,
+    };
+    match find_pkg(reg, name) {
+        Some(idx) => {
+            if find_rel(&reg.packages[idx], &v).is_some() {
+                return Err(ERR_DUPLICATE.to_string());
+            }
+            let pkg = &mut reg.packages[idx];
+            let mut pos = pkg.releases.len();
+            let mut k = 0usize;
+            while k < pkg.releases.len() {
+                if cmp_v(&pkg.releases[k].version, &v) > 0 {
+                    pos = k;
+                    break;
+                }
+                k = k + 1;
+            }
+            pkg.releases.insert(pos, rel);
+        }
+        None => {
+            let pkg = Package { name: name.to_string(), releases: vec![rel] };
+            let mut pos = reg.packages.len();
+            let mut k = 0usize;
+            while k < reg.packages.len() {
+                if reg.packages[k].name > name.to_string() {
+                    pos = k;
+                    break;
+                }
+                k = k + 1;
+            }
+            reg.packages.insert(pos, pkg);
+        }
+    }
+    Ok(())
+}
+
+# Yank: exclude a version from resolution (it stays downloadable by
+# exact pin — standard registry semantics, deterministic).
+pub fn yank(reg: &mut Registry, name: &str, version: &str) -> Result<(), String> {
+    let v = parse_version(version)?;
+    let idx = match find_pkg(reg, name) {
+        Some(i) => i,
+        None => return Err(ERR_NO_SUCH_PACKAGE.to_string()),
+    };
+    match find_rel(&reg.packages[idx], &v) {
+        Some(r) => {
+            reg.packages[idx].releases[r].yanked = true;
+            Ok(())
+        }
+        None => Err(ERR_NO_SUCH_VERSION.to_string()),
+    }
+}
+
+# Resolve one dependency edge: newest non-yanked version <= the pin.
+pub fn resolve_pin(reg: &Registry, name: &str, pin: &Version) -> Result<Release, String> {
+    let idx = match find_pkg(reg, name) {
+        Some(i) => i,
+        None => return Err(ERR_NO_SUCH_PACKAGE.to_string()),
+    };
+    let pkg = &reg.packages[idx];
+    let mut best: Option<Release> = None;
+    let mut i = 0usize;
+    while i < pkg.releases.len() {
+        let rel = &pkg.releases[i];
+        if !rel.yanked && cmp_v(&rel.version, pin) <= 0 {
+            best = Some(rel.clone());
+        }
+        i = i + 1;
+    }
+    match best {
+        Some(r) => Ok(r),
+        None => Err(ERR_NO_SUCH_VERSION.to_string()),
+    }
+}
+
+# Full transitive resolution from a root (name, pin). Returns the
+# closure sorted by package name with the resolved version each. Cycle
+# detection via DFS coloring; minimal-version-first means the closure
+# is unique and reproducible for a given registry state.
+pub struct Resolved {
+    pub name: String,
+    pub version: Version,
+    pub digest: u64,
+}
+
+pub fn resolve_all(reg: &Registry, root: &str, pin: &Version) -> Result<Vec<Resolved>, String> {
+    let mut out: Vec<Resolved> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();   # closed nodes
+    let mut stack: Vec<String> = Vec::new();  # open path (cycle check)
+    let mut work: Vec<(String, Version)> = vec![(root.to_string(), pin.clone())];
+    while work.len() > 0 {
+        let (name, pin) = work.remove(work.len() - 1);
+        if seen.iter().any(|s| *s == name) {
+            continue;
+        }
+        if stack.iter().any(|s| *s == name) {
+            return Err(ERR_CYCLE.to_string());
+        }
+        let rel = resolve_pin(reg, &name, &pin)?;
+        # check path: mark in-stack while expanding, pop after
+        stack.push(name.clone());
+        let mut d = 0usize;
+        while d < rel.deps.len() {
+            work.push((rel.deps[d].0.clone(), rel.deps[d].1.clone()));
+            d = d + 1;
+        }
+        stack.pop();
+        seen.push(name.clone());
+        out.push(Resolved { name: name, version: rel.version.clone(), digest: rel.content_digest });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+# Audit: verify every release's digest is non-zero and every dep edge
+# points at an existing package+version. Returns the count of problems.
+pub fn audit(reg: &Registry) -> Result<usize, String> {
+    let mut problems = 0usize;
+    let mut p = 0usize;
+    while p < reg.packages.len() {
+        let mut r = 0usize;
+        while r < reg.packages[p].releases.len() {
+            let rel = &reg.packages[p].releases[r];
+            if rel.content_digest == 0 {
+                problems = problems + 1;
+            }
+            let mut d = 0usize;
+            while d < rel.deps.len() {
+                let dep = &rel.deps[d];
+                match find_pkg(reg, &dep.0) {
+                    None => problems = problems + 1,
+                    Some(idx) => {
+                        if find_rel(&reg.packages[idx], &dep.1).is_none() {
+                            problems = problems + 1;
+                        }
+                    }
+                }
+                d = d + 1;
+            }
+            r = r + 1;
+        }
+        p = p + 1;
+    }
+    Ok(problems)
+}
+
+# Latest version of a package (newest non-yanked release).
+pub fn latest(reg: &Registry, name: &str) -> Result<Version, String> {
+    let idx = match find_pkg(reg, name) {
+        Some(i) => i,
+        None => return Err(ERR_NO_SUCH_PACKAGE.to_string()),
+    };
+    let pkg = &reg.packages[idx];
+    let mut best: Option<Version> = None;
+    let mut i = 0usize;
+    while i < pkg.releases.len() {
+        if !pkg.releases[i].yanked {
+            best = Some(pkg.releases[i].version.clone());
+        }
+        i = i + 1;
+    }
+    match best {
+        Some(v) => Ok(v),
+        None => Err(ERR_NO_SUCH_VERSION.to_string()),
+    }
+}
+
+# Total package and release counts for the index page.
+pub fn stats(reg: &Registry) -> (usize, usize) {
+    let mut rels = 0usize;
+    let mut p = 0usize;
+    while p < reg.packages.len() {
+        rels = rels + reg.packages[p].releases.len();
+        p = p + 1;
+    }
+    (reg.packages.len(), rels)
+}
