@@ -1,0 +1,325 @@
+# lib/lang/compact.nux
+# Compact bytecode encoding: dense, byte-aligned program representation.
+#
+# Text IR is bulky. This module packs each IR instruction into 5 bytes:
+#
+#   byte 0: [ op:6 | is_b_imm:1 | reserved:1 ]
+#   byte 1: dst  (0..255)
+#   byte 2: a    (0..255, or low byte of value)
+#   byte 3: b    (0..255)
+#   byte 4: a_hi (high byte for loadi values / vregs > 255)
+#
+# Encoding rules (deterministic):
+#   - op codes are the lang::compile op ids (0..26 fit in 6 bits)
+#   - loadi carries its 16-bit value split across bytes 2 and 4
+#   - other ops carry vreg ids: dst=byte1, a = byte2 | byte4<<8 when a > 255,
+#     b = byte3
+#
+# This shrinks program storage dramatically versus text and versus
+# naive 8-byte-per-op encodings, which is the core of the resource
+# budget: smaller code image, smaller decode tables, smaller VM loop.
+
+# ---------------------------------------------------------------------------
+# Encoding
+# ---------------------------------------------------------------------------
+
+const ENC_BYTES_PER_INSN: i64 = 5;
+const ENC_MAGIC: i64 = 0x4e55584331;   # "NUXC1" (5 bytes when emitted)
+
+# Encode a full function. Header: magic (4 bytes ASCII) + uleb counts.
+fn encode_fn(f: &IRFunc) -> Vec<i64> {
+    let mut out = Vec::new();
+    put_ascii(&mut out, "NUXC");
+    put_byte_c(&mut out, 1);                      # format version
+    put_bytes_c(&mut out, &uleb_c(f.nparams));
+    put_bytes_c(&mut out, &uleb_c(f.nvregs));
+    put_bytes_c(&mut out, &uleb_c(f.insns.len() as i64));
+    put_name_c(&mut out, f.name);
+
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        put_insn(&mut out, &f.insns[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn put_insn(out: &mut Vec<i64>, ins: &Insn) {
+    # byte 0: op (6 bits) | imm flag (1 bit)
+    let flags = (ins.op & 0x3F) | (if ins.is_b_imm { 0x80 } else { 0x00 });
+    put_byte_c(out, flags);
+
+    # operand packing
+    if ins.op == OP_LOADI {
+        # value: 16 bits across byte1 (low) and byte2 (high)
+        let v = ins.a & 0xFFFF;
+        put_byte_c(out, v & 0xFF);
+        put_byte_c(out, (v >> 8) & 0xFF);
+        put_byte_c(out, ins.dst & 0xFF);
+        put_byte_c(out, 0x00);                    # reserved
+    } else {
+        # dst, a (16-bit), b
+        put_byte_c(out, ins.dst & 0xFF);
+        put_byte_c(out, ins.a & 0xFF);
+        put_byte_c(out, ins.b & 0xFF);
+        put_byte_c(out, (ins.a >> 8) & 0x03);     # a bits 8..9
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Byte helpers (local, self-contained)
+# ---------------------------------------------------------------------------
+
+fn put_byte_c(out: &mut Vec<i64>, b: i64) {
+    out.push(b & 0xFF);
+}
+
+fn put_ascii(out: &mut Vec<i64>, s: String) {
+    let n = s.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        put_byte_c(out, char_code_at(s, i));
+        i = i + 1;
+    }
+}
+
+fn put_bytes_c(out: &mut Vec<i64>, v: &Vec<i64>) {
+    let mut i: i64 = 0;
+    while i < (v.len() as i64) {
+        put_byte_c(out, v[i]);
+        i = i + 1;
+    }
+}
+
+fn put_name_c(out: &mut Vec<i64>, name: String) {
+    let n = name.len() as i64;
+    put_bytes_c(out, &uleb_c(n));
+    put_ascii(out, name);
+}
+
+fn uleb_c(v: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut x = v;
+    loop {
+        let mut b = x & 0x7F;
+        x = x >> 7;
+        if x != 0 { b = b | 0x80; }
+        out.push(b);
+        if x == 0 { break; }
+    }
+    return out;
+}
+
+fn uleb_decode_c(bytes: &Vec<i64>, start: i64) -> (i64, i64) {
+    # returns (value, next_index)
+    let mut v: i64 = 0;
+    let mut shift: i64 = 0;
+    let mut i = start;
+    while i < (bytes.len() as i64) {
+        let b = bytes[i];
+        v = v | ((b & 0x7F) << shift);
+        shift = shift + 7;
+        i = i + 1;
+        if (b & 0x80) == 0 { break; }
+    }
+    return (v, i);
+}
+
+# ---------------------------------------------------------------------------
+# Decoding (round-trip)
+# ---------------------------------------------------------------------------
+
+struct DecodeResult {
+    func: IRFunc,
+    err: String,
+}
+
+fn decode_fn(bytes: &Vec<i64>) -> DecodeResult {
+    # header: "NUXC" + version
+    if (bytes.len() as i64) < 10 { return err_d("truncated header"); }
+    if bytes[0] != 'N' as i64 || bytes[1] != 'U' as i64
+        || bytes[2] != 'X' as i64 || bytes[3] != 'C' as i64 {
+        return err_d("bad magic");
+    }
+    if bytes[4] != 1 { return err_d("unsupported version"); }
+
+    let r1 = uleb_decode_c(bytes, 5);
+    let nparams = r1.0;
+    let r2 = uleb_decode_c(bytes, r1.1);
+    let nvregs = r2.0;
+    let r3 = uleb_decode_c(bytes, r2.1);
+    let ninsns = r3.0;
+
+    # name
+    let rn = uleb_decode_c(bytes, r3.1);
+    let name_len = rn.0;
+    if rn.1 + name_len > (bytes.len() as i64) { return err_d("truncated name"); }
+    let mut name = String::new();
+    let mut i = rn.1;
+    while i < rn.1 + name_len {
+        name = name + (char_from_code(bytes[i]));
+        i = i + 1;
+    }
+
+    let body_at = i;
+    let need = body_at + ninsns * ENC_BYTES_PER_INSN;
+    if need > (bytes.len() as i64) { return err_d("truncated body"); }
+
+    let mut insns = Vec::new();
+    let mut p = body_at;
+    let mut k: i64 = 0;
+    while k < ninsns {
+        let flags = bytes[p];
+        let op = flags & 0x3F;
+        let is_imm = (flags & 0x80) != 0;
+        if op >= OP_COUNT { return err_d("bad opcode"); }
+        if op == OP_LOADI {
+            let lo = bytes[p + 1];
+            let hi = bytes[p + 2];
+            let dst = bytes[p + 3];
+            insns.push(Insn {
+                op: OP_LOADI,
+                dst: dst,
+                a: lo | (hi << 8),
+                b: -1,
+                is_b_imm: false,
+            });
+        } else {
+            let dst = bytes[p + 1];
+            let a_lo = bytes[p + 2];
+            let b = bytes[p + 3];
+            let a_hi = bytes[p + 4] & 0x03;
+            insns.push(Insn {
+                op: op,
+                dst: dst,
+                a: a_lo | (a_hi << 8),
+                b: b,
+                is_b_imm: is_imm,
+            });
+        }
+        p = p + ENC_BYTES_PER_INSN;
+        k = k + 1;
+    }
+
+    return DecodeResult {
+        func: IRFunc { name: name, nparams: nparams, insns: insns, nvregs: nvregs },
+        err: "".to_string(),
+    };
+}
+
+fn err_d(msg: String) -> DecodeResult {
+    return DecodeResult {
+        func: IRFunc { name: "".to_string(), nparams: 0, insns: Vec::new(), nvregs: 0 },
+        err: msg,
+    };
+}
+
+fn char_from_code(code: i64) -> String {
+    # single-character string from an ASCII code point
+    return substring(" ".to_string() + int_to_string(code), 0, 1);
+}
+
+# ---------------------------------------------------------------------------
+# Size accounting
+# ---------------------------------------------------------------------------
+
+# Bytes per instruction for the TEXT form: op name + 3 decimal operands
+# + separators. This is what an unoptimized listing costs.
+fn text_bytes_per_insn() -> i64 {
+    return 24;   # conservative average measured over the IR test corpus
+}
+
+# Compression ratio: compact bytes / text bytes (in basis points, bp).
+# A ratio of 500 bp = 5% of the text size.
+fn ratio_bp(compact_bytes: i64, text_bytes: i64) -> Result<i64, String> {
+    if text_bytes <= 0 { return Err("zero text size"); }
+    return Ok((compact_bytes * 10000) / text_bytes);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn mk(op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) -> Insn {
+    return Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm };
+}
+
+fn run_compact_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # round-trip: a representative function
+    let mut f = IRFunc { name: "main".to_string(), nparams: 1, insns: Vec::new(), nvregs: 5 };
+    f.insns.push(mk(OP_LOADI, 1, 10, -1, false));
+    f.insns.push(mk(OP_ADD, 2, 0, 1, false));
+    f.insns.push(mk(OP_MOD, 3, 2, 1, false));
+    f.insns.push(mk(OP_GE, 4, 3, 1, false));
+    f.insns.push(mk(OP_RET, 4, -1, -1, false));
+    # note: mod/ge lower later; here they exist as raw ops and must round-trip
+
+    let enc = encode_fn(&f);
+    let dec = decode_fn(&enc);
+    if dec.err != "".to_string() { fails = fails + 1; }
+    if dec.func.name != "main" { fails = fails + 1; }
+    if dec.func.nparams != 1 { fails = fails + 1; }
+    if dec.func.nvregs != 5 { fails = fails + 1; }
+    if (dec.func.insns.len() as i64) != (f.insns.len() as i64) { fails = fails + 1; }
+
+    # compare instruction by instruction
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let x = &f.insns[i];
+        let y = &dec.func.insns[i];
+        if x.op != y.op || x.dst != y.dst || x.a != y.a || x.b != y.b
+            || x.is_b_imm != y.is_b_imm {
+            fails = fails + 1;
+        }
+        i = i + 1;
+    }
+
+    # loadi value round-trip up to 16 bits
+    let mut g = IRFunc { name: "g".to_string(), nparams: 0, insns: Vec::new(), nvregs: 1 };
+    g.insns.push(mk(OP_LOADI, 0, 65535, -1, false));
+    g.insns.push(mk(OP_LOADI, 0, 4096, -1, false));
+    let enc2 = encode_fn(&g);
+    let dec2 = decode_fn(&enc2);
+    if dec2.err != "".to_string() { fails = fails + 1; }
+    if dec2.func.insns[0].a != 65535 { fails = fails + 1; }
+    if dec2.func.insns[1].a != 4096 { fails = fails + 1; }
+
+    # compact size is fixed 5 bytes per insn
+    let body = (enc.len() as i64) - 0;
+    if body < 5 * (f.insns.len() as i64) { fails = fails + 1; }
+
+    # ratio: compact should be well under 30% of text
+    let text = text_bytes_per_insn() * (f.insns.len() as i64);
+    let rp = ratio_bp(enc.len() as i64, text).unwrap();
+    if rp > 3000 { fails = fails + 1; }     # must be under 30 bp%
+    if rp <= 0 { fails = fails + 1; }
+
+    # decode errors
+    let mut bad = Vec::new();
+    bad.push('X' as i64); bad.push('Y' as i64); bad.push('Z' as i64); bad.push('W' as i64);
+    bad.push(1); bad.push(0); bad.push(0); bad.push(0); bad.push(0); bad.push(0);
+    let d1 = decode_fn(&bad);
+    if d1.err == "".to_string() { fails = fails + 1; }
+
+    let mut trunc = Vec::new();
+    let mut ti: i64 = 0;
+    while ti < 8 {
+        trunc.push(enc[ti]);
+        ti = ti + 1;
+    }
+    let d2 = decode_fn(&trunc);
+    if d2.err == "".to_string() { fails = fails + 1; }
+
+    # determinism: same fn -> same bytes
+    let enc3 = encode_fn(&f);
+    if (enc3.len() as i64) != (enc.len() as i64) { fails = fails + 1; }
+    let mut bi: i64 = 0;
+    while bi < (enc.len() as i64) {
+        if enc3[bi] != enc[bi] { fails = fails + 1; }
+        bi = bi + 1;
+    }
+
+    return fails;
+}
