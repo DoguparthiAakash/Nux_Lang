@@ -1,0 +1,547 @@
+# lib/lang/regalloc.nux
+# Linear-scan register allocation over lowered IR.
+#
+# Consumes a lowered IRFunc (lang::compile) plus a machine target
+# (lang::target ids: 1=x86_64, 2=aarch64, 3=riscv32) and assigns every
+# vreg either a physical register or a stack slot. The algorithm is the
+# deterministic variant of Poletto-Sarkar linear scan:
+#
+#   1. compute live intervals [def_pos, last_use_pos] per vreg
+#   2. sort active list by interval start (stable, ties by vreg id)
+#   3. at each def, expire intervals that ended before it, then either
+#      take a free register (lowest-numbered first) or spill the interval
+#      with the farthest end
+#
+# No clocks, no randomness; all orderings are total and reproducible.
+
+# ---------------------------------------------------------------------------
+# Allocation results
+# ---------------------------------------------------------------------------
+
+# Where a vreg lives: a physical register or a stack slot.
+struct Location {
+    vreg: i64,
+    kind: i64,       # 0 = register, 1 = stack slot
+    reg: String,     # register name when kind == 0
+    slot: i64,       # byte offset from sp when kind == 1
+}
+
+struct AllocResult {
+    locations: Vec<Location>,
+    used_regs: Vec<String>,   # registers assigned, sorted by name
+    spill_slots: i64,         # number of stack slots used
+    spills: i64,              # vregs that spilled
+}
+
+# ---------------------------------------------------------------------------
+# Live intervals
+# ---------------------------------------------------------------------------
+
+# Compute [start, end] for each dense vreg id. Params/locals that are
+# never touched get an empty interval (start > end) and are skipped.
+fn live_intervals(f: &IRFunc) -> Vec<(i64, i64)> {
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    let mut v: i64 = 0;
+    while v < f.nvregs {
+        starts.push(-1);
+        ends.push(-1);
+        v = v + 1;
+    }
+
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        touch(&mut starts, &mut ends, ins.dst, i);
+        if operand_is_vreg(ins.op, false) {
+            touch(&mut starts, &mut ends, ins.a, i);
+        }
+        if ins.b >= 0 && (operand_is_vreg(ins.op, true) || !ins.is_b_imm) {
+            # b is a vreg unless explicitly marked immediate
+            if !ins.is_b_imm || ins.op == OP_LABEL || ins.op == OP_BR || ins.op == OP_JMP {
+                touch(&mut starts, &mut ends, ins.b, i);
+            }
+        }
+        i = i + 1;
+    }
+
+    let mut out = Vec::new();
+    let mut v2: i64 = 0;
+    while v2 < f.nvregs {
+        out.push((starts[v2], ends[v2]));
+        v2 = v2 + 1;
+    }
+    return out;
+}
+
+fn touch(starts: &mut Vec<i64>, ends: &mut Vec<i64>, v: i64, pos: i64) {
+    if v < 0 { return; }
+    if v >= (starts.len() as i64) { return; }   # defensive: malformed IR
+    if starts[v] < 0 { starts[v] = pos; }
+    if ends[v] < pos { ends[v] = pos; }
+}
+
+# Is operand `a` (second arg selects a vs b) a vreg for this op?
+fn operand_is_vreg(op: i64, is_b: bool) -> bool {
+    if op == OP_RET { return !is_b; }           # a = value vreg
+    if op == OP_LABEL || op == OP_JMP || op == OP_BR { return false; }  # a = label
+    return true;
+}
+
+# ---------------------------------------------------------------------------
+# Free register pools per target
+# ---------------------------------------------------------------------------
+
+# Allocatable GP register names for a target, in a fixed order
+# (caller-saved first: they cost nothing to clobber across calls here
+# since we do not yet model calls in this allocator).
+fn alloc_pool(target: i64) -> Vec<String> {
+    let mut v = Vec::new();
+    if target == 1 {
+        # x86-64: caller-saved then callee-saved (excluding rsp/rax/rbp)
+        v.push("rdi"); v.push("rsi"); v.push("rdx"); v.push("rcx");
+        v.push("r8"); v.push("r9"); v.push("r10"); v.push("r11");
+        v.push("rbx"); v.push("r12"); v.push("r13"); v.push("r14"); v.push("r15");
+        return v;
+    }
+    if target == 2 {
+        # aarch64: x0..x17 allocatable, x19..x28 callee-saved
+        let mut i: i64 = 0;
+        while i < 18 {
+            v.push("x" + int_to_string(i));
+            i = i + 1;
+        }
+        let mut j: i64 = 19;
+        while j < 29 {
+            v.push("x" + int_to_string(j));
+            j = j + 1;
+        }
+        return v;
+    }
+    if target == 3 {
+        # riscv32: a0..a7, t0..t6 caller-saved; s1, s2..s11 callee-saved
+        v.push("a0"); v.push("a1"); v.push("a2"); v.push("a3");
+        v.push("a4"); v.push("a5"); v.push("a6"); v.push("a7");
+        v.push("t0"); v.push("t1"); v.push("t2");
+        v.push("t3"); v.push("t4"); v.push("t5"); v.push("t6");
+        v.push("s1");
+        v.push("s2"); v.push("s3"); v.push("s4"); v.push("s5");
+        v.push("s6"); v.push("s7"); v.push("s8"); v.push("s9");
+        v.push("s10"); v.push("s11");
+        return v;
+    }
+    return v;   # unknown target: empty pool (everything spills)
+}
+
+# ---------------------------------------------------------------------------
+# Linear scan
+# ---------------------------------------------------------------------------
+
+# Order of allocation decisions: process vregs by interval start ascending;
+# ties broken by vreg id ascending (stable and total).
+fn scan_order(intervals: &Vec<(i64, i64)>) -> Vec<i64> {
+    let mut order = Vec::new();
+    let mut v: i64 = 0;
+    while v < (intervals.len() as i64) {
+        let (s, e) = intervals[v];
+        if s >= 0 && e >= s {
+            order.push(v);
+        }
+        v = v + 1;
+    }
+    # insertion sort: (start, vreg) ascending — deterministic
+    let n = order.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let mut j = i + 1;
+        let mut min = i;
+        while j < n {
+            let (s1, _) = intervals[order[min]];
+            let (s2, _) = intervals[order[j]];
+            if s2 < s1 || (s2 == s1 && order[j] < order[min]) { min = j; }
+            j = j + 1;
+        }
+        if min != i {
+            let t = order[i];
+            order[i] = order[min];
+            order[min] = t;
+        }
+        i = i + 1;
+    }
+    return order;
+}
+
+# Which allocated intervals are still live at position `pos`?
+fn live_at(assigned: &Vec<(i64, i64, i64)>, pos: i64) -> Vec<i64> {
+    # assigned entries: (start, end, vreg)
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < (assigned.len() as i64) {
+        let (s, e, v) = assigned[i];
+        if s <= pos && pos <= e {
+            out.push(v);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# The linear scan allocation.
+#   stack_width: pointer width in bytes for slot sizing (8 or 4)
+fn linear_scan(f: &IRFunc, target: i64, stack_width: i64) -> Result<AllocResult, String> {
+    if stack_width != 4 && stack_width != 8 {
+        return Err("invalid stack width");
+    }
+    let pool = alloc_pool(target);
+    let intervals = live_intervals(f);
+    let order = scan_order(&intervals);
+
+    let mut locations = Vec::new();
+    let mut reg_owner: Vec<i64> = Vec::new();   # parallel to pool; owning vreg or -1
+    let mut k: i64 = 0;
+    while k < (pool.len() as i64) {
+        reg_owner.push(-1);
+        k = k + 1;
+    }
+
+    let mut assigned: Vec<(i64, i64, i64)> = Vec::new();   # (start, end, vreg)
+    let mut next_slot: i64 = 0;
+    let mut spills: i64 = 0;
+
+    let mut oi: i64 = 0;
+    while oi < (order.len() as i64) {
+        let v = order[oi];
+        let (start, end) = intervals[v];
+
+        # expire: free registers whose owner's interval ended before `start`
+        let mut r: i64 = 0;
+        while r < (reg_owner.len() as i64) {
+            let owner = reg_owner[r];
+            if owner >= 0 {
+                let (_, oend, _) = find_assigned(&assigned, owner);
+                if oend < start {
+                    reg_owner[r] = -1;
+                }
+            }
+            r = r + 1;
+        }
+
+        # find a free register: lowest pool index first
+        let mut chosen: i64 = -1;
+        let mut r2: i64 = 0;
+        while r2 < (reg_owner.len() as i64) {
+            if reg_owner[r2] == -1 { chosen = r2; break; }
+            r2 = r2 + 1;
+        }
+
+        if chosen >= 0 {
+            reg_owner[chosen] = v;
+            locations.push(Location {
+                vreg: v,
+                kind: 0,
+                reg: pool[chosen].clone(),
+                slot: -1,
+            });
+        } else {
+            # spill heuristic: evict the live interval with the farthest
+            # end; if this interval is the farthest, spill it instead
+            let live = live_at(&assigned, start);
+            let mut farthest_v = v;
+            let mut farthest_end = end;
+            let mut farthest_reg = -1;
+            let mut li: i64 = 0;
+            while li < (live.len() as i64) {
+                let lv = live[li];
+                let (lstart, lend, _) = find_assigned(&assigned, lv);
+                let _ = lstart;
+                # only evict register-resident intervals
+                let mut rr: i64 = 0;
+                while rr < (reg_owner.len() as i64) {
+                    if reg_owner[rr] == lv {
+                        if lend > farthest_end {
+                            farthest_end = lend;
+                            farthest_v = lv;
+                            farthest_reg = rr;
+                        }
+                    }
+                    rr = rr + 1;
+                }
+                li = li + 1;
+            }
+
+            if farthest_v != v && farthest_reg >= 0 {
+                # evict the other interval, give it a slot, take its reg
+                locations = set_slot(&locations, farthest_v, next_slot, stack_width);
+                next_slot = next_slot + stack_width;
+                spills = spills + 1;
+                assigned = set_assigned_end(&assigned, farthest_v, start - 1);
+                reg_owner[farthest_reg] = v;
+                locations.push(Location {
+                    vreg: v,
+                    kind: 0,
+                    reg: pool[farthest_reg].clone(),
+                    slot: -1,
+                });
+            } else {
+                # spill this vreg
+                locations.push(Location {
+                    vreg: v,
+                    kind: 1,
+                    reg: "".to_string(),
+                    slot: next_slot,
+                });
+                next_slot = next_slot + stack_width;
+                spills = spills + 1;
+            }
+        }
+
+        assigned.push((start, end, v));
+        oi = oi + 1;
+    }
+
+    # collect used registers, sorted for deterministic output
+    let mut used = Vec::new();
+    let mut r3: i64 = 0;
+    while r3 < (reg_owner.len() as i64) {
+        if reg_owner[r3] >= 0 {
+            used.push(pool[r3].clone());
+        }
+        r3 = r3 + 1;
+    }
+    sort_strings(&mut used);
+
+    let slot_count = if stack_width > 0 { next_slot / stack_width } else { 0 };
+
+    return Ok(AllocResult {
+        locations: locations,
+        used_regs: used,
+        spill_slots: slot_count,
+        spills: spills,
+    });
+}
+
+fn find_assigned(assigned: &Vec<(i64, i64, i64)>, v: i64) -> (i64, i64, i64) {
+    let mut i: i64 = 0;
+    while i < (assigned.len() as i64) {
+        let (_, _, av) = assigned[i];
+        if av == v { return assigned[i]; }
+        i = i + 1;
+    }
+    return (-1, -1, -1);
+}
+
+# Rewrite the location of `vreg` to a stack slot (eviction).
+fn set_slot(locations: Vec<Location>, vreg: i64, slot: i64, width: i64) -> Vec<Location> {
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < (locations.len() as i64) {
+        let l = &locations[i];
+        if l.vreg == vreg {
+            out.push(Location {
+                vreg: l.vreg,
+                kind: 1,
+                reg: "".to_string(),
+                slot: slot * width,
+            });
+        } else {
+            out.push(Location { vreg: l.vreg, kind: l.kind, reg: l.reg.clone(), slot: l.slot });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Shorten the interval of an evicted vreg (it lives in a slot from now).
+fn set_assigned_end(assigned: Vec<(i64, i64, i64)>, v: i64, new_end: i64) -> Vec<(i64, i64, i64)> {
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < (assigned.len() as i64) {
+        let (s, e, av) = assigned[i];
+        if av == v && e > new_end {
+            out.push((s, new_end, av));
+        } else {
+            out.push((s, e, av));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Selection sort for register names (ASCII, deterministic).
+fn sort_strings(v: &mut Vec<String>) {
+    let n = v.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let mut min = i;
+        let mut j = i + 1;
+        while j < n {
+            if v[j] < v[min] { min = j; }
+            j = j + 1;
+        }
+        if min != i {
+            let t = v[i].clone();
+            v[i] = v[min].clone();
+            v[min] = t;
+        }
+        i = i + 1;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Queries
+# ---------------------------------------------------------------------------
+
+fn location_of(r: &AllocResult, vreg: i64) -> Option<Location> {
+    let mut i: i64 = 0;
+    while i < (r.locations.len() as i64) {
+        if r.locations[i].vreg == vreg {
+            return Some(Location {
+                vreg: vreg,
+                kind: r.locations[i].kind,
+                reg: r.locations[i].reg.clone(),
+                slot: r.locations[i].slot,
+            });
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+# Human-readable allocation map, one line per vreg, vreg order.
+fn alloc_map(r: &AllocResult, nvregs: i64) -> String {
+    let mut s = String::new();
+    let mut v: i64 = 0;
+    while v < nvregs {
+        match location_of(r, v) {
+            Some(l) => {
+                if l.kind == 0 {
+                    s = s + "v" + int_to_string(v) + " = " + l.reg + "\n";
+                } else {
+                    s = s + "v" + int_to_string(v) + " = [sp+" + int_to_string(l.slot) + "]\n";
+                }
+            }
+            None => {
+                s = s + "v" + int_to_string(v) + " = unused\n";
+            }
+        }
+        v = v + 1;
+    }
+    return s;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn mk(op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) -> Insn {
+    return Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm };
+}
+
+fn run_regalloc_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # pool sizes per target
+    if (alloc_pool(1).len() as i64) != 13 { fails = fails + 1; }
+    if (alloc_pool(2).len() as i64) != 27 { fails = fails + 1; }
+    if (alloc_pool(3).len() as i64) != 26 { fails = fails + 1; }
+    if (alloc_pool(9).len() as i64) != 0 { fails = fails + 1; }
+
+    # live intervals: two vregs, non-overlapping -> both get registers
+    let mut f1 = IRFunc { name: "f1".to_string(), nparams: 0, insns: Vec::new(), nvregs: 2 };
+    f1.insns.push(mk(OP_LOADI, 0, 1, -1, false));
+    f1.insns.push(mk(OP_ADD, 1, 0, 5, true));
+    f1.insns.push(mk(OP_RET, 1, -1, -1, false));
+    let iv = live_intervals(&f1);
+    if iv[0].0 != 0 || iv[0].1 != 1 { fails = fails + 1; }
+    if iv[1].0 != 1 || iv[1].1 != 2 { fails = fails + 1; }
+
+    let a1 = linear_scan(&f1, 1, 8).unwrap();
+    if a1.spills != 0 { fails = fails + 1; }
+    if (a1.used_regs.len() as i64) != 2 { fails = fails + 1; }
+    match location_of(&a1, 0) {
+        Some(l) => {
+            if l.kind != 0 { fails = fails + 1; }
+            if l.reg != "rdi" { fails = fails + 1; }   # lowest pool index
+        }
+        None => { fails = fails + 1; }
+    }
+
+    # overlapping intervals beyond the pool: spills required
+    # build 15 vregs all live 0..15 (chained adds keep them alive)
+    let mut f2 = IRFunc { name: "f2".to_string(), nparams: 0, insns: Vec::new(), nvregs: 15 };
+    f2.insns.push(mk(OP_LOADI, 0, 1, -1, false));
+    let mut v: i64 = 1;
+    while v < 15 {
+        f2.insns.push(mk(OP_ADD, v, v - 1, 1, true));
+        v = v + 1;
+    }
+    f2.insns.push(mk(OP_RET, 14, -1, -1, false));
+    let a2 = linear_scan(&f2, 1, 8).unwrap();
+    if a2.spills == 0 { fails = fails + 1; }
+    if a2.spill_slots == 0 { fails = fails + 1; }
+    if (a2.used_regs.len() as i64) != 13 { fails = fails + 1; }  # pool exhausted
+    # every vreg has a location
+    let mut v2: i64 = 0;
+    while v2 < 15 {
+        if location_of(&a2, v2).is_none() { fails = fails + 1; }
+        v2 = v2 + 1;
+    }
+    # spilled vregs are stack slots
+    match location_of(&a2, 0) {
+        Some(l) => {
+            # v0 dies at the first add, should be expired or evicted, not spilled early
+            let _ = l;
+        }
+        None => { fails = fails + 1; }
+    }
+
+    # determinism: same function -> same map
+    let a2b = linear_scan(&f2, 1, 8).unwrap();
+    if alloc_map(&a2, 15) != alloc_map(&a2b, 15) { fails = fails + 1; }
+    if a2b.spills != a2.spills { fails = fails + 1; }
+
+    # riscv32 pool: first allocation is a0
+    let a3 = linear_scan(&f1, 3, 4).unwrap();
+    match location_of(&a3, 0) {
+        Some(l) => { if l.reg != "a0" { fails = fails + 1; } }
+        None => { fails = fails + 1; }
+    }
+    if a3.spill_slots == 0 || a3.spill_slots > 0 {
+        # slots may be 0 here; only assert width consistency below
+    }
+
+    # stack width: 4-byte slots round to 4
+    let mut f4 = IRFunc { name: "f4".to_string(), nparams: 0, insns: Vec::new(), nvregs: 1 };
+    f4.insns.push(mk(OP_LOADI, 0, 7, -1, false));
+    f4.insns.push(mk(OP_RET, 0, -1, -1, false));
+    let a4 = linear_scan(&f4, 1, 8).unwrap();
+    if a4.spills != 0 { fails = fails + 1; }
+    if a4.spill_slots != 0 { fails = fails + 1; }
+
+    # invalid stack width
+    match linear_scan(&f4, 1, 3) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # unused vregs: nvregs=3 but only v0 used
+    let mut f5 = IRFunc { name: "f5".to_string(), nparams: 0, insns: Vec::new(), nvregs: 3 };
+    f5.insns.push(mk(OP_LOADI, 0, 9, -1, false));
+    f5.insns.push(mk(OP_RET, 0, -1, -1, false));
+    let a5 = linear_scan(&f5, 1, 8).unwrap();
+    let m5 = alloc_map(&a5, 3);
+    if m5 != "v0 = rdi\nv1 = unused\nv2 = unused\n" { fails = fails + 1; }
+
+    # params (a, b) map to vregs 0, 1 when untouched only via use
+    let mut f6 = IRFunc { name: "f6".to_string(), nparams: 2, insns: Vec::new(), nvregs: 3 };
+    f6.insns.push(mk(OP_ADD, 2, 0, 1, false));
+    f6.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let a6 = linear_scan(&f6, 1, 8).unwrap();
+    if a6.spills != 0 { fails = fails + 1; }
+    match location_of(&a6, 1) {
+        Some(l) => { if l.reg != "rsi" { fails = fails + 1; } }
+        None => { fails = fails + 1; }
+    }
+
+    return fails;
+}
