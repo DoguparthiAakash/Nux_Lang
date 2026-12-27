@@ -1,0 +1,563 @@
+# lib/lang/driver.nux
+# nuxc driver: the entry point that runs a compilation end-to-end.
+#
+# Glues lang::runtime (RunProfile = how to run), lang::target (machine
+# facts), and lang::compile (IR lowering) into a staged pipeline:
+#
+#   parse -> check -> optimize -> lower -> emit (ir | asm | wasm | exe)
+#
+# Every stage is recorded in a StageLedger with deterministic timings
+# (logical tick deltas, not wall clocks) and byte digests, so two builds
+# are comparable bit-for-bit. Exit codes are stable for CI.
+
+# ---------------------------------------------------------------------------
+# Pipeline stages and exit codes
+# ---------------------------------------------------------------------------
+
+const STAGE_PARSE: i64 = 0;
+const STAGE_CHECK: i64 = 1;
+const STAGE_OPTIMIZE: i64 = 2;
+const STAGE_LOWER: i64 = 3;
+const STAGE_EMIT: i64 = 4;
+const STAGE_COUNT: i64 = 5;
+
+fn stage_name(stage: i64) -> String {
+    let names = ["parse", "check", "optimize", "lower", "emit"];
+    if stage < 0 || stage >= STAGE_COUNT { return "unknown"; }
+    return names[stage];
+}
+
+# Stable exit codes for CI integrations.
+const EXIT_OK: i64 = 0;
+const EXIT_USAGE: i64 = 2;
+const EXIT_PARSE: i64 = 3;
+const EXIT_CHECK: i64 = 4;
+const EXIT_COMPILE: i64 = 5;
+const EXIT_BUDGET: i64 = 6;
+const EXIT_INTERNAL: i64 = 7;
+
+fn exit_code_name(code: i64) -> String {
+    if code == EXIT_OK { return "ok"; }
+    if code == EXIT_USAGE { return "usage"; }
+    if code == EXIT_PARSE { return "parse"; }
+    if code == EXIT_CHECK { return "check"; }
+    if code == EXIT_COMPILE { return "compile"; }
+    if code == EXIT_BUDGET { return "budget"; }
+    if code == EXIT_INTERNAL { return "internal"; }
+    return "unknown";
+}
+
+# ---------------------------------------------------------------------------
+# StageLedger: deterministic per-stage record
+# ---------------------------------------------------------------------------
+
+struct StageRecord {
+    stage: i64,
+    status: i64,        # 0 = skipped, 1 = ok, 2 = failed
+    ticks: i64,         # logical tick delta (no wall clock)
+    items: i64,         # insns folded / removed / lowered / bytes emitted
+}
+
+struct StageLedger {
+    records: Vec<StageRecord>,
+}
+
+fn new_ledger() -> StageLedger {
+    let mut records = Vec::new();
+    let mut s: i64 = 0;
+    while s < STAGE_COUNT {
+        records.push(StageRecord { stage: s, status: 0, ticks: 0, items: 0 });
+        s = s + 1;
+    }
+    return StageLedger { records: records };
+}
+
+fn set_record(l: &mut StageLedger, stage: i64, status: i64, ticks: i64, items: i64) {
+    let n = l.records.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        if l.records[i].stage == stage {
+            l.records[i].status = status;
+            l.records[i].ticks = ticks;
+            l.records[i].items = items;
+        }
+        i = i + 1;
+    }
+}
+
+fn is_ok(l: &StageLedger, stage: i64) -> bool {
+    let n = l.records.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        if l.records[i].stage == stage { return l.records[i].status == 1; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# Canonical ledger rendering, one line per stage in stage order.
+fn ledger_summary(l: &StageLedger) -> String {
+    let mut s = String::new();
+    let mut i: i64 = 0;
+    while i < (l.records.len() as i64) {
+        let r = &l.records[i];
+        s = s + stage_name(r.stage) + ": ";
+        if r.status == 0 { s = s + "skipped"; }
+        else if r.status == 1 { s = s + "ok"; }
+        else { s = s + "failed"; }
+        s = s + " ticks=" + int_to_string(r.ticks)
+          + " items=" + int_to_string(r.items) + "\n";
+        i = i + 1;
+    }
+    return s;
+}
+
+# ---------------------------------------------------------------------------
+# Emission kinds
+# ---------------------------------------------------------------------------
+
+const EMIT_IR: i64 = 0;     # text IR listing
+const EMIT_WASM: i64 = 1;   # wasm32 module bytes
+const EMIT_ASM: i64 = 2;    # target assembly listing
+const EMIT_STATS: i64 = 3;  # compile statistics only
+
+fn emit_name(kind: i64) -> String {
+    if kind == EMIT_IR { return "ir"; }
+    if kind == EMIT_WASM { return "wasm"; }
+    if kind == EMIT_ASM { return "asm"; }
+    if kind == EMIT_STATS { return "stats"; }
+    return "unknown";
+}
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+struct DriverResult {
+    exit_code: i64,
+    ledger: StageLedger,
+    ir: Vec<Insn>,
+    pressure: i64,
+    folded: i64,
+    dead_blocks: i64,
+    lowered: i64,
+    digest: i64,
+}
+
+# Run the full pipeline for one function under a RunProfile.
+#
+# The driver consults the profile for:
+#   mode    : check stops after STAGE_CHECK; others run the full pipeline
+#   opt     : 0 = no passes, 1 = fold+dead blocks, 2 = fold+dead blocks
+#   target  : machine facts for lowering (1=x86_64, 2=aarch64, 3=riscv32)
+#   verbose : enables the ledger in output
+#
+# tick_source: monotonically increasing logical tick counter (caller-owned),
+# used for deterministic "timings". The driver takes deltas only.
+fn drive(f: &IRFunc, profile: &RunProfile, emit: i64, tick: &mut i64) -> Result<DriverResult, String> {
+    if emit < EMIT_IR || emit > EMIT_STATS {
+        return Err("unknown emit kind");
+    }
+    match validate_profile(profile) {
+        Ok(_) => {}
+        Err(e) => {
+            let _ = e;
+            return Err("invalid profile");
+        }
+    }
+
+    let mut ledger = new_ledger();
+    let mut work = IRFunc {
+        name: f.name.clone(),
+        nparams: f.nparams,
+        insns: Vec::new(),
+        nvregs: f.nvregs,
+    };
+    # copy insns deterministically
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        work.insns.push(Insn { op: ins.op, dst: ins.dst, a: ins.a, b: ins.b, is_b_imm: ins.is_b_imm });
+        i = i + 1;
+    }
+
+    # --- parse stage: in the self-hosted driver the IR arrives pre-parsed;
+    # the stage verifies the instruction stream is well-formed. ---
+    let t0 = *tick;
+    let mut step: i64 = 0;
+    while step < (work.insns.len() as i64) {
+        let ins = &work.insns[step];
+        if ins.op < 0 || ins.op >= OP_COUNT {
+            return Err("malformed instruction at " + int_to_string(step));
+        }
+        if ins.dst < -1 { return Err("bad dst register"); }
+        step = step + 1;
+        *tick = *tick + 1;
+    }
+    set_record(&mut ledger, STAGE_PARSE, 1, *tick - t0, work.insns.len() as i64);
+
+    # --- check stage ---
+    let t1 = *tick;
+    if profile.mode == MODE_CHECK || profile.mode == MODE_DOC {
+        # check/doc stop here: no codegen
+        set_record(&mut ledger, STAGE_CHECK, 1, *tick - t1, work.insns.len() as i64);
+        return Ok(DriverResult {
+            exit_code: EXIT_OK,
+            ledger: ledger,
+            ir: work.insns,
+            pressure: 0,
+            folded: 0,
+            dead_blocks: 0,
+            lowered: 0,
+            digest: 0,
+        });
+    }
+    set_record(&mut ledger, STAGE_CHECK, 1, *tick - t1, work.nvregs);
+
+    # --- optimize stage ---
+    let t2 = *tick;
+    let mut folded: i64 = 0;
+    let mut dead: i64 = 0;
+    if profile.opt >= 1 {
+        folded = pass_const_fold(&mut work);
+        dead = pass_dead_blocks(&mut work);
+    }
+    *tick = *tick + folded + dead;
+    set_record(&mut ledger, STAGE_OPTIMIZE, 1, *tick - t2, folded + dead);
+
+    # --- lower stage ---
+    let t3 = *tick;
+    let lowered = pass_lower(&mut work, profile.target)?;
+    *tick = *tick + lowered;
+    set_record(&mut ledger, STAGE_LOWER, 1, *tick - t3, lowered);
+
+    # --- emit stage ---
+    let t4 = *tick;
+    let pressure = max_reg_pressure(&work);
+    let mut emitted: i64 = 0;
+    if emit == EMIT_IR || emit == EMIT_ASM {
+        emitted = work.insns.len() as i64;
+    } else if emit == EMIT_WASM {
+        # encode an equivalent wasm module: one exported func
+        let mut fs = Vec::new();
+        fs.push(WFunc {
+            name: work.name.clone(),
+            nparams: work.nparams,
+            nlocals: if work.nvregs > work.nparams { work.nvregs - work.nparams } else { 0 },
+            body_ops: ir_to_wasm_ops(&work.insns),
+        });
+        let module = encode_module(&fs, 1);
+        emitted = module.len() as i64;
+    } else {
+        emitted = pressure;
+    }
+    *tick = *tick + emitted;
+    set_record(&mut ledger, STAGE_EMIT, 1, *tick - t4, emitted);
+
+    # --- budget enforcement (deterministic) ---
+    let total_ticks = *tick;
+    if total_ticks > profile.step_budget {
+        set_record(&mut ledger, STAGE_EMIT, 2, total_ticks, emitted);
+        return Err("step budget exceeded");
+    }
+
+    let digest = ir_digest(&work);
+    return Ok(DriverResult {
+        exit_code: EXIT_OK,
+        ledger: ledger,
+        ir: work.insns,
+        pressure: pressure,
+        folded: folded,
+        dead_blocks: dead,
+        lowered: lowered,
+        digest: digest,
+    });
+}
+
+# Map IR ops to wasm body ops for emission (deterministic 1:1 mapping;
+# comparison results are 0/1 via wasm eqz idioms are backend's concern —
+# here we emit the raw i32 comparison ops).
+fn ir_to_wasm_ops(insns: &Vec<Insn>) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < (insns.len() as i64) {
+        let ins = &insns[i];
+        if ins.op == OP_LOADI {
+            out.push((WOP_I32CONST, ins.a));
+        } else if ins.op == OP_RET {
+            # result already on the stack model; skip
+        } else {
+            let w = ir_op_to_wasm(ins.op);
+            if w >= 0 {
+                out.push((w, 0));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ir_op_to_wasm(op: i64) -> i64 {
+    if op == OP_ADD { return WOP_I32ADD; }
+    if op == OP_SUB { return WOP_I32SUB; }
+    if op == OP_MUL { return WOP_I32MUL; }
+    if op == OP_DIV { return WOP_I32DIVS; }
+    if op == OP_MOD { return WOP_I32REMS; }
+    if op == OP_AND { return WOP_I32AND; }
+    if op == OP_OR { return WOP_I32OR; }
+    if op == OP_XOR { return WOP_I32XOR; }
+    if op == OP_SHL { return WOP_I32SHL; }
+    if op == OP_SHR { return WOP_I32SHRS; }
+    if op == OP_EQ { return WOP_I32EQ; }
+    if op == OP_NE { return WOP_I32NE; }
+    if op == OP_LT { return WOP_I32LTS; }
+    if op == OP_LE { return WOP_I32LES; }
+    if op == OP_GT { return WOP_I32GTS; }
+    if op == OP_GE { return WOP_I32GES; }
+    return -1;
+}
+
+# Stable FNV-1a digest over the IR instruction stream.
+fn ir_digest(f: &IRFunc) -> i64 {
+    let mut h: i64 = -3750763034362895579;   # 0xcbf29ce484222325
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        h = digest_mix(h, ins.op);
+        h = digest_mix(h, ins.dst);
+        h = digest_mix(h, ins.a);
+        h = digest_mix(h, ins.b);
+        h = digest_mix(h, if ins.is_b_imm { 1 } else { 0 });
+        i = i + 1;
+    }
+    return h;
+}
+
+fn digest_mix(h: i64, v: i64) -> i64 {
+    let mut x = h ^ (v & 0xFF);
+    x = x * -2128831035;
+    x = x & 0x7FFFFFFFFFFFFFFF;
+    return x;
+}
+
+# ---------------------------------------------------------------------------
+# CLI surface: `nuxc [flags] -- file.nux`
+# ---------------------------------------------------------------------------
+
+# Map emit kind names from the CLI.
+fn emit_from_name(name: String) -> i64 {
+    if name == "ir" { return EMIT_IR; }
+    if name == "wasm" { return EMIT_WASM; }
+    if name == "asm" { return EMIT_ASM; }
+    if name == "stats" { return EMIT_STATS; }
+    return -1;
+}
+
+# Build the driver invocation from runtime profile flags plus driver flags.
+# Returns (profile, emit_kind) or an error naming the bad flag.
+struct Invocation {
+    profile: RunProfile,
+    emit: i64,
+}
+
+fn invocation_from_flags(flags: Vec<String>) -> Result<Invocation, String> {
+    let mut emit = EMIT_IR;
+    let mut rest = Vec::new();
+    let mut i: i64 = 0;
+    while i < (flags.len() as i64) {
+        let f = flags[i].clone();
+        if starts_with(f.clone(), "--emit=") {
+            match substring_after_eq(f.clone()) {
+                Ok(nm) => {
+                    let e = emit_from_name(nm);
+                    if e < 0 { return Err("unknown emit kind: " + f); }
+                    emit = e;
+                }
+                Err(_) => { return Err("bad flag: " + f); }
+            }
+        } else {
+            rest.push(f);
+        }
+        i = i + 1;
+    }
+    match profile_from_flags(rest) {
+        Ok(p) => {
+            return Ok(Invocation { profile: p, emit: emit });
+        }
+        Err(e) => { return Err(e); }
+    }
+}
+
+# One-line report: exit code, stage ledger, and stats.
+fn report(r: &DriverResult) -> String {
+    let mut s = String::new();
+    s = s + "exit: " + exit_code_name(r.exit_code) + "\n";
+    s = s + ledger_summary(&r.ledger);
+    s = s + "stats: folded=" + int_to_string(r.folded)
+      + " dead=" + int_to_string(r.dead_blocks)
+      + " lowered=" + int_to_string(r.lowered)
+      + " pressure=" + int_to_string(r.pressure)
+      + " digest=" + int_to_string(r.digest) + "\n";
+    return s;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn mk(op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) -> Insn {
+    return Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm };
+}
+
+fn sample_func() -> IRFunc {
+    # (param 0) -> (10 mod param) >= 0
+    let mut f = IRFunc { name: "sample".to_string(), nparams: 1, insns: Vec::new(), nvregs: 4 };
+    f.insns.push(mk(OP_LOADI, 1, 10, -1, false));
+    f.insns.push(mk(OP_MOD, 2, 1, 0, false));
+    f.insns.push(mk(OP_GE, 3, 2, 1, false));
+    f.insns.push(mk(OP_RET, 3, -1, -1, false));
+    return f;
+}
+
+fn run_driver_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # stage and exit code name tables
+    let mut s: i64 = 0;
+    while s < STAGE_COUNT {
+        if stage_name(s) == "unknown" { fails = fails + 1; }
+        s = s + 1;
+    }
+    if stage_name(99) != "unknown" { fails = fails + 1; }
+    if exit_code_name(EXIT_OK) != "ok" { fails = fails + 1; }
+    if exit_code_name(EXIT_INTERNAL) != "internal" { fails = fails + 1; }
+    if exit_code_name(42) != "unknown" { fails = fails + 1; }
+
+    # ledger starts all skipped
+    let l0 = new_ledger();
+    if (l0.records.len() as i64) != STAGE_COUNT { fails = fails + 1; }
+    if is_ok(&l0, STAGE_PARSE) { fails = fails + 1; }
+
+    # driver: full pipeline, dev-like profile
+    let mut tick: i64 = 0;
+    let prof = profile_dev();
+    match drive(&sample_func(), &prof, EMIT_IR, &mut tick) {
+        Ok(r) => {
+            if r.exit_code != EXIT_OK { fails = fails + 1; }
+            if !is_ok(&r.ledger, STAGE_PARSE) { fails = fails + 1; }
+            if !is_ok(&r.ledger, STAGE_LOWER) { fails = fails + 1; }
+            if r.lowered < 2 { fails = fails + 1; }   # mod + ge expanded
+            if r.pressure < 1 { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # driver: check mode stops after check stage
+    let mut tick2: i64 = 0;
+    let mut chk = profile_dev();
+    chk.mode = MODE_CHECK;
+    chk.opt = O0;
+    match drive(&sample_func(), &chk, EMIT_IR, &mut tick2) {
+        Ok(r) => {
+            if r.lowered != 0 { fails = fails + 1; }
+            if is_ok(&r.ledger, STAGE_LOWER) { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # driver: wasm emission reports byte counts
+    let mut tick3: i64 = 0;
+    match drive(&sample_func(), &profile_release(), EMIT_WASM, &mut tick3) {
+        Ok(r) => {
+            if r.exit_code != EXIT_OK { fails = fails + 1; }
+            if !is_ok(&r.ledger, STAGE_EMIT) { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # driver: deterministic digest across runs
+    let mut ta: i64 = 0;
+    let mut tb: i64 = 0;
+    let ra = drive(&sample_func(), &profile_release(), EMIT_IR, &mut ta).unwrap();
+    let rb = drive(&sample_func(), &profile_release(), EMIT_IR, &mut tb).unwrap();
+    if ra.digest != rb.digest { fails = fails + 1; }
+    if ledger_summary(&ra.ledger) != ledger_summary(&rb.ledger) { fails = fails + 1; }
+    # tick deltas are identical (tick counter is caller-owned)
+    if ta != tb { fails = fails + 1; }
+
+    # driver: rejects bad profiles and emit kinds
+    let mut bad = profile_dev();
+    bad.opt = 9;
+    match drive(&sample_func(), &bad, EMIT_IR, &mut tick) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+    match drive(&sample_func(), &profile_dev(), 77, &mut tick) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # driver: budget enforcement
+    let mut tight = profile_dev();
+    tight.step_budget = 10;
+    match drive(&sample_func(), &tight, EMIT_IR, &mut tick) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # invocation parsing
+    let mut flags = Vec::new();
+    flags.push("--preset=release".to_string());
+    flags.push("--emit=wasm".to_string());
+    match invocation_from_flags(flags) {
+        Ok(inv) => {
+            if inv.emit != EMIT_WASM { fails = fails + 1; }
+            if inv.profile.opt != O2 { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    let mut bad_flags = Vec::new();
+    bad_flags.push("--emit=exe".to_string());
+    if invocation_from_flags(bad_flags).is_ok() { fails = fails + 1; }
+
+    # emit name table
+    if emit_from_name("ir") != EMIT_IR { fails = fails + 1; }
+    if emit_from_name("wasm") != EMIT_WASM { fails = fails + 1; }
+    if emit_from_name("dll") != -1 { fails = fails + 1; }
+
+    # report is deterministic
+    let rep1 = report(&ra);
+    let rep2 = report(&ra);
+    if rep1 != rep2 { fails = fails + 1; }
+
+    # ir -> wasm op mapping covers all arithmetic
+    if ir_op_to_wasm(OP_ADD) != WOP_I32ADD { fails = fails + 1; }
+    if ir_op_to_wasm(OP_MOD) != WOP_I32REMS { fails = fails + 1; }
+    if ir_op_to_wasm(OP_LABEL) != -1 { fails = fails + 1; }
+
+    return fails;
+}
+
+fn starts_with(s: String, prefix: String) -> bool {
+    if (s.len() as i64) < (prefix.len() as i64) { return false; }
+    let mut i: i64 = 0;
+    while i < (prefix.len() as i64) {
+        if char_code_at(s.clone(), i) != char_code_at(prefix.clone(), i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn substring_after_eq(s: String) -> Result<String, String> {
+    let n = s.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        if char_code_at(s.clone(), i) == '=' as i64 {
+            return Ok(substring(s.clone(), i + 1, n));
+        }
+        i = i + 1;
+    }
+    return Err("no '=' in flag: " + s);
+}
