@@ -1,0 +1,472 @@
+# lib/lang/engine.nux
+# The Nux execution engine: an IR virtual machine.
+#
+# Executes a lowered IRFunc with concrete argument values and returns
+# the result. This is the runtime that compact bytecode targets, and it
+# closes the full path: source -> parse -> lower -> regalloc -> ENGINE.
+#
+# Determinism contract:
+#   - no wall clocks, no randomness, no hidden state
+#   - every arithmetic op is checked: overflow traps (profile-driven),
+#     div/mod by zero traps
+#   - step budget and call-depth limits are enforced per profile
+#   - execution is a pure function of (ir, args)
+#
+# The machine is a register machine: nvregs slots of i64, operands
+# resolved from registers or immediates per the is_b_imm flag.
+
+# ---------------------------------------------------------------------------
+# Machine state
+# ---------------------------------------------------------------------------
+
+struct EngineResult {
+    value: i64,        # return value (0 when no explicit return)
+    steps: i64,        # instructions executed
+    halted: i64,       # 0 = fell off end, 1 = returned
+    err: String,       # empty = ok
+}
+
+# ---------------------------------------------------------------------------
+# Checked arithmetic (overflow trap, matching profile.trap_on_overflow)
+# ---------------------------------------------------------------------------
+
+fn checked_add(a: i64, b: i64) -> Result<i64, String> {
+    let r = a + b;
+    # detect sign overflow: operands share sign, result differs
+    if ((a >= 0 && b >= 0 && r < 0) || (a < 0 && b < 0 && r >= 0)) {
+        return Err("overflow: add");
+    }
+    return Ok(r);
+}
+
+fn checked_sub(a: i64, b: i64) -> Result<i64, String> {
+    let r = a - b;
+    if ((a >= 0 && b < 0 && r < 0) || (a < 0 && b >= 0 && r >= 0)) {
+        return Err("overflow: sub");
+    }
+    return Ok(r);
+}
+
+fn checked_mul(a: i64, b: i64) -> Result<i64, String> {
+    if a == 0 || b == 0 { return Ok(0); }
+    let r = a * b;
+    if r / b != a { return Err("overflow: mul"); }
+    return Ok(r);
+}
+
+fn trunc_div(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 { return Err("division by zero"); }
+    if a == (-9223372036854775807 - 1) && b == -1 {
+        return Err("overflow: div");
+    }
+    let q = a / b;
+    return Ok(q);
+}
+
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+# Resolve operand b: register value or immediate.
+fn resolve_b(regs: &Vec<i64>, ins: &Insn) -> Result<i64, String> {
+    if ins.is_b_imm {
+        return Ok(ins.b);
+    }
+    if ins.b < 0 || ins.b >= (regs.len() as i64) {
+        return Err("bad register b");
+    }
+    return Ok(regs[ins.b]);
+}
+
+# Execute one instruction against the register file.
+# Returns the new pc (default pc+1), or -2 on a return, or Err.
+fn exec_insn(regs: &mut Vec<i64>, ins: &Insn, trap_overflow: bool) -> Result<i64, String> {
+    if ins.op == OP_LOADI {
+        if ins.dst < 0 || ins.dst >= (regs.len() as i64) { return Err("bad dst"); }
+        regs[ins.dst] = ins.a;
+        return Ok(-1);   # caller computes pc+1
+    }
+    if ins.op == OP_COPY {
+        if ins.a < 0 || ins.a >= (regs.len() as i64) { return Err("bad register a"); }
+        regs[ins.dst] = regs[ins.a];
+        return Ok(-1);
+    }
+    if ins.op == OP_RET {
+        return Ok(-2);   # value already in regs[ins.dst]
+    }
+
+    # binary ops
+    let a = if ins.a >= 0 && ins.a < (regs.len() as i64) {
+        regs[ins.a]
+    } else {
+        return Err("bad register a");
+    };
+    let b = resolve_b(regs, ins)?;
+
+    let v: i64;
+    if ins.op == OP_ADD {
+        if trap_overflow {
+            v = checked_add(a, b)?;
+        } else {
+            v = a + b;   # wrapping in release mode
+        }
+    } else if ins.op == OP_SUB {
+        if trap_overflow {
+            v = checked_sub(a, b)?;
+        } else {
+            v = a - b;
+        }
+    } else if ins.op == OP_MUL {
+        if trap_overflow {
+            v = checked_mul(a, b)?;
+        } else {
+            v = a * b;
+        }
+    } else if ins.op == OP_DIV {
+        v = trunc_div(a, b)?;
+    } else if ins.op == OP_MOD {
+        if b == 0 { return Err("modulo by zero"); }
+        let q = trunc_div(a, b)?;
+        v = a - q * b;
+    } else if ins.op == OP_AND { v = a & b; }
+    else if ins.op == OP_OR { v = a | b; }
+    else if ins.op == OP_XOR { v = a ^ b; }
+    else if ins.op == OP_SHL {
+        if b < 0 || b > 63 { return Err("shift out of range"); }
+        v = a << b;
+    }
+    else if ins.op == OP_SHR {
+        if b < 0 || b > 63 { return Err("shift out of range"); }
+        v = ((a as u64) >> b) as i64;
+    }
+    else if ins.op == OP_EQ { v = if a == b { 1 } else { 0 }; }
+    else if ins.op == OP_NE { v = if a != b { 1 } else { 0 }; }
+    else if ins.op == OP_LT { v = if a < b { 1 } else { 0 }; }
+    else if ins.op == OP_LE { v = if a <= b { 1 } else { 0 }; }
+    else if ins.op == OP_GT { v = if a > b { 1 } else { 0 }; }
+    else if ins.op == OP_GE { v = if a >= b { 1 } else { 0 }; }
+    else if ins.op == OP_NEG {
+        if trap_overflow && a == (-9223372036854775807 - 1) {
+            return Err("overflow: neg");
+        }
+        v = -a;
+    }
+    else if ins.op == OP_NOT { v = !a; }
+    else {
+        return Err("engine: unsupported op " + int_to_string(ins.op));
+    }
+
+    if ins.dst < 0 || ins.dst >= (regs.len() as i64) { return Err("bad dst"); }
+    regs[ins.dst] = v;
+    return Ok(-1);
+}
+
+# Labels: build a label-id -> insn index map (deterministic forward scan).
+fn label_index(f: &IRFunc) -> Vec<i64> {
+    let mut max_label: i64 = -1;
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        if ins.op == OP_LABEL && ins.a > max_label { max_label = ins.a; }
+        if (ins.op == OP_BR || ins.op == OP_JMP) && ins.a > max_label {
+            max_label = ins.a;
+        }
+        i = i + 1;
+    }
+    let n = max_label + 1;
+    let mut map = Vec::new();
+    let mut k: i64 = 0;
+    while k < n {
+        map.push(-1);
+        k = k + 1;
+    }
+    i = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        if ins.op == OP_LABEL && ins.a >= 0 && ins.a < n {
+            map[ins.a] = i;
+        }
+        i = i + 1;
+    }
+    return map;
+}
+
+# Run a function to completion.
+#   args: values for vregs 0..nparams-1 (length must equal nparams)
+#   step_budget / trap_overflow: from the RunProfile
+fn run(f: &IRFunc, args: &Vec<i64>, step_budget: i64, trap_overflow: bool) -> EngineResult {
+    if (args.len() as i64) != f.nparams {
+        return EngineResult {
+            value: 0, steps: 0, halted: 0,
+            err: "arg count mismatch: want " + int_to_string(f.nparams)
+               + " got " + int_to_string(args.len() as i64),
+        };
+    }
+    if step_budget <= 0 {
+        return EngineResult {
+            value: 0, steps: 0, halted: 0,
+            err: "invalid step budget".to_string(),
+        };
+    }
+
+    # register file: params + locals + temps
+    let mut regs = Vec::new();
+    let mut i: i64 = 0;
+    while i < f.nvregs {
+        regs.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < (args.len() as i64) {
+        regs[i] = args[i];
+        i = i + 1;
+    }
+
+    let labels = label_index(f);
+    let mut pc: i64 = 0;
+    let mut steps: i64 = 0;
+    let n = f.insns.len() as i64;
+
+    while pc >= 0 && pc < n {
+        if steps >= step_budget {
+            return EngineResult {
+                value: 0, steps: steps, halted: 0,
+                err: "step budget exceeded".to_string(),
+            };
+        }
+        let ins = &f.insns[pc];
+
+        if ins.op == OP_LABEL {
+            pc = pc + 1;
+            steps = steps + 1;
+            continue;
+        }
+        if ins.op == OP_JMP {
+            if ins.a < 0 || ins.a >= (labels.len() as i64) || labels[ins.a] < 0 {
+                return EngineResult {
+                    value: 0, steps: steps, halted: 0,
+                    err: "unknown label".to_string(),
+                };
+            }
+            pc = labels[ins.a];
+            steps = steps + 1;
+            continue;
+        }
+        if ins.op == OP_BR {
+            if ins.a < 0 || ins.a >= (labels.len() as i64) || labels[ins.a] < 0 {
+                return EngineResult {
+                    value: 0, steps: steps, halted: 0,
+                    err: "unknown label".to_string(),
+                };
+            }
+            let cond = if ins.dst >= 0 && ins.dst < (regs.len() as i64) {
+                regs[ins.dst]
+            } else {
+                return EngineResult {
+                    value: 0, steps: steps, halted: 0,
+                    err: "bad condition register".to_string(),
+                };
+            };
+            pc = if cond != 0 { labels[ins.a] } else { pc + 1 };
+            steps = steps + 1;
+            continue;
+        }
+
+        match exec_insn(&mut regs, ins, trap_overflow) {
+            Ok(next) => {
+                if next == -2 {
+                    # return: value in regs[ins.dst]
+                    return EngineResult {
+                        value: regs[ins.dst],
+                        steps: steps + 1,
+                        halted: 1,
+                        err: "".to_string(),
+                    };
+                }
+                pc = pc + 1;
+            }
+            Err(e) => {
+                return EngineResult {
+                    value: 0, steps: steps, halted: 0, err: e,
+                };
+            }
+        }
+        steps = steps + 1;
+    }
+
+    # fell off the end: implicit return 0
+    return EngineResult {
+        value: 0,
+        steps: steps,
+        halted: 0,
+        err: "".to_string(),
+    };
+}
+
+# ---------------------------------------------------------------------------
+# Full-path convenience: parse source, lower, run
+# ---------------------------------------------------------------------------
+
+# source -> IR -> lower (opt) -> run. The complete "online compiler"
+# path in one call, honoring the opt level and overflow policy.
+fn run_source(src: String, args: &Vec<i64>, opt: i64, target: i64,
+              step_budget: i64, trap_overflow: bool) -> EngineResult {
+    let parsed = parse_fn(src);
+    if parsed.err != "".to_string() {
+        return EngineResult {
+            value: 0, steps: 0, halted: 0, err: "parse: " + parsed.err,
+        };
+    }
+    let mut f = parsed.func;
+    match compile_fn(&mut f, opt, target) {
+        Ok(_) => {}
+        Err(e) => {
+            return EngineResult {
+                value: 0, steps: 0, halted: 0, err: "compile: " + e,
+            };
+        }
+    }
+    return run(&f, args, step_budget, trap_overflow);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn mk(op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) -> Insn {
+    return Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm };
+}
+
+fn run_engine_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # checked arithmetic
+    match checked_add(5, 7) { Ok(v) => { if v != 12 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match checked_add(9223372036854775807, 1) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+    match checked_sub(-9223372036854775807 - 1, 1) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+    match checked_mul(3, 4) { Ok(v) => { if v != 12 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match checked_mul(9223372036854775807, 2) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+    match trunc_div(10, 3) { Ok(v) => { if v != 3 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match trunc_div(-10, 3) { Ok(v) => { if v != -3 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match trunc_div(1, 0) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+
+    # basic run: loadi + add + ret
+    let mut f1 = IRFunc { name: "f1".to_string(), nparams: 1, insns: Vec::new(), nvregs: 3 };
+    f1.insns.push(mk(OP_LOADI, 1, 10, -1, false));
+    f1.insns.push(mk(OP_ADD, 2, 0, 1, false));
+    f1.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let mut a1 = Vec::new();
+    a1.push(32);
+    let r1 = run(&f1, &a1, 1000, true);
+    if r1.err != "".to_string() { fails = fails + 1; }
+    if r1.value != 42 { fails = fails + 1; }
+    if r1.halted != 1 { fails = fails + 1; }
+    if r1.steps != 3 { fails = fails + 1; }
+
+    # arg count mismatch
+    let mut empty = Vec::new();
+    let r2 = run(&f1, &empty, 1000, true);
+    if r2.err == "".to_string() { fails = fails + 1; }
+
+    # div by zero traps
+    let mut f3 = IRFunc { name: "f3".to_string(), nparams: 2, insns: Vec::new(), nvregs: 3 };
+    f3.insns.push(mk(OP_DIV, 2, 0, 1, false));
+    f3.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let mut a3 = Vec::new();
+    a3.push(10);
+    a3.push(0);
+    let r3 = run(&f3, &a3, 1000, true);
+    if r3.err == "".to_string() { fails = fails + 1; }
+
+    # step budget
+    let r4 = run(&f3, &a3, 1, true);
+    if r4.err != "step budget exceeded".to_string() { fails = fails + 1; }
+
+    # overflow trap vs wrap
+    let mut f5 = IRFunc { name: "f5".to_string(), nparams: 2, insns: Vec::new(), nvregs: 3 };
+    f5.insns.push(mk(OP_ADD, 2, 0, 1, false));
+    f5.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let mut a5 = Vec::new();
+    a5.push(9223372036854775807);
+    a5.push(1);
+    let r5a = run(&f5, &a5, 1000, true);
+    if r5a.err == "".to_string() { fails = fails + 1; }   # trap mode
+    let r5b = run(&f5, &a5, 1000, false);
+    if r5b.err != "".to_string() { fails = fails + 1; }   # wrap mode ok
+
+    # comparison ops produce 0/1
+    let mut f6 = IRFunc { name: "f6".to_string(), nparams: 2, insns: Vec::new(), nvregs: 3 };
+    f6.insns.push(mk(OP_GE, 2, 0, 1, false));
+    f6.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let mut a6a = Vec::new();
+    a6a.push(5); a6a.push(5);
+    let r6a = run(&f6, &a6a, 1000, true);
+    if r6a.value != 1 { fails = fails + 1; }
+    let mut a6b = Vec::new();
+    a6b.push(4); a6b.push(5);
+    let r6b = run(&f6, &a6b, 1000, true);
+    if r6b.value != 0 { fails = fails + 1; }
+
+    # control flow: loop counter via labels + br
+    # v0 = n (param); v1 = acc; v2 = 1; loop: acc += 1; n -= 1; br n != 0 -> loop; ret acc
+    let mut f7 = IRFunc { name: "f7".to_string(), nparams: 1, insns: Vec::new(), nvregs: 5 };
+    f7.insns.push(mk(OP_LOADI, 1, 0, -1, false));       # 0: acc = 0
+    f7.insns.push(mk(OP_LOADI, 2, 1, -1, false));       # 1: one = 1
+    f7.insns.push(mk(OP_LABEL, -1, 0, -1, false));      # 2: loop:
+    f7.insns.push(mk(OP_NE, 3, 0, 1, false));           # 3: cond = n != acc0? use n != 0 via loadi
+    f7.insns.push(mk(OP_ADD, 1, 1, 2, false));          # 4: acc += 1
+    f7.insns.push(mk(OP_SUB, 0, 0, 2, false));          # 5: n -= 1
+    f7.insns.push(mk(OP_GT, 3, 0, 1, false));           # 6: cond = n > 0
+    f7.insns.push(mk(OP_BR, 3, 0, -1, false));          # 7: if cond goto loop
+    f7.insns.push(mk(OP_RET, 1, -1, -1, false));        # 8: ret acc
+    let mut a7 = Vec::new();
+    a7.push(5);
+    let r7 = run(&f7, &a7, 1000, true);
+    if r7.err != "".to_string() { fails = fails + 1; }
+    if r7.value != 5 { fails = fails + 1; }             # loops 5 times
+    if r7.steps != 16 { fails = fails + 1; }            # 2 + 5*(5) + 1
+    if label_index(&f7).len() as i64 != 1 { fails = fails + 1; }
+    if label_index(&f7)[0] != 2 { fails = fails + 1; }
+
+    # fall-off-end returns 0
+    let mut f8 = IRFunc { name: "f8".to_string(), nparams: 0, insns: Vec::new(), nvregs: 1 };
+    f8.insns.push(mk(OP_LOADI, 0, 9, -1, false));
+    let mut a8 = Vec::new();
+    let r8 = run(&f8, &a8, 1000, true);
+    if r8.err != "".to_string() { fails = fails + 1; }
+    if r8.value != 0 { fails = fails + 1; }
+    if r8.halted != 0 { fails = fails + 1; }
+
+    # mod semantics via engine
+    let mut f9 = IRFunc { name: "f9".to_string(), nparams: 2, insns: Vec::new(), nvregs: 3 };
+    f9.insns.push(mk(OP_MOD, 2, 0, 1, false));
+    f9.insns.push(mk(OP_RET, 2, -1, -1, false));
+    let mut a9 = Vec::new();
+    a9.push(-10); a9.push(3);
+    let r9 = run(&f9, &a9, 1000, true);
+    if r9.value != -1 { fails = fails + 1; }   # truncating remainder
+
+    # full path: source -> engine
+    let r10 = run_source(
+        "fn main(x) { let y = x % 10; return y * 2; }".to_string(),
+        &vec1(97), 1, 1, 10000, true);
+    if r10.err != "".to_string() { fails = fails + 1; }
+    if r10.value != 14 { fails = fails + 1; }   # 97 % 10 = 7, 7*2 = 14
+
+    # full path errors surface with stage prefix
+    let r11 = run_source("fn m(x) { return z; }".to_string(), &vec1(1), 1, 1, 1000, true);
+    if r11.err != "parse: undeclared variable: z".to_string() { fails = fails + 1; }
+
+    # determinism: same run twice -> same result
+    let ra = run_source("fn m(x) { return x * 3; }".to_string(), &vec1(7), 1, 1, 10000, true);
+    let rb = run_source("fn m(x) { return x * 3; }".to_string(), &vec1(7), 1, 1, 10000, true);
+    if ra.value != rb.value || ra.steps != rb.steps { fails = fails + 1; }
+
+    return fails;
+}
+
+fn vec1(v: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    out.push(v);
+    return out;
+}

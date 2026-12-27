@@ -1,0 +1,22 @@
+# primes.nux — trial division with helper functions
+# Run: nux run examples/learn/primes.nux
+fn is_divisible(n, d) {
+    return n % d;
+}
+fn main() {
+    let n = 2;
+    while (n < 50) {
+        let d = 2;
+        let prime = 1;
+        while (d * d <= n) {
+            if (is_divisible(n, d) == 0) {
+                let prime = 0;
+            }
+            let d = d + 1;
+        }
+        if (prime == 1) {
+            print(n);
+        }
+        let n = n + 1;
+    }
+}

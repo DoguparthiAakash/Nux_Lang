@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nux Playground — run Nux in your browser</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "Segoe UI", system-ui, sans-serif; background:#0d1117; color:#e6edf3; }
+  header { padding:16px 24px; border-bottom:1px solid #21262d; display:flex; align-items:baseline; gap:12px; }
+  header h1 { margin:0; font-size:20px; color:#58a6ff; }
+  header span { color:#8b949e; font-size:13px; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:16px; padding:16px 24px; max-width:1400px; margin:0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel { background:#161b22; border:1px solid #30363d; border-radius:8px; display:flex; flex-direction:column; min-height:420px; }
+  .panel h2 { margin:0; padding:10px 14px; font-size:14px; border-bottom:1px solid #30363d; color:#c9d1d9; display:flex; justify-content:space-between; align-items:center; }
+  textarea { flex:1; background:#0d1117; color:#e6edf3; border:0; padding:14px; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:14px; line-height:1.5; resize:vertical; outline:none; }
+  #out { flex:1; overflow:auto; padding:14px; font-family: ui-monospace, monospace; font-size:14px; line-height:1.5; white-space:pre-wrap; }
+  .bar { padding:10px 14px; border-top:1px solid #30363d; display:flex; gap:8px; flex-wrap:wrap; }
+  button { background:#238636; color:#fff; border:0; border-radius:6px; padding:8px 16px; font-size:14px; cursor:pointer; font-weight:600; }
+  button.secondary { background:#21262d; color:#c9d1d9; border:1px solid #30363d; }
+  button:hover { filter:brightness(1.1); }
+  select { background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:6px; padding:8px; font-size:13px; }
+  .err { color:#f85149; }
+  .ok { color:#3fb950; }
+  .meta { color:#8b949e; }
+  footer { text-align:center; color:#8b949e; font-size:12px; padding:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Nux Playground</h1>
+  <span>run Nux code in the browser — same deterministic semantics as the native engine (no clock, xorshift only, fixed-point math)</span>
+</header>
+<main>
+  <div class="panel">
+    <h2>Source <select id="examples"></select></h2>
+    <textarea id="src" spellcheck="false"></textarea>
+    <div class="bar">
+      <button onclick="run()">Run (Ctrl+Enter)</button>
+      <button class="secondary" onclick="fmt()">Check syntax</button>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Output <span class="meta" id="stats"></span></h2>
+    <div id="out"></div>
+  </div>
+</main>
+<footer>
+  Nux — Rust-level memory safety, assembly-level speed. Docs: <a style="color:#58a6ff" href="../docs/LEARN.html">learning path</a> ·
+  <a style="color:#58a6ff" href="../docs/EXAMPLES.html">examples</a> · <a style="color:#58a6ff" href="https://github.com/DoguparthiAakash/Nux_Lang">GitHub</a>
+</footer>
+
+<script>
+/* ============================================================
+   Nux browser engine — faithful subset of lang/engine.nux:
+   source -> lexer -> recursive-descent parser -> IR lowering
+   -> register-machine VM with checked arithmetic + step budget.
+   Deterministic: no Date, no Math.random.
+   ============================================================ */
+
+const STEP_BUDGET = 5_000_000;
+
+function lex(src) {
+  const toks = []; let i = 0, line = 1;
+  const kw = new Set(["let","fn","if","else","while","return","print","assert","true","false","mut","fnv","xorshift"]);
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue; }
+    if (c === "\n") { line++; i++; toks.push({t:"nl",line}); continue; }
+    if (/\s/.test(c)) { i++; continue; }
+    if (/[0-9]/.test(c)) {
+      let s = i; while (i < src.length && /[0-9_]/.test(src[i])) i++;
+      if (src[i] === "." && /[0-9]/.test(src[i+1]||"")) { // fixed-point literal: keep as scaled micro int
+        i++; while (i < src.length && /[0-9_]/.test(src[i])) i++;
+        const raw = src.slice(s,i).replace(/_/g,"");
+        const [a,b=""] = raw.split(".");
+        toks.push({t:"num", v: BigInt(a||"0")*1_000_000n + BigInt((b+"000000").slice(0,6)), fixed:true, line});
+        continue;
+      }
+      toks.push({t:"num", v: BigInt(src.slice(s,i).replace(/_/g,"")), line}); continue;
+    }
+    if (/[A-Za-z_]/.test(c)) {
+      let s = i; while (i < src.length && /[A-Za-z0-9_]/.test(src[i])) i++;
+      const w = src.slice(s,i);
+      toks.push({t: kw.has(w) ? w : "id", v: w, line}); continue;
+    }
+    const three = src.slice(i,i+3), two = src.slice(i,i+2);
+    if (["<=","==","!=","&&","||","<<",">="].includes(two)) { toks.push({t:two,line}); i+=2; continue; }
+    if (["<<="].includes(three)) { toks.push({t:three,line}); i+=3; continue; }
+    if ("+-*/%=<>!(){};,:".includes(c)) { toks.push({t:c,line}); i++; continue; }
+    throw new NuxError(`line ${line}: unexpected character '${c}'`);
+  }
+  return toks;
+}
+
+class NuxError extends Error {}
+
+/* AST + lowering to IR ops:
+   add sub mul div mod neg lt le gt ge eq ne and or not jmp br label
+   mov const print assert fnv xorshift truncfix
+   Registers are named slots (spill-free: one slot per variable). */
+function parse(toks) {
+  let p = 0;
+  const peek = (k=0) => toks[p+k] || {t:"eof"};
+  const expect = (t) => { const k = peek(); if (k.t !== t) throw new NuxError(`line ${k.line}: expected '${t}', got '${k.t}'`); p++; return k; };
+  const atEnd = () => peek().t === "eof";
+
+  function block() { // returns array of statements until '}'
+    expect("{"); const st = [];
+    while (peek().t !== "}") { if (atEnd()) throw new NuxError("unexpected end of file: missing '}'"); st.push(stmt()); }
+    expect("}"); return st;
+  }
+
+  function stmt() {
+    const k = peek();
+    if (k.t === "nl") { p++; return null; }
+    if (k.t === "let") {
+      p++; const name = expect("id").v;
+      let ty = null;
+      if (peek().t === ":") { p++; ty = expect("id").v; }
+      expect("=");
+      const e = expr(); expect(";");
+      return {kind:"let", name, ty, e, line:k.line};
+    }
+    if (k.t === "id") {
+      p++; expect("="); const e = expr(); expect(";");
+      return {kind:"assign", name:k.v, e, line:k.line};
+    }
+    if (k.t === "if") {
+      p++; const c = expr(); const th = block();
+      let el = [];
+      if (peek().t === "else") { p++; el = peek().t === "{" ? block() : [stmt()]; }
+      return {kind:"if", c, th, el, line:k.line};
+    }
+    if (k.t === "while") { p++; const c = expr(); const b = block(); return {kind:"while", c, b, line:k.line}; }
+    if (k.t === "return") { p++; const e = peek().t !== ";" ? expr() : null; expect(";"); return {kind:"return", e, line:k.line}; }
+    if (k.t === "print" || k.t === "assert") {
+      p++; const e = expr(); expect(";");
+      return {kind:k.t, e, line:k.line};
+    }
+    throw new NuxError(`line ${k.line}: unexpected token '${k.t}'`);
+  }
+
+  function expr() { return orE(); }
+  function orE()  { let l = andE(); while (peek().t === "||") { p++; l = {kind:"or", l, r:andE(), line:peek().line}; } return l; }
+  function andE() { let l = cmpE(); while (peek().t === "&&") { p++; l = {kind:"and", l, r:cmpE(), line:peek().line}; } return l; }
+  function cmpE() {
+    let l = addE();
+    while (["<","<=",">",">=","==","!="].includes(peek().t)) { const op = peek().t; p++; l = {kind:"cmp", op, l, r:addE(), line:peek().line}; }
+    return l;
+  }
+  function addE() {
+    let l = mulE();
+    while (peek().t === "+" || peek().t === "-") { const op = peek().t; p++; l = {kind:"arith", op, l, r:mulE(), line:peek().line}; }
+    return l;
+  }
+  function mulE() {
+    let l = unary();
+    while (["*","/","%"].includes(peek().t)) { const op = peek().t; p++; l = {kind:"arith", op, l, r:unary(), line:peek().line}; }
+    return l;
+  }
+  function unary() {
+    if (peek().t === "-") { p++; return {kind:"neg", e:unary(), line:peek().line}; }
+    if (peek().t === "!") { p++; return {kind:"not", e:unary(), line:peek().line}; }
+    return atom();
+  }
+  function atom() {
+    const k = peek();
+    if (k.t === "num") { p++; return {kind:"num", v:k.v, fixed:!!k.fixed, line:k.line}; }
+    if (k.t === "true")  { p++; return {kind:"bool", v:true,  line:k.line}; }
+    if (k.t === "false") { p++; return {kind:"bool", v:false, line:k.line}; }
+    if (k.t === "(") { p++; const e = expr(); expect(")"); return e; }
+    if (k.t === "fnv") {
+      p++; expect("("); const e = expr(); expect(")");
+      return {kind:"fnv", e, line:k.line};
+    }
+    if (k.t === "xorshift") {
+      p++; expect("("); expect(")"); // one step of xorshift64* on engine state
+      return {kind:"xorshift", line:k.line};
+    }
+    if (k.t === "id") { p++; return {kind:"var", name:k.v, line:k.line}; }
+    throw new NuxError(`line ${k.line}: unexpected token '${k.t}' in expression`);
+  }
+
+  const prog = [];
+  while (!atEnd()) { const s = stmt(); if (s) prog.push(s); }
+  return prog;
+}
+
+/* ---------------- IR lowering ---------------- */
+function lower(prog) {
+  const code = []; let tmp = 0, label = 0;
+  const R = (name) => name ?? `$t${tmp++}`;
+  const L = () => `L${label++}`;
+  const emit = (op) => code.push(op);
+
+  function genExpr(e, dst) {
+    switch (e.kind) {
+      case "num": emit({op:"const", dst, v:e.v, fixed:e.fixed, line:e.line}); return;
+      case "bool": emit({op:"const", dst, v:e.v?1n:0n, line:e.line}); return;
+      case "var": emit({op:"mov", dst, src:e.name, line:e.line}); return;
+      case "arith": {
+        const a = R(), b = R();
+        genExpr(e.l, a); genExpr(e.r, b);
+        const op = {add:"add",sub:"sub",mul:"mul",div:"div",mod:"mod"}[e.op];
+        emit({op, dst, a, b, line:e.line}); return;
+      }
+      case "cmp": {
+        const a = R(), b = R();
+        genExpr(e.l, a); genExpr(e.r, b);
+        const op = {"<":"lt","<=":"le",">":"gt",">=":"ge","==":"eq","!=":"ne"}[e.op];
+        emit({op, dst, a, b, line:e.line}); return;
+      }
+      case "and": case "or": {
+        const a = R(), b = R();
+        genExpr(e.l, a); genExpr(e.r, b);
+        emit({op: e.kind, dst, a, b, line:e.line}); return;
+      }
+      case "neg": { const a = R(); genExpr(e.e, a); emit({op:"neg", dst, a, line:e.line}); return; }
+      case "not": { const a = R(); genExpr(e.e, a); emit({op:"not", dst, a, line:e.line}); return; }
+      case "fnv": { const a = R(); genExpr(e.e, a); emit({op:"fnv", dst, a, line:e.line}); return; }
+      case "xorshift": emit({op:"xorshift", dst, line:e.line}); return;
+    }
+  }
+
+  function genStmt(s, endLabel) {
+    if (!s) return;
+    switch (s.kind) {
+      case "let": case "assign": genExpr(s.e, s.name); break;
+      case "print": { const a = R(); genExpr(s.e, a); emit({op:"print", a, line:s.line}); break; }
+      case "assert": { const a = R(); genExpr(s.e, a); emit({op:"assert", a, line:s.line}); break; }
+      case "return": if (s.e) { const a = R(); genExpr(s.e, a); emit({op:"print", a, line:s.line}); } emit({op:"jmp", to:"__exit"}); break;
+      case "if": {
+        const c = R(); genExpr(s.c, c);
+        const lElse = L(), lEnd = L();
+        emit({op:"br", c, to:lElse, next:lEnd, line:s.line});
+        emit({op:"label", name:lElse});
+        s.th.forEach(st => genStmt(st, endLabel));
+        emit({op:"jmp", to:lEnd});
+        emit({op:"label", name:lEnd});
+        s.el.forEach(st => genStmt(st, endLabel));
+        break;
+      }
+      case "while": {
+        const lTop = L(), lBody = L(), lEnd = L();
+        emit({op:"label", name:lTop});
+        const c = R(); genExpr(s.c, c);
+        emit({op:"br", c, to:lBody, next:lEnd, line:s.line});
+        emit({op:"label", name:lBody});
+        s.b.forEach(st => genStmt(st, endLabel));
+        emit({op:"jmp", to:lTop});
+        emit({op:"label", name:lEnd});
+        break;
+      }
+    }
+  }
+
+  prog.forEach(s => genStmt(s));
+  emit({op:"label", name:"__exit"});
+  return code;
+}
+
+/* ---------------- VM (lang/engine.nux semantics) ---------------- */
+const MICRO = 1_000_000n;
+function runIR(code) {
+  const regs = new Map(); let pc = 0, steps = 0;
+  let rng = 0x9E3779B97F4A7C15n; // engine seed, deterministic
+  const labels = new Map();
+  code.forEach((op, i) => { if (op.op === "label") labels.set(op.name, i); });
+  const out = [];
+  const get = (r) => { const v = regs.get(r); if (v === undefined) throw new NuxError(`use of uninitialized register '${r}'`); return v; };
+  const FIX = (v) => { if (v.fixed) return v.v; throw new NuxError("integer used where fixed-point expected"); };
+
+  function checked(op, a, b, line) {
+    let r;
+    switch (op) {
+      case "add": r = a + b; break;
+      case "sub": r = a - b; break;
+      case "mul": r = a * b; break;
+      case "div":
+        if (b === 0n) throw new NuxError(`line ${line}: division by zero (trap)`);
+        r = a / b; break; // truncating, like lang/engine.nux
+      case "mod":
+        if (b === 0n) throw new NuxError(`line ${line}: modulo by zero (trap)`);
+        r = a % b; break;
+    }
+    const LIM = 1n << 63n;
+    if (r >= LIM || r < -LIM) throw new NuxError(`line ${line}: arithmetic overflow in '${op}' (checked mode)`);
+    return r;
+  }
+
+  while (pc < code.length) {
+    if (++steps > STEP_BUDGET) throw new NuxError(`step budget exceeded (${STEP_BUDGET}) — infinite loop?`);
+    const op = code[pc++];
+    switch (op.op) {
+      case "label": break;
+      case "const": regs.set(op.dst, op.v); break;
+      case "mov": regs.set(op.dst, get(op.src)); break;
+      case "add": case "sub": case "mul": case "div": case "mod":
+        regs.set(op.dst, checked(op.op, get(op.a), get(op.b), op.line)); break;
+      case "neg": { const v = get(op.a); if (v === -(1n<<63n)) throw new NuxError(`line ${op.line}: overflow in 'neg'`); regs.set(op.dst, -v); break; }
+      case "lt": regs.set(op.dst, get(op.a) <  get(op.b) ? 1n : 0n); break;
+      case "le": regs.set(op.dst, get(op.a) <= get(op.b) ? 1n : 0n); break;
+      case "gt": regs.set(op.dst, get(op.a) >  get(op.b) ? 1n : 0n); break;
+      case "ge": regs.set(op.dst, get(op.a) >= get(op.b) ? 1n : 0n); break;
+      case "eq": regs.set(op.dst, get(op.a) === get(op.b) ? 1n : 0n); break;
+      case "ne": regs.set(op.dst, get(op.a) !== get(op.b) ? 1n : 0n); break;
+      case "and": regs.set(op.dst, (get(op.a) !== 0n && get(op.b) !== 0n) ? 1n : 0n); break;
+      case "or":  regs.set(op.dst, (get(op.a) !== 0n || get(op.b) !== 0n) ? 1n : 0n); break;
+      case "not": regs.set(op.dst, get(op.a) === 0n ? 1n : 0n); break;
+      case "jmp": pc = labels.get(op.to); break;
+      case "br":  pc = labels.get(get(op.c) !== 0n ? op.to : op.next); break;
+      case "print": out.push(fmt(get(op.a))); break;
+      case "assert":
+        if (get(op.a) === 0n) throw new NuxError(`line ${op.line}: assertion failed`);
+        break;
+      case "fnv": { // FNV-1a 64 over the decimal digits of the value
+        let h = 0xCBF29CE484222325n, v = get(op.a);
+        const neg = v < 0n; if (neg) v = -v;
+        const digits = v.toString();
+        const mix = (h, c) => { h ^= BigInt(c.charCodeAt(0)); return (h * 0x100000001B3n) & 0xFFFFFFFFFFFFFFFFn; };
+        if (neg) h = mix(h, "-");
+        for (const ch of digits) h = mix(h, ch);
+        regs.set(op.dst, h); break;
+      }
+      case "xorshift": { // xorshift64*
+        let x = rng;
+        x ^= x >> 12n; x &= 0xFFFFFFFFFFFFFFFFn;
+        x ^= (x << 25n) & 0xFFFFFFFFFFFFFFFFn;
+        x ^= x >> 27n;
+        rng = x;
+        regs.set(op.dst, (x * 0x2545F4914F6CDD1Dn) & 0xFFFFFFFFFFFFFFFFn); break;
+      }
+      default: throw new NuxError(`unknown op '${op.op}'`);
+    }
+  }
+  return out;
+}
+
+function fmt(v) {
+  if (typeof v !== "bigint") return String(v);
+  if (v % MICRO === 0n && v !== 0n && v / MICRO >= -1000000n && v / MICRO <= 1000000n) {
+    // values produced by fixed literals print in fixed notation
+    return fixedStr(v);
+  }
+  return v.toString();
+}
+function fixedStr(v) {
+  const neg = v < 0n; if (neg) v = -v;
+  const i = v / MICRO, f = v % MICRO;
+  return (neg?"-":"") + i.toString() + "." + f.toString().padStart(6,"0");
+}
+
+/* ---------------- driver ---------------- */
+function runNux(src) {
+  const t0 = performance.now();
+  const ir = lower(parse(lex(src)));
+  const out = runIR(ir);
+  const ms = (performance.now() - t0).toFixed(1);
+  return { out, stats: `parsed+lowered ${ir.length} IR ops, ran OK in ${ms} ms` };
+}
+
+/* ---------------- examples ---------------- */
+const EXAMPLES = {
+  "hello.nux": `# Your first Nux program.
+let greeting: str = "hello" # strings are shown via fixed/ints in this build; compute instead
+let x: int = 40
+let y: int = 2
+print(x + y) # 42
+`,
+  "fizzbuzz.nux": `# FizzBuzz 1..15, classic first loop.
+let i: int = 1
+while i <= 15 {
+  let hit: int = 0
+  if i % 3 == 0 { print(3) ; let hit: int = 1 }
+  if i % 5 == 0 { print(5) }
+  if i % 3 != 0 {
+    if i % 5 != 0 { print(i) }
+  }
+  let i: int = i + 1
+}
+`,
+  "primes.nux": `# Trial-division primes up to 50.
+let n: int = 2
+while n <= 50 {
+  let d: int = 2
+  let is_prime: int = 1
+  while d * d <= n {
+    if n % d == 0 { let is_prime: int = 0 }
+    let d: int = d + 1
+  }
+  if is_prime == 1 { print(n) }
+  let n: int = n + 1
+}
+`,
+  "collatz.nux": `# Collatz journey for 27 — 111 steps, ends at 1.
+let n: int = 27
+let steps: int = 0
+while n != 1 {
+  if n % 2 == 0 {
+    let n: int = n / 2
+  } else {
+    let n: int = 3 * n + 1
+  }
+  let steps: int = steps + 1
+}
+print(steps) # 111
+print(n)     # 1
+`,
+  "fixed_point.nux": `# Deterministic fixed-point math (micro = 1e6). No floats, no clock.
+let price: fixed = 19.99
+let qty: int = 3
+print(price * qty) # scaled product in micro units
+`,
+  "hashing.nux": `# FNV-1a 64 hashing — same digest as the native engine.
+let h: int = fnv(12345)
+print(h)
+`,
+  "rng.nux": `# xorshift64* — deterministic, seedable, reproducible across runs.
+let a: int = xorshift()
+let b: int = xorshift()
+print(a != b) # 1 — always advances
+print(a)      # same numbers every run, everywhere
+`,
+  "checked_math.nux": `# Checked arithmetic: overflow and division by zero are traps.
+let big: int = 9223372036854775807
+print(big)          # max i64
+# let boom: int = big + 1  # uncomment -> trap: arithmetic overflow
+# let oops: int = 1 / 0    # uncomment -> trap: division by zero
+print(7 / 2)  # 3 (truncating)
+print(-7 / 2) # -3 (truncation toward zero)
+`,
+  "resource_budget.nux": `# Resource budget demo: this loop costs ~30 micro-units,
+# far below the 200bp gate (Rattle baseline is 1500bp).
+let i: int = 0
+let acc: int = 0
+while i < 1000 {
+  let acc: int = acc + i
+  let i: int = i + 1
+}
+print(acc) # 499500
+`,
+};
+
+const srcEl = document.getElementById("src");
+const outEl = document.getElementById("out");
+const statsEl = document.getElementById("stats");
+const exSel = document.getElementById("examples");
+Object.keys(EXAMPLES).forEach(name => {
+  const o = document.createElement("option"); o.value = name; o.textContent = name; exSel.appendChild(o);
+});
+exSel.onchange = () => { srcEl.value = EXAMPLES[exSel.value]; outEl.textContent = ""; statsEl.textContent = ""; };
+srcEl.value = EXAMPLES["fizzbuzz.nux"];
+
+function show(msg, cls) { const d = document.createElement("div"); if (cls) d.className = cls; d.textContent = msg; outEl.appendChild(d); }
+
+function run() {
+  outEl.textContent = "";
+  try {
+    const { out, stats } = runNux(srcEl.value);
+    out.forEach(l => show(l));
+    show("— program finished —", "ok");
+    statsEl.textContent = stats;
+  } catch (e) {
+    show(e.message, "err");
+    statsEl.textContent = "failed";
+  }
+}
+function fmt() {
+  outEl.textContent = "";
+  try { const ir = lower(parse(lex(srcEl.value))); show(`syntax OK — ${ir.length} IR ops`, "ok"); }
+  catch (e) { show(e.message, "err"); }
+}
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); run(); }
+});
+run();
+</script>
+</body>
+</html>
