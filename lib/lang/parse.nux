@@ -1,0 +1,599 @@
+# lib/lang/parse.nux
+# Parser front-end: lexer + recursive-descent parser producing IR.
+#
+# Feeds the driver's STAGE_PARSE. The surface language accepted here is
+# the Nux expression core:
+#
+#   fn name(p0, p1) { let t = a + 10; t = t * 2; return t % p0; }
+#
+# Grammar (precedence low -> high):
+#   stmt   := "let" IDENT "=" expr ";"
+#           | IDENT "=" expr ";"
+#           | "return" expr ";"
+#   expr   := equality
+#   eq     := rel (("=="|"!=") rel)*
+#   rel    := add (("<"|"<="|">"|">=") add)*
+#   add    := mul (("+"|"-") mul)*
+#   mul    := unary (("*"|"/"|"%") unary)*
+#   unary  := ("-"|"!") unary | primary
+#   primary:= INT | IDENT | "(" expr ")"
+#
+# Everything is deterministic: single-pass lexer, fixed precedence,
+# sequential temp vreg allocation.
+
+# ---------------------------------------------------------------------------
+# Token kinds
+# ---------------------------------------------------------------------------
+
+const TK_EOF: i64 = 0;
+const TK_INT: i64 = 1;
+const TK_IDENT: i64 = 2;
+const TK_KW_FN: i64 = 3;
+const TK_KW_LET: i64 = 4;
+const TK_KW_RETURN: i64 = 5;
+const TK_LPAREN: i64 = 6;
+const TK_RPAREN: i64 = 7;
+const TK_LBRACE: i64 = 8;
+const TK_RBRACE: i64 = 9;
+const TK_SEMI: i64 = 10;
+const TK_COMMA: i64 = 11;
+const TK_ASSIGN: i64 = 12;
+const TK_PLUS: i64 = 13;
+const TK_MINUS: i64 = 14;
+const TK_STAR: i64 = 15;
+const TK_SLASH: i64 = 16;
+const TK_PERCENT: i64 = 17;
+const TK_EQ: i64 = 18;      # ==
+const TK_NE: i64 = 19;      # !=
+const TK_LT: i64 = 20;
+const TK_LE: i64 = 21;
+const TK_GT: i64 = 22;
+const TK_GE: i64 = 23;
+const TK_BANG: i64 = 24;
+const TK_COUNT: i64 = 25;
+
+fn token_name(k: i64) -> String {
+    let names = [
+        "eof", "int", "ident", "fn", "let", "return",
+        "(", ")", "{", "}", ";", ",",
+        "=", "+", "-", "*", "/", "%",
+        "==", "!=", "<", "<=", ">", ">=!", "?",
+    ];
+    if k < 0 || k >= TK_COUNT { return "unknown"; }
+    return names[k];
+}
+
+# ---------------------------------------------------------------------------
+# Lexer
+# ---------------------------------------------------------------------------
+
+struct Token {
+    kind: i64,
+    text: String,     # identifier text or decimal digits
+    value: i64,       # integer value for TK_INT, -1 otherwise
+}
+
+struct LexResult {
+    tokens: Vec<Token>,
+    err: String,      # empty string = ok
+}
+
+# ASCII-only lexer. '#' starts a line comment. Deterministic error
+# reporting: the first offending character wins.
+fn lex(src: String) -> LexResult {
+    let mut tokens = Vec::new();
+    let n = src.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let c = char_code_at(src, i);
+
+        # whitespace
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i = i + 1;
+            continue;
+        }
+        # comment to end of line
+        if c == '#' as i64 {
+            while i < n && char_code_at(src, i) != 10 { i = i + 1; }
+            continue;
+        }
+        # number
+        if c >= '0' as i64 && c <= '9' as i64 {
+            let start = i;
+            let mut v: i64 = 0;
+            while i < n {
+                let d = char_code_at(src, i);
+                if d < '0' as i64 || d > '9' as i64 { break; }
+                v = v * 10 + (d - '0' as i64);
+                i = i + 1;
+            }
+            tokens.push(Token { kind: TK_INT, text: substring(src, start, i), value: v });
+            continue;
+        }
+        # identifier / keyword
+        if (c >= 'a' as i64 && c <= 'z' as i64)
+            || (c >= 'A' as i64 && c <= 'Z' as i64)
+            || c == '_' as i64 {
+            let start = i;
+            while i < n {
+                let d = char_code_at(src, i);
+                let is_alnum = (d >= '0' as i64 && d <= '9' as i64)
+                    || (d >= 'a' as i64 && d <= 'z' as i64)
+                    || (d >= 'A' as i64 && d <= 'Z' as i64)
+                    || d == '_' as i64;
+                if !is_alnum { break; }
+                i = i + 1;
+            }
+            let text = substring(src, start, i);
+            let kind = if text == "fn" { TK_KW_FN }
+                       else if text == "let" { TK_KW_LET }
+                       else if text == "return" { TK_KW_RETURN }
+                       else { TK_IDENT };
+            tokens.push(Token { kind: kind, text: text, value: -1 });
+            continue;
+        }
+        # punctuation and operators (2-char before 1-char)
+        if i + 1 < n {
+            let d = char_code_at(src, i + 1);
+            if c == '=' as i64 && d == '=' as i64 {
+                tokens.push(Token { kind: TK_EQ, text: "==".to_string(), value: -1 });
+                i = i + 2;
+                continue;
+            }
+            if c == '!' as i64 && d == '=' as i64 {
+                tokens.push(Token { kind: TK_NE, text: "!=".to_string(), value: -1 });
+                i = i + 2;
+                continue;
+            }
+            if c == '<' as i64 && d == '=' as i64 {
+                tokens.push(Token { kind: TK_LE, text: "<=".to_string(), value: -1 });
+                i = i + 2;
+                continue;
+            }
+            if c == '>' as i64 && d == '=' as i64 {
+                tokens.push(Token { kind: TK_GE, text: ">=".to_string(), value: -1 });
+                i = i + 2;
+                continue;
+            }
+        }
+
+        let kind1 = if c == '(' as i64 { TK_LPAREN }
+                    else if c == ')' as i64 { TK_RPAREN }
+                    else if c == '{' as i64 { TK_LBRACE }
+                    else if c == '}' as i64 { TK_RBRACE }
+                    else if c == ';' as i64 { TK_SEMI }
+                    else if c == ',' as i64 { TK_COMMA }
+                    else if c == '=' as i64 { TK_ASSIGN }
+                    else if c == '+' as i64 { TK_PLUS }
+                    else if c == '-' as i64 { TK_MINUS }
+                    else if c == '*' as i64 { TK_STAR }
+                    else if c == '/' as i64 { TK_SLASH }
+                    else if c == '%' as i64 { TK_PERCENT }
+                    else if c == '<' as i64 { TK_LT }
+                    else if c == '>' as i64 { TK_GT }
+                    else if c == '!' as i64 { TK_BANG }
+                    else { -1 };
+        if kind1 < 0 {
+            return LexResult {
+                tokens: Vec::new(),
+                err: "illegal character at byte " + int_to_string(i),
+            };
+        }
+        tokens.push(Token { kind: kind1, text: substring(src, i, i + 1), value: -1 });
+        i = i + 1;
+    }
+    tokens.push(Token { kind: TK_EOF, text: "".to_string(), value: -1 });
+    return LexResult { tokens: tokens, err: "".to_string() };
+}
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: i64,
+    nvregs: i64,
+    params: Vec<String>,     # parameter names in order
+    vars: Vec<String>,       # locals in declaration order
+    err: String,
+}
+
+fn peek(p: &Parser) -> Token {
+    return p.tokens[p.pos].clone();
+}
+
+fn next(p: &mut Parser) -> Token {
+    let t = p.tokens[p.pos].clone();
+    if p.pos < (p.tokens.len() as i64) - 1 { p.pos = p.pos + 1; }
+    return t;
+}
+
+fn expect(p: &mut Parser, kind: i64) -> Token {
+    let t = peek(p);
+    if t.kind != kind {
+        p.err = "expected " + token_name(kind) + " got " + token_name(t.kind)
+              + " '" + t.text + "'";
+        return Token { kind: TK_EOF, text: "".to_string(), value: -1 };
+    }
+    return next(p);
+}
+
+fn new_vreg(p: &mut Parser) -> i64 {
+    let v = p.nvregs;
+    p.nvregs = p.nvregs + 1;
+    return v;
+}
+
+# Variable lookup: params first (vreg = index), then locals.
+fn var_vreg(p: &Parser, name: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < (p.params.len() as i64) {
+        if p.params[i] == name { return i; }
+        i = i + 1;
+    }
+    let base = p.params.len() as i64;
+    let mut j: i64 = 0;
+    while j < (p.vars.len() as i64) {
+        if p.vars[j] == name { return base + j; }
+        j = j + 1;
+    }
+    return -1;
+}
+
+fn declare_var(p: &mut Parser, name: String) -> i64 {
+    let base = p.params.len() as i64;
+    let idx = p.vars.len() as i64;
+    p.vars.push(name);
+    return base + idx;
+}
+
+# Ensure nvregs covers all declared variables (params + locals).
+fn sync_nvregs(p: &mut Parser) {
+    let need = (p.params.len() + p.vars.len()) as i64;
+    if p.nvregs < need { p.nvregs = need; }
+}
+
+struct ParseResult {
+    func: IRFunc,
+    err: String,
+}
+
+# Parse one function definition: fn name(a, b) { ... }
+fn parse_fn(src: String) -> ParseResult {
+    let lexed = lex(src);
+    if lexed.err != "".to_string() {
+        return ParseResult {
+            func: IRFunc { name: "".to_string(), nparams: 0, insns: Vec::new(), nvregs: 0 },
+            err: lexed.err,
+        };
+    }
+    let mut p = Parser {
+        tokens: lexed.tokens,
+        pos: 0,
+        nvregs: 0,
+        params: Vec::new(),
+        vars: Vec::new(),
+        err: "".to_string(),
+    };
+
+    expect(&mut p, TK_KW_FN);
+    if p.err != "".to_string() { return finish_err(p); }
+    let name_tok = expect(&mut p, TK_IDENT);
+    if p.err != "".to_string() { return finish_err(p); }
+
+    expect(&mut p, TK_LPAREN);
+    if p.err != "".to_string() { return finish_err(p); }
+
+    # parameters
+    if peek(&p).kind != TK_RPAREN {
+        loop {
+            let pt = expect(&mut p, TK_IDENT);
+            if p.err != "".to_string() { return finish_err(p); }
+            p.params.push(pt.text);
+            if peek(&p).kind == TK_COMMA {
+                next(&mut p);
+                continue;
+            }
+            break;
+        }
+    }
+    expect(&mut p, TK_RPAREN);
+    if p.err != "".to_string() { return finish_err(p); }
+
+    # vregs 0..nparams-1 belong to the parameters
+    p.nvregs = p.params.len() as i64;
+
+    let mut insns = Vec::new();
+    expect(&mut p, TK_LBRACE);
+    if p.err != "".to_string() { return finish_err(p); }
+
+    while peek(&p).kind != TK_RBRACE {
+        if peek(&p).kind == TK_EOF {
+            p.err = "unexpected end of input (missing })".to_string();
+            return finish_err(p);
+        }
+        match parse_stmt(&mut p, &mut insns) {
+            Ok(_) => {}
+            Err(_) => { return finish_err(p); }
+        }
+        if p.err != "".to_string() { return finish_err(p); }
+    }
+    next(&mut p);   # consume '}'
+
+    sync_nvregs(&mut p);
+
+    return ParseResult {
+        func: IRFunc {
+            name: name_tok.text,
+            nparams: p.params.len() as i64,
+            insns: insns,
+            nvregs: p.nvregs,
+        },
+        err: "".to_string(),
+    };
+}
+
+fn finish_err(p: Parser) -> ParseResult {
+    return ParseResult {
+        func: IRFunc { name: "".to_string(), nparams: 0, insns: Vec::new(), nvregs: 0 },
+        err: p.err,
+    };
+}
+
+# Parse one statement, appending IR instructions.
+fn parse_stmt(p: &mut Parser, out: &mut Vec<Insn>) -> Result<(), String> {
+    let t = peek(p);
+
+    if t.kind == TK_KW_LET {
+        next(p);
+        let name = expect(p, TK_IDENT).text;
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        expect(p, TK_ASSIGN);
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        let v = parse_expr(p, out)?;
+        let slot = declare_var(p, name);
+        out.push(Insn { op: OP_COPY, dst: slot, a: v, b: -1, is_b_imm: false });
+        expect(p, TK_SEMI);
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        return Ok(());
+    }
+
+    if t.kind == TK_KW_RETURN {
+        next(p);
+        let v = parse_expr(p, out)?;
+        out.push(Insn { op: OP_RET, dst: v, a: -1, b: -1, is_b_imm: false });
+        expect(p, TK_SEMI);
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        return Ok(());
+    }
+
+    if t.kind == TK_IDENT {
+        # assignment: IDENT = expr ;
+        let name = t.text;
+        next(p);
+        expect(p, TK_ASSIGN);
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        let slot = var_vreg(p, name);
+        if slot < 0 {
+            p.err = "assign to undeclared variable: " + name;
+            return Err(p.err.clone());
+        }
+        let v = parse_expr(p, out)?;
+        out.push(Insn { op: OP_COPY, dst: slot, a: v, b: -1, is_b_imm: false });
+        expect(p, TK_SEMI);
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        return Ok(());
+    }
+
+    p.err = "unexpected token " + token_name(t.kind) + " '" + t.text + "'";
+    return Err(p.err.clone());
+}
+
+# Binary op token -> IR op.
+fn binop_ir(kind: i64) -> i64 {
+    if kind == TK_PLUS { return OP_ADD; }
+    if kind == TK_MINUS { return OP_SUB; }
+    if kind == TK_STAR { return OP_MUL; }
+    if kind == TK_SLASH { return OP_DIV; }
+    if kind == TK_PERCENT { return OP_MOD; }
+    if kind == TK_EQ { return OP_EQ; }
+    if kind == TK_NE { return OP_NE; }
+    if kind == TK_LT { return OP_LT; }
+    if kind == TK_LE { return OP_LE; }
+    if kind == TK_GT { return OP_GT; }
+    if kind == TK_GE { return OP_GE; }
+    return -1;
+}
+
+# Precedence for binary operators (higher binds tighter).
+fn prec_of(kind: i64) -> i64 {
+    if kind == TK_STAR || kind == TK_SLASH || kind == TK_PERCENT { return 5; }
+    if kind == TK_PLUS || kind == TK_MINUS { return 4; }
+    if kind == TK_LT || kind == TK_LE || kind == TK_GT || kind == TK_GE { return 3; }
+    if kind == TK_EQ || kind == TK_NE { return 2; }
+    return -1;
+}
+
+# Expression parser with precedence climbing.
+# Returns the vreg holding the result.
+fn parse_expr(p: &mut Parser, out: &mut Vec<Insn>) -> Result<i64, String> {
+    return parse_bin(p, out, 2);   # lowest precedence level
+}
+
+fn parse_bin(p: &mut Parser, out: &mut Vec<Insn>, min_prec: i64) -> Result<i64, String> {
+    let mut lhs = parse_unary(p, out)?;
+    loop {
+        let t = peek(p);
+        let prec = prec_of(t.kind);
+        if prec < min_prec { break; }
+        let ir_op = binop_ir(t.kind);
+        next(p);
+        let rhs = parse_bin(p, out, prec + 1)?;
+        let dst = new_vreg(p);
+        out.push(Insn { op: ir_op, dst: dst, a: lhs, b: rhs, is_b_imm: false });
+        lhs = dst;
+    }
+    return Ok(lhs);
+}
+
+fn parse_unary(p: &mut Parser, out: &mut Vec<Insn>) -> Result<i64, String> {
+    let t = peek(p);
+    if t.kind == TK_MINUS {
+        next(p);
+        let v = parse_unary(p, out)?;
+        let dst = new_vreg(p);
+        out.push(Insn { op: OP_NEG, dst: dst, a: v, b: -1, is_b_imm: false });
+        return Ok(dst);
+    }
+    if t.kind == TK_BANG {
+        next(p);
+        let v = parse_unary(p, out)?;
+        let dst = new_vreg(p);
+        out.push(Insn { op: OP_NOT, dst: dst, a: v, b: -1, is_b_imm: false });
+        return Ok(dst);
+    }
+    return parse_primary(p, out);
+}
+
+fn parse_primary(p: &mut Parser, out: &mut Vec<Insn>) -> Result<i64, String> {
+    let t = peek(p);
+
+    if t.kind == TK_INT {
+        next(p);
+        let dst = new_vreg(p);
+        out.push(Insn { op: OP_LOADI, dst: dst, a: t.value, b: -1, is_b_imm: false });
+        return Ok(dst);
+    }
+
+    if t.kind == TK_IDENT {
+        let v = var_vreg(p, t.text);
+        if v < 0 {
+            p.err = "undeclared variable: " + t.text;
+            return Err(p.err.clone());
+        }
+        next(p);
+        return Ok(v);
+    }
+
+    if t.kind == TK_LPAREN {
+        next(p);
+        let v = parse_expr(p, out)?;
+        expect(p, TK_RPAREN);
+        if p.err != "".to_string() { return Err(p.err.clone()); }
+        return Ok(v);
+    }
+
+    p.err = "expected expression, got " + token_name(t.kind) + " '" + t.text + "'";
+    return Err(p.err.clone());
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_parse_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # lexer basics
+    let l = lex("fn main(a) { return a + 10; }".to_string());
+    if l.err != "".to_string() { fails = fails + 1; }
+    if (l.tokens.len() as i64) != 12 { fails = fails + 1; }
+    if l.tokens[0].kind != TK_KW_FN { fails = fails + 1; }
+    if l.tokens[1].text != "main" { fails = fails + 1; }
+    if l.tokens[8].kind != TK_INT || l.tokens[8].value != 10 { fails = fails + 1; }
+
+    # lexer: comments, whitespace, 2-char operators
+    let l2 = lex("# comment\nx <= y  # trailing\n== != >= <=".to_string());
+    if l2.err != "".to_string() { fails = fails + 1; }
+    # tokens: x <= y == != >= <= eof = 8
+    if (l2.tokens.len() as i64) != 8 { fails = fails + 1; }
+    if l2.tokens[1].kind != TK_LE { fails = fails + 1; }
+    if l2.tokens[3].kind != TK_EQ { fails = fails + 1; }
+
+    # lexer: illegal character
+    let l3 = lex("a $ b".to_string());
+    if l3.err == "".to_string() { fails = fails + 1; }
+
+    # parse: simple return
+    let r1 = parse_fn("fn f(a) { return a; }".to_string());
+    if r1.err != "".to_string() { fails = fails + 1; }
+    if r1.func.name != "f" { fails = fails + 1; }
+    if r1.func.nparams != 1 { fails = fails + 1; }
+    if (r1.func.insns.len() as i64) != 1 { fails = fails + 1; }
+    if r1.func.insns[0].op != OP_RET { fails = fails + 1; }
+    if r1.func.insns[0].dst != 0 { fails = fails + 1; }   # param a = vreg 0
+
+    # parse: precedence a + b * 2 -> mul binds first
+    let r2 = parse_fn("fn f(a, b) { return a + b * 2; }".to_string());
+    if r2.err != "".to_string() { fails = fails + 1; }
+    # insns: loadi 2; mul b*2; add a+t
+    if (r2.func.insns.len() as i64) != 3 { fails = fails + 1; }
+    if r2.func.insns[1].op != OP_MUL { fails = fails + 1; }
+    if r2.func.insns[2].op != OP_ADD { fails = fails + 1; }
+    if r2.func.insns[2].b != r2.func.insns[1].dst { fails = fails + 1; }
+
+    # parse: left associativity a - b - c -> ((a-b)-c)
+    let r3 = parse_fn("fn f(a, b, c) { return a - b - c; }".to_string());
+    if r3.err != "".to_string() { fails = fails + 1; }
+    if (r3.func.insns.len() as i64) != 2 { fails = fails + 1; }
+    if r3.func.insns[1].a != r3.func.insns[0].dst { fails = fails + 1; }
+
+    # parse: mod + comparison + let/assign
+    let r4 = parse_fn("fn f(a) { let t = a % 3; t = t * 2; return t >= 0; }".to_string());
+    if r4.err != "".to_string() { fails = fails + 1; }
+    # insns: loadi 3; mod; copy t; loadi 2; mul; copy t; loadi 0; ge; ret = 9
+    if (r4.func.insns.len() as i64) != 9 { fails = fails + 1; }
+    if r4.func.insns[1].op != OP_MOD { fails = fails + 1; }
+    if r4.func.insns[7].op != OP_GE { fails = fails + 1; }
+    if r4.func.nvregs != 2 { fails = fails + 1; }   # 1 param + 1 local
+
+    # parse: unary and parens
+    let r5 = parse_fn("fn f(a) { return -(a + 1) * !0; }".to_string());
+    if r5.err != "".to_string() { fails = fails + 1; }
+    # insns: loadi 1; add; neg; loadi 0; not; mul; ret = 7
+    if (r5.func.insns.len() as i64) != 7 { fails = fails + 1; }
+    if r5.func.insns[2].op != OP_NEG { fails = fails + 1; }
+    if r5.func.insns[4].op != OP_NOT { fails = fails + 1; }
+
+    # parse errors
+    let e1 = parse_fn("fn f(a) { return x; }".to_string());       # undeclared
+    if e1.err == "".to_string() { fails = fails + 1; }
+    let e2 = parse_fn("fn f(a) { return a }".to_string());        # missing ;
+    if e2.err == "".to_string() { fails = fails + 1; }
+    let e3 = parse_fn("f f(a) { return a; }".to_string());        # missing fn
+    if e3.err == "".to_string() { fails = fails + 1; }
+    let e4 = parse_fn("fn f(a) { return a; ".to_string());        # missing }
+    if e4.err == "".to_string() { fails = fails + 1; }
+    let e5 = parse_fn("fn f(a) { z = 1; }".to_string());          # undeclared assign
+    if e5.err == "".to_string() { fails = fails + 1; }
+
+    # param vregs are 0..n-1; let slot follows
+    let r6 = parse_fn("fn f(a, b) { let c = a; c = b; return c; }".to_string());
+    if r6.err != "".to_string() { fails = fails + 1; }
+    if r6.func.insns[0].dst != 2 { fails = fails + 1; }           # c = vreg 2
+    if r6.func.insns[1].dst != 2 { fails = fails + 1; }
+    if r6.func.nvregs != 3 { fails = fails + 1; }
+
+    # token_name table
+    if token_name(TK_EOF) != "eof" { fails = fails + 1; }
+    if token_name(TK_PERCENT) != "%" { fails = fails + 1; }
+    if token_name(99) != "unknown" { fails = fails + 1; }
+
+    # determinism: identical source -> identical IR
+    let ra = parse_fn("fn f(a) { return a % 7 + 1; }".to_string());
+    let rb = parse_fn("fn f(a) { return a % 7 + 1; }".to_string());
+    if ra.func.nvregs != rb.func.nvregs { fails = fails + 1; }
+    if (ra.func.insns.len() as i64) != (rb.func.insns.len() as i64) { fails = fails + 1; }
+    let mut i: i64 = 0;
+    while i < (ra.func.insns.len() as i64) {
+        let x = &ra.func.insns[i];
+        let y = &rb.func.insns[i];
+        if x.op != y.op || x.dst != y.dst || x.a != y.a || x.b != y.b {
+            fails = fails + 1;
+        }
+        i = i + 1;
+    }
+
+    return fails;
+}
