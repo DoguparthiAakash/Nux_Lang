@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nux Playground — run Nux online</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: ui-monospace, Menlo, Consolas, monospace; background:#0d1117; color:#e6edf3; }
+  header { display:flex; align-items:center; gap:14px; padding:12px 20px; background:#161b22; border-bottom:1px solid #30363d; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; color:#f78166; }
+  .tag { font-size:11px; color:#8b949e; border:1px solid #30363d; border-radius:6px; padding:2px 8px; }
+  main { display:grid; grid-template-columns:1fr 1fr; gap:12px; padding:12px 20px; height:calc(100vh - 150px); }
+  .pane { display:flex; flex-direction:column; min-height:0; }
+  .pane h2 { font-size:12px; margin:0 0 6px; color:#8b949e; text-transform:uppercase; letter-spacing:1px; }
+  textarea { flex:1; resize:none; background:#161b22; color:#e6edf3; border:1px solid #30363d; border-radius:8px; padding:12px; font:13px/1.5 inherit; outline:none; }
+  textarea:focus { border-color:#f78166; }
+  #output { flex:1; overflow:auto; background:#161b22; border:1px solid #30363d; border-radius:8px; padding:12px; font-size:13px; line-height:1.5; white-space:pre-wrap; }
+  .toolbar { display:flex; gap:8px; padding:0 20px 12px; align-items:center; flex-wrap:wrap; }
+  button { background:#238636; color:#fff; border:none; border-radius:6px; padding:6px 14px; font:600 13px inherit; cursor:pointer; }
+  button.ghost { background:#21262d; border:1px solid #30363d; color:#e6edf3; }
+  select { background:#161b22; color:#e6edf3; border:1px solid #30363d; border-radius:6px; padding:5px 8px; font:13px inherit; }
+  .err { color:#f85149; } .ok { color:#3fb950; } .dim { color:#8b949e; }
+  #stats { margin-left:auto; font-size:11px; color:#8b949e; }
+  footer { padding:4px 20px 10px; font-size:11px; color:#8b949e; }
+  footer a { color:#f78166; text-decoration:none; }
+  @media (max-width:800px) { main { grid-template-columns:1fr; height:auto; } .pane { height:300px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Nux Playground</h1>
+  <span class="tag">interpret mode</span>
+  <span class="tag">O0</span>
+  <span class="tag">deterministic · no clock · no exceptions</span>
+</header>
+<main>
+  <div class="pane">
+    <h2>Source (nux)</h2>
+    <textarea id="src" spellcheck="false"></textarea>
+  </div>
+  <div class="pane">
+    <h2>Output</h2>
+    <div id="output" class="dim">Press Run (Ctrl+Enter) to execute.</div>
+  </div>
+</main>
+<div class="toolbar">
+  <button onclick="run()">Run</button>
+  <button class="ghost" onclick="loadExample()">Example</button>
+  <select id="exsel">
+    <option value="hello">hello — first program</option>
+    <option value="fizz">fizzbuzz — if/else chains</option>
+    <option value="primes">primes — nested loops + fns</option>
+    <option value="fib">fibonacci — recursion</option>
+    <option value="collatz">collatz — while + steps</option>
+    <option value="primes100">sieve — counting primes &lt; 100</option>
+  </select>
+  <span id="stats"></span>
+</div>
+<footer>
+  Runs entirely in your browser — the same pipeline as <code>nux run</code>: <b>source → parse → lower → IR → execute</b>, with a step budget like the reference engine.
+  <a href="index.html">Docs hub</a> · <a href="LEARNING_PATH.md">Learning path</a> · <a href="EXAMPLES.md">Examples</a> · <a href="QUICKSTART.md">Quickstart</a>
+</footer>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Nux-in-browser: faithful subset of the reference engine (lib/lang/engine.nux).
+// Pipeline: lex -> parse (AST) -> lower to flat IR (labels/JMP/BR) -> execute
+// with a step budget. Deterministic: no Math.random, no Date.
+// ---------------------------------------------------------------------------
+
+function lex(src) {
+  const toks = []; let i = 0, line = 1;
+  const ops = ["==","!=","<=",">=","&&","||","+","-","*","/","%","<",">","=","(",")","{","}",",",";"];
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue; }
+    if (c === "\n") { line++; i++; toks.push({t:"nl", line}); continue; }
+    if (/\s/.test(c)) { i++; continue; }
+    if (/[0-9]/.test(c)) { let n = ""; while (i < src.length && /[0-9]/.test(src[i])) n += src[i++]; toks.push({t:"num", v:parseInt(n,10), line}); continue; }
+    if (/[A-Za-z_]/.test(c)) { let w = ""; while (i < src.length && /[A-Za-z0-9_]/.test(src[i])) w += src[i++]; toks.push({t:"id", v:w, line}); continue; }
+    const op = ops.find(o => src.startsWith(o, i));
+    if (!op) throw new Error("lex error line " + line + ": unexpected character '" + c + "'");
+    i += op.length; toks.push({t:"op", v:op, line});
+  }
+  return toks.filter(t => t.t !== "nl");
+}
+
+function parse(toks) {
+  let p = 0;
+  const peek = () => toks[p], next = () => toks[p++];
+  const at = (t, v) => peek() && peek().t === t && peek().v === v;
+  const eat = (t, v) => { if (!at(t, v)) err("expected '" + v + "'"); return next(); };
+  const err = m => { const l = peek() ? peek().line : "?"; throw new Error("parse error line " + l + ": " + m); };
+
+  function stmt() {
+    if (at("id","fn")) return fnDecl();
+    if (at("id","let")) { next(); const name = eat("id").v; eat("op","="); const e = expr(); eat("op",";"); return {k:"let", name, e}; }
+    if (at("id","while")) { next(); eat("op","("); const c = expr(); eat("op",")"); const b = block(); return {k:"while", c, b}; }
+    if (at("id","if")) { next(); eat("op","("); const c = expr(); eat("op",")"); const b = block();
+      let els = [];
+      if (at("id","else")) { next(); els = at("op","{") ? block() : [stmt()]; }
+      return {k:"if", c, b, els}; }
+    if (at("id","return")) { next(); const e = at("op",";") ? null : expr(); eat("op",";"); return {k:"return", e}; }
+    if (at("id","print")) { next(); eat("op","("); const e = expr(); eat("op",")"); eat("op",";"); return {k:"print", e}; }
+    const e = expr(); eat("op",";");
+    return {k:"expr", e};
+  }
+  function block() { eat("op","{"); const s = []; while (!at("op","}")) s.push(stmt()); eat("op","}"); return s; }
+  function fnDecl() { next(); const name = eat("id").v; eat("op","(");
+    const params = []; while (!at("op",")")) { params.push(eat("id").v); if (at("op",",")) next(); }
+    eat("op",")"); const b = block(); return {k:"fn", name, params, b}; }
+
+  const LVL = { "||":1, "&&":2, "==":3, "!=":3, "<":4, ">":4, "<=":4, ">=":4, "+":5, "-":5, "*":6, "/":6, "%":6 };
+  function expr(lvl = 1) {
+    if (lvl > 6) return unary();
+    let a = expr(lvl + 1);
+    while (at("op") && LVL[peek().v] === lvl) { const op = next().v; a = {k:"bin", op, a, b: expr(lvl + 1)}; }
+    return a;
+  }
+  function unary() { if (at("op","-")) { next(); return {k:"neg", e: unary()}; } return call(); }
+  function call() {
+    let a = primary();
+    while (at("op","(")) { next(); const args = []; while (!at("op",")")) { args.push(expr()); if (at("op",",")) next(); } eat("op",")"); a = {k:"call", name:a.name, args}; }
+    return a;
+  }
+  function primary() {
+    if (at("num")) { const t = next(); return {k:"num", v:t.v}; }
+    if (at("id")) { const t = next();
+      if (t.v === "true") return {k:"num", v:1};
+      if (t.v === "false") return {k:"num", v:0};
+      return {k:"var", name:t.v}; }
+    if (at("op","(")) { next(); const e = expr(); eat("op",")"); return e; }
+    err("unexpected token " + (peek() ? peek().v : "<eof>"));
+  }
+
+  const prog = [];
+  while (p < toks.length) prog.push(stmt());
+  return prog;
+}
+
+// --- Lower to flat IR: ["op", a, b] tuples with numeric labels ---
+function lower(prog) {
+  const code = [];
+  const emit = op => code.push(op);
+  const fns = {};
+  for (const s of prog) if (s.k === "fn") fns[s.name] = s;
+  if (!fns.main) throw new Error("lower error: no fn main() found");
+  let lbl = 0;
+
+  const genExpr = (e, env) => {
+    switch (e.k) {
+      case "num": emit(["push", e.v]); break;
+      case "var":
+        if (!env.has(e.name)) throw new Error("parse error: undeclared variable '" + e.name + "'");
+        emit(["load", e.name]); break;
+      case "neg": genExpr(e.e, env); emit(["neg"]); break;
+      case "bin": genExpr(e.a, env); genExpr(e.b, env); emit(["bin", e.op]); break;
+      case "call": genCall(e, env); break;
+    }
+  };
+  const genCall = (e, env) => {
+    if (e.name === "print") { genExpr(e.args[0], env); emit(["print"]); return; }
+    if (!fns[e.name]) throw new Error("lower error: unknown function '" + e.name + "'");
+    if (e.args.length !== fns[e.name].params.length)
+      throw new Error("lower error: fn " + e.name + " wants " + fns[e.name].params.length + " args, got " + e.args.length);
+    e.args.forEach(a => genExpr(a, env));
+    emit(["call", e.name, e.args.length]);
+  };
+  const genStmt = (s, env) => {
+    switch (s.k) {
+      case "let": genExpr(s.e, env); env.set(s.name, 1); emit(["store", s.name]); break;
+      case "expr": genExpr(s.e, env); break;
+      case "print": genExpr(s.e, env); emit(["print"]); break;
+      case "return": if (s.e) genExpr(s.e, env); else emit(["push", 0]); emit(["ret"]); break;
+      case "while": {
+        const top = lbl++, end = lbl++;
+        emit(["label", top]);
+        genExpr(s.c, env);
+        emit(["brf", end]);
+        s.b.forEach(x => genStmt(x, env));
+        emit(["jmp", top]);
+        emit(["label", end]);
+        break;
+      }
+      case "if": {
+        const els = lbl++, end = lbl++;
+        genExpr(s.c, env);
+        if (s.els.length) {
+          emit(["brf", els]);
+          s.b.forEach(x => genStmt(x, env));
+          emit(["jmp", end]);
+          emit(["label", els]);
+          s.els.forEach(x => genStmt(x, env));
+          emit(["label", end]);
+        } else {
+          emit(["brf", end]);
+          s.b.forEach(x => genStmt(x, env));
+          emit(["label", end]);
+        }
+        break;
+      }
+      case "fn": break;
+    }
+  };
+
+  // entry point: main's body (params empty at top level)
+  const mainEnv = new Map();
+  main.b.forEach(x => genStmt(x, mainEnv));
+  emit(["halt"]);
+  // function bodies
+  for (const name of Object.keys(fns)) {
+    const f = fns[name];
+    if (name === "main") continue;
+    const env = new Map(f.params);
+    emit(["fnlabel", name]);
+    f.b.forEach(x => genStmt(x, env));
+    emit(["push", 0]); emit(["ret"]);   // implicit return 0
+  }
+  return { code, fns };
+}
+
+// --- Execute IR with a step budget (mirrors engine.nux run()) ---
+function execute(ir, out, budget) {
+  const { code, fns } = ir;
+  const stack = [];
+  const scopes = [new Map()];
+  const calls = [];           // { ret, base }
+  let steps = 0, retval = 0, pc = 0;
+
+  const V = () => { if (!stack.length) throw new Error("runtime error: stack underflow"); return stack.pop(); };
+  const W = v => stack.push(v | 0);
+  const lookup = n => { for (let i = scopes.length-1; i >= 0; i--) if (scopes[i].has(n)) return scopes[i].get(n);
+                        throw new Error("runtime error: undefined variable '" + n + "'"); };
+  const assign = (n, v) => { for (let i = scopes.length-1; i >= 0; i--) if (scopes[i].has(n)) { scopes[i].set(n, v); return; }
+                             scopes[scopes.length-1].set(n, v); };
+  const jumpToFn = name => { for (let j = 0; j < code.length; j++) if (code[j][0] === "fnlabel" && code[j][1] === name) return j;
+                             throw new Error("runtime error: unknown function '" + name + "'"); };
+
+  while (pc < code.length) {
+    if (++steps > budget) throw new Error("runtime error: step budget exceeded (possible infinite loop)");
+    const ins = code[pc];
+    const op = ins[0];
+    if (op === "label" || op === "fnlabel") { pc++; continue; }
+    if (op === "push") { W(ins[1]); pc++; continue; }
+    if (op === "load") { W(lookup(ins[1])); pc++; continue; }
+    if (op === "store") { assign(ins[1], V()); pc++; continue; }
+    if (op === "neg") { W(-V()); pc++; continue; }
+    if (op === "bin") {
+      const y = V(), x = V(); let r;
+      switch (ins[1]) {
+        case "+": r = x + y; break;
+        case "-": r = x - y; break;
+        case "*": r = x * y; break;
+        case "/": if (y === 0) throw new Error("runtime error: division by zero"); r = Math.trunc(x / y); break;
+        case "%": if (y === 0) throw new Error("runtime error: division by zero"); r = x % y; break;
+        case "==": r = x === y ? 1 : 0; break;
+        case "!=": r = x !== y ? 1 : 0; break;
+        case "<":  r = x <  y ? 1 : 0; break;
+        case ">":  r = x >  y ? 1 : 0; break;
+        case "<=": r = x <= y ? 1 : 0; break;
+        case ">=": r = x >= y ? 1 : 0; break;
+        case "&&": r = (x !== 0 && y !== 0) ? 1 : 0; break;
+        case "||": r = (x !== 0 || y !== 0) ? 1 : 0; break;
+        default: throw new Error("runtime error: unknown op " + ins[1]);
+      }
+      W(r); pc++; continue;
+    }
+    if (op === "jmp") { pc = ins[1]; continue; }
+    if (op === "brf") { if (!V()) pc = ins[1]; else pc++; continue; }
+    if (op === "call") {
+      const f = fns[ins[1]];
+      const frame = new Map();
+      // args are on the stack in call order; pop reverses, so bind in reverse
+      const args = [];
+      for (let i = 0; i < ins[2]; i++) args.push(V());
+      for (let i = args.length - 1; i >= 0; i--) frame.set(f.params[i], args[args.length - 1 - i]);
+      calls.push({ ret: pc + 1, base: scopes.length });
+      scopes.push(frame);
+      pc = jumpToFn(ins[1]);
+      continue;
+    }
+    if (op === "ret") {
+      retval = V();
+      if (!calls.length) return { steps, retval };
+      const c = calls.pop();
+      scopes.length = c.base;
+      W(retval); retval = 0;
+      pc = c.ret;
+      continue;
+    }
+    if (op === "print") { out(String(V())); pc++; continue; }
+    if (op === "halt") { return { steps, retval: 0 }; }
+    throw new Error("runtime error: bad op " + op);
+  }
+  return { steps, retval: 0 };
+}
+
+function runNux(src) {
+  const out = [];
+  const t0 = performance.now();
+  const ir = lower(parse(lex(src)));
+  const r = execute(ir, s => out.push(s), 2000000);
+  const ms = (performance.now() - t0).toFixed(1);
+  return { out: out.join("\n"), steps: r.steps, ms };
+}
+
+// --- Examples (also in docs/EXAMPLES.md) ---
+const EXAMPLES = {
+  hello: `# hello.nux — your first Nux program
+fn main() {
+    print(1 + 2);        # arithmetic
+    let x = 10 * 10 + 1;
+    print(x);            # 101
+    print(100 / 4);      # 25
+    print(101 % 10);     # 1
+}`,
+  fizz: `# fizzbuzz.nux — if / else chains
+fn main() {
+    let i = 1;
+    while (i <= 15) {
+        if (i % 15 == 0) {
+            print(1515);       # FizzBuzz
+        } else {
+            if (i % 3 == 0) {
+                print(3);      # Fizz
+            } else {
+                if (i % 5 == 0) {
+                    print(5);  # Buzz
+                } else {
+                    print(i);
+                }
+            }
+        }
+        let i = i + 1;
+    }
+}`,
+  primes: `# primes.nux — trial division with helper functions
+fn is_divisible(n, d) {
+    return n % d;
+}
+fn main() {
+    let n = 2;
+    while (n < 50) {
+        let d = 2;
+        let prime = 1;
+        while (d * d <= n) {
+            if (is_divisible(n, d) == 0) {
+                let prime = 0;
+            }
+            let d = d + 1;
+        }
+        if (prime == 1) {
+            print(n);
+        }
+        let n = n + 1;
+    }
+}`,
+  fib: `# fib.nux — recursion via functions
+fn fib(n) {
+    if (n <= 1) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() {
+    let i = 0;
+    while (i < 15) {
+        print(fib(i));
+        let i = i + 1;
+    }
+}`,
+  collatz: `# collatz.nux — while loops and step counting
+fn main() {
+    let n = 27;
+    let steps = 0;
+    while (n != 1) {
+        if (n % 2 == 0) {
+            let n = n / 2;
+        } else {
+            let n = 3 * n + 1;
+        }
+        let steps = steps + 1;
+    }
+    print(steps);   # 111 steps for 27
+}`,
+  primes100: `# sieve.nux — count primes below 100 (trial division)
+fn main() {
+    let count = 0;
+    let n = 2;
+    while (n < 100) {
+        let d = 2;
+        let prime = 1;
+        while (d * d <= n) {
+            if (n % d == 0) {
+                let prime = 0;
+            }
+            let d = d + 1;
+        }
+        if (prime == 1) {
+            let count = count + 1;
+        }
+        let n = n + 1;
+    }
+    print(count);   # 25 primes below 100
+}`
+};
+
+function loadExample() {
+  const key = document.getElementById("exsel").value;
+  document.getElementById("src").value = EXAMPLES[key];
+  run();
+}
+
+function run() {
+  const src = document.getElementById("src").value;
+  const outEl = document.getElementById("output");
+  const statsEl = document.getElementById("stats");
+  try {
+    const r = runNux(src);
+    outEl.className = "ok";
+    outEl.textContent = (r.out || "(no output)") + "\n\n── done ──";
+    statsEl.textContent = r.steps + " IR steps · " + r.ms + " ms · pipeline: lex→parse→lower→run";
+  } catch (e) {
+    outEl.className = "err";
+    outEl.textContent = "✗ " + e.message;
+    statsEl.textContent = "";
+  }
+}
+
+document.getElementById("src").addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); run(); }
+});
+document.getElementById("src").value = EXAMPLES.hello;
+run();
+</script>
+</body>
+</html>
