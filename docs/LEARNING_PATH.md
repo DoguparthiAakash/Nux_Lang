@@ -1,175 +1,69 @@
-# Nux Learning Path
+# Learning Path — Nux from zero to native
 
-From zero to shipping Nux programs in four stages. Every stage has a
-goal, a reading list, exercises, and a checkpoint. All runnable code
-below works in the [Playground](playground.html) — open it in a second
-tab and type along.
+Goal: a working Nux developer in ~2 weeks at ~1 hour/day. Every step ends with something running.
+Open the [playground](../playground/index.html) to run every snippet instantly, or use `nux run` locally.
 
-Total time for a programmer who already knows one language: about a
-weekend. For a first language: two to three weeks.
+## Stage 0 — Setup (15 min)
 
-Nux is deliberately small: **4 keywords** (`fn`, `let`, `while`, `if`
-plus `return`/`print` builtins) and **11 operators**. The whole grammar
-fits on one page — see [QUICKSTART.md](QUICKSTART.md).
+1. Read `docs/QUICKSTART.md` (5-minute tour: 4 keywords + 11 operators).
+2. Install: `brew install nux` or `curl -fsSL https://raw.githubusercontent.com/DoguparthiAakash/Nux_Lang/main/install.sh | sh`.
+3. Verify: `nux run examples/hello.nux`.
 
----
+**Checkpoint:** `hello, Nux!` on your screen.
 
-## Stage 0 — Setup and first run (30 minutes)
+## Stage 1 — Variables, functions, control flow (2 days)
 
-**Goal:** run your first Nux program three ways.
+- Day 1: `let`, type annotations, `fn` with parameters and returns — study `examples/hello.nux`, `examples/fibonacci.nux`.
+- Day 2: `while`, `if`/`else if`, `mod` — study `examples/fizzbuzz.nux`. Then write FizzBuzz to 100 yourself.
 
-1. Open the [Playground](playground.html). The default program is
-   already loaded. Press **Run** (or Ctrl+Enter).
-2. Install the CLI:
-   - Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/DoguparthiAakash/Nux_Lang/main/install.sh | bash`
-   - Windows: run `Install Nux.bat`
-3. Run locally: `nux run hello.nux`
-4. Enter the REPL: `nux repl` and evaluate `1 + 2 * 3`.
+**Checkpoint:** FizzBuzz 1..100, zero warnings.
 
-**Checkpoint:** you can run `hello.nux` in the browser, the CLI, and
-evaluate expressions in the REPL.
+## Stage 2 — Safety model (2 days) — the core differentiator
 
-**Read:** [QUICKSTART.md](QUICKSTART.md)
+- Day 3: checked arithmetic. Run `examples/checked_math.nux` and read the trap: `10 / 0` halts deterministically — no undefined behavior, no accidental wrapping.
+- Day 4: bounds checking. Run `examples/primes.nux`; then deliberately index out of bounds and read the deterministic trap message.
 
----
+**Checkpoint:** you can explain why a Nux program can never have silent integer overflow or silent out-of-bounds access.
 
-## Stage 1 — Core language (2–4 hours)
+## Stage 3 — Errors without exceptions (2 days)
 
-**Goal:** write programs with variables, loops, branches, and functions
-without consulting the docs.
+- Day 5: `Result<T, E>`, `Ok`/`Err` — study `examples/result.nux`.
+- Day 6: `match` exhaustive handling; `Option` for absence.
 
-| Concept | Syntax | Example |
-|---|---|---|
-| Binding | `let name = expr;` | `let x = 10;` |
-| Function | `fn f(a, b) { ... }` | `fn add(a, b) { return a + b; }` |
-| Loop | `while (cond) { ... }` | `while (n > 0) { let n = n - 1; }` |
-| Branch | `if (cond) { ... } else { ... }` | `if (x % 2 == 0) { ... }` |
-| Comment | `# text` | `# this is a comment` |
+**Checkpoint:** rewrite `divide` so every call site handles both arms.
 
-Operators, tightest to loosest binding: `*` `/` `%` → `+` `-` →
-`<` `>` `<=` `>=` → `==` `!=` → `&&` → `||`.
+## Stage 4 — Compilation pipeline (3 days)
 
-**Exercises** (do them in the Playground):
-1. Print the numbers 1 to 10, one per line.
-2. Print the sum 1 + 2 + ... + 100.
-3. Write `fn max2(a, b)` returning the larger of two numbers.
-4. FizzBuzz from 1 to 15 (see [EXAMPLES.md](EXAMPLES.md) §3).
-5. Write `fn is_prime(n)` and print all primes below 100.
+- Day 7: interpret vs compile: `nux run` vs `nux run --emit=ir` — read the 27-op IR (`lib/lang/compile.nux`).
+- Day 8: register allocation (`lib/lang/regalloc.nux`): run `--emit=stats` and see spill counts.
+- Day 9: targets: wasm32 (`lib/lang/wasm.nux`), x86_64/aarch64/riscv32 (`lib/lang/target.nux`, `lib/hw/riscv`).
 
-**Checkpoint:** all five exercises produce correct output.
+**Checkpoint:** one source file, three emitted backends, identical output.
 
-**Read:** [EXAMPLES.md](EXAMPLES.md) §1–5
+## Stage 5 — Advanced (3 days)
 
----
+- Day 10: FFI and C-ABI (`lib/interop/ffi`): three calling conventions, ownership ledger.
+- Day 11: packed IR (`lib/lang/compact.nux`): 5 bytes per instruction, round-trip decode.
+- Day 12: resource accounting (`lib/lang/measure.nux`): why Nux stays under 2% vs Rattle's 15% and Rust's 30%.
 
-## Stage 2 — The Nux model: safety and determinism (3–5 hours)
+**Checkpoint:** measure one of your own programs against the gate and read the `advise` output.
 
-**Goal:** understand *why* Nux feels different: errors are values, not
-exceptions, and programs are reproducible.
+## Stage 6 — Build something (1 week, ongoing)
 
-Key ideas:
+Pick one: a deterministic CLI tool, a tiny interpreter of your own, or contribute an example to `examples/`.
+Rules for contributions: single concept, under 30 lines, deterministic output.
 
-1. **No exceptions.** Fallible operations return `Result<T, E>`:
-   `Ok(value)` or `Err(reason)`. Missing data is `Option<T>`:
-   `Some(value)` or `None`. You must handle both — the compiler
-   refuses programs that ignore an `Err`.
-2. **Checked arithmetic.** `9223372036854775807 + 1` is a trap
-   (`overflow: add`), not a silent wrap. Release profiles may opt into
-   wrapping; dev profiles never do.
-3. **Determinism.** No wall clocks, no randomness (the stdlib ships a
-   seeded `xorshift64*`), fixed-point money (`micro = 1e-6`,
-   `bp = 1e-4`), and sorted output in collection APIs. Same input,
-   same output, any machine.
-4. **Resources are counted.** The engine enforces a step budget:
-   infinite loops fail loudly instead of hanging. See
-   [FOOTPRINT.md](FOOTPRINT.md) — Nux's own budget target is under
-   200 bp of baseline, versus ~1500 bp for Rattle-style runtimes.
+## Where things live
 
-**Exercises:**
-1. Write `fn safe_div(a, b) -> Result<i64, String>` that returns
-   `Err("division by zero")` when `b == 0`, and call it with `b = 0`.
-2. Write `fn find(xs, target) -> Option<i64>` returning the index or
-   `None`; call it with a miss and handle it.
-3. Modify [EXAMPLES.md](EXAMPLES.md) §8 to wrap instead of trap
-   (`nux run --profile release`).
-4. Write the fixed-point savings program (§9) and compute 10000 at
-   5.00% for 10 years.
-
-**Checkpoint:** you can explain to a colleague why Nux has no
-`try`/`catch` and no `NaN`.
-
----
-
-## Stage 3 — The pipeline and the engine (4–6 hours)
-
-**Goal:** know what happens between your source file and a running
-program — and be able to reason about the machine.
-
-The 5-stage pipeline (`lib/lang/driver.nux`):
-
-```
-source → parse (lexer + recursive descent)
-       → lower (IR, constant folding, O0/O1/O2)
-       → regalloc (linear scan, farthest-end spill)
-       → engine (IR VM, budgets, checked ops)
-```
-
-Concepts to study, with the module that implements each:
-
-| Concept | Module |
-|---|---|
-| Tokens and AST | `lib/lang/parse.nux` |
-| 27-op IR and lowering | `lib/lang/compile.nux` |
-| Constant folding at O1/O2 | `lib/lang/compile.nux` |
-| Register allocation, spilling | `lib/lang/regalloc.nux` |
-| Checked arithmetic, traps | `lib/lang/engine.nux` |
-| Step budgets, profiles | `lib/lang/runtime.nux` |
-| Backends: x86_64 / aarch64 / RV32 / wasm | `lib/lang/target.nux`, `lib/lang/wasm.nux` |
-| Compact bytecode ("NUXC") | `lib/lang/compact.nux` |
-
-**Exercises:**
-1. `nux run --emit=ir examples/fib.nux` — read the IR for `fib`; find
-   the `LABEL`, `BR`, `JMP` instructions that the lowering produced.
-2. `nux run --emit=stats examples/fib.nux` — compare instruction
-   counts at O0 vs O2.
-3. Write a 5-instruction IR by hand (LOADI, ADD, RET) and predict the
-   return value before running it.
-4. Explain why `regs[ins.b]` in `engine.nux` is guarded by an
-   `is_b_imm` flag.
-
-**Checkpoint:** given a small Nux function, you can write out its IR
-by hand and step the engine on paper.
-
----
-
-## Stage 4 — Real programs and contributing (ongoing)
-
-**Goal:** build something and give back.
-
-1. **Build:** pick a project that fits Nux's sweet spot — deterministic
-   simulation, parsers, protocol codecs, embedded logic. Suggested
-   order: tokenizer for a config format → JSON encoder/decoder →
-   virtual machine for a toy bytecode.
-2. **Benchmark honestly:** `nux measure` reports resource accounting
-   against the rattle=1500bp / rust=3000bp baselines. Keep your
-   programs under the Nux 200bp target or read the `advise` output.
-3. **Contribute:** the standard library is self-hosted in
-   `lib/` — every module has a self-test function and zero external
-   dependencies. Good first modules: bit utilities, text splitting,
-   a small arena allocator.
-4. **Cross-compile:** `nux build --target aarch64` and
-   `nux build --wasm` produce binaries for the other backends; the
-   playground runs the same IR on the web.
-
-**Checkpoint:** one merged PR into `lib/` with a self-test.
-
----
-
-## Where to go next
-
-- [QUICKSTART.md](QUICKSTART.md) — the language in 5 minutes
-- [EXAMPLES.md](EXAMPLES.md) — ten worked programs
-- [ARCHITECTURE.md](ARCHITECTURE.md) — compiler internals
-- [FOOTPRINT.md](FOOTPRINT.md) — resource model and budgets
-- [DIAGNOSTICS.md](DIAGNOSTICS.md) — reading compiler errors
-- [Playground](playground.html) — run code without installing
+| Topic | File |
+| --- | --- |
+| quick syntax tour | `docs/QUICKSTART.md` |
+| engine / VM semantics | `lib/lang/engine.nux` |
+| parser | `lib/lang/parse.nux` |
+| IR + lowering | `lib/lang/compile.nux` |
+| register allocation | `lib/lang/regalloc.nux` |
+| wasm backend | `lib/lang/wasm.nux` |
+| driver pipeline | `lib/lang/driver.nux` |
+| runtime modes | `lib/lang/runtime.nux` |
+| resource gate | `lib/lang/measure.nux` |
+| online runner | `playground/index.html` |

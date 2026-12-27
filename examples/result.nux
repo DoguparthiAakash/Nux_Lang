@@ -1,0 +1,17 @@
+# result.nux — no exceptions, Result everywhere
+fn divide(a: int, b: int) -> Result<int, string> {
+    if b == 0 { return Err("div by zero") }
+    return Ok(a / b)
+}
+
+fn main() -> int {
+    match divide(84, 2) {
+        Ok(v)  => print("84 / 2 =", v),
+        Err(e) => print("failed:", e)
+    }
+    match divide(1, 0) {
+        Ok(v)  => print("1 / 0 =", v),
+        Err(e) => print("failed:", e)
+    }
+    return 0
+}
