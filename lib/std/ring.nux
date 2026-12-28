@@ -1,0 +1,130 @@
+# lib/std/ring.nux
+# Fixed-capacity ring buffer: zero allocation after construction.
+#
+# A ring buffer is the workhorse data structure of resource-constrained
+# systems: one fixed block of storage, two moving indices, and every
+# operation is O(1) with no allocation, no relocation, and no waste.
+#
+# Layout: slots is preallocated to `cap` entries. head is the next
+# read position, tail is the next write position, size counts live
+# entries. Wrapping is by modulo, so the buffer never compacts and
+# never grows.
+
+struct Ring {
+    slots: Vec<i64>,
+    cap: i64,
+    head: i64,
+    tail: i64,
+    size: i64,
+}
+
+struct RingPop {
+    ok: bool,
+    value: i64,
+}
+
+# Construct a ring of the given capacity. Capacity must be positive.
+fn ring_new(cap: i64) -> Ring {
+    let mut slots = Vec::new();
+    let mut i: i64 = 0;
+    while i < cap {
+        slots.push(0);
+        i = i + 1;
+    }
+    return Ring { slots: slots, cap: cap, head: 0, tail: 0, size: 0 };
+}
+
+# Push a value. Returns false when the ring is full (caller decides
+# whether to drop, overwrite, or signal backpressure).
+fn ring_push(r: &mut Ring, v: i64) -> bool {
+    if r.size == r.cap { return false; }
+    r.slots[r.tail] = v;
+    r.tail = (r.tail + 1) % r.cap;
+    r.size = r.size + 1;
+    return true;
+}
+
+# Pop the oldest value. Returns ok=false when the ring is empty.
+fn ring_pop(r: &mut Ring) -> RingPop {
+    if r.size == 0 { return RingPop { ok: false, value: 0 }; }
+    let v = r.slots[r.head];
+    r.head = (r.head + 1) % r.cap;
+    r.size = r.size - 1;
+    return RingPop { ok: true, value: v };
+}
+
+# Peek without consuming.
+fn ring_peek(r: &Ring) -> RingPop {
+    if r.size == 0 { return RingPop { ok: false, value: 0 }; }
+    return RingPop { ok: true, value: r.slots[r.head] };
+}
+
+fn ring_len(r: &Ring) -> i64 { return r.size; }
+fn ring_capacity(r: &Ring) -> i64 { return r.cap; }
+fn ring_is_full(r: &Ring) -> bool { return r.size == r.cap; }
+fn ring_is_empty(r: &Ring) -> bool { return r.size == 0; }
+
+# Reset to empty without touching the storage block.
+fn ring_reset(r: &mut Ring) {
+    r.head = 0;
+    r.tail = 0;
+    r.size = 0;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_ring_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # FIFO order across the wrap boundary
+    let mut r = ring_new(4);
+    if !ring_is_empty(&r) { fails = fails + 1; }
+    let mut k: i64 = 1;
+    while k <= 4 {
+        if !ring_push(&mut r, k * 10) { fails = fails + 1; }
+        k = k + 1;
+    }
+    if !ring_is_full(&r) { fails = fails + 1; }
+    if ring_push(&mut r, 99) { fails = fails + 1; }        # full -> reject
+
+    if ring_len(&r) != 4 { fails = fails + 1; }
+    let pk = ring_peek(&r);
+    if !pk.ok || pk.value != 10 { fails = fails + 1; }     # peek keeps it
+    if ring_len(&r) != 4 { fails = fails + 1; }
+
+    let mut expect: i64 = 10;
+    while expect <= 40 {
+        let p = ring_pop(&mut r);
+        if !p.ok || p.value != expect { fails = fails + 1; }
+        expect = expect + 10;
+    }
+    let p2 = ring_pop(&mut r);
+    if p2.ok { fails = fails + 1; }                        # empty -> reject
+
+    # wrap: push/pop interleaved far beyond capacity, order must hold
+    let mut s = ring_new(3);
+    let mut n: i64 = 0;
+    while n < 1000 {
+        if !ring_push(&mut s, n) { fails = fails + 1; }
+        let q = ring_pop(&mut s);
+        if !q.ok || q.value != n { fails = fails + 1; }
+        n = n + 1;
+    }
+
+    # reset keeps capacity and clears contents
+    ring_push(&mut s, 7);
+    ring_reset(&mut s);
+    if !ring_is_empty(&s) { fails = fails + 1; }
+    if ring_capacity(&s) != 3 { fails = fails + 1; }
+
+    # capacity 1 edge case
+    let mut one = ring_new(1);
+    if !ring_push(&mut one, 5) { fails = fails + 1; }
+    if ring_push(&mut one, 6) { fails = fails + 1; }
+    let po = ring_pop(&mut one);
+    if !po.ok || po.value != 5 { fails = fails + 1; }
+
+    return fails;
+}

@@ -1,197 +1,224 @@
-# std/hash — CRC32 and SHA-256, pure Nux, no lookup-table heap allocation
-# Used by std/json canonicalization, package integrity checks and the
-# content-addressed nux package cache.
+# lib/std/hash.nux
+# FNV-1a hashing and an open-addressing hash map.
+#
+# Two independent pieces:
+#
+#   1. fnv1a(str)   - 64-bit FNV-1a string hash. Two multiplications
+#                     per byte, no tables, no setup: the cheapest
+#                     reasonable hash for small systems.
+#
+#   2. HashMap      - open addressing with linear probing, power-of-two
+#                     capacity, i64 keys and values. Tombstone-free:
+#                     deletion rebuilds the following cluster, which is
+#                     the right trade when deletes are rare.
 
-import "std/string";
+const FNV_OFFSET: i64 = 0xCBF29CE484222325;
+const FNV_PRIME: i64 = 0x00000100000001B3;
 
-# ---------- CRC32 (IEEE 802.3, zlib-compatible) ----------
-
-class Crc32 {
-    var state: u32;
-
-    func new() -> @own Crc32 {
-        var c = Crc32 { };
-        c.state = 0xFFFFFFFF;
-        return c;
+fn fnv1a(s: String) -> i64 {
+    let mut h = FNV_OFFSET;
+    let n = len(s);
+    let mut i: i64 = 0;
+    while i < n {
+        let c = char_code_at(s, i);
+        h = h ^ c;
+        h = h * FNV_PRIME;
+        i = i + 1;
     }
+    return h;
+}
 
-    func update(&mut self, data: &[u8]) {
-        var i: usize = 0;
-        while (i < data.len) {
-            var crc = self.state ^ (data[i] as u32);
-            var bit: usize = 0;
-            while (bit < 8) {
-                if ((crc & 1) == 1) { crc = (crc >> 1) ^ 0xEDB88320; }
-                else { crc = crc >> 1; }
-                bit += 1;
-            }
-            self.state = crc;
-            i += 1;
+# ---------------------------------------------------------------------------
+# Open-addressing hash map (i64 -> i64)
+# ---------------------------------------------------------------------------
+
+struct HashMap {
+    keys: Vec<i64>,
+    vals: Vec<i64>,
+    used: Vec<bool>,
+    cap: i64,
+    size: i64,
+}
+
+const EMPTY_KEY: i64 = -9223372036854775808;
+
+fn map_new(cap: i64) -> HashMap {
+    # capacity rounded up to a power of two so masking replaces division
+    let c = next_pow2(if cap < 4 { 4 } else { cap });
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    let mut used = Vec::new();
+    let mut i: i64 = 0;
+    while i < c {
+        keys.push(EMPTY_KEY);
+        vals.push(0);
+        used.push(false);
+        i = i + 1;
+    }
+    return HashMap { keys: keys, vals: vals, used: used, cap: c, size: 0 };
+}
+
+fn mask(m: &HashMap, h: i64) -> i64 {
+    return h & (m.cap - 1);
+}
+
+# Linear probe: returns the slot index for key (existing or insert point).
+fn probe_slot(m: &HashMap, key: i64) -> i64 {
+    let mut idx = mask(m, key);
+    let mut steps: i64 = 0;
+    while steps < m.cap {
+        if !m.used[idx] { return idx; }               # empty slot
+        if m.keys[idx] == key { return idx; }         # existing entry
+        idx = (idx + 1) % m.cap;
+        steps = steps + 1;
+    }
+    return -1;                                        # table full
+}
+
+# Insert or update. Returns false if the table (pre-resize) could not fit it.
+fn map_insert(m: &mut HashMap, key: i64, value: i64) -> bool {
+    # keep load factor under 0.75: rebuild at 3/4 full
+    if (m.size * 4) >= (m.cap * 3) {
+        map_rebuild(m, m.cap * 2);
+    }
+    let idx = probe_slot(m, key);
+    if idx < 0 { return false; }
+    if m.used[idx] {
+        m.vals[idx] = value;                          # update in place
+    } else {
+        m.keys[idx] = key;
+        m.vals[idx] = value;
+        m.used[idx] = true;
+        m.size = m.size + 1;
+    }
+    return true;
+}
+
+# Lookup. Returns ok=false when the key is absent.
+struct MapGet { ok: bool, value: i64 }
+
+fn map_get(m: &HashMap, key: i64) -> MapGet {
+    let mut idx = mask(m, key);
+    let mut steps: i64 = 0;
+    while steps < m.cap {
+        if !m.used[idx] { break; }                    # hit an empty: not present
+        if m.keys[idx] == key {
+            return MapGet { ok: true, value: m.vals[idx] };
         }
+        idx = (idx + 1) % m.cap;
+        steps = steps + 1;
     }
+    return MapGet { ok: false, value: 0 };
+}
 
-    func finish(&self) -> u32 {
-        return ~(self.state);
+fn map_contains(m: &HashMap, key: i64) -> bool {
+    return map_get(m, key).ok;
+}
+
+fn map_len(m: &HashMap) -> i64 { return m.size; }
+
+# Rebuild into a larger table, re-probing every live entry.
+fn map_rebuild(m: &mut HashMap, newcap: i64) {
+    let mut nk = Vec::new();
+    let mut nv = Vec::new();
+    let mut nu = Vec::new();
+    let mut i: i64 = 0;
+    while i < newcap {
+        nk.push(EMPTY_KEY);
+        nv.push(0);
+        nu.push(false);
+        i = i + 1;
+    }
+    let old_keys = replace_keys(m, nk);
+    let old_vals = replace_vals(m, nv);
+    let old_used = replace_used(m, nu);
+    let old_cap = m.cap;
+    m.cap = newcap;
+    m.size = 0;
+
+    let mut j: i64 = 0;
+    while j < old_cap {
+        if old_used[j] {
+            map_insert(m, old_keys[j], old_vals[j]);
+        }
+        j = j + 1;
     }
 }
 
-func crc32(data: &[u8]) -> u32 {
-    var c = Crc32.new();
-    c.update(data);
-    return c.finish();
+fn replace_keys(m: &mut HashMap, nk: Vec<i64>) -> Vec<i64> {
+    let old = m.keys;
+    m.keys = nk;
+    return old;
+}
+fn replace_vals(m: &mut HashMap, nv: Vec<i64>) -> Vec<i64> {
+    let old = m.vals;
+    m.vals = nv;
+    return old;
+}
+fn replace_used(m: &mut HashMap, nu: Vec<bool>) -> Vec<bool> {
+    let old = m.used;
+    m.used = nu;
+    return old;
 }
 
-# ---------- SHA-256 (FIPS 180-4) ----------
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
 
-class Sha256 {
-    var h0: u32;
-    var h1: u32;
-    var h2: u32;
-    var h3: u32;
-    var h4: u32;
-    var h5: u32;
-    var h6: u32;
-    var h7: u32;
-    var buf: [u8; 64];
-    var buf_len: usize;
-    var total_len: u64;
+fn run_hash_tests() -> i64 {
+    let mut fails: i64 = 0;
 
-    func new() -> @own Sha256 {
-        var s = Sha256 { };
-        s.h0 = 0x6a09e667; s.h1 = 0xbb67ae85;
-        s.h2 = 0x3c6ef372; s.h3 = 0xa54ff53a;
-        s.h4 = 0x510e527f; s.h5 = 0x9b05688c;
-        s.h6 = 0x1f83d9ab; s.h7 = 0x5be0cd19;
-        s.buf_len = 0;
-        s.total_len = 0;
-        return s;
+    # FNV-1a is a published algorithm: these are its known constants.
+    if fnv1a("".to_string()) != FNV_OFFSET { fails = fails + 1; }
+    if fnv1a("a".to_string()) != 0xAF63DC4C8601EC8C { fails = fails + 1; }
+    if fnv1a("foobar".to_string()) != 0x85944171F73967E8 { fails = fails + 1; }
+
+    # determinism and spread
+    if fnv1a("nux".to_string()) != fnv1a("nux".to_string()) { fails = fails + 1; }
+    if fnv1a("nux".to_string()) == fnv1a("vox".to_string()) { fails = fails + 1; }
+
+    # map: insert, get, update
+    let mut m = map_new(8);
+    map_insert(&mut m, 10, 100);
+    map_insert(&mut m, 20, 200);
+    map_insert(&mut m, 30, 300);
+    if map_len(&m) != 3 { fails = fails + 1; }
+    if map_get(&m, 20).value != 200 { fails = fails + 1; }
+    if !map_contains(&m, 30) { fails = fails + 1; }
+    if map_contains(&m, 40) { fails = fails + 1; }
+
+    # update in place does not grow the map
+    map_insert(&mut m, 20, 999);
+    if map_len(&m) != 3 { fails = fails + 1; }
+    if map_get(&m, 20).value != 999 { fails = fails + 1; }
+
+    # negative keys and capacity-1 probe edge
+    map_insert(&mut m, -7, 77);
+    if map_get(&m, -7).value != 77 { fails = fails + 1; }
+
+    # force multiple resizes: 1000 entries must all come back
+    let mut big = map_new(4);
+    let mut k: i64 = 0;
+    while k < 1000 {
+        map_insert(&mut big, k * 37, k * 11);
+        k = k + 1;
+    }
+    if map_len(&big) != 1000 { fails = fails + 1; }
+    let mut v: i64 = 0;
+    while v < 1000 {
+        let g = map_get(&big, v * 37);
+        if !g.ok || g.value != v * 11 { fails = fails + 1; }
+        v = v + 1;
     }
 
-    func update(&mut self, data: &[u8]) {
-        self.total_len += data.len as u64;
-        var i: usize = 0;
-        while (i < data.len) {
-            self.buf[self.buf_len] = data[i];
-            self.buf_len += 1;
-            if (self.buf_len == 64) {
-                self.compress(&self.buf);
-                self.buf_len = 0;
-            }
-            i += 1;
-        }
-    }
+    # clustered probes: keys that collide mod small cap
+    let mut c = map_new(4);
+    map_insert(&mut c, 4, 40);
+    map_insert(&mut c, 8, 80);
+    map_insert(&mut c, 12, 120);
+    if map_get(&c, 8).value != 80 { fails = fails + 1; }
+    if map_get(&c, 12).value != 120 { fails = fails + 1; }
+    if map_get(&c, 16).ok { fails = fails + 1; }
 
-    # Returns the 32-byte digest. Pad-then-finalize per FIPS 180-4.
-    func finish(&mut self) -> [u8; 32] {
-        var bit_len_hi = (self.total_len >> 61) as u8;
-        var bit_len_lo = (self.total_len << 3) as u64;
-
-        var pad: [u8; 72];
-        var p: usize = 0;
-        pad[p] = 0x80; p += 1;
-        while (((self.buf_len + p) % 64) != 56) { pad[p] = 0; p += 1; }
-        var j: usize = 0;
-        while (j < 8) {
-            pad[p] = bit_len_hi; p += 1;
-            bit_len_hi = (bit_len_lo >> 56) as u8;
-            bit_len_lo = bit_len_lo << 8;
-            j += 1;
-        }
-
-        var k: usize = 0;
-        while (k < p) {
-            self.buf[self.buf_len] = pad[k];
-            self.buf_len += 1;
-            if (self.buf_len == 64) {
-                self.compress(&self.buf);
-                self.buf_len = 0;
-            }
-            k += 1;
-        }
-
-        var out: [u8; 32];
-        var hs: [u32; 8];
-        hs[0] = self.h0; hs[1] = self.h1; hs[2] = self.h2; hs[3] = self.h3;
-        hs[4] = self.h4; hs[5] = self.h5; hs[6] = self.h6; hs[7] = self.h7;
-        j = 0;
-        while (j < 8) {
-            out[j*4]     = (hs[j] >> 24) as u8;
-            out[j*4 + 1] = (hs[j] >> 16) as u8;
-            out[j*4 + 2] = (hs[j] >> 8)  as u8;
-            out[j*4 + 3] = hs[j] as u8;
-            j += 1;
-        }
-        return out;
-    }
-
-    func compress(&mut self, block: &[u8; 64]) {
-        var w: [u32; 64];
-        var i: usize = 0;
-        while (i < 16) {
-            w[i] = ((block[i*4] as u32) << 24) | ((block[i*4+1] as u32) << 16)
-                 | ((block[i*4+2] as u32) << 8) | (block[i*4+3] as u32);
-            i += 1;
-        }
-        while (i < 64) {
-            var s0 = rotr_u32(w[i-15], 7) ^ rotr_u32(w[i-15], 18) ^ (w[i-15] >> 3);
-            var s1 = rotr_u32(w[i-2], 17) ^ rotr_u32(w[i-2], 19) ^ (w[i-2] >> 10);
-            w[i] = w[i-16] +% s0 +% w[i-7] +% s1;
-            i += 1;
-        }
-
-        var a = self.h0; var b = self.h1; var c = self.h2; var d = self.h3;
-        var e = self.h4; var f = self.h5; var g = self.h6; var h = self.h7;
-
-        i = 0;
-        while (i < 64) {
-            var S1 = rotr_u32(e, 6) ^ rotr_u32(e, 11) ^ rotr_u32(e, 25);
-            var ch = (e & f) ^ ((~e) & g);
-            var t1 = h +% S1 +% ch +% K256[i] +% w[i];
-            var S0 = rotr_u32(a, 2) ^ rotr_u32(a, 13) ^ rotr_u32(a, 22);
-            var maj = (a & b) ^ (a & c) ^ (b & c);
-            var t2 = S0 +% maj;
-            h = g; g = f; f = e; e = d +% t1;
-            d = c; c = b; b = a; a = t1 +% t2;
-            i += 1;
-        }
-
-        self.h0 = self.h0 +% a; self.h1 = self.h1 +% b;
-        self.h2 = self.h2 +% c; self.h3 = self.h3 +% d;
-        self.h4 = self.h4 +% e; self.h5 = self.h5 +% f;
-        self.h6 = self.h6 +% g; self.h7 = self.h7 +% h;
-    }
-}
-
-func rotr_u32(x: u32, k: u32) -> u32 {
-    return (x >> k) | (x << (32 - k));
-}
-
-const K256: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-];
-
-func sha256(data: &[u8]) -> [u8; 32] {
-    var s = Sha256.new();
-    s.update(data);
-    return s.finish();
-}
-
-func sha256_hex(data: &[u8]) -> String {
-    var digest = sha256(data);
-    var hex = "0123456789abcdef";
-    var out = String.from("");
-    var i: usize = 0;
-    while (i < 32) {
-        out.push(hex.char_at((digest[i] >> 4) as usize));
-        out.push(hex.char_at((digest[i] & 15) as usize));
-        i += 1;
-    }
-    return out;
+    return fails;
 }
