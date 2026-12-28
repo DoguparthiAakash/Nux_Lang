@@ -1,0 +1,99 @@
+# Nux Libraries by Category
+
+Every importable module in `lib/`, grouped by category. Import paths map to files: `"std.heap"` loads `lib/std/heap.nux`. See `docs/IMPORTS.md` for the import syntax itself.
+
+## std — core data structures and platform basics
+
+| Module | Contents |
+| --- | --- |
+| `std.ring` | fixed-capacity ring buffer, O(1) push/pop, zero allocation after init |
+| `std.heap` | binary min-heap / priority queue, heapify construction, heapsort drain |
+| `std.hash` | FNV-1a string hash + open-addressing hash map (linear probing, auto-grow) |
+| `std.sort` | insertion sort, median-of-three quicksort, binary search, lower bound |
+| `std.math` | abs/min/max, pow, sqrt, gcd/lcm, bit tricks |
+| `std.mem` | alloc/free/realloc, alignment, heap accounting |
+| `std.string` | length, compare, concat, search, number conversion |
+| `std.io` | VGA text output, print/println, hex/bin, panic |
+| `std.hw` | port I/O, MMIO, PIC remap, rdtsc, halt |
+| `std.fs`, `std.path`, `std.config`, `std.env` | filesystem paths, configuration, environment |
+| `std.json`, `std.csv`, `std.encoding`, `std.compress`, `std.archive` | data formats |
+| `std.crypto`, `std.crc` | hashing and integrity |
+| `std.net`, `std.http`, `std.ws` | sockets, HTTP, websocket framing |
+| `std.sched`, `std.scheduler`, `std.bus`, `std.sync`, `std.bounded` | concurrency and scheduling |
+| `std.collections`, `std.checked`, `std.validate`, `std.contracts`, `std.fault` | safe collections and verification |
+| `std.rand`, `std.test`, `std.testing`, `std.plot`, `std.gui` | randomness, testing, visualization |
+
+## lang — the compiler and its toolchain
+
+| Module | Contents |
+| --- | --- |
+| `lang.modules` | the import system: parsing, resolution, link order, cycle detection |
+| `lang.engine` | IR virtual machine with checked arithmetic and step budgets |
+| `lang.parse`, `lang.compile`, `lang.regalloc` | parser, IR lowering, register allocation |
+| `lang.wasm`, `lang.target`, `lang.disasm`, `lang.compact` | backends: wasm32 encoder, multi-target tables, disassembler, 5-byte bytecode |
+| `lang.driver`, `lang.runtime`, `lang.measure` | nuxc pipeline, runtime profiles, resource accounting |
+| `lang.fmt`, `lang.lint`, `lang.repl` | formatter, linter, REPL driver |
+
+## net — networking
+
+| Module | Contents |
+| --- | --- |
+| `net.url` | URL parsing into scheme/host/port/path/query/fragment + RFC 3986 percent-encoding and decoding |
+| `net.backoff` | retry policies with exponential delay and jitter |
+| `net.registry` | service registry |
+
+## text — text processing
+
+| Module | Contents |
+| --- | --- |
+| `text.diff` | Levenshtein edit distance (rolling-row DP) + line diff with unified-diff rendering |
+| `text.json`, `text.search` | JSON handling, text search |
+
+## game — game development
+
+| Module | Contents |
+| --- | --- |
+| `game.grid` | tile-grid world: bounds-checked movement, solid-tile collision, rectangle collision, BFS pathfinding |
+| `game.window`, `game.sprite`, `game.input` | windowing, sprites, input |
+
+## physics — simulation
+
+| Module | Contents |
+| --- | --- |
+| `physics.vec2` | deterministic integer-scaled 2D vectors: arithmetic, dot/cross, normalize, exact 90-degree rotation, AABB overlap |
+| `physics.math`, `physics.body`, `physics.world` | math helpers, rigid bodies, world stepping |
+
+## Other categories
+
+| Category | Modules |
+| --- | --- |
+| `ai` | agent, llm, nn, moe, rl, nlp, vision, speech, audio, tensor, optim, gpu |
+| `db` | kv, graph, vec, vecstore |
+| `quantum` | qubit, gates, circuit, complex |
+| `crdt` | text (CRDT) |
+| `hw` | riscv (RV32I assembler + emulator) |
+| `interop` | ffi (C ABI) |
+| `nuxml` | ml framework: linalg, tensor, autograd, model, tree, cluster, features, dataframe, stats, evaluate |
+| `synapse` | nn, tensor, autograd, optim, gpu |
+| `nova` | realtime |
+| `nuxstd` | bare-metal stdlib variants (bare, core, tiny) |
+| `verify` | properties |
+| `tools` | docs |
+
+## Example: importing across categories
+
+```nux
+import "std.heap";
+import "std.sort";
+import "net.url";
+import "physics.vec2" as v2;
+import "game.grid";
+
+func main() {
+    # sort with std.sort, schedule with std.heap,
+    # parse endpoints with net.url, step physics with physics.vec2,
+    # run a world with game.grid - all in one binary, zero dependencies.
+}
+
+main();
+```

@@ -1,0 +1,169 @@
+# lib/std/heap.nux
+# Binary min-heap / priority queue on a flat vector.
+#
+# Storage is a single preallocated Vec<i64>: children of slot i live at
+# 2i+1 and 2i+2, so there are no pointers, no per-node allocation and
+# excellent cache behaviour. push and pop are O(log n); peek is O(1).
+# Also exposes heapify construction (O(n)) for turning a vector into a
+# heap in one pass.
+
+struct Heap {
+    slots: Vec<i64>,
+    size: i64,
+}
+
+# A heap that can hold up to cap elements without reallocating.
+fn heap_new(cap: i64) -> Heap {
+    let mut slots = Vec::new();
+    let mut i: i64 = 0;
+    while i < cap {
+        slots.push(0);
+        i = i + 1;
+    }
+    return Heap { slots: slots, size: 0 };
+}
+
+# Build a heap from an existing vector in O(n) (sift-down heapify).
+fn heap_from(v: Vec<i64>) -> Heap {
+    let n = v.len() as i64;
+    let mut h = Heap { slots: v, size: n };
+    let mut i = n / 2 - 1;
+    while i >= 0 {
+        sift_down(&mut h, i);
+        i = i - 1;
+    }
+    return h;
+}
+
+fn sift_up(h: &mut Heap, start: i64) {
+    let mut i = start;
+    while i > 0 {
+        let parent = (i - 1) / 2;
+        if h.slots[parent] <= h.slots[i] { break; }
+        let t = h.slots[parent];
+        h.slots[parent] = h.slots[i];
+        h.slots[i] = t;
+        i = parent;
+    }
+}
+
+fn sift_down(h: &mut Heap, start: i64) {
+    let mut i = start;
+    loop {
+        let l = 2 * i + 1;
+        let r = 2 * i + 2;
+        let mut smallest = i;
+        if l < h.size && h.slots[l] < h.slots[smallest] { smallest = l; }
+        if r < h.size && h.slots[r] < h.slots[smallest] { smallest = r; }
+        if smallest == i { break; }
+        let t = h.slots[i];
+        h.slots[i] = h.slots[smallest];
+        h.slots[smallest] = t;
+        i = smallest;
+    }
+}
+
+# Insert. Returns false if the fixed storage is exhausted.
+fn heap_push(h: &mut Heap, v: i64) -> bool {
+    if h.size >= (h.slots.len() as i64) { return false; }
+    h.slots[h.size] = v;
+    sift_up(h, h.size);
+    h.size = h.size + 1;
+    return true;
+}
+
+struct HeapPop { ok: bool, value: i64 }
+
+# Remove and return the smallest element.
+fn heap_pop(h: &mut Heap) -> HeapPop {
+    if h.size == 0 { return HeapPop { ok: false, value: 0 }; }
+    let top = h.slots[0];
+    h.size = h.size - 1;
+    h.slots[0] = h.slots[h.size];
+    sift_down(h, 0);
+    return HeapPop { ok: true, value: top };
+}
+
+fn heap_peek(h: &Heap) -> HeapPop {
+    if h.size == 0 { return HeapPop { ok: false, value: 0 }; }
+    return HeapPop { ok: true, value: h.slots[0] };
+}
+
+fn heap_len(h: &Heap) -> i64 { return h.size; }
+
+# Drain everything in ascending order (heapsort without extra storage).
+fn heap_drain_sorted(h: &mut Heap) -> Vec<i64> {
+    let mut out = Vec::new();
+    loop {
+        let p = heap_pop(h);
+        if !p.ok { break; }
+        out.push(p.value);
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_heap_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # basic min ordering
+    let mut h = heap_new(8);
+    heap_push(&mut h, 30);
+    heap_push(&mut h, 10);
+    heap_push(&mut h, 20);
+    let pk = heap_peek(&h);
+    if !pk.ok || pk.value != 10 { fails = fails + 1; }
+    if heap_len(&h) != 3 { fails = fails + 1; }
+
+    let p1 = heap_pop(&mut h);
+    let p2 = heap_pop(&mut h);
+    let p3 = heap_pop(&mut h);
+    if p1.value != 10 || p2.value != 20 || p3.value != 30 { fails = fails + 1; }
+    if heap_pop(&mut h).ok { fails = fails + 1; }
+
+    # fixed capacity: overflow rejected, contents intact
+    let mut tiny = heap_new(2);
+    if !heap_push(&mut tiny, 5) { fails = fails + 1; }
+    if !heap_push(&mut tiny, 3) { fails = fails + 1; }
+    if heap_push(&mut tiny, 1) { fails = fails + 1; }
+    let tp = heap_pop(&mut tiny);
+    if !tp.ok || tp.value != 3 { fails = fails + 1; }
+
+    # duplicates
+    let mut d = heap_new(4);
+    heap_push(&mut d, 7);
+    heap_push(&mut d, 7);
+    heap_push(&mut d, 7);
+    let d1 = heap_pop(&mut d);
+    let d2 = heap_pop(&mut d);
+    let d3 = heap_pop(&mut d);
+    if d1.value != 7 || d2.value != 7 || d3.value != 7 { fails = fails + 1; }
+
+    # heapify from a reversed vector -> drains sorted
+    let mut v = Vec::new();
+    let mut k: i64 = 100;
+    while k > 0 { v.push(k); k = k - 1; }
+    let mut big = heap_from(v);
+    let sorted = heap_drain_sorted(&mut big);
+    if (sorted.len() as i64) != 100 { fails = fails + 1; }
+    let mut i: i64 = 0;
+    while i < 100 {
+        if sorted[i] != i + 1 { fails = fails + 1; }
+        i = i + 1;
+    }
+
+    # priority-queue usage: push while draining ( interleaved )
+    let mut q = heap_new(16);
+    heap_push(&mut q, 5);
+    let q1 = heap_pop(&mut q);
+    if q1.value != 5 { fails = fails + 1; }
+    heap_push(&mut q, 9);
+    heap_push(&mut q, 2);
+    let q2 = heap_pop(&mut q);
+    if q2.value != 2 { fails = fails + 1; }
+
+    return fails;
+}

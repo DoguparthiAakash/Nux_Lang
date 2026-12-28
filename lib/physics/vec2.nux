@@ -1,0 +1,140 @@
+# lib/physics/vec2.nux
+# 2D vector math for games and simulations.
+#
+# Integer-scaled: vectors are (x, y) pairs of i64 with a fixed SCALE
+# factor (1000 = 1.0), so physics runs exactly, deterministically and
+# without any floating-point hardware - the same replay produces the
+# same result on every machine.
+
+const SCALE: i64 = 1000;
+
+struct Vec2 { x: i64, y: i64 }
+
+fn v2(x: i64, y: i64) -> Vec2 { return Vec2 { x: x, y: y }; }
+
+# Un-scaled unit vector along an axis, e.g. v2s(1, 0) == (1000, 0).
+fn v2s(x: i64, y: i64) -> Vec2 { return Vec2 { x: x * SCALE, y: y * SCALE }; }
+
+fn v2_add(a: &Vec2, b: &Vec2) -> Vec2 { return Vec2 { x: a.x + b.x, y: a.y + b.y }; }
+fn v2_sub(a: &Vec2, b: &Vec2) -> Vec2 { return Vec2 { x: a.x - b.x, y: a.y - b.y }; }
+fn v2_neg(a: &Vec2) -> Vec2 { return Vec2 { x: -a.x, y: -a.y }; }
+
+# Scalar multiply (scalar in SCALE units, like the components).
+fn v2_scale(a: &Vec2, s: i64) -> Vec2 {
+    return Vec2 { x: (a.x * s) / SCALE, y: (a.y * s) / SCALE };
+}
+
+# Dot product: inputs scaled, output scaled by SCALE^2, so divide once.
+fn v2_dot(a: &Vec2, b: &Vec2) -> i64 {
+    return (a.x * b.x + a.y * b.y) / SCALE;
+}
+
+# Perp dot (2D cross product): signed area scaled like v2_dot.
+fn v2_cross(a: &Vec2, b: &Vec2) -> i64 {
+    return (a.x * b.y - a.y * b.x) / SCALE;
+}
+
+# Squared length in SCALE^2 units - compare without any division.
+fn v2_len2(a: &Vec2) -> i64 {
+    return a.x * a.x + a.y * a.y;
+}
+
+# Length in SCALE units (integer Newton iteration for the sqrt).
+fn v2_len(a: &Vec2) -> i64 {
+    let l2 = v2_len2(a);
+    return isqrt(l2);
+}
+
+fn isqrt(n: i64) -> i64 {
+    if n < 0 { return 0; }
+    if n < 2 { return n; }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+# Normalize to unit length (SCALE). Zero vector normalizes to itself.
+fn v2_normalize(a: &Vec2) -> Vec2 {
+    let l = v2_len(a);
+    if l == 0 { return Vec2 { x: 0, y: 0 }; }
+    return Vec2 { x: (a.x * SCALE) / l, y: (a.y * SCALE) / l };
+}
+
+# Rotate by 90 degrees steps: exact, no trig.
+fn v2_rot90(a: &Vec2, quarter_turns: i64) -> Vec2 {
+    let k = ((quarter_turns % 4) + 4) % 4;
+    if k == 0 { return Vec2 { x: a.x, y: a.y }; }
+    if k == 1 { return Vec2 { x: -a.y, y: a.x }; }
+    if k == 2 { return Vec2 { x: -a.x, y: -a.y }; }
+    return Vec2 { x: a.y, y: -a.x };
+}
+
+# Axis-aligned bounding box overlap test.
+struct AABB { x: i64, y: i64, w: i64, h: i64 }
+
+fn aabb_overlap(a: &AABB, b: &AABB) -> bool {
+    return a.x < b.x + b.w && b.x < a.x + a.w
+        && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_vec2_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # arithmetic
+    let a = v2s(3, 4);
+    let b = v2s(1, 2);
+    let s = v2_add(&a, &b);
+    if s.x != 4000 || s.y != 6000 { fails = fails + 1; }
+    let d = v2_sub(&a, &b);
+    if d.x != 2000 || d.y != 2000 { fails = fails + 1; }
+    let n = v2_neg(&a);
+    if n.x != -3000 || n.y != -4000 { fails = fails + 1; }
+
+    # length: 3-4-5 triangle
+    if v2_len(&a) != 5000 { fails = fails + 1; }
+    if v2_len(&v2s(0, 0)) != 0 { fails = fails + 1; }
+
+    # dot and perpendicular dot
+    if v2_dot(&v2s(1, 0), &v2s(0, 1)) != 0 { fails = fails + 1; }
+    if v2_dot(&v2s(2, 3), &v2s(4, 5)) != 23000 { fails = fails + 1; }   # 2*4+3*5
+    if v2_cross(&v2s(1, 0), &v2s(0, 1)) != 1000 { fails = fails + 1; }
+    if v2_cross(&v2s(1, 0), &v2s(1, 0)) != 0 { fails = fails + 1; }
+
+    # normalize keeps direction, unit length
+    let u = v2_normalize(&v2s(3, 4));
+    if v2_len(&u) != 1000 { fails = fails + 1; }
+    let z = v2_normalize(&v2s(0, 0));
+    if z.x != 0 || z.y != 0 { fails = fails + 1; }
+
+    # rotation: four quarter turns return home; one turn x->y
+    let r = v2s(2, 0);
+    let r1 = v2_rot90(&r, 1);
+    if r1.x != 0 || r1.y != 2000 { fails = fails + 1; }
+    let r4 = v2_rot90(&r, 4);
+    if r4.x != 2000 || r4.y != 0 { fails = fails + 1; }
+    let r7 = v2_rot90(&r, 7);
+    if r7.x != 0 || r7.y != 2000 { fails = fails + 1; }   # 7 % 4 == 3
+
+    # scale: half speed
+    let h = v2_scale(&v2s(4, 8), 500);
+    if h.x != 2000 || h.y != 4000 { fails = fails + 1; }
+
+    # AABB overlap: touching edges do NOT overlap
+    let p = AABB { x: 0, y: 0, w: 10, h: 10 };
+    let inside = AABB { x: 5, y: 5, w: 10, h: 10 };
+    let apart = AABB { x: 20, y: 20, w: 5, h: 5 };
+    let touching = AABB { x: 10, y: 0, w: 5, h: 5 };
+    if !aabb_overlap(&p, &inside) { fails = fails + 1; }
+    if aabb_overlap(&p, &apart) { fails = fails + 1; }
+    if aabb_overlap(&p, &touching) { fails = fails + 1; }
+
+    return fails;
+}
