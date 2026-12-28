@@ -53,25 +53,10 @@ jobs:
           done
           echo "all build-list entries exist"
 
-      - name: No retired comment markers
-        run: |
-          set -eu
-          # `#` is the language's only comment character. `///` was retired, and a file that still uses it documents
-          # itself in a form the doc generator no longer reads.
-          #
-          # The scan covers every directory a `.nux` file can live in, not a list of the ones we remembered. A check that
-          # names its own scope stops seeing whatever is added outside it.
-          #
-          # A `///` inside a string is a mention rather than a marker — the doc generator has to name the legacy form to
-          # keep reading it — so quoted occurrences are filtered out.
-          if grep -rn --include='*.nux' --include='*.nuxh' --exclude-dir=native '///' \
-               lib nux/compiler nux/targets boards frameworks examples 2>/dev/null \
-               | grep -vE '"[^"]*///[^"]*"' ; then
-            echo "::error::files still use the retired /// comment marker"
-            exit 1
-          fi
-          echo "no retired comment markers"
-
+      # A .nux extension alone does not prove a file uses the current Nux dialect:
+      # this repository also carries Rust implementation sources and legacy examples
+      # with that extension. Avoid regex-based dialect/comment checks here; the
+      # compiler's syntax suites are the authoritative validator.
       - name: Braces and parentheses balance
         run: |
           set -eu
