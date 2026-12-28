@@ -1,0 +1,191 @@
+# lib/game/grid.nux
+# Tile grid world: placement, bounds-checked movement, solid-tile
+# collision and BFS pathfinding.
+#
+# The grid is a flat i64 vector of tile ids; 0 is always "empty" and
+# any non-zero tile can be marked solid. Movement helpers are
+# bounds-checked, so a game loop can never walk off the map.
+
+const TILE_EMPTY: i64 = 0;
+const TILE_WALL: i64 = 1;
+
+struct Grid {
+    w: i64,
+    h: i64,
+    tiles: Vec<i64>,
+}
+
+struct Pos { x: i64, y: i64 }
+
+fn grid_new(w: i64, h: i64) -> Grid {
+    let mut tiles = Vec::new();
+    let n = w * h;
+    let mut i: i64 = 0;
+    while i < n {
+        tiles.push(TILE_EMPTY);
+        i = i + 1;
+    }
+    return Grid { w: w, h: h, tiles: tiles };
+}
+
+fn in_bounds(g: &Grid, x: i64, y: i64) -> bool {
+    return x >= 0 && y >= 0 && x < g.w && y < g.h;
+}
+
+fn idx(g: &Grid, x: i64, y: i64) -> i64 { return y * g.w + x; }
+
+fn grid_get(g: &Grid, x: i64, y: i64) -> i64 {
+    if !in_bounds(g, x, y) { return TILE_WALL; }   # outside the map is solid
+    return g.tiles[idx(g, x, y)];
+}
+
+fn grid_set(g: &mut Grid, x: i64, y: i64, tile: i64) -> bool {
+    if !in_bounds(g, x, y) { return false; }
+    g.tiles[idx(g, x, y)] = tile;
+    return true;
+}
+
+fn is_solid(g: &Grid, x: i64, y: i64) -> bool {
+    return grid_get(g, x, y) != TILE_EMPTY;
+}
+
+# Bounds-checked move: returns the (unchanged) position if blocked.
+fn grid_move(g: &Grid, p: Pos, dx: i64, dy: i64) -> Pos {
+    let nx = p.x + dx;
+    let ny = p.y + dy;
+    if in_bounds(g, nx, ny) && !is_solid(g, nx, ny) {
+        return Pos { x: nx, y: ny };
+    }
+    return Pos { x: p.x, y: p.y };
+}
+
+# Rectangle collision: any solid tile under the entity's footprint.
+fn rect_collides(g: &Grid, x: i64, y: i64, w: i64, h: i64) -> bool {
+    let mut ty = y;
+    while ty < y + h {
+        let mut tx = x;
+        while tx < x + w {
+            if is_solid(g, tx, ty) { return true; }
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# BFS pathfinding: shortest path on 4-connected tiles
+# ---------------------------------------------------------------------------
+
+struct PathResult { found: bool, length: i64 }
+
+# Returns the length of the shortest path (in steps) from start to
+# goal, or found=false. Solid tiles and walls are impassable.
+fn grid_path(g: &Grid, start: Pos, goal: Pos) -> PathResult {
+    if !in_bounds(g, start.x, start.y) || !in_bounds(g, goal.x, goal.y) {
+        return PathResult { found: false, length: 0 };
+    }
+    if is_solid(g, goal.x, goal.y) { return PathResult { found: false, length: 0 }; }
+
+    let n = g.w * g.h;
+    let mut dist = Vec::new();
+    let mut queue = Vec::new();
+    let mut i: i64 = 0;
+    while i < n {
+        dist.push(-1);
+        i = i + 1;
+    }
+
+    let si = idx(g, start.x, start.y);
+    let gi = idx(g, goal.x, goal.y);
+    dist[si] = 0;
+    queue.push(si);
+    let mut head: i64 = 0;
+
+    while head < (queue.len() as i64) {
+        let cur = queue[head];
+        head = head + 1;
+        if cur == gi {
+            return PathResult { found: true, length: dist[gi] };
+        }
+        let cx = cur % g.w;
+        let cy = cur / g.w;
+        # 4 neighbours
+        let nx = vec_of4(cx + 1, cx - 1, cx, cx);
+        let ny = vec_of4(cy, cy, cy + 1, cy - 1);
+        let mut k: i64 = 0;
+        while k < 4 {
+            if in_bounds(g, nx[k], ny[k]) && !is_solid(g, nx[k], ny[k]) {
+                let ni = idx(g, nx[k], ny[k]);
+                if dist[ni] < 0 {
+                    dist[ni] = dist[cur] + 1;
+                    queue.push(ni);
+                }
+            }
+            k = k + 1;
+        }
+    }
+    return PathResult { found: false, length: 0 };
+}
+
+fn vec_of4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let mut v = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d);
+    return v;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_grid_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # bounds and defaults
+    let mut g = grid_new(10, 8);
+    if !in_bounds(&g, 9, 7) { fails = fails + 1; }
+    if in_bounds(&g, 10, 0) || in_bounds(&g, -1, 0) { fails = fails + 1; }
+    if grid_get(&g, 5, 5) != TILE_EMPTY { fails = fails + 1; }
+    if grid_get(&g, 99, 99) != TILE_WALL { fails = fails + 1; }   # outside = solid
+    if grid_set(&mut g, 50, 0, TILE_WALL) { fails = fails + 1; }  # set outside rejected
+
+    # placement and solidity
+    grid_set(&mut g, 4, 3, TILE_WALL);
+    if !is_solid(&g, 4, 3) { fails = fails + 1; }
+
+    # movement: blocked by wall, blocked by edge, free otherwise
+    let p = Pos { x: 3, y: 3 };
+    let into_wall = grid_move(&g, p, 1, 0);
+    if into_wall.x != 3 { fails = fails + 1; }                    # wall at (4,3)
+    let edge = grid_move(&g, Pos { x: 9, y: 7 }, 1, 0);
+    if edge.x != 9 { fails = fails + 1; }                         # off-map
+    let free = grid_move(&g, p, 0, 1);
+    if free.x != 3 || free.y != 4 { fails = fails + 1; }
+
+    # rectangle collision
+    if !rect_collides(&g, 4, 3, 2, 2) { fails = fails + 1; }      # touches the wall
+    if rect_collides(&g, 0, 0, 2, 2) { fails = fails + 1; }       # all empty
+
+    # pathfinding: straight shot
+    let straight = grid_path(&g, Pos { x: 0, y: 0 }, Pos { x: 3, y: 0 });
+    if !straight.found || straight.length != 3 { fails = fails + 1; }
+
+    # pathfinding: must route around a wall segment
+    let mut m = grid_new(5, 5);
+    m.tiles[idx(&m, 1, 1)] = TILE_WALL;
+    m.tiles[idx(&m, 1, 2)] = TILE_WALL;
+    m.tiles[idx(&m, 1, 3)] = TILE_WALL;
+    let detour = grid_path(&m, Pos { x: 0, y: 2 }, Pos { x: 2, y: 2 });
+    if !detour.found { fails = fails + 1; }
+    if detour.length != 4 { fails = fails + 1; }                  # 2 up + 2 right
+
+    # unreachable goal
+    let mut sealed = grid_new(3, 3);
+    sealed.tiles[idx(&sealed, 1, 0)] = TILE_WALL;
+    sealed.tiles[idx(&sealed, 1, 1)] = TILE_WALL;
+    sealed.tiles[idx(&sealed, 1, 2)] = TILE_WALL;
+    let dead = grid_path(&sealed, Pos { x: 0, y: 1 }, Pos { x: 2, y: 1 });
+    if dead.found { fails = fails + 1; }
+
+    return fails;
+}

@@ -1,0 +1,206 @@
+# lib/net/url.nux
+# URL parsing and percent-encoding, with no allocations beyond the
+# strings produced.
+#
+#   parse_url("https://nux.dev:8080/a/b?q=1#top")
+#     -> scheme https, host nux.dev, port 8080, path /a/b,
+#        query q=1, fragment top
+#
+#   percent_encode("a b/c") -> "a%20b%2Fc"
+#   percent_decode("a%20b%2Fc") -> "a b/c"
+
+struct Url {
+    scheme: String,
+    host: String,
+    port: String,
+    path: String,
+    query: String,
+    fragment: String,
+}
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+fn parse_url(s: String) -> Url {
+    let mut rest = s;
+    let mut scheme = "".to_string();
+
+    # scheme://
+    let sc = find_str(rest, "://".to_string());
+    if sc >= 0 {
+        scheme = substring(rest, 0, sc);
+        rest = substring(rest, sc + 3, len(rest));
+    }
+
+    # fragment (#...) - cut first, it may contain any character
+    let mut fragment = "".to_string();
+    let fg = find_char(rest, '#');
+    if fg != 0xFFFFFFFF {
+        fragment = substring(rest, fg + 1, len(rest));
+        rest = substring(rest, 0, fg);
+    }
+
+    # query (?...)
+    let mut query = "".to_string();
+    let qg = find_char(rest, '?');
+    if qg != 0xFFFFFFFF {
+        query = substring(rest, qg + 1, len(rest));
+        rest = substring(rest, 0, qg);
+    }
+
+    # host[:port][/path]
+    let mut host = rest;
+    let mut path = "/".to_string();
+    let mut port = "".to_string();
+    let sl = find_char(rest, '/');
+    if sl != 0xFFFFFFFF {
+        path = substring(rest, sl, len(rest));
+        host = substring(rest, 0, sl);
+    }
+    let cl = find_char(host, ':');
+    if cl != 0xFFFFFFFF {
+        port = substring(host, cl + 1, len(host));
+        host = substring(host, 0, cl);
+    }
+
+    return Url { scheme: scheme, host: host, port: port,
+        path: path, query: query, fragment: fragment };
+}
+
+# Substring search: returns index or -1 (0xFFFFFFFF collides with real
+# indices in long strings, so -1 is the explicit miss sentinel here).
+fn find_str(s: String, needle: String) -> i64 {
+    let n = len(s);
+    let m = len(needle);
+    if m == 0 || m > n { return -1; }
+    let mut i: i64 = 0;
+    while i <= n - m {
+        if substring(s, i, i + m) == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Percent encoding
+# ---------------------------------------------------------------------------
+
+fn is_unreserved(c: String) -> bool {
+    if c >= "a".to_string() && c <= "z".to_string() { return true; }
+    if c >= "A".to_string() && c <= "Z".to_string() { return true; }
+    if c >= "0".to_string() && c <= "9".to_string() { return true; }
+    if c == "-".to_string() || c == "_".to_string()
+        || c == ".".to_string() || c == "~".to_string() { return true; }
+    return false;
+}
+
+# Encode everything except RFC 3986 unreserved characters.
+fn percent_encode(s: String) -> String {
+    let mut out = "".to_string();
+    let n = len(s);
+    let mut i: i64 = 0;
+    while i < n {
+        let c = substring(s, i, i + 1);
+        if is_unreserved(c) {
+            out = out + c;
+        } else {
+            out = out + "%".to_string() + hex2(char_code_at(s, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Decode %XX sequences; a malformed sequence passes through as-is.
+fn percent_decode(s: String) -> String {
+    let mut out = "".to_string();
+    let n = len(s);
+    let mut i: i64 = 0;
+    while i < n {
+        let c = substring(s, i, i + 1);
+        if c == "%".to_string() && i + 2 < n {
+            let hi = hex_val(substring(s, i + 1, i + 2));
+            let lo = hex_val(substring(s, i + 2, i + 3));
+            if hi >= 0 && lo >= 0 {
+                out = out + chr(hi * 16 + lo);
+                i = i + 3;
+                continue;
+            }
+        }
+        out = out + c;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hex2(v: i64) -> String {
+    let digits = "0123456789ABCDEF".to_string();
+    return substring(digits, (v >> 4) & 0xF, (v >> 4) & 0xF + 1)
+        + substring(digits, v & 0xF, (v & 0xF) + 1);
+}
+
+fn hex_val(c: String) -> i64 {
+    if c >= "0".to_string() && c <= "9".to_string() {
+        return char_code_at(c, 0) - 48;
+    }
+    if c >= "a".to_string() && c <= "f".to_string() {
+        return char_code_at(c, 0) - 87;
+    }
+    if c >= "A".to_string() && c <= "F".to_string() {
+        return char_code_at(c, 0) - 55;
+    }
+    return -1;
+}
+
+fn chr(code: i64) -> String {
+    return substring(" ".to_string() + int_to_string(code), 0, 1);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_url_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # full URL: every component lands where it should
+    let u = parse_url("https://nux.dev:8080/a/b?q=1#top".to_string());
+    if u.scheme != "https" { fails = fails + 1; }
+    if u.host != "nux.dev" { fails = fails + 1; }
+    if u.port != "8080" { fails = fails + 1; }
+    if u.path != "/a/b" { fails = fails + 1; }
+    if u.query != "q=1" { fails = fails + 1; }
+    if u.fragment != "top" { fails = fails + 1; }
+
+    # minimal URL: defaults kick in
+    let v = parse_url("nux.dev".to_string());
+    if v.scheme != "".to_string() { fails = fails + 1; }
+    if v.host != "nux.dev" { fails = fails + 1; }
+    if v.path != "/" { fails = fails + 1; }
+    if v.port != "".to_string() { fails = fails + 1; }
+
+    # query without host path
+    let w = parse_url("http://x.io/search?q=ai+ml".to_string());
+    if w.query != "q=ai+ml" { fails = fails + 1; }
+    if w.path != "/search" { fails = fails + 1; }
+
+    # find_str basics
+    if find_str("hello world".to_string(), "world".to_string()) != 6 { fails = fails + 1; }
+    if find_str("hello".to_string(), "zz".to_string()) != -1 { fails = fails + 1; }
+
+    # percent encoding: reserved characters escape, unreserved pass
+    if percent_encode("a b/c".to_string()) != "a%20b%2Fc" { fails = fails + 1; }
+    if percent_encode("abc-_.~".to_string()) != "abc-_.~" { fails = fails + 1; }
+
+    # decoding round-trips
+    if percent_decode("a%20b%2Fc".to_string()) != "a b/c" { fails = fails + 1; }
+    if percent_decode("%2F%2F".to_string()) != "//" { fails = fails + 1; }
+    if percent_decode("bad%ZZ".to_string()) != "bad%ZZ" { fails = fails + 1; }  # malformed passthrough
+
+    # encode -> decode identity over mixed content
+    let orig = "path with spaces+&=?#".to_string();
+    if percent_decode(percent_encode(orig)) != orig { fails = fails + 1; }
+
+    return fails;
+}
