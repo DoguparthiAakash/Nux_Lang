@@ -1,0 +1,52 @@
+# examples/imports.nux
+# How libraries are imported into Nux code.
+#
+# Nux has THREE import forms. All of them go at the very top of the
+# file, before any code, one per line:
+#
+#   1. PLAIN      import "std.math";
+#                 -> every exported symbol becomes callable directly
+#                    (max, min, abs, pow, sqrt ...)
+#
+#   2. ALIASED    import "std.io" as io;
+#                 -> symbols stay namespaced under the alias you pick,
+#                    called as io.println(...), io.print_hex(...)
+#
+#   3. SELECTIVE  from "std.string" import { len, eq };
+#                 -> only the listed symbols are pulled in; the
+#                    compiler errors if the module does not export one
+#
+# Module paths are dotted and map 1:1 onto files under lib/:
+#
+#   "std.math"  resolves to  lib/std/math.nux
+#   "std.io"    resolves to  lib/std/io.nux
+#   "hw.riscv"  resolves to  lib/hw/riscv.nux
+#
+# Imports are resolved at compile time: the compiler builds the
+# dependency graph, rejects cycles, and emits modules in
+# dependency-first order (see lib/lang/modules.nux).
+
+import "std.math";
+import "std.io" as io;
+from "std.string" import { len };
+
+func main() {
+    # 1. plain import: call std::math symbols directly
+    var best = max(10, 20);            # 20
+    var root = sqrt(144);              # 12
+    print(best);
+    print(root);
+
+    # 2. aliased import: qualify with the alias
+    io.println("ready");
+    io.print_hex(255);                 # 0xFF
+
+    # 3. selective import: only len() came in from std.string
+    var n = len("nux");                # 3
+    print(n);
+
+    # modules may import modules too: std.math itself can pull in
+    # std::mem, and the compiler chains the whole graph for you.
+}
+
+main();

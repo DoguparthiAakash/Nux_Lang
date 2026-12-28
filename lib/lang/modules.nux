@@ -1,0 +1,435 @@
+# lib/lang/modules.nux
+# Module system: import parsing, path resolution, symbol validation
+# and deterministic link-order planning with cycle detection.
+#
+# Nux source files declare dependencies at the top of the file:
+#
+#   import "std.math";                          # plain: pull every export
+#   import "std.io" as io;                      # aliased namespace
+#   from "std.math" import { max, min };        # selective: named symbols only
+#
+# This module is the implementation behind those declarations. It is a
+# pure compile-time component: no I/O, no environment, fully deterministic.
+# The registry (module path -> exported symbols) is passed in by the
+# driver, which keeps this file self-contained and testable.
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+# Import kinds
+const IMP_PLAIN: i64 = 0;       # import "std.math";
+const IMP_ALIASED: i64 = 1;     # import "std.io" as io;
+const IMP_SELECTIVE: i64 = 2;   # from "std.math" import { max, min };
+
+struct ImportDecl {
+    path: String,               # module path inside quotes, e.g. "std.math"
+    alias: String,              # namespace alias (empty for plain)
+    kind: i64,                  # IMP_PLAIN / IMP_ALIASED / IMP_SELECTIVE
+    symbols: Vec<String>,       # selective symbol list (empty otherwise)
+    err: String,                # parse error (empty = ok)
+}
+
+struct ModuleNode {
+    path: String,               # canonical path, e.g. "std.math"
+    deps: Vec<String>,          # paths this module itself imports
+    exports: Vec<String>,       # symbol names visible to importers
+}
+
+struct LinkPlan {
+    order: Vec<String>,         # dependency-first module load order
+    err: String,                # cycle / missing module error (empty = ok)
+}
+
+struct SymbolCheck {
+    ok: bool,
+    missing: Vec<String>,       # requested symbols the module does not export
+}
+
+# ---------------------------------------------------------------------------
+# Import parsing
+# ---------------------------------------------------------------------------
+
+# Parse one import line. Accepted forms:
+#   import "path";
+#   import "path" as name;
+#   from "path" import { a, b };
+fn parse_import_line(line: String) -> ImportDecl {
+    let t = trim(line);
+
+    # selective form: from "path" import { ... };
+    if starts_with(t, "from ".to_string()) {
+        let rest = substring(t, 5, len(t));
+        let r1 = quoted_path(rest);
+        if r1.err != "".to_string() {
+            return ImportDecl { path: "".to_string(), alias: "".to_string(),
+                kind: IMP_SELECTIVE, symbols: Vec::new(), err: r1.err };
+        }
+        # after the closing quote we expect: import { a, b };
+        let after = substring(rest, r1.end, len(rest));
+        let a2 = trim(after);
+        if !starts_with(a2, "import".to_string()) {
+            return ImportDecl { path: "".to_string(), alias: "".to_string(),
+                kind: IMP_SELECTIVE, symbols: Vec::new(),
+                err: "expected 'import' after module path".to_string() };
+        }
+        let brace_at = find_char(a2, '{');
+        let close_at = find_char(a2, '}');
+        if brace_at == 0xFFFFFFFF || close_at == 0xFFFFFFFF || close_at <= brace_at {
+            return ImportDecl { path: "".to_string(), alias: "".to_string(),
+                kind: IMP_SELECTIVE, symbols: Vec::new(),
+                err: "selective import needs { sym, sym }".to_string() };
+        }
+        let inner = substring(a2, brace_at + 1, close_at);
+        let syms = split_symbols(inner);
+        if (syms.len() as i64) == 0 {
+            return ImportDecl { path: "".to_string(), alias: "".to_string(),
+                kind: IMP_SELECTIVE, symbols: Vec::new(),
+                err: "empty symbol list".to_string() };
+        }
+        return ImportDecl { path: r1.path, alias: "".to_string(),
+            kind: IMP_SELECTIVE, symbols: syms, err: "".to_string() };
+    }
+
+    # plain / aliased form: import "path" [as name];
+    if !starts_with(t, "import".to_string()) {
+        return ImportDecl { path: "".to_string(), alias: "".to_string(),
+            kind: IMP_PLAIN, symbols: Vec::new(),
+            err: "not an import statement".to_string() };
+    }
+    let rest = trim(substring(t, 6, len(t)));
+    let r1 = quoted_path(rest);
+    if r1.err != "".to_string() {
+        return ImportDecl { path: "".to_string(), alias: "".to_string(),
+            kind: IMP_PLAIN, symbols: Vec::new(), err: r1.err };
+    }
+
+    let after = trim(substring(rest, r1.end, len(rest)));
+    if len(after) == 0 {
+        # import "std.math";
+        return ImportDecl { path: r1.path, alias: "".to_string(),
+            kind: IMP_PLAIN, symbols: Vec::new(), err: "".to_string() };
+    }
+    if starts_with(after, "as ".to_string()) {
+        let name = trim(substring(after, 3, len(after)));
+        name = strip_trailing_semi(name);
+        if !valid_ident(name) {
+            return ImportDecl { path: "".to_string(), alias: "".to_string(),
+                kind: IMP_ALIASED, symbols: Vec::new(),
+                err: "invalid alias identifier".to_string() };
+        }
+        return ImportDecl { path: r1.path, alias: name,
+            kind: IMP_ALIASED, symbols: Vec::new(), err: "".to_string() };
+    }
+    return ImportDecl { path: "".to_string(), alias: "".to_string(),
+        kind: IMP_PLAIN, symbols: Vec::new(),
+        err: "unexpected text after module path".to_string() };
+}
+
+# Extract the quoted module path starting at the first '"' in s.
+# Returns path and the index just past the closing quote.
+struct QuotedPath {
+    path: String,
+    end: i64,
+    err: String,
+}
+
+fn quoted_path(s: String) -> QuotedPath {
+    let open = find_char(s, '"');
+    if open == 0xFFFFFFFF {
+        return QuotedPath { path: "".to_string(), end: 0,
+            err: "missing opening quote".to_string() };
+    }
+    let rest = substring(s, open + 1, len(s));
+    let close = find_char(rest, '"');
+    if close == 0xFFFFFFFF {
+        return QuotedPath { path: "".to_string(), end: 0,
+            err: "missing closing quote".to_string() };
+    }
+    let p = substring(rest, 0, close);
+    if len(p) == 0 {
+        return QuotedPath { path: "".to_string(), end: 0,
+            err: "empty module path".to_string() };
+    }
+    if !valid_path(p) {
+        return QuotedPath { path: "".to_string(), end: 0,
+            err: "module path may contain letters, digits, dot, underscore only".to_string() };
+    }
+    return QuotedPath { path: p, end: open + 1 + close + 1, err: "".to_string() };
+}
+
+# Scan every import line in a source file (skips '#' comment lines).
+fn scan_imports(src: String) -> Vec<ImportDecl> {
+    let mut out = Vec::new();
+    let lines = split_lines(src);
+    let mut i: i64 = 0;
+    while i < (lines.len() as i64) {
+        let raw = lines[i];
+        let t = trim(raw);
+        if len(t) == 0 || starts_with(t, "#".to_string()) {
+            i = i + 1;
+            continue;
+        }
+        if starts_with(t, "import ".to_string()) || starts_with(t, "from ".to_string()) {
+            out.push(parse_import_line(t));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+# Map a dotted module path to its on-disk location under the library root.
+# "std.math" -> "lib/std/math.nux"
+fn resolve_path(path: String) -> Result<String, String> {
+    if !valid_path(path) { return Err("invalid module path".to_string()); }
+    let mut disk = "lib/".to_string();
+    let mut i: i64 = 0;
+    while i < len(path) {
+        let c = substring(path, i, i + 1);
+        if c == ".".to_string() {
+            disk = disk + "/";
+        } else {
+            disk = disk + c;
+        }
+        i = i + 1;
+    }
+    return Ok(disk + ".nux");
+}
+
+# Validate that every selective import names a real export of the module.
+fn check_symbols(node: &ModuleNode, decl: &ImportDecl) -> SymbolCheck {
+    let mut missing = Vec::new();
+    let mut i: i64 = 0;
+    while i < (decl.symbols.len() as i64) {
+        let want = decl.symbols[i];
+        let mut found = false;
+        let mut j: i64 = 0;
+        while j < (node.exports.len() as i64) {
+            if node.exports[j] == want { found = true; }
+            j = j + 1;
+        }
+        if !found { missing.push(want); }
+        i = i + 1;
+    }
+    return SymbolCheck { ok: (missing.len() as i64) == 0, missing: missing };
+}
+
+# ---------------------------------------------------------------------------
+# Link order (topological, DFS post-order, cycle detection)
+# ---------------------------------------------------------------------------
+
+# Colors for DFS state: 0 = unvisited, 1 = in progress (gray), 2 = done (black)
+fn build_link_order(nodes: &Vec<ModuleNode>, root: String) -> LinkPlan {
+    let mut order = Vec::new();
+    let mut color = Vec::new();
+    let mut k: i64 = 0;
+    while k < (nodes.len() as i64) { color.push(0); k = k + 1; }
+
+    let r = visit(nodes, root, &mut color, &mut order);
+    if r != "".to_string() {
+        return LinkPlan { order: Vec::new(), err: r };
+    }
+    return LinkPlan { order: order, err: "".to_string() };
+}
+
+fn visit(nodes: &Vec<ModuleNode>, path: String,
+         color: &mut Vec<i64>, order: &mut Vec<String>) -> String {
+    let idx = find_node(nodes, path);
+    if idx < 0 {
+        return "module not found: ".to_string() + path;
+    }
+    if color[idx] == 1 {
+        return "import cycle detected at ".to_string() + path;
+    }
+    if color[idx] == 2 { return "".to_string(); }
+    color[idx] = 1;
+
+    let mut d: i64 = 0;
+    while d < (nodes[idx].deps.len() as i64) {
+        let e = visit(nodes, nodes[idx].deps[d], color, order);
+        if e != "".to_string() { return e; }
+        d = d + 1;
+    }
+    color[idx] = 2;
+    order.push(path);
+    return "".to_string();
+}
+
+fn find_node(nodes: &Vec<ModuleNode>, path: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < (nodes.len() as i64) {
+        if nodes[i].path == path { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Local string helpers (self-contained)
+# ---------------------------------------------------------------------------
+
+fn valid_path(p: String) -> bool {
+    if len(p) == 0 { return false; }
+    let mut i: i64 = 0;
+    while i < len(p) {
+        let c = substring(p, i, i + 1);
+        let ok = (c >= "a".to_string() && c <= "z".to_string())
+            || (c >= "0".to_string() && c <= "9".to_string())
+            || c == ".".to_string() || c == "_".to_string();
+        if !ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn valid_ident(s: String) -> bool {
+    if len(s) == 0 { return false; }
+    let first = substring(s, 0, 1);
+    if !(first >= "a".to_string() && first <= "z".to_string()) { return false; }
+    return valid_path(s);
+}
+
+fn strip_trailing_semi(s: String) -> String {
+    let n = len(s);
+    if n > 0 && substring(s, n - 1, n) == ";".to_string() {
+        return trim(substring(s, 0, n - 1));
+    }
+    return s;
+}
+
+# Split "{ max, min }" inner text into clean symbol names.
+fn split_symbols(inner: String) -> Vec<String> {
+    let mut out = Vec::new();
+    let t = trim(inner);
+    if len(t) == 0 { return out; }
+    let mut cur = "".to_string();
+    let mut i: i64 = 0;
+    while i < len(t) {
+        let c = substring(t, i, i + 1);
+        if c == ",".to_string() {
+            let w = trim(cur);
+            if len(w) > 0 { out.push(w); }
+            cur = "".to_string();
+        } else {
+            cur = cur + c;
+        }
+        i = i + 1;
+    }
+    let w = trim(cur);
+    if len(w) > 0 { out.push(w); }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_modules_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # parse: plain form
+    let d1 = parse_import_line("import \"std.math\";".to_string());
+    if d1.err != "".to_string() { fails = fails + 1; }
+    if d1.path != "std.math" { fails = fails + 1; }
+    if d1.kind != IMP_PLAIN { fails = fails + 1; }
+
+    # parse: aliased form
+    let d2 = parse_import_line("import \"std.io\" as io;".to_string());
+    if d2.err != "".to_string() { fails = fails + 1; }
+    if d2.path != "std.io" { fails = fails + 1; }
+    if d2.alias != "io" { fails = fails + 1; }
+    if d2.kind != IMP_ALIASED { fails = fails + 1; }
+
+    # parse: selective form
+    let d3 = parse_import_line("from \"std.math\" import { max, min };".to_string());
+    if d3.err != "".to_string() { fails = fails + 1; }
+    if d3.path != "std.math" { fails = fails + 1; }
+    if d3.kind != IMP_SELECTIVE { fails = fails + 1; }
+    if (d3.symbols.len() as i64) != 2 { fails = fails + 1; }
+    if d3.symbols[0] != "max" { fails = fails + 1; }
+    if d3.symbols[1] != "min" { fails = fails + 1; }
+
+    # parse errors
+    let e1 = parse_import_line("import std.math;".to_string());
+    if e1.err == "".to_string() { fails = fails + 1; }   # no quotes
+    let e2 = parse_import_line("from \"std.math\" import {};".to_string());
+    if e2.err == "".to_string() { fails = fails + 1; }   # empty list
+    let e3 = parse_import_line("import \"std..math\";".to_string());
+    if e3.err == "".to_string() { fails = fails + 1; }   # invalid path chars
+
+    # scan: comments and non-import lines skipped
+    let src = "# header\nimport \"std.math\";\n\nfunc main() {}\nimport \"std.io\" as io;\n".to_string();
+    let scanned = scan_imports(src);
+    if (scanned.len() as i64) != 2 { fails = fails + 1; }
+    if scanned[0].path != "std.math" { fails = fails + 1; }
+    if scanned[1].alias != "io" { fails = fails + 1; }
+
+    # resolution
+    let rp = resolve_path("std.math".to_string()).unwrap();
+    if rp != "lib/std/math.nux" { fails = fails + 1; }
+    let rbad = resolve_path("std..x".to_string());
+    if rbad.is_ok() { fails = fails + 1; }
+
+    # symbol check: hit and miss
+    let node = ModuleNode { path: "std.math".to_string(), deps: Vec::new(),
+        exports: vec_of3("max".to_string(), "min".to_string(), "abs".to_string()) };
+    let good = check_symbols(&node, &d3);
+    if !good.ok { fails = fails + 1; }
+    let bad_sym = ImportDecl { path: "std.math".to_string(), alias: "".to_string(),
+        kind: IMP_SELECTIVE, symbols: vec_of1("tan".to_string()), err: "".to_string() };
+    let miss = check_symbols(&node, &bad_sym);
+    if miss.ok { fails = fails + 1; }
+    if miss.missing[0] != "tan" { fails = fails + 1; }
+
+    # link order: diamond  root -> {a, b}; a -> c; b -> c
+    let mut nodes = Vec::new();
+    nodes.push(ModuleNode { path: "app".to_string(), deps: vec_of2("a".to_string(), "b".to_string()), exports: Vec::new() });
+    nodes.push(ModuleNode { path: "a".to_string(), deps: vec_of1("c".to_string()), exports: Vec::new() });
+    nodes.push(ModuleNode { path: "b".to_string(), deps: vec_of1("c".to_string()), exports: Vec::new() });
+    nodes.push(ModuleNode { path: "c".to_string(), deps: Vec::new(), exports: Vec::new() });
+    let plan = build_link_order(&nodes, "app".to_string());
+    if plan.err != "".to_string() { fails = fails + 1; }
+    if (plan.order.len() as i64) != 4 { fails = fails + 1; }
+    # c must come before a and b; a and b before app
+    if pos_of(&plan.order, "c") > pos_of(&plan.order, "a") { fails = fails + 1; }
+    if pos_of(&plan.order, "c") > pos_of(&plan.order, "b") { fails = fails + 1; }
+    if pos_of(&plan.order, "a") > pos_of(&plan.order, "app") { fails = fails + 1; }
+
+    # cycle detection: x -> y -> x
+    let mut cyc = Vec::new();
+    cyc.push(ModuleNode { path: "x".to_string(), deps: vec_of1("y".to_string()), exports: Vec::new() });
+    cyc.push(ModuleNode { path: "y".to_string(), deps: vec_of1("x".to_string()), exports: Vec::new() });
+    let bad_plan = build_link_order(&cyc, "x".to_string());
+    if bad_plan.err == "".to_string() { fails = fails + 1; }
+
+    # missing module
+    let mut one = Vec::new();
+    one.push(ModuleNode { path: "solo".to_string(), deps: vec_of1("ghost".to_string()), exports: Vec::new() });
+    let miss_plan = build_link_order(&one, "solo".to_string());
+    if miss_plan.err == "".to_string() { fails = fails + 1; }
+
+    return fails;
+}
+
+fn pos_of(order: &Vec<String>, path: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < (order.len() as i64) {
+        if order[i] == path { return i; }
+        i = i + 1;
+    }
+    return 1 << 30;
+}
+
+fn vec_of1(a: String) -> Vec<String> {
+    let mut v = Vec::new(); v.push(a); return v;
+}
+fn vec_of2(a: String, b: String) -> Vec<String> {
+    let mut v = Vec::new(); v.push(a); v.push(b); return v;
+}
+fn vec_of3(a: String, b: String, c: String) -> Vec<String> {
+    let mut v = Vec::new(); v.push(a); v.push(b); v.push(c); return v;
+}
