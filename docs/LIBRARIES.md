@@ -10,6 +10,8 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `std.heap` | binary min-heap / priority queue, heapify construction, heapsort drain |
 | `std.hash` | FNV-1a string hash + open-addressing hash map (linear probing, auto-grow) |
 | `std.sort` | insertion sort, median-of-three quicksort, binary search, lower bound |
+| `std.utf8` | strict UTF-8 decode/encode: per-codepoint scan, overlong/surrogate rejection, byte-to-codepoint mapping |
+| `std.log` | leveled logger (TRACE..ERROR, OFF) with a fixed-capacity ring sink, drop accounting, per-level counters |
 | `std.math` | abs/min/max, pow, sqrt, gcd/lcm, bit tricks |
 | `std.mem` | alloc/free/realloc, alignment, heap accounting |
 | `std.string` | length, compare, concat, search, number conversion |
@@ -28,8 +30,11 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | Module | Contents |
 | --- | --- |
 | `lang.modules` | the import system: parsing, resolution, link order, cycle detection |
-| `lang.engine` | IR virtual machine with checked arithmetic and step budgets |
 | `lang.parse`, `lang.compile`, `lang.regalloc` | parser, IR lowering, register allocation |
+| `lang.control` | structured control flow: if/else (else-if chains), while, break, continue lowered to BR/JMP/LABEL |
+| `lang.types` | static type checker for the expression core: bottom-up kind inference, operator contract, exact error strings |
+| `lang.optimize` | O2 passes: algebraic identities, strength reduction, copy propagation, branch threading |
+| `lang.engine` | IR virtual machine with checked arithmetic and step budgets |
 | `lang.wasm`, `lang.target`, `lang.disasm`, `lang.compact` | backends: wasm32 encoder, multi-target tables, disassembler, 5-byte bytecode |
 | `lang.driver`, `lang.runtime`, `lang.measure` | nuxc pipeline, runtime profiles, resource accounting |
 | `lang.fmt`, `lang.lint`, `lang.repl` | formatter, linter, REPL driver |
@@ -39,6 +44,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | Module | Contents |
 | --- | --- |
 | `net.url` | URL parsing into scheme/host/port/path/query/fragment + RFC 3986 percent-encoding and decoding |
+| `net.dns` | offline name resolution: hosts table, CNAME chains with loop guard and depth limit, TTL expiry on an injected clock, search domains |
 | `net.backoff` | retry policies with exponential delay and jitter |
 | `net.registry` | service registry |
 
@@ -85,14 +91,17 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 ```nux
 import "std.heap";
 import "std.sort";
+import "std.log";
 import "net.url";
+import "net.dns";
 import "physics.vec2" as v2;
 import "game.grid";
 
 func main() {
-    # sort with std.sort, schedule with std.heap,
-    # parse endpoints with net.url, step physics with physics.vec2,
-    # run a world with game.grid - all in one binary, zero dependencies.
+    # sort with std.sort, schedule with std.heap, log through std.log,
+    # parse endpoints with net.url, resolve names with net.dns,
+    # step physics with physics.vec2, run a world with game.grid -
+    # all in one binary, zero dependencies.
 }
 
 main();
