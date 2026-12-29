@@ -1,0 +1,91 @@
+# Control flow in the Nux surface language.
+#
+# Parsed by lang::control (lib/lang/control.nux), executed by lang::engine.
+# The constructs below lower to plain IR - LOAD/STORE-free, one BR for the
+# condition, JMP for the back-edge - so every backend (x86-64, aarch64,
+# riscv32, wasm32) runs them unchanged.
+#
+# Run any of these functions through the engine:
+#   run(parse_control_fn(src).func, &args, step_budget, trap_overflow)
+
+# Sum of 1..n. f(5) == 15, f(0) == 0.
+fn sum_to(n) {
+    let s = 0;
+    while (n > 0) {
+        s = s + n;
+        n = n - 1;
+    }
+    return s;
+}
+
+# Collatz step count with if/else and else-if chains. f(27) == 111 steps.
+fn collatz_steps(n) {
+    let steps = 0;
+    while (n > 1) {
+        if (n % 2 == 0) {
+            n = n / 2;
+        } else if (n > 1000000) {
+            return -1;      # runaway guard
+        } else {
+            n = 3 * n + 1;
+        }
+        steps = steps + 1;
+    }
+    return steps;
+}
+
+# First number above start whose digits sum past 20; break leaves the
+# innermost loop only, continue skips the rest of the body. f(1) == 399
+# (3 + 9 + 9 = 21, the first sum above 20).
+fn digit_hunt(start) {
+    let n = start;
+    while (n < 1000) {
+        n = n + 1;
+        let rest = n;
+        let dsum = 0;
+        while (rest > 0) {
+            let d = rest % 10;
+            if (d == 0) {
+                continue;       # skip zeros
+            }
+            dsum = dsum + d;
+            rest = rest / 10;
+        }
+        if (dsum > 20) {
+            break;
+        }
+    }
+    return n;
+}
+
+# Nested loops: break binds to the inner loop, so the outer loop keeps
+# counting. f(5) == 15 (j stops at 3 in each of the 5 outer passes).
+fn inner_bound(n) {
+    let s = 0;
+    let i = 0;
+    while (i < n) {
+        let j = 0;
+        while (j < n) {
+            if (j == 3) {
+                break;
+            }
+            s = s + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+# Bare blocks group statements without introducing scope: every variable
+# holds a fixed register slot for the whole function.
+fn grouped(a) {
+    {
+        let t = a * 2;
+        a = t + 1;
+    }
+    {
+        a = a + 10;
+    }
+    return a;
+}

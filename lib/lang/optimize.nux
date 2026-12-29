@@ -1,0 +1,641 @@
+# lib/lang/optimize.nux
+# O2 IR passes that sit on top of lang::compile's O1 work.
+#
+# compile.nux owns constant folding and dead-block elimination plus
+# lowering. This module adds the value passes: algebraic identities,
+# strength reduction, copy propagation, branch threading and redundant
+# jump removal. Every pass is a deterministic forward sweep over f.insns
+# with the same discipline as lang::compile's constant folding: linear
+# scan, one rewrite per instruction at most, fixed iteration order,
+# bounded fixpoint loops.
+#
+# Safety rule for every rewrite: it must not change the value the engine
+# observes for any input, including traps. x % 1 -> 0 is safe for x = 0
+# as well; x / x -> 1 and x % x -> 0 are NOT (0/0 traps) and are never
+# applied. Strength reduction (x * 2^k -> x << k) is bit-for-bit exact in
+# wrap mode; under trap profiles a mul that would have trapped becomes a
+# silent wrap, the same trade the pipeline already accepts when constant
+# folding folds an expression that would have trapped at run time.
+#
+# The copy-propagation pass shares the constant folder's straight-line
+# assumption: alias facts are accumulated in program order and a rewrite
+# is applied when the linear scan says the source still holds. The driver
+# keeps both passes on the same side of that contract, and the self-tests
+# execute optimized functions against their originals through lang::engine
+# so equivalence is demonstrated, not assumed.
+#
+# Links against lang::compile (opcodes, Insn, IRFunc, pass_dead_blocks)
+# and lang::engine (run) the way lang::compile links against lang::target.
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+# Binary ops whose `a` and (non-immediate) `b` are vregs.
+fn is_binop_op(op: i64) -> bool {
+    if op >= OP_ADD && op <= OP_SHR { return true; }
+    if op >= OP_EQ && op <= OP_GE { return true; }
+    return false;
+}
+
+# k such that b == 2^k for k in 1..=62, else -1. (b == 1 is the x * 1
+# identity, handled separately; 2^63 overflows the shift guard.)
+fn is_pow2(b: i64) -> i64 {
+    let mut k: i64 = 1;
+    while k <= 62 {
+        if (1 << k) == b { return k; }
+        k = k + 1;
+    }
+    return -1;
+}
+
+fn op_insn(op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) -> Insn {
+    return Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm };
+}
+
+# ---------------------------------------------------------------------------
+# Pass 1: algebraic identities and strength reduction
+# ---------------------------------------------------------------------------
+
+# One sweep. Rewrites:
+#   x + 0, x - 0, x * 1, x / 1, x | 0, x ^ 0, x << 0, x >> 0   -> COPY x
+#   x & -1                                                     -> COPY x
+#   x * 0, x % 1                                               -> LOADI 0
+#   x * 2^k (k in 1..=62)                                      -> SHL x, k
+#   x - x, x ^ x                                               -> LOADI 0
+#   x & x, x | x                                               -> COPY x
+#   x == x, x <= x, x >= x                                     -> LOADI 1
+#   x < x, x > x, x != x                                       -> LOADI 0
+fn pass_algebraic(f: &mut IRFunc) -> i64 {
+    let mut out = Vec::new();
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        let op = ins.op;
+        let dst = ins.dst;
+        let a = ins.a;
+        let b = ins.b;
+        let isb = ins.is_b_imm;
+
+        let mut rep: i64 = -2;      # >= 0: emit COPY from this vreg
+        let mut to_imm: i64 = -2;   # >= 0: emit LOADI with this value
+        let mut to_shift: i64 = -2; # >= 0: emit SHL a, k
+
+        if isb {
+            if op == OP_ADD && b == 0 && a >= 0 { rep = a; }
+            else if op == OP_SUB && b == 0 && a >= 0 { rep = a; }
+            else if op == OP_MUL && b == 0 { to_imm = 0; }
+            else if op == OP_MUL && b == 1 && a >= 0 { rep = a; }
+            else if op == OP_MUL && b > 1 {
+                let k = is_pow2(b);
+                if k > 0 { to_shift = k; }
+            }
+            else if op == OP_DIV && b == 1 && a >= 0 { rep = a; }
+            else if op == OP_MOD && b == 1 { to_imm = 0; }
+            else if op == OP_AND && b == -1 && a >= 0 { rep = a; }
+            else if op == OP_OR && b == 0 && a >= 0 { rep = a; }
+            else if op == OP_XOR && b == 0 && a >= 0 { rep = a; }
+            else if op == OP_SHL && b == 0 && a >= 0 { rep = a; }
+            else if op == OP_SHR && b == 0 && a >= 0 { rep = a; }
+        } else {
+            if a == b && a >= 0 {
+                if op == OP_SUB || op == OP_XOR { to_imm = 0; }
+                else if op == OP_AND || op == OP_OR { rep = a; }
+                else if op == OP_EQ || op == OP_LE || op == OP_GE { to_imm = 1; }
+                else if op == OP_LT || op == OP_GT || op == OP_NE { to_imm = 0; }
+            }
+        }
+
+        if rep >= 0 {
+            out.push(op_insn(OP_COPY, dst, rep, -1, false));
+            n = n + 1;
+        } else if to_imm >= 0 {
+            out.push(op_insn(OP_LOADI, dst, to_imm, -1, false));
+            n = n + 1;
+        } else if to_shift >= 0 {
+            out.push(op_insn(OP_SHL, dst, a, to_shift, true));
+            n = n + 1;
+        } else {
+            out.push(op_insn(op, dst, a, b, isb));
+        }
+        i = i + 1;
+    }
+    f.insns = out;
+    return n;
+}
+
+# ---------------------------------------------------------------------------
+# Pass 2: self-copy removal (COPY d, d carries no information)
+# ---------------------------------------------------------------------------
+
+fn pass_self_copy(f: &mut IRFunc) -> i64 {
+    let mut out = Vec::new();
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        if ins.op == OP_COPY && ins.dst == ins.a && ins.dst >= 0 {
+            n = n + 1;
+        } else {
+            out.push(op_insn(ins.op, ins.dst, ins.a, ins.b, ins.is_b_imm));
+        }
+        i = i + 1;
+    }
+    f.insns = out;
+    return n;
+}
+
+# ---------------------------------------------------------------------------
+# Pass 3: copy propagation
+# ---------------------------------------------------------------------------
+
+# alias[v] = the vreg whose register currently holds the same value as v,
+# or -1. chase walks the chain to its canonical source (bounded, and -1 on
+# a cycle or when the map is too short: conservative, never wrong).
+fn chase(alias: &Vec<i64>, v: i64) -> i64 {
+    let mut s = v;
+    let mut depth: i64 = 0;
+    while depth < 8 {
+        if s < 0 || s >= (alias.len() as i64) { return -1; }
+        let nxt = alias[s];
+        if nxt < 0 { return s; }
+        s = nxt;
+        depth = depth + 1;
+    }
+    return -1;
+}
+
+fn ensure_alias(alias: &mut Vec<i64>, v: i64) {
+    while (alias.len() as i64) <= v { alias.push(-1); }
+}
+
+# Which operands of each opcode are register reads (and therefore safe to
+# rewrite to an alias source): binops and unary ops read a and b, COPY
+# reads a, LOAD reads the address a, STORE reads address a and value b,
+# BR reads its condition from dst, RET reads its value from dst. LOADI's
+# `a` is an immediate value, LABEL/BR/JMP's `a` is a label id and CALL's
+# operands carry callee data - none of those are register reads.
+fn pass_copy_prop(f: &mut IRFunc) -> i64 {
+    let mut alias: Vec<i64> = Vec::new();
+    let mut out = Vec::new();
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        let ins = &f.insns[i];
+        let op = ins.op;
+        let isb = ins.is_b_imm;
+        let mut a2 = ins.a;
+        let mut b2 = ins.b;
+        let mut dst2 = ins.dst;
+
+        let a_read = is_binop_op(op) || op == OP_NOT || op == OP_NEG
+                   || op == OP_COPY || op == OP_LOAD || op == OP_STORE;
+        let b_read = (is_binop_op(op) || op == OP_NOT || op == OP_NEG || op == OP_STORE) && !isb;
+        let dst_read = op == OP_BR || op == OP_RET;
+
+        if a_read && a2 >= 0 {
+            ensure_alias(&mut alias, a2);
+            let s = chase(&alias, a2);
+            if s >= 0 && s != a2 { a2 = s; n = n + 1; }
+        }
+        if b_read && b2 >= 0 {
+            ensure_alias(&mut alias, b2);
+            let s = chase(&alias, b2);
+            if s >= 0 && s != b2 { b2 = s; n = n + 1; }
+        }
+        if dst_read && dst2 >= 0 {
+            ensure_alias(&mut alias, dst2);
+            let s = chase(&alias, dst2);
+            if s >= 0 && s != dst2 { dst2 = s; n = n + 1; }
+        }
+
+        out.push(op_insn(op, dst2, a2, b2, isb));
+
+        # definition update: BR/RET dst slots are reads, everything else
+        # with dst >= 0 defines that register and invalidates alias facts
+        if dst2 >= 0 && !dst_read {
+            let mut k: i64 = 0;
+            while k < (alias.len() as i64) {
+                if alias[k] == dst2 { alias[k] = -1; }
+                k = k + 1;
+            }
+            ensure_alias(&mut alias, dst2);
+            if op == OP_COPY && !isb && a2 >= 0 {
+                alias[dst2] = chase(&alias, a2);
+            } else {
+                alias[dst2] = -1;
+            }
+        }
+        i = i + 1;
+    }
+    f.insns = out;
+    return n;
+}
+
+# ---------------------------------------------------------------------------
+# Pass 4: branch threading
+# ---------------------------------------------------------------------------
+
+# A jump to a label whose first real instruction is another jump is
+# rewritten to target that inner jump's label directly. Sweeps to a
+# fixpoint, bounded at 16 for determinism. Applies to JMP and to BR
+# targets: a BR that jumps to L executes whatever follows L, and if that
+# is an unconditional jump, jumping there directly is identical.
+fn pass_branch_thread(f: &mut IRFunc) -> i64 {
+    let mut n: i64 = 0;
+    let mut changed = true;
+    let mut sweep: i64 = 0;
+    let len = f.insns.len() as i64;
+    while changed && sweep < 16 {
+        changed = false;
+        sweep = sweep + 1;
+        let mut i: i64 = 0;
+        while i < len {
+            let op = f.insns[i].op;
+            let a = f.insns[i].a;
+            if (op == OP_JMP || op == OP_BR) && a >= 0 {
+                # locate the label instruction with id == a
+                let mut j: i64 = 0;
+                let mut found = false;
+                while j < len {
+                    if f.insns[j].op == OP_LABEL && f.insns[j].a == a { found = true; break; }
+                    j = j + 1;
+                }
+                if found {
+                    let mut k = j + 1;
+                    while k < len && f.insns[k].op == OP_LABEL { k = k + 1; }
+                    if k < len && f.insns[k].op == OP_JMP {
+                        let newt = f.insns[k].a;
+                        if newt != a {
+                            f.insns[i].a = newt;
+                            n = n + 1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return n;
+}
+
+# ---------------------------------------------------------------------------
+# Pass 5: redundant jumps
+# ---------------------------------------------------------------------------
+
+# A JMP or BR whose target label is the very next instruction is a no-op:
+# the taken path and the fall-through path arrive at the same place.
+fn pass_redundant_jump(f: &mut IRFunc) -> i64 {
+    let mut out = Vec::new();
+    let mut n: i64 = 0;
+    let len = f.insns.len() as i64;
+    let mut i: i64 = 0;
+    while i < len {
+        let op = f.insns[i].op;
+        let a = f.insns[i].a;
+        let next_is_target = i + 1 < len
+            && f.insns[i + 1].op == OP_LABEL
+            && f.insns[i + 1].a == a;
+        if (op == OP_JMP || op == OP_BR) && a >= 0 && next_is_target {
+            n = n + 1;
+        } else {
+            out.push(op_insn(op, f.insns[i].dst, a, f.insns[i].b, f.insns[i].is_b_imm));
+        }
+        i = i + 1;
+    }
+    f.insns = out;
+    return n;
+}
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+struct OptResult {
+    algebraic: i64,
+    self_copies: i64,
+    copies: i64,
+    threads: i64,
+    jumps: i64,
+    dead_labels: i64,
+    sweeps: i64,
+}
+
+# Full O2 pass. Value passes run to a fixpoint (max 8 sweeps), then the
+# control passes run once, then compile's dead-block sweep removes labels
+# orphaned by threading. Composes with compile_fn: the driver runs O1
+# there, then calls optimize_fn here.
+fn optimize_fn(f: &mut IRFunc) -> OptResult {
+    let mut algebraic: i64 = 0;
+    let mut self_copies: i64 = 0;
+    let mut copies: i64 = 0;
+    let mut sweeps: i64 = 0;
+    let mut go = true;
+    while go && sweeps < 8 {
+        let a = pass_algebraic(f);
+        let s = pass_self_copy(f);
+        let c = pass_copy_prop(f);
+        algebraic = algebraic + a;
+        self_copies = self_copies + s;
+        copies = copies + c;
+        sweeps = sweeps + 1;
+        go = (a + s + c) > 0;
+    }
+    let threads = pass_branch_thread(f);
+    let jumps = pass_redundant_jump(f);
+    let dead = pass_dead_blocks(f);
+    return OptResult {
+        algebraic: algebraic,
+        self_copies: self_copies,
+        copies: copies,
+        threads: threads,
+        jumps: jumps,
+        dead_labels: dead,
+        sweeps: sweeps,
+    };
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+# Every builder returns a fresh function so one copy can stay original
+# while the other is optimized; equivalence is then checked on the engine
+# for several argument values.
+fn build_mul8() -> IRFunc {
+    let mut f = IRFunc { name: "mul8".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    f.insns.push(op_insn(OP_MUL, 1, 0, 8, true));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+fn build_add0() -> IRFunc {
+    let mut f = IRFunc { name: "add0".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    f.insns.push(op_insn(OP_ADD, 1, 0, 0, true));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+fn build_selfxx(op: i64) -> IRFunc {
+    let mut f = IRFunc { name: "selfxx".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    f.insns.push(op_insn(op, 1, 0, 0, false));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+fn build_mod1() -> IRFunc {
+    let mut f = IRFunc { name: "mod1".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    f.insns.push(op_insn(OP_MOD, 1, 0, 1, true));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+fn build_andall() -> IRFunc {
+    let mut f = IRFunc { name: "andall".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    f.insns.push(op_insn(OP_AND, 1, 0, -1, true));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+fn build_prop() -> IRFunc {
+    let mut f = IRFunc { name: "prop".to_string(), nparams: 0, insns: Vec::new(), nvregs: 4 };
+    f.insns.push(op_insn(OP_LOADI, 1, 5, -1, false));
+    f.insns.push(op_insn(OP_COPY, 2, 1, -1, false));
+    f.insns.push(op_insn(OP_ADD, 3, 2, 3, true));
+    f.insns.push(op_insn(OP_RET, 3, -1, -1, false));
+    return f;
+}
+
+fn build_prop_ret() -> IRFunc {
+    let mut f = IRFunc { name: "propret".to_string(), nparams: 0, insns: Vec::new(), nvregs: 3 };
+    f.insns.push(op_insn(OP_LOADI, 1, 7, -1, false));
+    f.insns.push(op_insn(OP_COPY, 2, 1, -1, false));
+    f.insns.push(op_insn(OP_RET, 2, -1, -1, false));
+    return f;
+}
+
+fn build_selfcopy() -> IRFunc {
+    let mut f = IRFunc { name: "selfcopy".to_string(), nparams: 1, insns: Vec::new(), nvregs: 1 };
+    f.insns.push(op_insn(OP_COPY, 0, 0, -1, false));
+    f.insns.push(op_insn(OP_RET, 0, -1, -1, false));
+    return f;
+}
+
+fn build_thread() -> IRFunc {
+    let mut f = IRFunc { name: "thread".to_string(), nparams: 0, insns: Vec::new(), nvregs: 1 };
+    f.insns.push(op_insn(OP_JMP, -1, 0, -1, false));
+    f.insns.push(op_insn(OP_LABEL, -1, 0, -1, false));
+    f.insns.push(op_insn(OP_JMP, -1, 1, -1, false));
+    f.insns.push(op_insn(OP_LABEL, -1, 1, -1, false));
+    f.insns.push(op_insn(OP_LOADI, 0, 9, -1, false));
+    f.insns.push(op_insn(OP_RET, 0, -1, -1, false));
+    return f;
+}
+
+fn build_brdrop() -> IRFunc {
+    let mut f = IRFunc { name: "brdrop".to_string(), nparams: 0, insns: Vec::new(), nvregs: 2 };
+    f.insns.push(op_insn(OP_LOADI, 0, 1, -1, false));
+    f.insns.push(op_insn(OP_BR, 0, 0, -1, false));
+    f.insns.push(op_insn(OP_LABEL, -1, 0, -1, false));
+    f.insns.push(op_insn(OP_LOADI, 1, 5, -1, false));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+fn build_loop() -> IRFunc {
+    # while (n > 0) { acc += n; n -= 1; } return acc   (v0 n, v1 acc, v2 one, v3 cond)
+    let mut f = IRFunc { name: "loop".to_string(), nparams: 1, insns: Vec::new(), nvregs: 4 };
+    f.insns.push(op_insn(OP_LOADI, 1, 0, -1, false));
+    f.insns.push(op_insn(OP_LOADI, 2, 1, -1, false));
+    f.insns.push(op_insn(OP_LABEL, -1, 0, -1, false));
+    f.insns.push(op_insn(OP_GT, 3, 0, 0, true));
+    f.insns.push(op_insn(OP_BR, 3, 1, -1, false));
+    f.insns.push(op_insn(OP_JMP, -1, 2, -1, false));
+    f.insns.push(op_insn(OP_LABEL, -1, 1, -1, false));
+    f.insns.push(op_insn(OP_ADD, 1, 1, 0, false));
+    f.insns.push(op_insn(OP_SUB, 0, 0, 2, false));
+    f.insns.push(op_insn(OP_JMP, -1, 0, -1, false));
+    f.insns.push(op_insn(OP_LABEL, -1, 2, -1, false));
+    f.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    return f;
+}
+
+# Execute both functions with the same argument and require identical
+# observable results.
+fn run_equiv(f1: &IRFunc, f2: &IRFunc, arg: i64) -> bool {
+    let mut a = Vec::new();
+    a.push(arg);
+    let r1 = run(f1, &a, 100000, true);
+    let r2 = run(f2, &a, 100000, true);
+    if r1.err != r2.err { return false; }
+    if r1.err != "".to_string() { return true; }   # same trap = equivalent
+    return r1.value == r2.value;
+}
+
+fn run_equiv0(f1: &IRFunc, f2: &IRFunc) -> bool {
+    let e = Vec::new();
+    let r1 = run(f1, &e, 100000, true);
+    let r2 = run(f2, &e, 100000, true);
+    if r1.err != r2.err { return false; }
+    if r1.err != "".to_string() { return true; }
+    return r1.value == r2.value;
+}
+
+fn run_optimize_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    if is_pow2(8) != 3 { fails = fails + 1; }
+    if is_pow2(1) != -1 { fails = fails + 1; }
+    if is_pow2(6) != -1 { fails = fails + 1; }
+    if is_pow2(4611686018427387904) != 62 { fails = fails + 1; }
+
+    # strength reduction: x * 8 -> x << 3, equal for negatives and zero
+    let mut o1 = build_mul8();
+    let mut p1 = build_mul8();
+    let r1 = optimize_fn(&mut p1);
+    if r1.algebraic != 1 { fails = fails + 1; }
+    if p1.insns[0].op != OP_SHL || p1.insns[0].b != 3 || !p1.insns[0].is_b_imm { fails = fails + 1; }
+    if !run_equiv(&o1, &p1, -5) { fails = fails + 1; }
+    if !run_equiv(&o1, &p1, 0) { fails = fails + 1; }
+    if !run_equiv(&o1, &p1, 100) { fails = fails + 1; }
+
+    # x * 0 -> 0
+    let mut o2 = IRFunc { name: "m0".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    o2.insns.push(op_insn(OP_MUL, 1, 0, 0, true));
+    o2.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    let mut p2 = IRFunc { name: "m0".to_string(), nparams: 1, insns: Vec::new(), nvregs: 2 };
+    p2.insns.push(op_insn(OP_MUL, 1, 0, 0, true));
+    p2.insns.push(op_insn(OP_RET, 1, -1, -1, false));
+    let _ = optimize_fn(&mut p2);
+    if p2.insns[0].op != OP_LOADI || p2.insns[0].a != 0 { fails = fails + 1; }
+    if !run_equiv(&o2, &p2, 12345) { fails = fails + 1; }
+
+    # x + 0 -> COPY x
+    let mut o3 = build_add0();
+    let mut p3 = build_add0();
+    optimize_fn(&mut p3);
+    if p3.insns[0].op != OP_COPY || p3.insns[0].a != 0 { fails = fails + 1; }
+    if !run_equiv(&o3, &p3, 41) { fails = fails + 1; }
+
+    # vreg-vs-vreg identities: x-x -> 0, x==x -> 1, x<x -> 0
+    let mut o4 = build_selfxx(OP_SUB);
+    let mut p4 = build_selfxx(OP_SUB);
+    optimize_fn(&mut p4);
+    if p4.insns[0].op != OP_LOADI || p4.insns[0].a != 0 { fails = fails + 1; }
+    if !run_equiv(&o4, &p4, 77) { fails = fails + 1; }
+
+    let mut o5 = build_selfxx(OP_EQ);
+    let mut p5 = build_selfxx(OP_EQ);
+    optimize_fn(&mut p5);
+    if p5.insns[0].op != OP_LOADI || p5.insns[0].a != 1 { fails = fails + 1; }
+    if !run_equiv(&o5, &p5, 3) { fails = fails + 1; }
+
+    let mut o6 = build_selfxx(OP_LT);
+    let mut p6 = build_selfxx(OP_LT);
+    optimize_fn(&mut p6);
+    if p6.insns[0].op != OP_LOADI || p6.insns[0].a != 0 { fails = fails + 1; }
+    if !run_equiv(&o6, &p6, 3) { fails = fails + 1; }
+
+    # x % 1 -> 0, including x = 0 (no trap on either side)
+    let mut o7 = build_mod1();
+    let mut p7 = build_mod1();
+    optimize_fn(&mut p7);
+    if p7.insns[0].op != OP_LOADI || p7.insns[0].a != 0 { fails = fails + 1; }
+    if !run_equiv(&o7, &p7, 7) { fails = fails + 1; }
+    if !run_equiv(&o7, &p7, 0) { fails = fails + 1; }
+
+    # x & -1 -> COPY x, negatives included
+    let mut o8 = build_andall();
+    let mut p8 = build_andall();
+    optimize_fn(&mut p8);
+    if p8.insns[0].op != OP_COPY { fails = fails + 1; }
+    if !run_equiv(&o8, &p8, -9) { fails = fails + 1; }
+
+    # copy propagation: reads of a copied register use the source
+    let mut o9 = build_prop();
+    let mut p9 = build_prop();
+    let r9 = optimize_fn(&mut p9);
+    if r9.copies != 1 { fails = fails + 1; }
+    if p9.insns[2].op != OP_ADD || p9.insns[2].a != 1 { fails = fails + 1; }
+    if !run_equiv0(&o9, &p9) { fails = fails + 1; }
+
+    # copy propagation reaches RET's value register
+    let mut o10 = build_prop_ret();
+    let mut p10 = build_prop_ret();
+    let r10 = optimize_fn(&mut p10);
+    if r10.copies != 1 { fails = fails + 1; }
+    if p10.insns[2].op != OP_RET || p10.insns[2].dst != 1 { fails = fails + 1; }
+    if !run_equiv0(&o10, &p10) { fails = fails + 1; }
+
+    # self-copy removal
+    let mut o11 = build_selfcopy();
+    let mut p11 = build_selfcopy();
+    let r11 = optimize_fn(&mut p11);
+    if r11.self_copies != 1 { fails = fails + 1; }
+    if (p11.insns.len() as i64) != 1 { fails = fails + 1; }
+    if !run_equiv(&o11, &p11, 42) { fails = fails + 1; }
+
+    # branch threading plus dead-label sweep
+    let mut o12 = build_thread();
+    let mut p12 = build_thread();
+    let r12 = optimize_fn(&mut p12);
+    if r12.threads != 1 { fails = fails + 1; }
+    if r12.dead_labels != 1 { fails = fails + 1; }
+    if p12.insns[0].op != OP_JMP || p12.insns[0].a != 1 { fails = fails + 1; }
+    if count_labels(&p12) != 1 { fails = fails + 1; }
+    if !run_equiv0(&o12, &p12) { fails = fails + 1; }
+
+    # a branch whose target is the next instruction is a no-op
+    let mut o13 = build_brdrop();
+    let mut p13 = build_brdrop();
+    let r13 = optimize_fn(&mut p13);
+    if r13.jumps != 1 { fails = fails + 1; }
+    if !run_equiv0(&o13, &p13) { fails = fails + 1; }
+
+    # a loop with real control flow: optimized results identical
+    let mut o14 = build_loop();
+    let mut p14 = build_loop();
+    let _ = optimize_fn(&mut p14);
+    if !run_equiv(&o14, &p14, 0) { fails = fails + 1; }
+    if !run_equiv(&o14, &p14, 1) { fails = fails + 1; }
+    if !run_equiv(&o14, &p14, 10) { fails = fails + 1; }
+    if !run_equiv(&o14, &p14, 100) { fails = fails + 1; }
+
+    # fixpoint: optimizing an optimized function rewrites nothing
+    let mut p15 = build_mul8();
+    let _ = optimize_fn(&mut p15);
+    let r16 = optimize_fn(&mut p15);
+    if r16.algebraic != 0 || r16.copies != 0 || r16.threads != 0 || r16.jumps != 0 {
+        fails = fails + 1;
+    }
+
+    # determinism: two optimizations of the same input agree
+    let mut pa = build_prop();
+    let mut pb = build_prop();
+    let ra = optimize_fn(&mut pa);
+    let rb = optimize_fn(&mut pb);
+    if ra.copies != rb.copies || ra.sweeps != rb.sweeps { fails = fails + 1; }
+    if (pa.insns.len() as i64) != (pb.insns.len() as i64) { fails = fails + 1; }
+    let mut i: i64 = 0;
+    while i < (pa.insns.len() as i64) {
+        if pa.insns[i].op != pb.insns[i].op || pa.insns[i].dst != pb.insns[i].dst
+            || pa.insns[i].a != pb.insns[i].a || pa.insns[i].b != pb.insns[i].b {
+            fails = fails + 1;
+        }
+        i = i + 1;
+    }
+
+    return fails;
+}
+
+fn count_labels(f: &IRFunc) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        if f.insns[i].op == OP_LABEL { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}

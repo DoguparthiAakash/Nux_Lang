@@ -1,0 +1,929 @@
+# lib/lang/types.nux
+# Static type checking for the Nux expression core.
+#
+# The front-end (lang::parse) infers nothing: every value is an i64 register
+# and the IR accepts any op on any operand pair. This module is the checker
+# the driver runs before lowering: an expression is parsed from source
+# against a declared environment of variable and function signatures, and
+# every operator's operand kinds are verified while the result kind is
+# inferred bottom-up.
+#
+# Kinds are small integers, the same discipline the IR uses for opcodes:
+#   0 int, 1 bool, 2 str, 3 unit. Strings concatenate with `+` (the
+#   toolchain's own error messages do), all other arithmetic is int-only,
+#   ordering comparisons demand int operands and produce bool, equality
+#   demands equal operand kinds, logical ops demand bool.
+#
+# This module is self-contained: it has its own tokenizer and parser rather
+# than borrowing lang::parse's, because the checker surface also accepts
+# string literals, `true`/`false`, call syntax and if-expressions, none of
+# which the expression-core lexer knows. Same source plus same environment
+# always yields the same kind or the same error string.
+
+# ---------------------------------------------------------------------------
+# Kinds
+# ---------------------------------------------------------------------------
+
+const TY_INT: i64 = 0;
+const TY_BOOL: i64 = 1;
+const TY_STR: i64 = 2;
+const TY_UNIT: i64 = 3;
+
+fn ty_name(k: i64) -> String {
+    if k == TY_INT { return "int"; }
+    if k == TY_BOOL { return "bool"; }
+    if k == TY_STR { return "str"; }
+    if k == TY_UNIT { return "unit"; }
+    return "?";
+}
+
+# ---------------------------------------------------------------------------
+# Checker-level operators (independent of the IR opcode table: `&&` and
+# `||` exist here but short-circuit at the codegen stage, not in IR)
+# ---------------------------------------------------------------------------
+
+const TX_OR: i64 = 0;    # ||
+const TX_AND: i64 = 1;   # &&
+const TX_EQ: i64 = 2;    # ==
+const TX_NE: i64 = 3;    # !=
+const TX_LT: i64 = 4;
+const TX_LE: i64 = 5;
+const TX_GT: i64 = 6;
+const TX_GE: i64 = 7;
+const TX_ADD: i64 = 8;
+const TX_SUB: i64 = 9;
+const TX_MUL: i64 = 10;
+const TX_DIV: i64 = 11;
+const TX_MOD: i64 = 12;
+const TX_NEG: i64 = 13;  # unary -
+const TX_NOT: i64 = 14;  # unary !
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+struct FnSig {
+    name: String,
+    arg_kinds: Vec<i64>,
+    ret_kind: i64,
+}
+
+struct Env {
+    var_names: Vec<String>,
+    var_kinds: Vec<i64>,
+    funcs: Vec<FnSig>,
+}
+
+fn env_new() -> Env {
+    return Env {
+        var_names: Vec::new(),
+        var_kinds: Vec::new(),
+        funcs: Vec::new(),
+    };
+}
+
+fn env_add_var(env: &mut Env, name: String, kind: i64) {
+    env.var_names.push(name);
+    env.var_kinds.push(kind);
+}
+
+fn env_add_fn(env: &mut Env, name: String, arg_kinds: Vec<i64>, ret_kind: i64) {
+    env.funcs.push(FnSig { name: name, arg_kinds: arg_kinds, ret_kind: ret_kind });
+}
+
+fn var_kind(env: &Env, name: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < (env.var_names.len() as i64) {
+        if env.var_names[i] == name { return env.var_kinds[i]; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fn_idx(env: &Env, name: String) -> i64 {
+    let mut i: i64 = 0;
+    while i < (env.funcs.len() as i64) {
+        if env.funcs[i].name == name { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Expression AST
+# ---------------------------------------------------------------------------
+
+const EK_INT: i64 = 0;
+const EK_BOOL: i64 = 1;
+const EK_STR: i64 = 2;
+const EK_VAR: i64 = 3;
+const EK_BIN: i64 = 4;
+const EK_UN: i64 = 5;
+const EK_CALL: i64 = 6;
+const EK_IF: i64 = 7;
+
+struct Expr {
+    kind: i64,          # EK_*
+    ival: i64,          # int literal value / bool as 0|1
+    sval: String,       # string literal (raw slice) / variable / callee name
+    op: i64,            # TX_* for EK_BIN / EK_UN
+    args: Vec<Expr>,    # call args; for EK_IF: cond, then, else
+}
+
+fn e_int(v: i64) -> Expr {
+    return Expr { kind: EK_INT, ival: v, sval: "".to_string(), op: -1, args: Vec::new() };
+}
+
+fn e_bool(v: bool) -> Expr {
+    let x: i64 = if v { 1 } else { 0 };
+    return Expr { kind: EK_BOOL, ival: x, sval: "".to_string(), op: -1, args: Vec::new() };
+}
+
+fn e_str(raw: String) -> Expr {
+    return Expr { kind: EK_STR, ival: -1, sval: raw, op: -1, args: Vec::new() };
+}
+
+fn e_var(name: String) -> Expr {
+    return Expr { kind: EK_VAR, ival: -1, sval: name, op: -1, args: Vec::new() };
+}
+
+fn e_bin(op: i64, lhs: Expr, rhs: Expr) -> Expr {
+    let mut a = Vec::new();
+    a.push(lhs);
+    a.push(rhs);
+    return Expr { kind: EK_BIN, ival: -1, sval: "".to_string(), op: op, args: a };
+}
+
+fn e_un(op: i64, operand: Expr) -> Expr {
+    let mut a = Vec::new();
+    a.push(operand);
+    return Expr { kind: EK_UN, ival: -1, sval: "".to_string(), op: op, args: a };
+}
+
+fn e_call(name: String, args: Vec<Expr>) -> Expr {
+    return Expr { kind: EK_CALL, ival: -1, sval: name, op: -1, args: args };
+}
+
+fn e_if(cond: Expr, then_e: Expr, else_e: Expr) -> Expr {
+    let mut a = Vec::new();
+    a.push(cond);
+    a.push(then_e);
+    a.push(else_e);
+    return Expr { kind: EK_IF, ival: -1, sval: "".to_string(), op: -1, args: a };
+}
+
+# ---------------------------------------------------------------------------
+# Tokenizer
+# ---------------------------------------------------------------------------
+
+const TD_EOF: i64 = 0;
+const TD_INT: i64 = 1;
+const TD_STR: i64 = 2;
+const TD_IDENT: i64 = 3;
+const TD_PLUS: i64 = 4;
+const TD_MINUS: i64 = 5;
+const TD_STAR: i64 = 6;
+const TD_SLASH: i64 = 7;
+const TD_PERCENT: i64 = 8;
+const TD_EQQ: i64 = 9;      # ==
+const TD_NEE: i64 = 10;     # !=
+const TD_LT: i64 = 11;
+const TD_LE: i64 = 12;
+const TD_GT: i64 = 13;
+const TD_GE: i64 = 14;
+const TD_ANDAND: i64 = 15;  # &&
+const TD_OROR: i64 = 16;    # ||
+const TD_BANG: i64 = 17;
+const TD_LPAREN: i64 = 18;
+const TD_RPAREN: i64 = 19;
+const TD_LBRACE: i64 = 20;
+const TD_RBRACE: i64 = 21;
+const TD_COMMA: i64 = 22;
+const TD_KW_TRUE: i64 = 23;
+const TD_KW_FALSE: i64 = 24;
+const TD_KW_IF: i64 = 25;
+const TD_KW_ELSE: i64 = 26;
+
+struct Tok {
+    kind: i64,
+    text: String,
+    ival: i64,
+}
+
+struct LexT {
+    toks: Vec<Tok>,
+    err: String,
+}
+
+# The checker cares about kinds, not values: a string token keeps the raw
+# slice between the quotes, escapes are decoded nowhere.
+fn lex_t(src: String) -> LexT {
+    let mut toks = Vec::new();
+    let n = src.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let c = char_code_at(src, i);
+
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i = i + 1;
+            continue;
+        }
+        if c == '#' as i64 {
+            while i < n && char_code_at(src, i) != 10 { i = i + 1; }
+            continue;
+        }
+
+        # number
+        if c >= '0' as i64 && c <= '9' as i64 {
+            let start = i;
+            let mut v: i64 = 0;
+            while i < n {
+                let d = char_code_at(src, i);
+                if d < '0' as i64 || d > '9' as i64 { break; }
+                v = v * 10 + (d - '0' as i64);
+                i = i + 1;
+            }
+            toks.push(Tok { kind: TD_INT, text: substring(src, start, i), ival: v });
+            continue;
+        }
+
+        # string literal (raw slice; unterminated is an error)
+        if c == '"' as i64 {
+            let start = i + 1;
+            i = i + 1;
+            while i < n && char_code_at(src, i) != '"' as i64 { i = i + 1; }
+            if i >= n {
+                return LexT { toks: Vec::new(), err: "unterminated string literal".to_string() };
+            }
+            toks.push(Tok { kind: TD_STR, text: substring(src, start, i), ival: -1 });
+            i = i + 1;
+            continue;
+        }
+
+        # identifier / keyword
+        if (c >= 'a' as i64 && c <= 'z' as i64)
+            || (c >= 'A' as i64 && c <= 'Z' as i64)
+            || c == '_' as i64 {
+            let start = i;
+            while i < n {
+                let d = char_code_at(src, i);
+                let is_alnum = (d >= '0' as i64 && d <= '9' as i64)
+                    || (d >= 'a' as i64 && d <= 'z' as i64)
+                    || (d >= 'A' as i64 && d <= 'Z' as i64)
+                    || d == '_' as i64;
+                if !is_alnum { break; }
+                i = i + 1;
+            }
+            let text = substring(src, start, i);
+            let kind = if text == "true" { TD_KW_TRUE }
+                       else if text == "false" { TD_KW_FALSE }
+                       else if text == "if" { TD_KW_IF }
+                       else if text == "else" { TD_KW_ELSE }
+                       else { TD_IDENT };
+            toks.push(Tok { kind: kind, text: text, ival: -1 });
+            continue;
+        }
+
+        # two-character operators first
+        if i + 1 < n {
+            let d = char_code_at(src, i + 1);
+            if c == '=' as i64 && d == '=' as i64 {
+                toks.push(Tok { kind: TD_EQQ, text: "==".to_string(), ival: -1 }); i = i + 2; continue;
+            }
+            if c == '!' as i64 && d == '=' as i64 {
+                toks.push(Tok { kind: TD_NEE, text: "!=".to_string(), ival: -1 }); i = i + 2; continue;
+            }
+            if c == '<' as i64 && d == '=' as i64 {
+                toks.push(Tok { kind: TD_LE, text: "<=".to_string(), ival: -1 }); i = i + 2; continue;
+            }
+            if c == '>' as i64 && d == '=' as i64 {
+                toks.push(Tok { kind: TD_GE, text: ">=".to_string(), ival: -1 }); i = i + 2; continue;
+            }
+            if c == '&' as i64 && d == '&' as i64 {
+                toks.push(Tok { kind: TD_ANDAND, text: "&&".to_string(), ival: -1 }); i = i + 2; continue;
+            }
+            if c == '|' as i64 && d == '|' as i64 {
+                toks.push(Tok { kind: TD_OROR, text: "||".to_string(), ival: -1 }); i = i + 2; continue;
+            }
+        }
+
+        let k1 = if c == '+' as i64 { TD_PLUS }
+                 else if c == '-' as i64 { TD_MINUS }
+                 else if c == '*' as i64 { TD_STAR }
+                 else if c == '/' as i64 { TD_SLASH }
+                 else if c == '%' as i64 { TD_PERCENT }
+                 else if c == '<' as i64 { TD_LT }
+                 else if c == '>' as i64 { TD_GT }
+                 else if c == '!' as i64 { TD_BANG }
+                 else if c == '(' as i64 { TD_LPAREN }
+                 else if c == ')' as i64 { TD_RPAREN }
+                 else if c == '{' as i64 { TD_LBRACE }
+                 else if c == '}' as i64 { TD_RBRACE }
+                 else if c == ',' as i64 { TD_COMMA }
+                 else { -1 };
+        if k1 < 0 {
+            return LexT {
+                toks: Vec::new(),
+                err: "illegal character at byte " + int_to_string(i),
+            };
+        }
+        toks.push(Tok { kind: k1, text: substring(src, i, i + 1), ival: -1 });
+        i = i + 1;
+    }
+    toks.push(Tok { kind: TD_EOF, text: "".to_string(), ival: -1 });
+    return LexT { toks: toks, err: "".to_string() };
+}
+
+# ---------------------------------------------------------------------------
+# Expression parser (precedence: || < && < eq < rel < add < mul < unary)
+# ---------------------------------------------------------------------------
+
+struct TP {
+    toks: Vec<Tok>,
+    pos: i64,
+    err: String,
+}
+
+fn tp_peek(t: &TP) -> Tok {
+    return t.toks[t.pos].clone();
+}
+
+fn tp_next(t: &mut TP) -> Tok {
+    let k = t.toks[t.pos].clone();
+    if t.pos < (t.toks.len() as i64) - 1 { t.pos = t.pos + 1; }
+    return k;
+}
+
+fn tp_fail(t: &mut TP, msg: String) -> Expr {
+    if t.err == "".to_string() { t.err = msg; }
+    return e_int(0);
+}
+
+# Parse a full expression. On error the returned Expr is a dummy and
+# t.err carries the message.
+fn parse_texpr(src: String) -> Result<Expr, String> {
+    let lx = lex_t(src);
+    if lx.err != "".to_string() { return Err(lx.err); }
+    let mut tp = TP { toks: lx.toks, pos: 0, err: "".to_string() };
+    let e = parse_or(&mut tp);
+    let t = tp_peek(&tp);
+    if t.kind != TD_EOF && tp.err == "".to_string() {
+        tp.err = "unexpected trailing token '".to_string() + &t.text + "'";
+    }
+    if tp.err != "".to_string() { return Err(tp.err); }
+    return Ok(e);
+}
+
+fn parse_or(t: &mut TP) -> Expr {
+    let mut lhs = parse_and(t);
+    while tp_peek(t).kind == TD_OROR && t.err == "".to_string() {
+        tp_next(t);
+        let rhs = parse_and(t);
+        lhs = e_bin(TX_OR, lhs, rhs);
+    }
+    return lhs;
+}
+
+fn parse_and(t: &mut TP) -> Expr {
+    let mut lhs = parse_eq(t);
+    while tp_peek(t).kind == TD_ANDAND && t.err == "".to_string() {
+        tp_next(t);
+        let rhs = parse_eq(t);
+        lhs = e_bin(TX_AND, lhs, rhs);
+    }
+    return lhs;
+}
+
+fn parse_eq(t: &mut TP) -> Expr {
+    let mut lhs = parse_rel(t);
+    loop {
+        let k = tp_peek(t).kind;
+        if k != TD_EQQ && k != TD_NEE { break; }
+        tp_next(t);
+        let op = if k == TD_EQQ { TX_EQ } else { TX_NE };
+        let rhs = parse_rel(t);
+        lhs = e_bin(op, lhs, rhs);
+    }
+    return lhs;
+}
+
+fn parse_rel(t: &mut TP) -> Expr {
+    let mut lhs = parse_add(t);
+    loop {
+        let k = tp_peek(t).kind;
+        if k != TD_LT && k != TD_LE && k != TD_GT && k != TD_GE { break; }
+        tp_next(t);
+        let op = if k == TD_LT { TX_LT }
+                 else if k == TD_LE { TX_LE }
+                 else if k == TD_GT { TX_GT }
+                 else { TX_GE };
+        let rhs = parse_add(t);
+        lhs = e_bin(op, lhs, rhs);
+    }
+    return lhs;
+}
+
+fn parse_add(t: &mut TP) -> Expr {
+    let mut lhs = parse_mul(t);
+    loop {
+        let k = tp_peek(t).kind;
+        if k != TD_PLUS && k != TD_MINUS { break; }
+        tp_next(t);
+        let op = if k == TD_PLUS { TX_ADD } else { TX_SUB };
+        let rhs = parse_mul(t);
+        lhs = e_bin(op, lhs, rhs);
+    }
+    return lhs;
+}
+
+fn parse_mul(t: &mut TP) -> Expr {
+    let mut lhs = parse_unary(t);
+    loop {
+        let k = tp_peek(t).kind;
+        if k != TD_STAR && k != TD_SLASH && k != TD_PERCENT { break; }
+        tp_next(t);
+        let op = if k == TD_STAR { TX_MUL }
+                 else if k == TD_SLASH { TX_DIV }
+                 else { TX_MOD };
+        let rhs = parse_unary(t);
+        lhs = e_bin(op, lhs, rhs);
+    }
+    return lhs;
+}
+
+fn parse_unary(t: &mut TP) -> Expr {
+    let k = tp_peek(t).kind;
+    if k == TD_MINUS {
+        tp_next(t);
+        let v = parse_unary(t);
+        return e_un(TX_NEG, v);
+    }
+    if k == TD_BANG {
+        tp_next(t);
+        let v = parse_unary(t);
+        return e_un(TX_NOT, v);
+    }
+    return parse_primary(t);
+}
+
+fn parse_primary(t: &mut TP) -> Expr {
+    let tk = tp_peek(t);
+
+    if tk.kind == TD_INT {
+        tp_next(t);
+        return e_int(tk.ival);
+    }
+    if tk.kind == TD_KW_TRUE {
+        tp_next(t);
+        return e_bool(true);
+    }
+    if tk.kind == TD_KW_FALSE {
+        tp_next(t);
+        return e_bool(false);
+    }
+    if tk.kind == TD_STR {
+        tp_next(t);
+        return e_str(tk.text);
+    }
+    if tk.kind == TD_IDENT {
+        tp_next(t);
+        # call?
+        if tp_peek(t).kind == TD_LPAREN {
+            tp_next(t);
+            let mut args = Vec::new();
+            if tp_peek(t).kind != TD_RPAREN {
+                loop {
+                    let a = parse_or(t);
+                    args.push(a);
+                    if tp_peek(t).kind == TD_COMMA {
+                        tp_next(t);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let close = tp_peek(t);
+            if close.kind != TD_RPAREN {
+                return tp_fail(t, "expected ) after call args".to_string());
+            }
+            tp_next(t);
+            return e_call(tk.text, args);
+        }
+        return e_var(tk.text);
+    }
+    if tk.kind == TD_KW_IF {
+        tp_next(t);
+        let open = tp_peek(t);
+        if open.kind != TD_LPAREN {
+            return tp_fail(t, "expected ( after if".to_string());
+        }
+        tp_next(t);
+        let cond = parse_or(t);
+        let close = tp_peek(t);
+        if close.kind != TD_RPAREN {
+            return tp_fail(t, "expected ) after if condition".to_string());
+        }
+        tp_next(t);
+        let ob = tp_peek(t);
+        if ob.kind != TD_LBRACE {
+            return tp_fail(t, "expected { before if branch".to_string());
+        }
+        tp_next(t);
+        let then_e = parse_or(t);
+        let cb = tp_peek(t);
+        if cb.kind != TD_RBRACE {
+            return tp_fail(t, "expected } after if branch".to_string());
+        }
+        tp_next(t);
+        let el = tp_peek(t);
+        if el.kind != TD_KW_ELSE {
+            return tp_fail(t, "if expression requires else".to_string());
+        }
+        tp_next(t);
+        let ob2 = tp_peek(t);
+        if ob2.kind != TD_LBRACE {
+            return tp_fail(t, "expected { before else branch".to_string());
+        }
+        tp_next(t);
+        let else_e = parse_or(t);
+        let cb2 = tp_peek(t);
+        if cb2.kind != TD_RBRACE {
+            return tp_fail(t, "expected } after else branch".to_string());
+        }
+        tp_next(t);
+        return e_if(cond, then_e, else_e);
+    }
+    if tk.kind == TD_LPAREN {
+        tp_next(t);
+        let e = parse_or(t);
+        let close = tp_peek(t);
+        if close.kind != TD_RPAREN {
+            return tp_fail(t, "expected )".to_string());
+        }
+        tp_next(t);
+        return e;
+    }
+
+    return tp_fail(t, "expected expression, got '".to_string() + &tk.text + "'");
+}
+
+# ---------------------------------------------------------------------------
+# Inference
+# ---------------------------------------------------------------------------
+
+fn infer(e: &Expr, env: &Env) -> Result<i64, String> {
+    if e.kind == EK_INT { return Ok(TY_INT); }
+    if e.kind == EK_BOOL { return Ok(TY_BOOL); }
+    if e.kind == EK_STR { return Ok(TY_STR); }
+
+    if e.kind == EK_VAR {
+        let k = var_kind(env, e.sval.clone());
+        if k < 0 {
+            return Err("undeclared variable: ".to_string() + &e.sval);
+        }
+        return Ok(k);
+    }
+
+    if e.kind == EK_UN {
+        let k = infer(&e.args[0], env)?;
+        if e.op == TX_NEG {
+            if k != TY_INT {
+                return Err("cannot negate ".to_string() + &ty_name(k));
+            }
+            return Ok(TY_INT);
+        }
+        if e.op == TX_NOT {
+            if k != TY_BOOL {
+                return Err("cannot apply ! to ".to_string() + &ty_name(k));
+            }
+            return Ok(TY_BOOL);
+        }
+        return Err("unknown unary operator".to_string());
+    }
+
+    if e.kind == EK_BIN {
+        let a = infer(&e.args[0], env)?;
+        let b = infer(&e.args[1], env)?;
+
+        if e.op == TX_ADD {
+            if a == TY_INT && b == TY_INT { return Ok(TY_INT); }
+            if a == TY_STR && b == TY_STR { return Ok(TY_STR); }
+            return Err("cannot apply + to ".to_string() + &ty_name(a) + " and " + &ty_name(b));
+        }
+        if e.op == TX_SUB || e.op == TX_MUL || e.op == TX_DIV || e.op == TX_MOD {
+            if a == TY_INT && b == TY_INT { return Ok(TY_INT); }
+            return Err("cannot apply ".to_string() + &binop_text(e.op) + " to "
+                     + &ty_name(a) + " and " + &ty_name(b));
+        }
+        if e.op == TX_LT || e.op == TX_LE || e.op == TX_GT || e.op == TX_GE {
+            if a == TY_INT && b == TY_INT { return Ok(TY_BOOL); }
+            return Err("cannot order ".to_string() + &ty_name(a) + " with "
+                     + &binop_text(e.op));
+        }
+        if e.op == TX_EQ || e.op == TX_NE {
+            if a != b {
+                return Err("cannot compare ".to_string() + &ty_name(a) + " with " + &ty_name(b));
+            }
+            return Ok(TY_BOOL);
+        }
+        if e.op == TX_AND || e.op == TX_OR {
+            if a == TY_BOOL && b == TY_BOOL { return Ok(TY_BOOL); }
+            return Err("cannot apply ".to_string() + &binop_text(e.op) + " to "
+                     + &ty_name(a) + " and " + &ty_name(b));
+        }
+        return Err("unknown binary operator".to_string());
+    }
+
+    if e.kind == EK_CALL {
+        let idx = fn_idx(env, e.sval.clone());
+        if idx < 0 {
+            return Err("undeclared function: ".to_string() + &e.sval);
+        }
+        let sig = &env.funcs[idx];
+        let want = sig.arg_kinds.len() as i64;
+        let got = e.args.len() as i64;
+        if got != want {
+            return Err("call ".to_string() + &e.sval + " wants " + &int_to_string(want)
+                     + " args, got " + &int_to_string(got));
+        }
+        let mut i: i64 = 0;
+        while i < want {
+            let k = infer(&e.args[i], env)?;
+            if k != sig.arg_kinds[i] {
+                return Err("arg ".to_string() + &int_to_string(i + 1) + " of " + &e.sval
+                         + ": expected " + &ty_name(sig.arg_kinds[i])
+                         + ", found " + &ty_name(k));
+            }
+            i = i + 1;
+        }
+        return Ok(sig.ret_kind);
+    }
+
+    if e.kind == EK_IF {
+        let c = infer(&e.args[0], env)?;
+        if c != TY_BOOL {
+            return Err("condition of if must be bool, found ".to_string() + &ty_name(c));
+        }
+        let a = infer(&e.args[1], env)?;
+        let b = infer(&e.args[2], env)?;
+        if a != b {
+            return Err("branches of if differ: ".to_string() + &ty_name(a) + " vs " + &ty_name(b));
+        }
+        return Ok(a);
+    }
+
+    return Err("unknown expression".to_string());
+}
+
+fn binop_text(op: i64) -> String {
+    if op == TX_OR { return "||"; }
+    if op == TX_AND { return "&&"; }
+    if op == TX_EQ { return "=="; }
+    if op == TX_NE { return "!="; }
+    if op == TX_LT { return "<"; }
+    if op == TX_LE { return "<="; }
+    if op == TX_GT { return ">"; }
+    if op == TX_GE { return ">="; }
+    if op == TX_ADD { return "+"; }
+    if op == TX_SUB { return "-"; }
+    if op == TX_MUL { return "*"; }
+    if op == TX_DIV { return "/"; }
+    if op == TX_MOD { return "%"; }
+    return "?";
+}
+
+# Full path: source + environment -> kind or error.
+fn kind_of_source(src: String, env: &Env) -> Result<i64, String> {
+    let e = parse_texpr(src)?;
+    return infer(&e, env);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_types_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # literals and operators without an environment
+    match kind_of_source("1 + 2".to_string(), &env_new()) {
+        Ok(k) => { if k != TY_INT { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("\"a\" + \"b\"".to_string(), &env_new()) {
+        Ok(k) => { if k != TY_STR { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("true && false".to_string(), &env_new()) {
+        Ok(k) => { if k != TY_BOOL { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("!(1 < 2)".to_string(), &env_new()) {
+        Ok(k) => { if k != TY_BOOL { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("-(3 * 4) % 5".to_string(), &env_new()) {
+        Ok(k) => { if k != TY_INT { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # environment: variables and functions
+    let mut env = env_new();
+    env_add_var(&mut env, "n".to_string(), TY_INT);
+    env_add_var(&mut env, "flag".to_string(), TY_BOOL);
+    env_add_var(&mut env, "greeting".to_string(), TY_STR);
+    let mut f_args = Vec::new();
+    f_args.push(TY_INT);
+    f_args.push(TY_INT);
+    env_add_fn(&mut env, "add".to_string(), f_args, TY_INT);
+    let mut g_args = Vec::new();
+    g_args.push(TY_INT);
+    env_add_fn(&mut env, "double".to_string(), g_args, TY_INT);
+
+    match kind_of_source("n % 10".to_string(), &env) {
+        Ok(k) => { if k != TY_INT { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("add(double(n), n)".to_string(), &env) {
+        Ok(k) => { if k != TY_INT { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("greeting + \"!\"".to_string(), &env) {
+        Ok(k) => { if k != TY_STR { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("flag == (n < 10)".to_string(), &env) {
+        Ok(k) => { if k != TY_BOOL { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # operator rules that must be rejected
+    match kind_of_source("greeting + n".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot apply + to str and int".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("n * flag".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot apply * to int and bool".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("greeting < greeting".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot order str with <".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("n == flag".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot compare int with bool".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("n && true".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot apply && to int and bool".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("!n".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot apply ! to int".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("-flag".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot negate bool".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("-greeting".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot negate str".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # calls: undeclared, arity, argument kind
+    match kind_of_source("mul(1, 2)".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "undeclared function: mul".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("add(n)".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "call add wants 2 args, got 1".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("add(n, flag)".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "arg 2 of add: expected int, found bool".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # undeclared variables
+    match kind_of_source("x + 1".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "undeclared variable: x".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # if expressions
+    match kind_of_source("if (flag) { n } else { 0 }".to_string(), &env) {
+        Ok(k) => { if k != TY_INT { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("if (n > 0) { 1 } else { 0 }".to_string(), &env) {
+        Ok(k) => { if k != TY_INT { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match kind_of_source("if (n > 0) { n } else { greeting }".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "branches of if differ: int vs str".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("if (n) { 1 } else { 0 }".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "condition of if must be bool, found int".to_string() { fails = fails + 1; }
+        }
+    }
+    match kind_of_source("if flag { 1 } else { 0 }".to_string(), &env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "expected ( after if".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # parse tree shape: precedence, left associativity
+    match parse_texpr("1 + 2 * 3".to_string()) {
+        Ok(root) => {
+            if root.kind != EK_BIN || root.op != TX_ADD { fails = fails + 1; }
+            if root.args[0].kind != EK_INT { fails = fails + 1; }
+            if root.args[1].kind != EK_BIN || root.args[1].op != TX_MUL { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match parse_texpr("1 - 2 - 3".to_string()) {
+        Ok(root) => {
+            if root.op != TX_SUB { fails = fails + 1; }
+            if root.args[0].kind != EK_BIN { fails = fails + 1; }
+            if root.args[1].kind != EK_INT { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match parse_texpr("flag || n == 1 && n < 5".to_string()) {
+        Ok(root) => {
+            # || binds loosest: root is ||, right side is && of eq and rel
+            if root.op != TX_OR { fails = fails + 1; }
+            if root.args[1].op != TX_AND { fails = fails + 1; }
+            if root.args[1].args[0].op != TX_EQ { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # tokenizer errors
+    match parse_texpr("\"unterminated".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "unterminated string literal".to_string() { fails = fails + 1; }
+        }
+    }
+    match parse_texpr("1 $ 2".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "illegal character at byte 2".to_string() { fails = fails + 1; }
+        }
+    }
+    match parse_texpr("1 + 2 extra_token_xyz".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "unexpected trailing token 'extra_token_xyz'".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # kind names and round-trips
+    if ty_name(TY_INT) != "int" { fails = fails + 1; }
+    if ty_name(TY_UNIT) != "unit" { fails = fails + 1; }
+    if ty_name(99) != "?" { fails = fails + 1; }
+    if binop_text(TX_AND) != "&&" { fails = fails + 1; }
+    if binop_text(99) != "?" { fails = fails + 1; }
+
+    # determinism: same source + environment -> same kind
+    let a = kind_of_source("add(double(n), n % 3)".to_string(), &env);
+    let b = kind_of_source("add(double(n), n % 3)".to_string(), &env);
+    match (a, b) {
+        (Ok(x), Ok(y)) => { if x != y { fails = fails + 1; } }
+        _ => { fails = fails + 1; }
+    }
+
+    return fails;
+}
