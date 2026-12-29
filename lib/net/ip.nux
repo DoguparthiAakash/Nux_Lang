@@ -1,0 +1,489 @@
+# lib/net/ip.nux
+# IPv4 and CIDR toolkit: strict parsing, prefix masks, network arithmetic,
+# containment and classification.
+#
+# No sockets, no clocks: pure functions over i64 with deterministic error
+# strings. Parsing is strict on purpose - leading zeros are rejected
+# because their meaning (decimal vs octal) differs across tooling, and a
+# CIDR with host bits set is an error rather than a silent mask, so the
+# same literal means the same address everywhere.
+#
+#   ip_parse / ip_format   dotted quad <-> i64 (0..4294967295)
+#   ip_mask                prefix length -> netmask
+#   ip_network / ip_broadcast / ip_hosts_count   subnet arithmetic
+#   cidr_parse / ip_contains                     membership, strictly
+#   ip_is_*          loopback, private, link-local, multicast, unspecified
+
+const IP_MAX: i64 = 4294967295;   # 0xFFFFFFFF, all-ones mask
+
+struct Cidr {
+    net: i64,       # network address, host bits zero
+    prefix: i64,    # 0..32
+}
+
+# ---------------------------------------------------------------------------
+# Address parsing and formatting
+# ---------------------------------------------------------------------------
+
+# Dotted quad -> i64. Strict: exactly four octets, each 0..255, no leading
+# zeros, digits only.
+fn ip_parse(s: String) -> Result<i64, String> {
+    let n = s.len() as i64;
+    if n == 0 {
+        return Err("empty address".to_string());
+    }
+    let mut octets = Vec::new();
+    let mut cur: i64 = 0;
+    let mut digits: i64 = 0;
+    let mut zero_only = false;
+    let mut i: i64 = 0;
+    while i < n {
+        let c = char_code_at(s, i);
+        if c == '.' as i64 {
+            if digits == 0 {
+                return Err("empty octet".to_string());
+            }
+            if cur > 255 {
+                return Err("octet out of range".to_string());
+            }
+            octets.push(cur);
+            cur = 0;
+            digits = 0;
+            zero_only = false;
+            i = i + 1;
+            continue;
+        }
+        if c < '0' as i64 || c > '9' as i64 {
+            return Err("non-digit in address".to_string());
+        }
+        if digits == 0 && c == '0' as i64 {
+            # a zero may only appear alone in an octet
+            cur = 0;
+            digits = 1;
+            zero_only = true;
+            i = i + 1;
+            continue;
+        }
+        if zero_only {
+            return Err("leading zero in octet".to_string());
+        }
+        cur = cur * 10 + (c - '0' as i64);
+        digits = digits + 1;
+        if digits > 3 {
+            return Err("octet too long".to_string());
+        }
+        i = i + 1;
+    }
+    if digits == 0 {
+        return Err("empty octet".to_string());
+    }
+    if cur > 255 {
+        return Err("octet out of range".to_string());
+    }
+    octets.push(cur);
+    if (octets.len() as i64) != 4 {
+        return Err("expected 4 octets".to_string());
+    }
+    return Ok((octets[0] << 24) + (octets[1] << 16) + (octets[2] << 8) + octets[3]);
+}
+
+# i64 -> dotted quad.
+fn ip_format(v: i64) -> String {
+    return int_to_string((v >> 24) & 255) + "." + int_to_string((v >> 16) & 255)
+         + "." + int_to_string((v >> 8) & 255) + "." + int_to_string(v & 255);
+}
+
+fn ip_valid(s: String) -> bool {
+    match ip_parse(s) {
+        Ok(_) => { return true; }
+        Err(_) => { return false; }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Prefix masks and subnet arithmetic
+# ---------------------------------------------------------------------------
+
+# Prefix length -> netmask. prefix 0 is special-cased: shifting the
+# all-ones mask by 32 would leave i64 range.
+fn ip_mask(prefix: i64) -> Result<i64, String> {
+    if prefix < 0 || prefix > 32 {
+        return Err("prefix out of range".to_string());
+    }
+    if prefix == 0 { return Ok(0); }
+    return Ok((IP_MAX << (32 - prefix)) & IP_MAX);
+}
+
+# Popcount of the low 32 bits: the prefix length a mask was built from.
+fn ip_prefix_of_mask(mask: i64) -> i64 {
+    let mut m = mask & IP_MAX;
+    let mut count: i64 = 0;
+    while m != 0 {
+        m = m & (m - 1);
+        count = count + 1;
+    }
+    return count;
+}
+
+fn ip_network(v: i64, prefix: i64) -> Result<i64, String> {
+    let m = ip_mask(prefix)?;
+    return Ok(v & m);
+}
+
+fn ip_broadcast(v: i64, prefix: i64) -> Result<i64, String> {
+    let m = ip_mask(prefix)?;
+    let host = (!m) & IP_MAX;
+    return Ok((v & m) | host);
+}
+
+# Addresses inside the subnet, including network and broadcast. A /0
+# holds all 2^32 of them.
+fn ip_hosts_count(prefix: i64) -> Result<i64, String> {
+    if prefix < 0 || prefix > 32 {
+        return Err("prefix out of range".to_string());
+    }
+    let mut count: i64 = 1;
+    let mut i: i64 = 0;
+    while i < 32 - prefix {
+        count = count * 2;
+        i = i + 1;
+    }
+    return Ok(count);
+}
+
+# ---------------------------------------------------------------------------
+# CIDR
+# ---------------------------------------------------------------------------
+
+# Prefix string -> 0..32, digits only, no leading zeros.
+fn cidr_prefix_value(p: String) -> Result<i64, String> {
+    let n = p.len() as i64;
+    if n == 0 {
+        return Err("empty prefix".to_string());
+    }
+    let mut v: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let c = char_code_at(p, i);
+        if c < '0' as i64 || c > '9' as i64 {
+            return Err("prefix not a number".to_string());
+        }
+        if i == 0 && c == '0' as i64 && n > 1 {
+            return Err("leading zero in prefix".to_string());
+        }
+        v = v * 10 + (c - '0' as i64);
+        if v > 99 {
+            return Err("prefix out of range".to_string());
+        }
+        i = i + 1;
+    }
+    if v > 32 {
+        return Err("prefix out of range".to_string());
+    }
+    return Ok(v);
+}
+
+# "a.b.c.d/p" -> Cidr. Host bits must be zero: the same notation means the
+# same network everywhere, so "192.168.1.130/26" is an error, not a mask.
+fn cidr_parse(s: String) -> Result<Cidr, String> {
+    let n = s.len() as i64;
+    let mut slash: i64 = -1;
+    let mut seen: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if char_code_at(s, i) == '/' as i64 {
+            seen = seen + 1;
+            slash = i;
+        }
+        i = i + 1;
+    }
+    if seen != 1 || slash < 0 {
+        return Err("expected address/prefix".to_string());
+    }
+    let addr = substring(s, 0, slash);
+    let pstr = substring(s, slash + 1, n);
+    let v = ip_parse(addr)?;
+    let prefix = cidr_prefix_value(pstr)?;
+    let m = ip_mask(prefix)?;
+    if (v & m) != v {
+        return Err("host bits set".to_string());
+    }
+    return Ok(Cidr { net: v, prefix: prefix });
+}
+
+# Membership over parsed values; an out-of-range prefix matches nothing.
+fn ip_contains(net: i64, prefix: i64, v: i64) -> bool {
+    if prefix < 0 || prefix > 32 { return false; }
+    let m = match ip_mask(prefix) {
+        Ok(x) => { x }
+        Err(_) => { return false; }
+    };
+    return (v & m) == net;
+}
+
+# Convenience: "10.0.0.0/8" contains "10.1.2.3".
+fn ip_cidr_contains(cidr: String, ip: String) -> Result<bool, String> {
+    let c = cidr_parse(cidr)?;
+    let v = ip_parse(ip)?;
+    return Ok(ip_contains(c.net, c.prefix, v));
+}
+
+# ---------------------------------------------------------------------------
+# Classification
+# ---------------------------------------------------------------------------
+
+fn ip_is_unspecified(v: i64) -> bool {
+    return v == 0;                              # 0.0.0.0
+}
+
+fn ip_is_loopback(v: i64) -> bool {
+    return (v >> 24) == 127;                    # 127.0.0.0/8
+}
+
+fn ip_is_linklocal(v: i64) -> bool {
+    return (v >> 16) == 0xA9FE;                 # 169.254.0.0/16
+}
+
+fn ip_is_multicast(v: i64) -> bool {
+    return (v >> 28) == 14;                     # 224.0.0.0/4
+}
+
+# RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.
+fn ip_is_private(v: i64) -> bool {
+    if (v >> 24) == 10 { return true; }         # 10.0.0.0/8
+    if (v >> 20) == 0xAC1 { return true; }      # 172.16.0.0/12
+    if (v >> 16) == 0xC0A8 { return true; }     # 192.168.0.0/16
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_ip_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # parse + format round-trip
+    match ip_parse("192.168.1.130".to_string()) {
+        Ok(v) => {
+            if ip_format(v) != "192.168.1.130".to_string() { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("0.0.0.0".to_string()) {
+        Ok(v) => { if v != 0 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("255.255.255.255".to_string()) {
+        Ok(v) => { if v != IP_MAX { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("1.2.3.4".to_string()) {
+        Ok(v) => { if v != 16909060 { fails = fails + 1; } }   # 0x01020304
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # strict parsing rejects every malformed form
+    if ip_valid("".to_string()) { fails = fails + 1; }
+    if ip_valid("1.2.3".to_string()) { fails = fails + 1; }
+    if ip_valid("1.2.3.4.5".to_string()) { fails = fails + 1; }
+    if ip_valid("256.1.1.1".to_string()) { fails = fails + 1; }
+    if ip_valid("a.b.c.d".to_string()) { fails = fails + 1; }
+    if ip_valid("01.2.3.4".to_string()) { fails = fails + 1; }
+    if ip_valid("1..2.3".to_string()) { fails = fails + 1; }
+    if ip_valid("1.2.3.".to_string()) { fails = fails + 1; }
+    if ip_valid(".1.2.3".to_string()) { fails = fails + 1; }
+    if ip_valid("1.2.3.4 ".to_string()) { fails = fails + 1; }
+    if ip_valid("1.2.3.-4".to_string()) { fails = fails + 1; }
+    if ip_valid("1.2.3.4444".to_string()) { fails = fails + 1; }
+
+    # mask values, including the /0 special case
+    match ip_mask(0) { Ok(m) => { if m != 0 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_mask(1) { Ok(m) => { if m != 2147483648 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_mask(8) { Ok(m) => { if m != 4278190080 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_mask(24) { Ok(m) => { if m != 4294967040 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_mask(32) { Ok(m) => { if m != IP_MAX { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_mask(33) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+    match ip_mask(-1) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+
+    # mask -> prefix round-trip across the whole range
+    let mut p: i64 = 0;
+    while p <= 32 {
+        match ip_mask(p) {
+            Ok(m) => {
+                if ip_prefix_of_mask(m) != p { fails = fails + 1; }
+            }
+            Err(_) => { fails = fails + 1; }
+        }
+        p = p + 1;
+    }
+
+    # network and broadcast arithmetic
+    match ip_parse("192.168.1.130".to_string()) {
+        Ok(v) => {
+            match ip_network(v, 26) {
+                Ok(net) => {
+                    if ip_format(net) != "192.168.1.128".to_string() { fails = fails + 1; }
+                    match ip_broadcast(v, 26) {
+                        Ok(b) => {
+                            if ip_format(b) != "192.168.1.191".to_string() { fails = fails + 1; }
+                        }
+                        Err(_) => { fails = fails + 1; }
+                    }
+                }
+                Err(_) => { fails = fails + 1; }
+            }
+            # a /32 pins the address: network == broadcast == address
+            match ip_network(v, 32) {
+                Ok(net) => { if net != v { fails = fails + 1; } }
+                Err(_) => { fails = fails + 1; }
+            }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("203.0.113.9".to_string()) {
+        Ok(v) => {
+            match ip_network(v, 0) {
+                Ok(net) => { if net != 0 { fails = fails + 1; } }
+                Err(_) => { fails = fails + 1; }
+            }
+            match ip_broadcast(v, 0) {
+                Ok(b) => { if b != IP_MAX { fails = fails + 1; } }
+                Err(_) => { fails = fails + 1; }
+            }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # containment
+    match ip_cidr_contains("10.0.0.0/8".to_string(), "10.255.1.2".to_string()) {
+        Ok(yes) => { if !yes { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_cidr_contains("10.0.0.0/8".to_string(), "11.0.0.1".to_string()) {
+        Ok(yes) => { if yes { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_cidr_contains("0.0.0.0/0".to_string(), "203.0.113.9".to_string()) {
+        Ok(yes) => { if !yes { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_cidr_contains("192.168.1.128/26".to_string(), "192.168.1.191".to_string()) {
+        Ok(yes) => { if !yes { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_cidr_contains("192.168.1.128/26".to_string(), "192.168.1.192".to_string()) {
+        Ok(yes) => { if yes { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_cidr_contains("10.0.0.0/8".to_string(), "10.2.3.4.5".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # strict CIDR: host bits set is an error, not a mask
+    match cidr_parse("192.168.1.130/26".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "host bits set".to_string() { fails = fails + 1; }
+        }
+    }
+    match cidr_parse("10.0.0.0/8".to_string()) {
+        Ok(c) => {
+            if c.net != 167772160 { fails = fails + 1; }     # 0x0A000000
+            if c.prefix != 8 { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match cidr_parse("10.0.0.0/33".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+    match cidr_parse("10.0.0.0/08".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+    match cidr_parse("10.0.0.0".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+    match cidr_parse("10.0.0.0/8/16".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+    match cidr_parse("10.0.0.0/".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # classification
+    match ip_parse("127.0.0.1".to_string()) {
+        Ok(v) => {
+            if !ip_is_loopback(v) { fails = fails + 1; }
+            if ip_is_private(v) { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("128.0.0.1".to_string()) {
+        Ok(v) => {
+            if ip_is_loopback(v) { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    if !ip_is_private(167837954) { fails = fails + 1; }              # 10.1.2.3
+    match ip_parse("172.16.0.1".to_string()) {
+        Ok(v) => { if !ip_is_private(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("172.31.255.255".to_string()) {
+        Ok(v) => { if !ip_is_private(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("172.32.0.1".to_string()) {
+        Ok(v) => { if ip_is_private(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("192.168.0.1".to_string()) {
+        Ok(v) => { if !ip_is_private(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("11.0.0.1".to_string()) {
+        Ok(v) => { if ip_is_private(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("169.254.9.9".to_string()) {
+        Ok(v) => {
+            if !ip_is_linklocal(v) { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("169.255.0.1".to_string()) {
+        Ok(v) => { if ip_is_linklocal(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    if !ip_is_unspecified(0) { fails = fails + 1; }
+    match ip_parse("224.0.0.1".to_string()) {
+        Ok(v) => { if !ip_is_multicast(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match ip_parse("223.255.255.255".to_string()) {
+        Ok(v) => { if ip_is_multicast(v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # address counts per prefix length
+    match ip_hosts_count(0) { Ok(c) => { if c != 4294967296 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_hosts_count(1) { Ok(c) => { if c != 2147483648 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_hosts_count(24) { Ok(c) => { if c != 256 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_hosts_count(30) { Ok(c) => { if c != 4 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_hosts_count(31) { Ok(c) => { if c != 2 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_hosts_count(32) { Ok(c) => { if c != 1 { fails = fails + 1; } } Err(_) => { fails = fails + 1; } }
+    match ip_hosts_count(33) { Ok(_) => { fails = fails + 1; } Err(_) => {} }
+
+    # determinism: same input -> same output
+    let a = ip_format(16909060);
+    let b = ip_format(16909060);
+    if a != b { fails = fails + 1; }
+
+    return fails;
+}
