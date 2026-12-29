@@ -1,0 +1,658 @@
+# lib/text/regex.nux
+# Pattern matching over byte strings for a practical regex subset.
+#
+# The matcher computes sets of reachable positions instead of backtracking:
+# for a given start it derives every input position the rest of the pattern
+# can arrive at, which makes the boolean result identical to a backtracking
+# engine's while staying deterministic and free of exponential blowup on
+# ordinary patterns. Greedy versus reluctant quantifiers do not change
+# whether a match exists, so only the reported span can differ; search
+# reports leftmost-shortest.
+#
+# Supported syntax:
+#   literals    any byte except the metacharacters . * + ? [ ] ( ) | ^ $ \
+#   .           any byte except newline (10)
+#   \X          escape: \n \t \r are newline/tab/return, any other X is a
+#               literal X (so \. \( \\ \[ work)
+#   [...]       byte class, ranges a-z inclusive, leading ^ negates; -
+#               literal at either edge, escapes honored inside
+#   x* x+ x?    zero-or-more, one-or-more, optional (may stack: a**)
+#   (...)       grouping
+#   a|b         alternation, lowest precedence
+#   ^ $         anchors, honored only as the very first / last pattern
+#               byte; anywhere else they are compile errors
+#
+# Runaway guards: a visited-position set keeps zero-width loops like (a*)*
+# terminating, and a step budget bounds pathological expansions. The same
+# pattern and input always give the same answer.
+
+# ---------------------------------------------------------------------------
+# Node kinds
+# ---------------------------------------------------------------------------
+
+const RN_CHAR: i64 = 0;    # ival = literal byte
+const RN_ANY: i64 = 1;     # . any byte except newline
+const RN_CLASS: i64 = 2;   # ranges + negated
+const RN_STAR: i64 = 3;    # children[0], zero or more
+const RN_PLUS: i64 = 4;    # children[0], one or more
+const RN_QUEST: i64 = 5;   # children[0], zero or one
+const RN_CAT: i64 = 6;     # children concatenated
+const RN_ALT: i64 = 7;     # children are branches
+const RN_BOL: i64 = 8;     # ^ anchor
+const RN_EOL: i64 = 9;     # $ anchor
+
+const RX_BUDGET: i64 = 200000;   # matcher step budget per start position
+const RX_GUARD: i64 = 10000;     # worklist growth cap per quantifier
+
+struct RNode {
+    kind: i64,
+    ival: i64,                  # literal byte for RN_CHAR
+    negated: bool,              # RN_CLASS
+    ranges: Vec<(i64, i64)>,    # RN_CLASS, inclusive [lo, hi]
+    children: Vec<RNode>,       # CAT parts / ALT branches / quantifier child
+}
+
+struct Regex {
+    alts: Vec<RNode>,           # top-level branches, each a CAT node
+}
+
+struct RegexResult {
+    ok: bool,
+    re: Regex,
+    err: String,
+}
+
+struct RxMatch {
+    ok: bool,
+    start: i64,
+    end: i64,                   # exclusive
+}
+
+fn rx_node(kind: i64) -> RNode {
+    return RNode { kind: kind, ival: -1, negated: false, ranges: Vec::new(), children: Vec::new() };
+}
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+struct RP {
+    pat: String,
+    pos: i64,
+    err: String,
+}
+
+fn rx_peek(rp: &RP) -> i64 {
+    let n = rp.pat.len() as i64;
+    if rp.pos < 0 || rp.pos >= n { return -1; }
+    return char_code_at(rp.pat, rp.pos);
+}
+
+fn rx_peek_at(rp: &RP, off: i64) -> i64 {
+    let n = rp.pat.len() as i64;
+    let p = rp.pos + off;
+    if p < 0 || p >= n { return -1; }
+    return char_code_at(rp.pat, p);
+}
+
+fn rx_fail(rp: &mut RP, msg: String) -> RNode {
+    if rp.err == "".to_string() { rp.err = msg; }
+    return rx_node(RN_CHAR);
+}
+
+# Byte after a backslash: newline/tab/return map to their codes, anything
+# else is itself. Call only when a backslash is present.
+fn rx_escape_byte(rp: &mut RP) -> i64 {
+    rp.pos = rp.pos + 1;
+    let e = rx_peek(rp);
+    if e < 0 {
+        return -1;   # dangling escape, caller reports
+    }
+    rp.pos = rp.pos + 1;
+    if e == 'n' as i64 { return 10; }
+    if e == 't' as i64 { return 9; }
+    if e == 'r' as i64 { return 13; }
+    return e;
+}
+
+# One item inside [...]: a byte, honoring escapes. Returns -1 on error.
+fn rx_class_byte(rp: &mut RP) -> i64 {
+    let c = rx_peek(rp);
+    if c == '\\' as i64 {
+        let b = rx_escape_byte(rp);
+        if b < 0 {
+            rx_fail(rp, "dangling escape".to_string());
+            return -1;
+        }
+        return b;
+    }
+    rp.pos = rp.pos + 1;
+    return c;
+}
+
+fn rx_class(rp: &mut RP) -> RNode {
+    rp.pos = rp.pos + 1;   # consume '['
+    let mut node = rx_node(RN_CLASS);
+    node.negated = rx_peek(rp) == '^' as i64;
+    if node.negated { rp.pos = rp.pos + 1; }
+
+    loop {
+        let c = rx_peek(rp);
+        if c < 0 {
+            return rx_fail(rp, "unclosed class".to_string());
+        }
+        if c == ']' as i64 {
+            if (node.ranges.len() as i64) == 0 {
+                return rx_fail(rp, "empty class".to_string());
+            }
+            rp.pos = rp.pos + 1;
+            return node;
+        }
+        let b1 = rx_class_byte(rp);
+        if b1 < 0 { return rx_node(RN_CHAR); }   # error already recorded
+        # a dash between two bytes is a range; at either edge it is literal
+        if rx_peek(rp) == '-' as i64 && rx_peek_at(rp, 1) != ']' as i64 && rx_peek_at(rp, 1) >= 0 {
+            rp.pos = rp.pos + 1;   # consume '-'
+            let b2 = rx_class_byte(rp);
+            if b2 < 0 { return rx_node(RN_CHAR); }
+            if b2 < b1 {
+                return rx_fail(rp, "reversed range".to_string());
+            }
+            node.ranges.push((b1, b2));
+        } else {
+            node.ranges.push((b1, b1));
+        }
+    }
+}
+
+fn rx_atom(rp: &mut RP) -> RNode {
+    let c = rx_peek(rp);
+    let n = rp.pat.len() as i64;
+
+    if c == '^' as i64 {
+        if rp.pos == 0 {
+            rp.pos = rp.pos + 1;
+            return rx_node(RN_BOL);
+        }
+        return rx_fail(rp, "anchor not at pattern edge".to_string());
+    }
+    if c == '$' as i64 {
+        if rp.pos == n - 1 {
+            rp.pos = rp.pos + 1;
+            return rx_node(RN_EOL);
+        }
+        return rx_fail(rp, "anchor not at pattern edge".to_string());
+    }
+    if c == '.' as i64 {
+        rp.pos = rp.pos + 1;
+        return rx_node(RN_ANY);
+    }
+    if c == '\\' as i64 {
+        let b = rx_escape_byte(rp);
+        if b < 0 {
+            return rx_fail(rp, "dangling escape".to_string());
+        }
+        let mut node = rx_node(RN_CHAR);
+        node.ival = b;
+        return node;
+    }
+    if c == '[' as i64 {
+        return rx_class(rp);
+    }
+    if c == '(' as i64 {
+        rp.pos = rp.pos + 1;
+        let branches = rx_alt(rp);
+        if rp.err != "".to_string() { return rx_node(RN_CHAR); }
+        if rx_peek(rp) != ')' as i64 {
+            return rx_fail(rp, "unclosed group".to_string());
+        }
+        rp.pos = rp.pos + 1;
+        let mut node = rx_node(RN_ALT);
+        node.children = branches;
+        return node;
+    }
+    if c == '*' as i64 || c == '+' as i64 || c == '?' as i64 {
+        return rx_fail(rp, "quantifier with nothing to repeat".to_string());
+    }
+
+    rp.pos = rp.pos + 1;
+    let mut node = rx_node(RN_CHAR);
+    node.ival = c;
+    return node;
+}
+
+fn rx_repeat(rp: &mut RP) -> RNode {
+    let mut node = rx_atom(rp);
+    if rp.err != "".to_string() { return node; }
+    loop {
+        let c = rx_peek(rp);
+        if c != '*' as i64 && c != '+' as i64 && c != '?' as i64 { break; }
+        rp.pos = rp.pos + 1;
+        let kind = if c == '*' as i64 { RN_STAR }
+                   else if c == '+' as i64 { RN_PLUS }
+                   else { RN_QUEST };
+        let mut outer = rx_node(kind);
+        outer.children.push(node);
+        node = outer;
+    }
+    return node;
+}
+
+# One branch: a sequence of repeats. Terminates on end-of-pattern, | or ).
+fn rx_cat(rp: &mut RP) -> RNode {
+    let mut node = rx_node(RN_CAT);
+    loop {
+        let c = rx_peek(rp);
+        if c < 0 || c == '|' as i64 || c == ')' as i64 { break; }
+        let part = rx_repeat(rp);
+        if rp.err != "".to_string() { return node; }
+        node.children.push(part);
+    }
+    return node;
+}
+
+# alternation: branches separated by |
+fn rx_alt(rp: &mut RP) -> Vec<RNode> {
+    let mut branches = Vec::new();
+    loop {
+        let cat = rx_cat(rp);
+        if rp.err != "".to_string() { return branches; }
+        branches.push(cat);
+        if rx_peek(rp) != '|' as i64 { break; }
+        rp.pos = rp.pos + 1;
+    }
+    return branches;
+}
+
+# Compile a pattern. ok = false carries the first error message.
+fn regex_compile(pattern: String) -> RegexResult {
+    let mut rp = RP { pat: pattern, pos: 0, err: "".to_string() };
+    let alts = rx_alt(&mut rp);
+    if rp.err == "".to_string() && rp.pos < (rp.pat.len() as i64) {
+        # rx_cat stopped early on a ')' that belongs to no group
+        rx_fail(&mut rp, "unexpected )".to_string());
+    }
+    if rp.err != "".to_string() {
+        return RegexResult { ok: false, re: Regex { alts: Vec::new() }, err: rp.err };
+    }
+    return RegexResult { ok: true, re: Regex { alts: alts }, err: "".to_string() };
+}
+
+# ---------------------------------------------------------------------------
+# Matching: reachable-position sets
+# ---------------------------------------------------------------------------
+
+# Push if absent; true when pushed.
+fn rx_uq(v: &mut Vec<i64>, x: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < (v.len() as i64) {
+        if v[i] == x { return false; }
+        i = i + 1;
+    }
+    v.push(x);
+    return true;
+}
+
+fn rx_class_has(node: &RNode, b: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < (node.ranges.len() as i64) {
+        let (lo, hi) = node.ranges[i];
+        if b >= lo && b <= hi { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# Positions reachable by matching `children` zero or more times from any
+# of `starts`. Zero-width matches (e == p) are absorbed by the visited
+# set, which is what keeps (a*)* from looping forever.
+fn rx_star_reach(children: &Vec<RNode>, input: &Vec<i64>, starts: Vec<i64>, budget: &mut i64) -> Vec<i64> {
+    let mut acc = Vec::new();
+    let mut frontier = Vec::new();
+    let mut i: i64 = 0;
+    while i < (starts.len() as i64) {
+        if rx_uq(&mut acc, starts[i]) {
+            frontier.push(starts[i]);
+        }
+        i = i + 1;
+    }
+    let mut fi: i64 = 0;
+    while fi < (frontier.len() as i64) && fi < RX_GUARD {
+        *budget = *budget - 1;
+        if *budget <= 0 { break; }
+        let p = frontier[fi];
+        fi = fi + 1;
+        let ends = rx_match_seq(children, 0, input, p, budget);
+        let mut k: i64 = 0;
+        while k < (ends.len() as i64) {
+            let e = ends[k];
+            if e != p {
+                if rx_uq(&mut acc, e) {
+                    frontier.push(e);
+                }
+            }
+            k = k + 1;
+        }
+    }
+    return acc;
+}
+
+# Positions reachable after matching nodes[from..] starting at `pos`.
+fn rx_match_seq(nodes: &Vec<RNode>, from: i64, input: &Vec<i64>, pos: i64, budget: &mut i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    if *budget <= 0 { return out; }
+    *budget = *budget - 1;
+    let n = input.len() as i64;
+
+    if from >= (nodes.len() as i64) {
+        out.push(pos);
+        return out;
+    }
+    let node = &nodes[from];
+    let kind = node.kind;
+
+    if kind == RN_CHAR {
+        if pos < n && input[pos] == node.ival {
+            return rx_match_seq(nodes, from + 1, input, pos + 1, budget);
+        }
+        return out;
+    }
+    if kind == RN_ANY {
+        if pos < n && input[pos] != 10 {
+            return rx_match_seq(nodes, from + 1, input, pos + 1, budget);
+        }
+        return out;
+    }
+    if kind == RN_CLASS {
+        if pos < n {
+            if rx_class_has(node, input[pos]) != node.negated {
+                return rx_match_seq(nodes, from + 1, input, pos + 1, budget);
+            }
+        }
+        return out;
+    }
+    if kind == RN_BOL {
+        if pos == 0 {
+            return rx_match_seq(nodes, from + 1, input, pos, budget);
+        }
+        return out;
+    }
+    if kind == RN_EOL {
+        if pos == n {
+            return rx_match_seq(nodes, from + 1, input, pos, budget);
+        }
+        return out;
+    }
+
+    # composite nodes: compute the reachable set of the sub-match, then
+    # chain it into the rest of the sequence
+    let mut mid = Vec::new();
+    if kind == RN_CAT {
+        mid = rx_match_seq(&node.children, 0, input, pos, budget);
+    } else if kind == RN_ALT {
+        let mut b: i64 = 0;
+        while b < (node.children.len() as i64) {
+            let branch = rx_match_seq(&node.children[b].children, 0, input, pos, budget);
+            let mut k: i64 = 0;
+            while k < (branch.len() as i64) {
+                rx_uq(&mut mid, branch[k]);
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+    } else if kind == RN_STAR {
+        let mut starts = Vec::new();
+        starts.push(pos);
+        mid = rx_star_reach(&node.children, input, starts, budget);
+    } else if kind == RN_PLUS {
+        let first = rx_match_seq(&node.children, 0, input, pos, budget);
+        mid = rx_star_reach(&node.children, input, first, budget);
+    } else if kind == RN_QUEST {
+        mid.push(pos);
+        let one = rx_match_seq(&node.children, 0, input, pos, budget);
+        let mut k: i64 = 0;
+        while k < (one.len() as i64) {
+            rx_uq(&mut mid, one[k]);
+            k = k + 1;
+        }
+    } else {
+        return out;
+    }
+
+    let mut k: i64 = 0;
+    while k < (mid.len() as i64) {
+        let tail = rx_match_seq(nodes, from + 1, input, mid[k], budget);
+        let mut j: i64 = 0;
+        while j < (tail.len() as i64) {
+            rx_uq(&mut out, tail[j]);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+# Positions reachable from `pos` through any top-level branch.
+fn rx_ends(re: &Regex, input: &Vec<i64>, pos: i64, budget: &mut i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < (re.alts.len() as i64) {
+        let ends = rx_match_seq(&re.alts[i].children, 0, input, pos, budget);
+        let mut k: i64 = 0;
+        while k < (ends.len() as i64) {
+            rx_uq(&mut out, ends[k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Byte view of a Nux string.
+fn rx_bytes(s: String) -> Vec<i64> {
+    let mut out = Vec::new();
+    let n = s.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        out.push(char_code_at(s, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Public queries
+# ---------------------------------------------------------------------------
+
+# Does the pattern match anywhere in the text?
+fn regex_is_match(re: &Regex, text: String) -> bool {
+    let input = rx_bytes(text);
+    let n = input.len() as i64;
+    let mut start: i64 = 0;
+    while start <= n {
+        let mut budget: i64 = RX_BUDGET;
+        let ends = rx_ends(re, &input, start, &mut budget);
+        if (ends.len() as i64) > 0 {
+            return true;
+        }
+        start = start + 1;
+    }
+    return false;
+}
+
+# Leftmost-shortest match: the first viable start position, and at that
+# position the smallest reachable end. The boolean result is identical to
+# a backtracking engine's; the span is the deterministic canonical one.
+fn regex_search(re: &Regex, text: String) -> RxMatch {
+    let input = rx_bytes(text);
+    let n = input.len() as i64;
+    let mut start: i64 = 0;
+    while start <= n {
+        let mut budget: i64 = RX_BUDGET;
+        let ends = rx_ends(re, &input, start, &mut budget);
+        if (ends.len() as i64) > 0 {
+            let mut best = ends[0];
+            let mut k: i64 = 1;
+            while k < (ends.len() as i64) {
+                if ends[k] < best { best = ends[k]; }
+                k = k + 1;
+            }
+            return RxMatch { ok: true, start: start, end: best };
+        }
+        start = start + 1;
+    }
+    return RxMatch { ok: false, start: -1, end: -1 };
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn rx_expect(re: &Regex, text: String, want: bool, fails: &mut i64, label: String) {
+    let got = regex_is_match(re, text);
+    if got != want {
+        *fails = *fails + 1;
+        let _ = label;
+    }
+}
+
+fn run_regex_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # literals: search span
+    let abc = regex_compile("abc".to_string());
+    if !abc.ok { fails = fails + 1; }
+    rx_expect(&abc.re, "xxabcxx".to_string(), true, &mut fails, "lit hit".to_string());
+    rx_expect(&abc.re, "abd".to_string(), false, &mut fails, "lit miss".to_string());
+    let m1 = regex_search(&abc.re, "xxabcxx".to_string());
+    if !m1.ok || m1.start != 2 || m1.end != 5 { fails = fails + 1; }
+
+    # anchors
+    let caretx = regex_compile("^abc".to_string());
+    if !caretx.ok { fails = fails + 1; }
+    rx_expect(&caretx.re, "abcd".to_string(), true, &mut fails, "bol".to_string());
+    rx_expect(&caretx.re, "xabc".to_string(), false, &mut fails, "bol-2".to_string());
+    let dollx = regex_compile("abc$".to_string());
+    rx_expect(&dollx.re, "xabc".to_string(), true, &mut fails, "eol".to_string());
+    rx_expect(&dollx.re, "abcx".to_string(), false, &mut fails, "eol-2".to_string());
+    let both = regex_compile("^abc$".to_string());
+    rx_expect(&both.re, "abc".to_string(), true, &mut fails, "full".to_string());
+    rx_expect(&both.re, "abcd".to_string(), false, &mut fails, "full-2".to_string());
+    let empty = regex_compile("^$".to_string());
+    rx_expect(&empty.re, "".to_string(), true, &mut fails, "empty".to_string());
+    rx_expect(&empty.re, "a".to_string(), false, &mut fails, "empty-2".to_string());
+    let amark = regex_compile("a$".to_string());
+    rx_expect(&amark.re, "xa".to_string(), true, &mut fails, "eol-3".to_string());
+    rx_expect(&amark.re, "ax".to_string(), false, &mut fails, "eol-4".to_string());
+
+    # dot: any byte except newline
+    let dot = regex_compile("a.c".to_string());
+    rx_expect(&dot.re, "abc".to_string(), true, &mut fails, "dot".to_string());
+    rx_expect(&dot.re, "ac".to_string(), false, &mut fails, "dot-2".to_string());
+    rx_expect(&dot.re, "a\nc".to_string(), false, &mut fails, "dot-nl".to_string());
+    let solo = regex_compile(".".to_string());
+    rx_expect(&solo.re, "z".to_string(), true, &mut fails, "dot-3".to_string());
+
+    # quantifiers
+    let star = regex_compile("ab*c".to_string());
+    rx_expect(&star.re, "ac".to_string(), true, &mut fails, "star0".to_string());
+    rx_expect(&star.re, "abbbc".to_string(), true, &mut fails, "star3".to_string());
+    rx_expect(&star.re, "ab".to_string(), false, &mut fails, "star-x".to_string());
+    let plus = regex_compile("ab+c".to_string());
+    rx_expect(&plus.re, "ac".to_string(), false, &mut fails, "plus0".to_string());
+    rx_expect(&plus.re, "abbbc".to_string(), true, &mut fails, "plus3".to_string());
+    let quest = regex_compile("ab?c".to_string());
+    rx_expect(&quest.re, "ac".to_string(), true, &mut fails, "quest0".to_string());
+    rx_expect(&quest.re, "abbc".to_string(), false, &mut fails, "quest2".to_string());
+    let astar = regex_compile("a*".to_string());
+    rx_expect(&astar.re, "".to_string(), true, &mut fails, "star-empty".to_string());
+    let mz = regex_search(&astar.re, "xyz".to_string());
+    if !mz.ok || mz.start != 0 || mz.end != 0 { fails = fails + 1; }   # zero-width at start
+
+    # classes: ranges, negation, literal dash, escapes
+    let cls = regex_compile("[abc]+".to_string());
+    let mc = regex_search(&cls.re, "abd".to_string());
+    if !mc.ok || mc.start != 0 || mc.end != 2 { fails = fails + 1; }
+    let lower = regex_compile("[a-z]+".to_string());
+    let ml = regex_search(&lower.re, "123abc456".to_string());
+    if !ml.ok || ml.start != 3 || ml.end != 6 { fails = fails + 1; }
+    let notdig = regex_compile("[^0-9]".to_string());
+    let mn = regex_search(&notdig.re, "12a3".to_string());
+    if !mn.ok || mn.start != 2 || mn.end != 3 { fails = fails + 1; }
+    let dashc = regex_compile("[a-]".to_string());
+    rx_expect(&dashc.re, "-".to_string(), true, &mut fails, "cls-dash".to_string());
+    rx_expect(&dashc.re, "b".to_string(), false, &mut fails, "cls-dash-2".to_string());
+    let brc = regex_compile("[\\]]".to_string());
+    rx_expect(&brc.re, "]".to_string(), true, &mut fails, "cls-brk".to_string());
+    let escm = regex_compile("[a\\-z]".to_string());
+    rx_expect(&escm.re, "-".to_string(), true, &mut fails, "cls-esc".to_string());
+    rx_expect(&escm.re, "y".to_string(), false, &mut fails, "cls-esc-2".to_string());
+
+    # escapes
+    let litdot = regex_compile("a\\.b".to_string());
+    rx_expect(&litdot.re, "a.b".to_string(), true, &mut fails, "esc-dot".to_string());
+    rx_expect(&litdot.re, "axb".to_string(), false, &mut fails, "esc-dot-2".to_string());
+    let nl = regex_compile("\\n\\t".to_string());
+    rx_expect(&nl.re, "\n\t".to_string(), true, &mut fails, "esc-nt".to_string());
+    let bsl = regex_compile("\\\\".to_string());
+    rx_expect(&bsl.re, "\\".to_string(), true, &mut fails, "esc-bs".to_string());
+
+    # alternation and groups
+    let cd = regex_compile("cat|dog".to_string());
+    rx_expect(&cd.re, "hotdog".to_string(), true, &mut fails, "alt".to_string());
+    let md = regex_search(&cd.re, "hotdog".to_string());
+    if !md.ok || md.start != 3 || md.end != 6 { fails = fails + 1; }
+    let wrapped = regex_compile("^(cat|dog)$".to_string());
+    rx_expect(&wrapped.re, "cat".to_string(), true, &mut fails, "alt-full".to_string());
+    rx_expect(&wrapped.re, "catdog".to_string(), false, &mut fails, "alt-full-2".to_string());
+    let abcd = regex_compile("(ab|cd)+".to_string());
+    rx_expect(&abcd.re, "abcdcd".to_string(), true, &mut fails, "grp+".to_string());
+    rx_expect(&abcd.re, "ac".to_string(), false, &mut fails, "grp+-2".to_string());
+    let abstar = regex_compile("(ab|cd)*".to_string());
+    rx_expect(&abstar.re, "cdab".to_string(), true, &mut fails, "grp*".to_string());
+    rx_expect(&abstar.re, "xx".to_string(), true, &mut fails, "grp*-2".to_string());   # zero-width
+
+    # zero-width loops terminate and answer correctly
+    let nest = regex_compile("(a*)*b".to_string());
+    rx_expect(&nest.re, "aaab".to_string(), true, &mut fails, "nest".to_string());
+    rx_expect(&nest.re, "b".to_string(), true, &mut fails, "nest-2".to_string());
+    rx_expect(&nest.re, "x".to_string(), false, &mut fails, "nest-3".to_string());
+    let nest2 = regex_compile("(a*)*".to_string());
+    rx_expect(&nest2.re, "aaa".to_string(), true, &mut fails, "nest-4".to_string());
+    rx_expect(&nest2.re, "xyz".to_string(), true, &mut fails, "nest-5".to_string());
+
+    # leftmost-shortest spans
+    let apl = regex_compile("a+".to_string());
+    let ms = regex_search(&apl.re, "xaaay".to_string());
+    if !ms.ok || ms.start != 1 || ms.end != 2 { fails = fails + 1; }
+
+    # compile errors: first error wins, message is exact
+    let e1 = regex_compile("a(".to_string());
+    if e1.ok || e1.err != "unclosed group".to_string() { fails = fails + 1; }
+    let e2 = regex_compile("a)".to_string());
+    if e2.ok || e2.err != "unexpected )".to_string() { fails = fails + 1; }
+    let e3 = regex_compile("[abc".to_string());
+    if e3.ok || e3.err != "unclosed class".to_string() { fails = fails + 1; }
+    let e4 = regex_compile("[]".to_string());
+    if e4.ok || e4.err != "empty class".to_string() { fails = fails + 1; }
+    let e5 = regex_compile("[^]".to_string());
+    if e5.ok || e5.err != "empty class".to_string() { fails = fails + 1; }
+    let e6 = regex_compile("a\\".to_string());
+    if e6.ok || e6.err != "dangling escape".to_string() { fails = fails + 1; }
+    let e7 = regex_compile("*a".to_string());
+    if e7.ok || e7.err != "quantifier with nothing to repeat".to_string() { fails = fails + 1; }
+    let e8 = regex_compile("a|*".to_string());
+    if e8.ok || e8.err != "quantifier with nothing to repeat".to_string() { fails = fails + 1; }
+    let e9 = regex_compile("a^b".to_string());
+    if e9.ok || e9.err != "anchor not at pattern edge".to_string() { fails = fails + 1; }
+    let e10 = regex_compile("a$b".to_string());
+    if e10.ok || e10.err != "anchor not at pattern edge".to_string() { fails = fails + 1; }
+    let e11 = regex_compile("[z-a]".to_string());
+    if e11.ok || e11.err != "reversed range".to_string() { fails = fails + 1; }
+
+    # determinism: same pattern + text -> same span
+    let m2 = regex_search(&abc.re, "xxabcxx".to_string());
+    if m2.start != m1.start || m2.end != m1.end { fails = fails + 1; }
+
+    return fails;
+}

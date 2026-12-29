@@ -1,0 +1,583 @@
+# lib/lang/eval.nux
+# Tree-walking evaluator for the Nux expression core.
+#
+# lang.parse lowers straight to IR and lang.engine executes that IR; this
+# module is the direct path: parse with lang.types' expression parser and
+# evaluate the tree in place. Same surface syntax, same operator contract,
+# same trap discipline as the engine: checked arithmetic (overflow traps),
+# division and modulo by zero trap, `&&` and `||` short-circuit so the
+# right operand is never evaluated when the left decides the answer.
+#
+# Values are tagged triples: kind (lang::types kind codes), num (the int
+# value or a bool as 0|1) and s (the string). Functions are named
+# parameters-plus-body entries in the environment; recursion is allowed
+# and bounded by a depth budget, so a runaway call is a deterministic
+# error, not a hang.
+#
+# Links against lang::types (Expr, parse_texpr, kind codes, error text)
+# the way lang::compile links against lang::target.
+
+const EVAL_MAX_DEPTH: i64 = 200;
+
+# ---------------------------------------------------------------------------
+# Values and environment
+# ---------------------------------------------------------------------------
+
+struct Val {
+    kind: i64,      # TY_INT / TY_BOOL / TY_STR / TY_UNIT from lang::types
+    num: i64,       # int value, or bool as 0|1
+    s: String,      # str value
+}
+
+struct EvalVar {
+    name: String,
+    value: Val,
+}
+
+struct EvalFn {
+    name: String,
+    params: Vec<String>,
+    body: Expr,
+}
+
+struct EvalEnv {
+    vars: Vec<EvalVar>,
+    funcs: Vec<EvalFn>,
+    depth: i64,     # current call depth
+}
+
+fn val_int(v: i64) -> Val {
+    return Val { kind: TY_INT, num: v, s: "".to_string() };
+}
+
+fn val_bool(b: bool) -> Val {
+    let n: i64 = if b { 1 } else { 0 };
+    return Val { kind: TY_BOOL, num: n, s: "".to_string() };
+}
+
+fn val_str(s: String) -> Val {
+    return Val { kind: TY_STR, num: -1, s: s };
+}
+
+fn val_unit() -> Val {
+    return Val { kind: TY_UNIT, num: 0, s: "".to_string() };
+}
+
+fn val_name(v: &Val) -> String {
+    return ty_name(v.kind);
+}
+
+fn val_truthy(v: &Val) -> bool {
+    return v.kind == TY_BOOL && v.num != 0;
+}
+
+fn eval_new() -> EvalEnv {
+    return EvalEnv { vars: Vec::new(), funcs: Vec::new(), depth: 0 };
+}
+
+# Define or replace a variable (last definition wins).
+fn eval_def_var(env: &mut EvalEnv, name: String, value: Val) {
+    let mut i: i64 = 0;
+    while i < (env.vars.len() as i64) {
+        if env.vars[i].name == name {
+            env.vars[i] = EvalVar { name: name, value: value };
+            return;
+        }
+        i = i + 1;
+    }
+    env.vars.push(EvalVar { name: name, value: value });
+}
+
+# Define a function from a source body, parsed here so definition time
+# surfaces syntax errors. Redefinition replaces in place.
+fn eval_def_fn(env: &mut EvalEnv, name: String, params: Vec<String>, body_src: String) -> Result<(), String> {
+    let body = parse_texpr(body_src)?;
+    let mut i: i64 = 0;
+    while i < (env.funcs.len() as i64) {
+        if env.funcs[i].name == name {
+            env.funcs[i] = EvalFn { name: name, params: params, body: body };
+            return Ok(());
+        }
+        i = i + 1;
+    }
+    env.funcs.push(EvalFn { name: name, params: params, body: body });
+    return Ok(());
+}
+
+fn eval_lookup(env: &EvalEnv, name: String) -> Result<Val, String> {
+    let mut i: i64 = 0;
+    while i < (env.vars.len() as i64) {
+        if env.vars[i].name == name {
+            let v = env.vars[i].value.clone();
+            return Ok(v);
+        }
+        i = i + 1;
+    }
+    return Err("undeclared variable: ".to_string() + &name);
+}
+
+# ---------------------------------------------------------------------------
+# Checked arithmetic, copied from lang::engine so the evaluator and the
+# compiled path trap on exactly the same inputs
+# ---------------------------------------------------------------------------
+
+fn eval_checked_add(a: i64, b: i64) -> Result<i64, String> {
+    let r = a + b;
+    if (a >= 0 && b >= 0 && r < 0) || (a < 0 && b < 0 && r >= 0) {
+        return Err("overflow: add".to_string());
+    }
+    return Ok(r);
+}
+
+fn eval_checked_sub(a: i64, b: i64) -> Result<i64, String> {
+    let r = a - b;
+    if (a >= 0 && b < 0 && r < 0) || (a < 0 && b >= 0 && r >= 0) {
+        return Err("overflow: sub".to_string());
+    }
+    return Ok(r);
+}
+
+fn eval_checked_mul(a: i64, b: i64) -> Result<i64, String> {
+    if a == 0 || b == 0 { return Ok(0); }
+    let r = a * b;
+    if r / b != a {
+        return Err("overflow: mul".to_string());
+    }
+    return Ok(r);
+}
+
+fn eval_trunc_div(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 { return Err("division by zero".to_string()); }
+    if a == (-9223372036854775807 - 1) && b == -1 {
+        return Err("overflow: div".to_string());
+    }
+    return Ok(a / b);
+}
+
+# ---------------------------------------------------------------------------
+# Operators (except && / ||, which the evaluator short-circuits directly)
+# ---------------------------------------------------------------------------
+
+fn eval_un(op: i64, operand: Val) -> Result<Val, String> {
+    if op == TX_NEG {
+        if operand.kind != TY_INT {
+            return Err("cannot negate ".to_string() + &ty_name(operand.kind));
+        }
+        if operand.num == (-9223372036854775807 - 1) {
+            return Err("overflow: neg".to_string());
+        }
+        return Ok(val_int(-operand.num));
+    }
+    if op == TX_NOT {
+        if operand.kind != TY_BOOL {
+            return Err("cannot apply ! to ".to_string() + &ty_name(operand.kind));
+        }
+        return Ok(val_bool(operand.num == 0));
+    }
+    return Err("unknown unary operator".to_string());
+}
+
+fn eval_bin(op: i64, a: Val, b: Val) -> Result<Val, String> {
+    if op == TX_ADD {
+        if a.kind == TY_INT && b.kind == TY_INT {
+            let r = eval_checked_add(a.num, b.num)?;
+            return Ok(val_int(r));
+        }
+        if a.kind == TY_STR && b.kind == TY_STR {
+            return Ok(val_str(a.s + &b.s));
+        }
+        return Err("cannot apply + to ".to_string() + &ty_name(a.kind) + " and " + &ty_name(b.kind));
+    }
+    if op == TX_SUB || op == TX_MUL || op == TX_DIV || op == TX_MOD {
+        if a.kind != TY_INT || b.kind != TY_INT {
+            return Err("cannot apply ".to_string() + &binop_text(op) + " to "
+                     + &ty_name(a.kind) + " and " + &ty_name(b.kind));
+        }
+        if op == TX_SUB {
+            let r = eval_checked_sub(a.num, b.num)?;
+            return Ok(val_int(r));
+        }
+        if op == TX_MUL {
+            let r = eval_checked_mul(a.num, b.num)?;
+            return Ok(val_int(r));
+        }
+        if op == TX_DIV {
+            let r = eval_trunc_div(a.num, b.num)?;
+            return Ok(val_int(r));
+        }
+        # modulo, truncating semantics identical to the engine
+        if b.num == 0 { return Err("modulo by zero".to_string()); }
+        let q = eval_trunc_div(a.num, b.num)?;
+        return Ok(val_int(a.num - q * b.num));
+    }
+    if op == TX_LT || op == TX_LE || op == TX_GT || op == TX_GE {
+        if a.kind != TY_INT || b.kind != TY_INT {
+            return Err("cannot order ".to_string() + &ty_name(a.kind) + " with "
+                     + &binop_text(op));
+        }
+        let r = if op == TX_LT { a.num < b.num }
+                else if op == TX_LE { a.num <= b.num }
+                else if op == TX_GT { a.num > b.num }
+                else { a.num >= b.num };
+        return Ok(val_bool(r));
+    }
+    if op == TX_EQ || op == TX_NE {
+        if a.kind != b.kind {
+            return Err("cannot compare ".to_string() + &ty_name(a.kind) + " with " + &ty_name(b.kind));
+        }
+        let eq = if a.kind == TY_STR { a.s == b.s } else { a.num == b.num };
+        if op == TX_EQ { return Ok(val_bool(eq)); }
+        return Ok(val_bool(!eq));
+    }
+    return Err("unknown binary operator".to_string());
+}
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+
+fn eval_expr(e: &Expr, env: &mut EvalEnv) -> Result<Val, String> {
+    if e.kind == EK_INT { return Ok(val_int(e.ival)); }
+    if e.kind == EK_BOOL { return Ok(val_bool(e.ival != 0)); }
+    if e.kind == EK_STR { return Ok(val_str(e.sval.clone())); }
+
+    if e.kind == EK_VAR {
+        return eval_lookup(env, e.sval.clone());
+    }
+
+    if e.kind == EK_UN {
+        let operand = eval_expr(&e.args[0], env)?;
+        return eval_un(e.op, operand);
+    }
+
+    if e.kind == EK_BIN {
+        if e.op == TX_AND || e.op == TX_OR {
+            # short-circuit: the right operand is evaluated only when the
+            # left one does not already decide the answer
+            let lhs = eval_expr(&e.args[0], env)?;
+            if lhs.kind != TY_BOOL {
+                return Err("cannot apply ".to_string() + &binop_text(e.op)
+                         + " to " + &ty_name(lhs.kind));
+            }
+            if e.op == TX_AND && lhs.num == 0 {
+                return Ok(val_bool(false));
+            }
+            if e.op == TX_OR && lhs.num != 0 {
+                return Ok(val_bool(true));
+            }
+            let rhs = eval_expr(&e.args[1], env)?;
+            if rhs.kind != TY_BOOL {
+                return Err("cannot apply ".to_string() + &binop_text(e.op)
+                         + " to " + &ty_name(rhs.kind));
+            }
+            return Ok(val_bool(rhs.num != 0));
+        }
+        let a = eval_expr(&e.args[0], env)?;
+        let b = eval_expr(&e.args[1], env)?;
+        return eval_bin(e.op, a, b);
+    }
+
+    if e.kind == EK_CALL {
+        let fname = e.sval.clone();
+        let mut fi: i64 = -1;
+        let mut i: i64 = 0;
+        while i < (env.funcs.len() as i64) {
+            if env.funcs[i].name == fname { fi = i; }
+            i = i + 1;
+        }
+        if fi < 0 {
+            return Err("undeclared function: ".to_string() + &fname);
+        }
+        let want = env.funcs[fi].params.len() as i64;
+        let got = e.args.len() as i64;
+        if got != want {
+            return Err("call ".to_string() + &fname + " wants " + &int_to_string(want)
+                     + " args, got " + &int_to_string(got));
+        }
+        if env.depth >= EVAL_MAX_DEPTH {
+            return Err("recursion too deep".to_string());
+        }
+        # evaluate the arguments in the caller's environment, bind them in
+        # a fresh frame that shares the function table
+        let mut child = EvalEnv { vars: Vec::new(), funcs: env.funcs.clone(), depth: env.depth + 1 };
+        let mut k: i64 = 0;
+        while k < got {
+            let pname = env.funcs[fi].params[k].clone();
+            let av = eval_expr(&e.args[k], env)?;
+            child.vars.push(EvalVar { name: pname, value: av });
+            k = k + 1;
+        }
+        let body = env.funcs[fi].body.clone();
+        return eval_expr(&body, &mut child);
+    }
+
+    if e.kind == EK_IF {
+        let c = eval_expr(&e.args[0], env)?;
+        if c.kind != TY_BOOL {
+            return Err("condition of if must be bool, found ".to_string() + &ty_name(c.kind));
+        }
+        # only the taken branch is evaluated
+        if c.num != 0 {
+            return eval_expr(&e.args[1], env);
+        }
+        return eval_expr(&e.args[2], env);
+    }
+
+    return Err("unknown expression".to_string());
+}
+
+# Full path: source string -> value.
+fn eval_source(src: String, env: &mut EvalEnv) -> Result<Val, String> {
+    let e = parse_texpr(src)?;
+    return eval_expr(&e, env);
+}
+
+# Convenience for numeric programs: evaluate and require an int result.
+fn eval_int(src: String, env: &mut EvalEnv) -> Result<i64, String> {
+    let v = eval_source(src, env)?;
+    if v.kind != TY_INT {
+        return Err("expected int, found ".to_string() + &ty_name(v.kind));
+    }
+    return Ok(v.num);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_eval_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # literals and arithmetic without an environment
+    match eval_int("1 + 2".to_string(), &mut eval_new()) {
+        Ok(v) => { if v != 3 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_int("-(3 * 4) % 5".to_string(), &mut eval_new()) {
+        Ok(v) => { if v != -2 { fails = fails + 1; } }   # truncating modulo
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_int("7 / 2".to_string(), &mut eval_new()) {
+        Ok(v) => { if v != 3 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_int("-7 / 2".to_string(), &mut eval_new()) {
+        Ok(v) => { if v != -3 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # traps match the engine: division and modulo by zero
+    match eval_source("1 / 0".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "division by zero".to_string() { fails = fails + 1; }
+        }
+    }
+    match eval_source("5 % 0".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "modulo by zero".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # overflow traps via a constructed expression (the literal itself fits)
+    let big = e_bin(TX_MUL, e_int(9223372036854775807), e_int(2));
+    match eval_expr(&big, &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "overflow: mul".to_string() { fails = fails + 1; }
+        }
+    }
+    match eval_checked_add(9223372036854775807, 1) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # strings: concatenation and equality
+    match eval_source("\"ab\" + \"cd\"".to_string(), &mut eval_new()) {
+        Ok(v) => {
+            if v.kind != TY_STR || v.s != "abcd".to_string() { fails = fails + 1; }
+        }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("\"ab\" == \"ab\"".to_string(), &mut eval_new()) {
+        Ok(v) => { if !val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("\"ab\" != \"ac\"".to_string(), &mut eval_new()) {
+        Ok(v) => { if !val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("1 + \"a\"".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot apply + to int and str".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # bools and unary operators
+    match eval_source("true && false".to_string(), &mut eval_new()) {
+        Ok(v) => { if val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("true || false".to_string(), &mut eval_new()) {
+        Ok(v) => { if !val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("!true".to_string(), &mut eval_new()) {
+        Ok(v) => { if val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("!5".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot apply ! to int".to_string() { fails = fails + 1; }
+        }
+    }
+    match eval_source("-\"a\"".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "cannot negate str".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # short-circuit: the right operand (which would trap) never runs
+    match eval_source("false && (1 / 0 == 1)".to_string(), &mut eval_new()) {
+        Ok(v) => { if val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("true || (1 / 0 == 1)".to_string(), &mut eval_new()) {
+        Ok(v) => { if !val_truthy(&v) { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("if (true) { 7 } else { 1 / 0 }".to_string(), &mut eval_new()) {
+        Ok(v) => { if v.kind != TY_INT || v.num != 7 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # variables: define, read, redefine
+    let mut env = eval_new();
+    eval_def_var(&mut env, "n".to_string(), val_int(5));
+    match eval_int("n % 10".to_string(), &mut env) {
+        Ok(v) => { if v != 5 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    eval_def_var(&mut env, "n".to_string(), val_int(7));
+    match eval_int("n * 2".to_string(), &mut env) {
+        Ok(v) => { if v != 14 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("x + 1".to_string(), &mut env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "undeclared variable: x".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # functions: arity, nesting, recursion through if
+    let mut fenv = eval_new();
+    let mut dp = Vec::new();
+    dp.push("x".to_string());
+    match eval_def_fn(&mut fenv, "double".to_string(), dp, "x * 2".to_string()) {
+        Ok(_) => {}
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_int("double(21)".to_string(), &mut fenv) {
+        Ok(v) => { if v != 42 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_int("double(double(3))".to_string(), &mut fenv) {
+        Ok(v) => { if v != 12 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_source("double(1, 2)".to_string(), &mut fenv) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "call double wants 1 args, got 2".to_string() { fails = fails + 1; }
+        }
+    }
+    match eval_source("double()".to_string(), &mut fenv) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "call double wants 1 args, got 0".to_string() { fails = fails + 1; }
+        }
+    }
+    match eval_source("mul(1)".to_string(), &mut fenv) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "undeclared function: mul".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # recursion with an if-based base case
+    let mut renv = eval_new();
+    let mut rp = Vec::new();
+    rp.push("n".to_string());
+    let fact = eval_def_fn(&mut renv, "fact".to_string(), rp,
+        "if (n <= 1) { 1 } else { n * fact(n - 1) }".to_string());
+    if fact.is_err() { fails = fails + 1; }
+    match eval_int("fact(5)".to_string(), &mut renv) {
+        Ok(v) => { if v != 120 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+    match eval_int("fact(0)".to_string(), &mut renv) {
+        Ok(v) => { if v != 1 { fails = fails + 1; } }
+        Err(_) => { fails = fails + 1; }
+    }
+
+    # runaway recursion is a deterministic error, not a hang
+    let mut senv = eval_new();
+    let mut sp = Vec::new();
+    sp.push("n".to_string());
+    let spin = eval_def_fn(&mut senv, "spin".to_string(), sp, "spin(n + 1)".to_string());
+    if spin.is_err() { fails = fails + 1; }
+    match eval_int("spin(0)".to_string(), &mut senv) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "recursion too deep".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # definition time surfaces body syntax errors
+    let mut benv = eval_new();
+    let mut bp = Vec::new();
+    bp.push("x".to_string());
+    match eval_def_fn(&mut benv, "bad".to_string(), bp, "x +".to_string()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(_) => {}
+    }
+
+    # if conditions must be bool
+    match eval_source("if (n) { 1 } else { 0 }".to_string(), &mut env) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "condition of if must be bool, found int".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # eval_int rejects non-int results
+    match eval_int("\"x\"".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "expected int, found str".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # parse errors propagate from eval_source
+    match eval_source("1 $ 2".to_string(), &mut eval_new()) {
+        Ok(_) => { fails = fails + 1; }
+        Err(e) => {
+            if e != "illegal character at byte 2".to_string() { fails = fails + 1; }
+        }
+    }
+
+    # determinism: same source + environment -> same result
+    let a = eval_int("double(6)".to_string(), &mut fenv);
+    let b = eval_int("double(6)".to_string(), &mut fenv);
+    match (a, b) {
+        (Ok(x), Ok(y)) => { if x != y { fails = fails + 1; } }
+        _ => { fails = fails + 1; }
+    }
+
+    return fails;
+}

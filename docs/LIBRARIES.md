@@ -33,6 +33,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `lang.parse`, `lang.compile`, `lang.regalloc` | parser, IR lowering, register allocation |
 | `lang.control` | structured control flow: if/else (else-if chains), while, break, continue lowered to BR/JMP/LABEL |
 | `lang.types` | static type checker for the expression core: bottom-up kind inference, operator contract, exact error strings |
+| `lang.eval` | tree-walking evaluator for the expression core: checked arithmetic, short-circuit logic, user functions with bounded recursion |
 | `lang.optimize` | O2 passes: algebraic identities, strength reduction, copy propagation, branch threading |
 | `lang.engine` | IR virtual machine with checked arithmetic and step budgets |
 | `lang.wasm`, `lang.target`, `lang.disasm`, `lang.compact` | backends: wasm32 encoder, multi-target tables, disassembler, 5-byte bytecode |
@@ -45,6 +46,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | --- | --- |
 | `net.url` | URL parsing into scheme/host/port/path/query/fragment + RFC 3986 percent-encoding and decoding |
 | `net.dns` | offline name resolution: hosts table, CNAME chains with loop guard and depth limit, TTL expiry on an injected clock, search domains |
+| `net.ip` | IPv4/CIDR: strict parse/format, prefix masks, network/broadcast/host count, containment, private/loopback/link-local classification |
 | `net.backoff` | retry policies with exponential delay and jitter |
 | `net.registry` | service registry |
 
@@ -53,6 +55,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | Module | Contents |
 | --- | --- |
 | `text.diff` | Levenshtein edit distance (rolling-row DP) + line diff with unified-diff rendering |
+| `text.regex` | reachability regex engine: literals, escapes, byte classes, quantifiers, groups, alternation, edge anchors; boolean match + leftmost-shortest search |
 | `text.json`, `text.search` | JSON handling, text search |
 
 ## game — game development
@@ -94,12 +97,15 @@ import "std.sort";
 import "std.log";
 import "net.url";
 import "net.dns";
+import "net.ip";
+import "text.regex";
 import "physics.vec2" as v2;
 import "game.grid";
 
 func main() {
     # sort with std.sort, schedule with std.heap, log through std.log,
     # parse endpoints with net.url, resolve names with net.dns,
+    # match addresses with net.ip, filter with text.regex,
     # step physics with physics.vec2, run a world with game.grid -
     # all in one binary, zero dependencies.
 }
