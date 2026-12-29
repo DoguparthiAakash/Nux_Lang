@@ -1,0 +1,503 @@
+# lib/lang/control.nux
+# Structured control flow for the Nux surface language: if/else, while,
+# break, continue.
+#
+# parse.nux accepts the expression core (let / assign / return) and lowers
+# it straight to IR. This module extends the statement grammar with the
+# constructs the IR already has opcodes for, so programs gain real control
+# flow while the backends stay untouched:
+#
+#   fn main(n) {
+#     let sum = 0;
+#     while (n > 0) {
+#       if (n % 2 == 0) { sum = sum + n; }
+#       n = n - 1;
+#     }
+#     return sum;
+#   }
+#
+# Lowering, with labels allocated deterministically from 0:
+#
+#   if (c) { T } else { E }          while (c) { B }
+#     <c>                              L_top: <c>
+#     BR c -> L_then                   BR c -> L_body
+#     <E>              (false path)    JMP L_end
+#     JMP L_end                        L_body: <B>
+#     L_then: <T>                        break    -> JMP L_end
+#     L_end:                             continue -> JMP L_top
+#                                      JMP L_top
+#                                      L_end:
+#
+# The lexer in lang::parse knows three keywords; `if`, `else`, `while`,
+# `break`, `continue` arrive as identifiers and are re-tagged here in one
+# deterministic sweep, which reserves them without touching lang::parse.
+#
+# Links against lang::parse (lexer, Parser, expression parser) and
+# lang::compile (opcodes) the same way lang::compile links against
+# lang::target. The self-tests execute the emitted IR through lang::engine,
+# so the lowering is checked against the real machine rather than by
+# inspection.
+
+# ---------------------------------------------------------------------------
+# Reserved words this module adds
+# ---------------------------------------------------------------------------
+
+const CKW_IF: i64 = 100;
+const CKW_ELSE: i64 = 101;
+const CKW_WHILE: i64 = 102;
+const CKW_BREAK: i64 = 103;
+const CKW_CONTINUE: i64 = 104;
+
+# Re-tag one identifier token into a control keyword, or pass it through.
+fn retag_token(t: &Token) -> Token {
+    if t.kind != TK_IDENT { return Token { kind: t.kind, text: t.text.clone(), value: t.value }; }
+    if t.text == "if" { return Token { kind: CKW_IF, text: t.text.clone(), value: -1 }; }
+    if t.text == "else" { return Token { kind: CKW_ELSE, text: t.text.clone(), value: -1 }; }
+    if t.text == "while" { return Token { kind: CKW_WHILE, text: t.text.clone(), value: -1 }; }
+    if t.text == "break" { return Token { kind: CKW_BREAK, text: t.text.clone(), value: -1 }; }
+    if t.text == "continue" { return Token { kind: CKW_CONTINUE, text: t.text.clone(), value: -1 }; }
+    return Token { kind: TK_IDENT, text: t.text.clone(), value: -1 };
+}
+
+fn retag_all(tokens: Vec<Token>) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut i: i64 = 0;
+    while i < (tokens.len() as i64) {
+        out.push(retag_token(&tokens[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Parser state
+# ---------------------------------------------------------------------------
+
+struct ControlResult {
+    func: IRFunc,
+    err: String,
+    n_if: i64,
+    n_while: i64,
+    n_break: i64,
+    n_continue: i64,
+    n_labels: i64,
+}
+
+struct ControlParser {
+    p: Parser,               # lang::parse state: tokens, params, vars, vregs
+    next_label: i64,         # deterministic label allocator
+    loop_tops: Vec<i64>,     # continue targets, innermost last
+    loop_ends: Vec<i64>,     # break targets, innermost last
+    n_if: i64,
+    n_while: i64,
+    n_break: i64,
+    n_continue: i64,
+}
+
+fn new_label(cp: &mut ControlParser) -> i64 {
+    let l = cp.next_label;
+    cp.next_label = cp.next_label + 1;
+    return l;
+}
+
+fn emit(out: &mut Vec<Insn>, op: i64, dst: i64, a: i64, b: i64, is_b_imm: bool) {
+    out.push(Insn { op: op, dst: dst, a: a, b: b, is_b_imm: is_b_imm });
+}
+
+fn emit_label(out: &mut Vec<Insn>, label: i64) {
+    emit(out, OP_LABEL, -1, label, -1, false);
+}
+
+fn emit_jmp(out: &mut Vec<Insn>, label: i64) {
+    emit(out, OP_JMP, -1, label, -1, false);
+}
+
+# Surface an error the first time it happens; later errors keep the first.
+fn fail(cp: &mut ControlParser, msg: String) -> Result<(), String> {
+    if cp.p.err == "".to_string() { cp.p.err = msg; }
+    return Err(cp.p.err.clone());
+}
+
+# Propagate a pending lang::parse error, if any.
+fn chk(cp: &mut ControlParser) -> Result<(), String> {
+    if cp.p.err != "".to_string() { return Err(cp.p.err.clone()); }
+    return Ok(());
+}
+
+# ---------------------------------------------------------------------------
+# Statements
+# ---------------------------------------------------------------------------
+
+# Parse a sequence of statements up to (not including) a closing brace.
+fn parse_stmts_c(cp: &mut ControlParser, out: &mut Vec<Insn>) -> Result<(), String> {
+    loop {
+        if cp.p.err != "".to_string() { return Err(cp.p.err.clone()); }
+        let t = peek(&cp.p);
+        if t.kind == TK_RBRACE { return Ok(()); }
+        if t.kind == TK_EOF {
+            return fail(cp, "unexpected end of input (missing })".to_string());
+        }
+        parse_stmt_c(cp, out)?;
+    }
+}
+
+# One statement: let / assign / return delegate to lang::parse; the control
+# constructs are lowered here.
+fn parse_stmt_c(cp: &mut ControlParser, out: &mut Vec<Insn>) -> Result<(), String> {
+    let t = peek(&cp.p);
+
+    if t.kind == TK_KW_LET || t.kind == TK_KW_RETURN || t.kind == TK_IDENT {
+        return parse_stmt(&mut cp.p, out);
+    }
+
+    if t.kind == CKW_IF {
+        return parse_if(cp, out);
+    }
+
+    if t.kind == CKW_WHILE {
+        return parse_while(cp, out);
+    }
+
+    if t.kind == CKW_BREAK {
+        next(&mut cp.p);
+        expect(&mut cp.p, TK_SEMI);
+        chk(cp)?;
+        if (cp.loop_ends.len() as i64) == 0 {
+            return fail(cp, "break outside of a loop".to_string());
+        }
+        cp.n_break = cp.n_break + 1;
+        emit_jmp(out, cp.loop_ends[cp.loop_ends.len() as i64 - 1]);
+        return Ok(());
+    }
+
+    if t.kind == CKW_CONTINUE {
+        next(&mut cp.p);
+        expect(&mut cp.p, TK_SEMI);
+        chk(cp)?;
+        if (cp.loop_tops.len() as i64) == 0 {
+            return fail(cp, "continue outside of a loop".to_string());
+        }
+        cp.n_continue = cp.n_continue + 1;
+        emit_jmp(out, cp.loop_tops[cp.loop_tops.len() as i64 - 1]);
+        return Ok(());
+    }
+
+    if t.kind == TK_LBRACE {
+        # a bare block: grouping only, no new scope needed because every
+        # variable gets a fixed register slot
+        next(&mut cp.p);
+        parse_stmts_c(cp, out)?;
+        expect(&mut cp.p, TK_RBRACE);
+        return chk(cp);
+    }
+
+    return fail(cp, "unexpected token " + token_name(t.kind) + " '" + t.text + "'");
+}
+
+# if (cond) BLOCK else (BLOCK | if-statement)?
+# Layout: <cond>; BR cond -> L_then; [else; JMP L_end;] L_then:; <then>; L_end:
+fn parse_if(cp: &mut ControlParser, out: &mut Vec<Insn>) -> Result<(), String> {
+    next(&mut cp.p);                          # 'if'
+    expect(&mut cp.p, TK_LPAREN);
+    chk(cp)?;
+    let cond = parse_expr(&mut cp.p, out)?;
+    expect(&mut cp.p, TK_RPAREN);
+    chk(cp)?;
+
+    let l_then = new_label(cp);
+    let l_end = new_label(cp);
+    emit(out, OP_BR, cond, l_then, -1, false);
+
+    # false path: an else arm if present, otherwise a jump over the then arm
+    let has_else = peek(&cp.p).kind == CKW_ELSE;
+    if has_else {
+        next(&mut cp.p);
+        let e = peek(&cp.p);
+        if e.kind == TK_LBRACE {
+            parse_block_c(cp, out)?;
+        } else if e.kind == CKW_IF {
+            parse_if(cp, out)?;               # else-if chain
+        } else {
+            return fail(cp, "expected { or if after else".to_string());
+        }
+    }
+    emit_jmp(out, l_end);
+
+    # true path
+    emit_label(out, l_then);
+    parse_block_c(cp, out)?;
+    emit_label(out, l_end);
+
+    cp.n_if = cp.n_if + 1;
+    return Ok(());
+}
+
+# while (cond) BLOCK
+# Layout: L_top: <cond>; BR cond -> L_body; JMP L_end; L_body: <body>; JMP L_top; L_end:
+fn parse_while(cp: &mut ControlParser, out: &mut Vec<Insn>) -> Result<(), String> {
+    next(&mut cp.p);                          # 'while'
+    expect(&mut cp.p, TK_LPAREN);
+    chk(cp)?;
+    let cond = parse_expr(&mut cp.p, out)?;
+    expect(&mut cp.p, TK_RPAREN);
+    chk(cp)?;
+
+    let l_top = new_label(cp);
+    let l_body = new_label(cp);
+    let l_end = new_label(cp);
+
+    emit_label(out, l_top);
+    emit(out, OP_BR, cond, l_body, -1, false);
+    emit_jmp(out, l_end);
+    emit_label(out, l_body);
+
+    cp.loop_tops.push(l_top);
+    cp.loop_ends.push(l_end);
+    let body = parse_block_c(cp, out);
+    cp.loop_tops.pop();
+    cp.loop_ends.pop();
+    body?;
+
+    emit_jmp(out, l_top);
+    emit_label(out, l_end);
+
+    cp.n_while = cp.n_while + 1;
+    return Ok(());
+}
+
+# "{ stmt* }"
+fn parse_block_c(cp: &mut ControlParser, out: &mut Vec<Insn>) -> Result<(), String> {
+    expect(&mut cp.p, TK_LBRACE);
+    chk(cp)?;
+    parse_stmts_c(cp, out)?;
+    expect(&mut cp.p, TK_RBRACE);
+    return chk(cp);
+}
+
+# ---------------------------------------------------------------------------
+# Entry point: parse one function with control flow
+# ---------------------------------------------------------------------------
+
+fn parse_control_fn(src: String) -> ControlResult {
+    let lexed = lex(src);
+    if lexed.err != "".to_string() {
+        return empty_result(lexed.err);
+    }
+    let mut cp = ControlParser {
+        p: Parser {
+            tokens: retag_all(lexed.tokens),
+            pos: 0,
+            nvregs: 0,
+            params: Vec::new(),
+            vars: Vec::new(),
+            err: "".to_string(),
+        },
+        next_label: 0,
+        loop_tops: Vec::new(),
+        loop_ends: Vec::new(),
+        n_if: 0,
+        n_while: 0,
+        n_break: 0,
+        n_continue: 0,
+    };
+
+    expect(&mut cp.p, TK_KW_FN);
+    if chk(&mut cp).is_err() { return finish(&mut cp); }
+    let name_tok = expect(&mut cp.p, TK_IDENT);
+    if chk(&mut cp).is_err() { return finish(&mut cp); }
+
+    expect(&mut cp.p, TK_LPAREN);
+    if chk(&mut cp).is_err() { return finish(&mut cp); }
+
+    if peek(&cp.p).kind != TK_RPAREN {
+        loop {
+            let pt = expect(&mut cp.p, TK_IDENT);
+            if chk(&mut cp).is_err() { return finish(&mut cp); }
+            cp.p.params.push(pt.text);
+            if peek(&cp.p).kind == TK_COMMA {
+                next(&mut cp.p);
+                continue;
+            }
+            break;
+        }
+    }
+    expect(&mut cp.p, TK_RPAREN);
+    if chk(&mut cp).is_err() { return finish(&mut cp); }
+
+    cp.p.nvregs = cp.p.params.len() as i64;
+
+    let mut insns = Vec::new();
+    expect(&mut cp.p, TK_LBRACE);
+    if chk(&mut cp).is_err() { return finish(&mut cp); }
+
+    let body = parse_stmts_c(&mut cp, &mut insns);
+    if body.is_err() { return finish(&mut cp); }
+    expect(&mut cp.p, TK_RBRACE);
+    if chk(&mut cp).is_err() { return finish(&mut cp); }
+
+    sync_nvregs(&mut cp.p);
+
+    return ControlResult {
+        func: IRFunc {
+            name: name_tok.text,
+            nparams: cp.p.params.len() as i64,
+            insns: insns,
+            nvregs: cp.p.nvregs,
+        },
+        err: "".to_string(),
+        n_if: cp.n_if,
+        n_while: cp.n_while,
+        n_break: cp.n_break,
+        n_continue: cp.n_continue,
+        n_labels: cp.next_label,
+    };
+}
+
+fn empty_result(err: String) -> ControlResult {
+    return ControlResult {
+        func: IRFunc { name: "".to_string(), nparams: 0, insns: Vec::new(), nvregs: 0 },
+        err: err,
+        n_if: 0, n_while: 0, n_break: 0, n_continue: 0, n_labels: 0,
+    };
+}
+
+fn finish(cp: &mut ControlParser) -> ControlResult {
+    let e = cp.p.err.clone();
+    return empty_result(e);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn args1(v: i64) -> Vec<i64> {
+    let mut a = Vec::new();
+    a.push(v);
+    return a;
+}
+
+fn count_op(f: &IRFunc, op: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < (f.insns.len() as i64) {
+        if f.insns[i].op == op { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn run_control_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # re-tagging: keywords are reserved, identifiers that merely contain
+    # them are not
+    let lx = lex("fn f(a) { while (a) { if (a) { break; } continue; } }".to_string());
+    if lx.err != "".to_string() { fails = fails + 1; }
+    let rt = retag_all(lx.tokens);
+    if rt[3].kind != CKW_WHILE { fails = fails + 1; }
+    let lx2 = lex("let whilex = 1; iffy(2);".to_string());
+    let rt2 = retag_all(lx2.tokens);
+    if rt2[1].kind != TK_IDENT || rt2[1].text != "whilex" { fails = fails + 1; }
+    if rt2[4].kind != TK_IDENT || rt2[4].text != "iffy" { fails = fails + 1; }
+
+    # if without else: both paths, executed on the engine
+    let r1 = parse_control_fn("fn f(a) { if (a > 0) { return 1; } return 0; }".to_string());
+    if r1.err != "".to_string() { fails = fails + 1; }
+    if count_op(&r1.func, OP_BR) != 1 { fails = fails + 1; }
+    if count_op(&r1.func, OP_JMP) != 1 { fails = fails + 1; }
+    if count_op(&r1.func, OP_LABEL) != 2 { fails = fails + 1; }
+    if r1.n_labels != 2 { fails = fails + 1; }
+    if r1.n_if != 1 { fails = fails + 1; }
+    let e1a = run(&r1.func, &args1(5), 1000, true);
+    if e1a.err != "".to_string() || e1a.value != 1 { fails = fails + 1; }
+    let e1b = run(&r1.func, &args1(-3), 1000, true);
+    if e1b.err != "".to_string() || e1b.value != 0 { fails = fails + 1; }
+
+    # if/else: the false path falls through into the else arm
+    let r2 = parse_control_fn(
+        "fn f(a) { if (a > 0) { return 1; } else { return 2; } }".to_string());
+    if r2.err != "".to_string() { fails = fails + 1; }
+    let e2a = run(&r2.func, &args1(9), 1000, true);
+    if e2a.value != 1 { fails = fails + 1; }
+    let e2b = run(&r2.func, &args1(-9), 1000, true);
+    if e2b.value != 2 { fails = fails + 1; }
+
+    # else-if chain
+    let r2c = parse_control_fn(
+        "fn f(a) { if (a > 10) { return 1; } else if (a > 0) { return 2; } else { return 3; } }".to_string());
+    if r2c.err != "".to_string() { fails = fails + 1; }
+    if run(&r2c.func, &args1(20), 1000, true).value != 1 { fails = fails + 1; }
+    if run(&r2c.func, &args1(5), 1000, true).value != 2 { fails = fails + 1; }
+    if run(&r2c.func, &args1(-5), 1000, true).value != 3 { fails = fails + 1; }
+
+    # while: sum of 1..n, condition re-evaluated every iteration
+    let r3 = parse_control_fn(
+        "fn f(n) { let s = 0; while (n > 0) { s = s + n; n = n - 1; } return s; }".to_string());
+    if r3.err != "".to_string() { fails = fails + 1; }
+    if r3.n_while != 1 { fails = fails + 1; }
+    let e3 = run(&r3.func, &args1(5), 10000, true);
+    if e3.err != "".to_string() || e3.value != 15 { fails = fails + 1; }
+
+    # break: leaves the innermost loop only
+    let r4 = parse_control_fn(
+        "fn f(n) { let s = 0; while (n > 0) { s = s + n; n = n - 1; if (s > 100) { break; } } return s; }".to_string());
+    if r4.err != "".to_string() { fails = fails + 1; }
+    if r4.n_break != 1 { fails = fails + 1; }
+    let e4 = run(&r4.func, &args1(50), 10000, true);
+    if e4.err != "".to_string() || e4.value != 147 { fails = fails + 1; }
+
+    # continue: jumps back to the re-evaluated condition
+    let r5 = parse_control_fn(
+        "fn f(n) { let s = 0; while (n > 0) { n = n - 1; if (n % 2 == 1) { continue; } s = s + n; } return s; }".to_string());
+    if r5.err != "".to_string() { fails = fails + 1; }
+    if r5.n_continue != 1 { fails = fails + 1; }
+    let e5 = run(&r5.func, &args1(10), 10000, true);
+    if e5.err != "".to_string() || e5.value != 20 { fails = fails + 1; }
+
+    # nested loops: break binds to the inner loop
+    let r6 = parse_control_fn(
+        "fn f(n) { let s = 0; let i = 0; while (i < n) { let j = 0; while (j < n) { if (j == 3) { break; } s = s + 1; j = j + 1; } i = i + 1; } return s; }".to_string());
+    if r6.err != "".to_string() { fails = fails + 1; }
+    if r6.n_while != 2 { fails = fails + 1; }
+    if r6.n_labels != 6 { fails = fails + 1; }
+    let e6 = run(&r6.func, &args1(5), 10000, true);
+    if e6.err != "".to_string() || e6.value != 15 { fails = fails + 1; }
+
+    # errors: break/continue outside a loop, syntax faults
+    let x1 = parse_control_fn("fn f() { break; }".to_string());
+    if x1.err != "break outside of a loop".to_string() { fails = fails + 1; }
+    let x2 = parse_control_fn("fn f() { continue; }".to_string());
+    if x2.err != "continue outside of a loop".to_string() { fails = fails + 1; }
+    let x3 = parse_control_fn("fn f(a) { if a > 0 { return 1; } return 0; }".to_string());
+    if x3.err == "".to_string() { fails = fails + 1; }
+    let x4 = parse_control_fn("fn f(a) { if (a > 0) { return 1; } else return 0; }".to_string());
+    if x4.err != "expected { or if after else".to_string() { fails = fails + 1; }
+    let x5 = parse_control_fn("fn f(a) { while (a) { break ".to_string());
+    if x5.err == "".to_string() { fails = fails + 1; }
+
+    # variables keep fixed slots across loop iterations
+    let r7 = parse_control_fn(
+        "fn f(n) { let acc = 0; let i = 0; while (i < n) { acc = acc + i * 2; i = i + 1; } return acc; }".to_string());
+    if r7.err != "".to_string() { fails = fails + 1; }
+    let e7 = run(&r7.func, &args1(4), 10000, true);
+    if e7.value != 12 { fails = fails + 1; }   # 0 + 2 + 4 + 6
+
+    # determinism: same source -> identical IR
+    let ra = parse_control_fn(
+        "fn f(n) { while (n > 0) { n = n - 1; } return n; }".to_string());
+    let rb = parse_control_fn(
+        "fn f(n) { while (n > 0) { n = n - 1; } return n; }".to_string());
+    if (ra.func.insns.len() as i64) != (rb.func.insns.len() as i64) { fails = fails + 1; }
+    if ra.func.nvregs != rb.func.nvregs { fails = fails + 1; }
+    let mut i: i64 = 0;
+    while i < (ra.func.insns.len() as i64) {
+        let x = &ra.func.insns[i];
+        let y = &rb.func.insns[i];
+        if x.op != y.op || x.dst != y.dst || x.a != y.a || x.b != y.b || x.is_b_imm != y.is_b_imm {
+            fails = fails + 1;
+        }
+        i = i + 1;
+    }
+
+    return fails;
+}
