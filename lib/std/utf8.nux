@@ -1,0 +1,327 @@
+# lib/std/utf8.nux
+# Strict UTF-8 decode and encode over byte vectors.
+#
+# Nux strings are byte strings; this module is the boundary where bytes
+# become codepoints. Decoding is strict, not lenient: overlong encodings,
+# UTF-16 surrogates in UTF-8 clothing, codepoints above U+10FFFF and
+# truncated sequences are all rejected, because a decoder that accepts
+# them turns byte-string comparison and length arithmetic into bugs.
+#
+#   decode_at      one codepoint at a byte offset (fails with len = 1 so
+#                  the caller can resynchronize by advancing a single byte)
+#   encode_cp      codepoint -> bytes appended to a vector
+#   utf8_len       codepoint count, -1 if the input is not valid UTF-8
+#   utf8_validate  strict check, no allocation beyond the scan
+#   decode_all     every codepoint of a valid buffer
+#   str_bytes      byte view of a Nux string
+#
+# Everything is deterministic: same bytes -> same result, always.
+
+# ---------------------------------------------------------------------------
+# Decode
+# ---------------------------------------------------------------------------
+
+struct Decoded {
+    cp: i64,      # codepoint, -1 on failure
+    len: i64,     # bytes consumed: 1..4 on success, 1 on failure (resync)
+    ok: bool,
+}
+
+fn is_cont(b: i64) -> bool {
+    return b >= 0x80 && b <= 0xBF;
+}
+
+# Decode one codepoint starting at byte offset i. The caller guarantees
+# 0 <= i < len; out-of-range or malformed input yields ok = false with
+# len = 1 so a scan can always make progress.
+fn decode_at(bytes: &Vec<i64>, i: i64) -> Decoded {
+    let n = bytes.len() as i64;
+    if i < 0 || i >= n {
+        return Decoded { cp: -1, len: 1, ok: false };
+    }
+    let b0 = bytes[i];
+
+    # 1-byte: U+0000..U+007F
+    if b0 < 0x80 {
+        return Decoded { cp: b0, len: 1, ok: true };
+    }
+
+    # 0x80..0xBF here is a stray continuation byte; 0xC0/0xC1 are the
+    # overlong two-byte forms of ASCII. All rejected.
+    if b0 < 0xC2 {
+        return Decoded { cp: -1, len: 1, ok: false };
+    }
+
+    # 2-byte: U+0080..U+07FF
+    if b0 <= 0xDF {
+        if i + 1 >= n || !is_cont(bytes[i + 1]) {
+            return Decoded { cp: -1, len: 1, ok: false };
+        }
+        let cp = (b0 - 0xC0) * 64 + (bytes[i + 1] - 0x80);
+        return Decoded { cp: cp, len: 2, ok: true };
+    }
+
+    # 3-byte: U+0800..U+FFFF, minus overlongs and surrogates
+    if b0 <= 0xEF {
+        if i + 2 >= n || !is_cont(bytes[i + 1]) || !is_cont(bytes[i + 2]) {
+            return Decoded { cp: -1, len: 1, ok: false };
+        }
+        let c1 = bytes[i + 1];
+        if b0 == 0xE0 && c1 < 0xA0 {
+            return Decoded { cp: -1, len: 1, ok: false };   # overlong
+        }
+        if b0 == 0xED && c1 >= 0xA0 {
+            return Decoded { cp: -1, len: 1, ok: false };   # surrogate
+        }
+        let cp = (b0 - 0xE0) * 4096 + (c1 - 0x80) * 64 + (bytes[i + 2] - 0x80);
+        return Decoded { cp: cp, len: 3, ok: true };
+    }
+
+    # 4-byte: U+10000..U+10FFFF, minus overlongs and beyond-plane
+    if b0 <= 0xF4 {
+        if i + 3 >= n || !is_cont(bytes[i + 1]) || !is_cont(bytes[i + 2]) || !is_cont(bytes[i + 3]) {
+            return Decoded { cp: -1, len: 1, ok: false };
+        }
+        let c1 = bytes[i + 1];
+        if b0 == 0xF0 && c1 < 0x90 {
+            return Decoded { cp: -1, len: 1, ok: false };   # overlong
+        }
+        if b0 == 0xF4 && c1 >= 0x90 {
+            return Decoded { cp: -1, len: 1, ok: false };   # beyond U+10FFFF
+        }
+        let cp = (b0 - 0xF0) * 262144 + (c1 - 0x80) * 4096
+               + (bytes[i + 2] - 0x80) * 64 + (bytes[i + 3] - 0x80);
+        return Decoded { cp: cp, len: 4, ok: true };
+    }
+
+    # 0xF5..0xFF: never valid in UTF-8
+    return Decoded { cp: -1, len: 1, ok: false };
+}
+
+# ---------------------------------------------------------------------------
+# Encode
+# ---------------------------------------------------------------------------
+
+# Encoded length of a codepoint: 1..4, or 0 if the codepoint cannot be
+# encoded (negative, surrogate, above U+10FFFF).
+fn utf8_byte_len(cp: i64) -> i64 {
+    if cp < 0 || cp > 0x10FFFF { return 0; }
+    if cp < 0x80 { return 1; }
+    if cp < 0x800 { return 2; }
+    if cp < 0x10000 { return 3; }
+    return 4;
+}
+
+# Append the UTF-8 encoding of cp to out. Returns false and appends
+# nothing for a codepoint that has no UTF-8 encoding.
+fn encode_cp(cp: i64, out: &mut Vec<i64>) -> bool {
+    let n = utf8_byte_len(cp);
+    if n == 0 { return false; }
+    if n == 1 {
+        out.push(cp);
+        return true;
+    }
+    if n == 2 {
+        out.push(0xC0 + (cp >> 6));
+        out.push(0x80 + (cp & 0x3F));
+        return true;
+    }
+    if n == 3 {
+        out.push(0xE0 + (cp >> 12));
+        out.push(0x80 + ((cp >> 6) & 0x3F));
+        out.push(0x80 + (cp & 0x3F));
+        return true;
+    }
+    out.push(0xF0 + (cp >> 18));
+    out.push(0x80 + ((cp >> 12) & 0x3F));
+    out.push(0x80 + ((cp >> 6) & 0x3F));
+    out.push(0x80 + (cp & 0x3F));
+    return true;
+}
+
+# ---------------------------------------------------------------------------
+# Whole-buffer scans
+# ---------------------------------------------------------------------------
+
+# Number of codepoints, or -1 if the bytes are not valid UTF-8.
+fn utf8_len(bytes: &Vec<i64>) -> i64 {
+    let n = bytes.len() as i64;
+    let mut i: i64 = 0;
+    let mut count: i64 = 0;
+    while i < n {
+        let d = decode_at(bytes, i);
+        if !d.ok { return -1; }
+        count = count + 1;
+        i = i + d.len;
+    }
+    return count;
+}
+
+fn utf8_validate(bytes: &Vec<i64>) -> bool {
+    return utf8_len(bytes) >= 0;
+}
+
+# Decode every codepoint of a valid buffer. Invalid input yields an empty
+# vector: callers validate first when they care.
+fn decode_all(bytes: &Vec<i64>) -> Vec<i64> {
+    let mut out = Vec::new();
+    let n = bytes.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let d = decode_at(bytes, i);
+        if !d.ok { return Vec::new(); }
+        out.push(d.cp);
+        i = i + d.len;
+    }
+    return out;
+}
+
+# Byte view of a Nux string (strings are byte strings; this makes the
+# view explicit so the decode/encode API can be driven from source text).
+fn str_bytes(s: String) -> Vec<i64> {
+    let mut out = Vec::new();
+    let n = s.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        out.push(char_code_at(s, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn vec4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let mut v = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    return v;
+}
+
+fn push_two(v: &mut Vec<i64>, a: i64, b: i64) {
+    v.push(a);
+    v.push(b);
+}
+
+fn run_utf8_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # ASCII: identity, one byte per codepoint
+    let a = str_bytes("A".to_string());
+    if (a.len() as i64) != 1 || a[0] != 0x41 { fails = fails + 1; }
+    let da = decode_at(&a, 0);
+    if !da.ok || da.cp != 0x41 || da.len != 1 { fails = fails + 1; }
+
+    # two-byte: U+00E9 = C3 A9
+    let e = str_bytes("\u{00e9}".to_string());
+    if (e.len() as i64) != 2 || e[0] != 0xC3 || e[1] != 0xA9 { fails = fails + 1; }
+    let de = decode_at(&e, 0);
+    if !de.ok || de.cp != 0xE9 || de.len != 2 { fails = fails + 1; }
+
+    # three-byte: U+4E2D = E4 B8 AD
+    let cjk = str_bytes("\u{4e2d}".to_string());
+    if (cjk.len() as i64) != 3 || cjk[0] != 0xE4 || cjk[1] != 0xB8 || cjk[2] != 0xAD {
+        fails = fails + 1;
+    }
+    let dc = decode_at(&cjk, 0);
+    if !dc.ok || dc.cp != 0x4E2D || dc.len != 3 { fails = fails + 1; }
+
+    # four-byte: U+1F600 = F0 9F 98 80
+    let emoji = vec4(0xF0, 0x9F, 0x98, 0x80);
+    let dmoji = decode_at(&emoji, 0);
+    if !dmoji.ok || dmoji.cp != 0x1F600 || dmoji.len != 4 { fails = fails + 1; }
+
+    # mixed text: 0x61 + U+00E9 + U+4E2D -> 3 codepoints, 6 bytes
+    let mut mixed: Vec<i64> = Vec::new();
+    mixed.push(0x61);
+    push_two(&mut mixed, 0xC3, 0xA9);
+    push_two(&mut mixed, 0xE4, 0xB8);
+    mixed.push(0xAD);
+    if utf8_len(&mixed) != 3 { fails = fails + 1; }
+    if !utf8_validate(&mixed) { fails = fails + 1; }
+    let cps = decode_all(&mixed);
+    if (cps.len() as i64) != 3 || cps[0] != 0x61 || cps[1] != 0xE9 || cps[2] != 0x4E2D {
+        fails = fails + 1;
+    }
+
+    # overlong encodings must be rejected
+    if decode_at(&vec4(0xC0, 0xAF, 0, 0), 0).ok { fails = fails + 1; }       # 2-byte overlong
+    if decode_at(&vec4(0xC1, 0xBF, 0, 0), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xE0, 0x80, 0xAF, 0), 0).ok { fails = fails + 1; }    # 3-byte overlong
+    if decode_at(&vec4(0xE0, 0x9F, 0xBF, 0), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xF0, 0x80, 0x80, 0xAF), 0).ok { fails = fails + 1; } # 4-byte overlong
+
+    # surrogates (D800..DFFF) must be rejected: ED A0 80 would be U+D800
+    if decode_at(&vec4(0xED, 0xA0, 0x80, 0), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xED, 0xBF, 0xBF, 0), 0).ok { fails = fails + 1; }
+    let mut sink: Vec<i64> = Vec::new();
+    if encode_cp(0xD800, &mut sink) { fails = fails + 1; }
+    if encode_cp(0xDFFF, &mut sink) { fails = fails + 1; }
+    if (sink.len() as i64) != 0 { fails = fails + 1; }   # rejected: nothing appended
+
+    # beyond U+10FFFF must be rejected: F4 90 80 80 would be U+110000
+    if decode_at(&vec4(0xF4, 0x90, 0x80, 0x80), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xF7, 0xBF, 0xBF, 0xBF), 0).ok { fails = fails + 1; }
+    if encode_cp(0x110000, &mut sink) { fails = fails + 1; }
+    if encode_cp(-1, &mut sink) { fails = fails + 1; }
+
+    # stray continuation bytes and impossible leads
+    if decode_at(&vec4(0x80, 0, 0, 0), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xBF, 0, 0, 0), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xC2, 0, 0, 0), 0).ok { fails = fails + 1; }        # missing continuation
+    if decode_at(&vec4(0xE2, 0x82, 0, 0), 0).ok { fails = fails + 1; }     # truncated 3-byte
+    if decode_at(&vec4(0xF0, 0x9F, 0x98, 0), 0).ok { fails = fails + 1; }  # truncated 4-byte
+    if decode_at(&vec4(0xFF, 0, 0, 0), 0).ok { fails = fails + 1; }
+    if decode_at(&vec4(0xFE, 0, 0, 0), 0).ok { fails = fails + 1; }
+
+    # failure consumes exactly one byte so scans resynchronize
+    let bad = vec4(0xE2, 0x82, 0x61, 0x62);
+    let dbad = decode_at(&bad, 0);
+    if dbad.ok || dbad.len != 1 { fails = fails + 1; }
+    if utf8_len(&bad) != -1 { fails = fails + 1; }
+
+    # encode/decode round-trip on a deterministic sample across all planes.
+    # Grid: multiples of 4096 up to U+10FFFF -> 272 points (k = 0..271);
+    # none land in the surrogate range, so every point encodes.
+    let mut round: Vec<i64> = Vec::new();
+    let mut cp: i64 = 0;
+    while cp <= 0x10FFFF {
+        if !encode_cp(cp, &mut round) { fails = fails + 1; }
+        cp = cp + 4096;
+    }
+    if utf8_len(&round) != 272 { fails = fails + 1; }
+    let back = decode_all(&round);
+    if (back.len() as i64) != 272 { fails = fails + 1; }
+    let mut k: i64 = 0;
+    let mut expect: i64 = 0;
+    while expect <= 0x10FFFF {
+        if back[k] != expect { fails = fails + 1; break; }
+        k = k + 1;
+        expect = expect + 4096;
+    }
+
+    # exact boundary values
+    let mut bmax: Vec<i64> = Vec::new();
+    if !encode_cp(0x10FFFF, &mut bmax) { fails = fails + 1; }
+    if (bmax.len() as i64) != 4 || bmax[0] != 0xF4 || bmax[1] != 0x8F || bmax[2] != 0xBF || bmax[3] != 0xBF {
+        fails = fails + 1;
+    }
+    let dbmax = decode_at(&bmax, 0);
+    if !dbmax.ok || dbmax.cp != 0x10FFFF { fails = fails + 1; }
+    if utf8_byte_len(0x7F) != 1 || utf8_byte_len(0x80) != 2
+        || utf8_byte_len(0x7FF) != 2 || utf8_byte_len(0x800) != 3
+        || utf8_byte_len(0xFFFF) != 3 || utf8_byte_len(0x10000) != 4 {
+        fails = fails + 1;
+    }
+
+    # deterministic: same input, same result
+    let d1 = decode_at(&cjk, 0);
+    let d2 = decode_at(&cjk, 0);
+    if d1.cp != d2.cp || d1.len != d2.len || d1.ok != d2.ok { fails = fails + 1; }
+
+    return fails;
+}

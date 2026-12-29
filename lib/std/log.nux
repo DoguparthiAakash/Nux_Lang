@@ -1,0 +1,286 @@
+# lib/std/log.nux
+# Leveled logging with a fixed-capacity ring sink.
+#
+# A logger holds the newest `cap` records in preallocated slots: when the
+# ring is full the oldest record is evicted and counted as dropped, so a
+# chatty subsystem can never grow memory without bound and a quiet one
+# never allocates at all. Records carry a monotonic sequence number, so a
+# reader can tell whether two snapshots are contiguous.
+#
+#   TRACE < DEBUG < INFO < WARN < ERROR; OFF disables everything.
+#   A record is stored when its level is at or above the logger's floor.
+#
+#   logger_new    fixed capacity, level floor, optional tag
+#   log_msg       filter + store (evict-oldest on overflow)
+#   render        oldest -> newest, "[LEVEL] tag: msg"
+#   drain         render + clear; `dropped` survives the drain
+#   count_for     per-level acceptance counters
+#
+# No clocks, no formatting beyond string concat: same calls -> same ring.
+
+const LOG_TRACE: i64 = 0;
+const LOG_DEBUG: i64 = 1;
+const LOG_INFO: i64 = 2;
+const LOG_WARN: i64 = 3;
+const LOG_ERROR: i64 = 4;
+const LOG_OFF: i64 = 5;
+const LOG_LEVELS: i64 = 6;
+
+fn level_name(l: i64) -> String {
+    if l == LOG_TRACE { return "TRACE"; }
+    if l == LOG_DEBUG { return "DEBUG"; }
+    if l == LOG_INFO { return "INFO"; }
+    if l == LOG_WARN { return "WARN"; }
+    if l == LOG_ERROR { return "ERROR"; }
+    if l == LOG_OFF { return "OFF"; }
+    return "?";
+}
+
+# Inverse of level_name; -1 for unknown names (case-sensitive, the same
+# spellings the renderer emits).
+fn level_from_name(s: String) -> i64 {
+    if s == "TRACE" { return LOG_TRACE; }
+    if s == "DEBUG" { return LOG_DEBUG; }
+    if s == "INFO" { return LOG_INFO; }
+    if s == "WARN" { return LOG_WARN; }
+    if s == "ERROR" { return LOG_ERROR; }
+    if s == "OFF" { return LOG_OFF; }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Logger
+# ---------------------------------------------------------------------------
+
+struct LogRec {
+    seq: i64,
+    level: i64,
+    msg: String,
+}
+
+struct Logger {
+    min_level: i64,
+    tag: String,
+    slots: Vec<LogRec>,   # fixed capacity, preallocated
+    cap: i64,
+    head: i64,            # index of the oldest record
+    size: i64,
+    dropped: i64,         # records evicted by overflow
+    next_seq: i64,        # monotonic, survives eviction
+    counts: Vec<i64>,     # accepted records per level
+}
+
+fn logger_new(cap: i64, min_level: i64, tag: String) -> Logger {
+    let mut slots = Vec::new();
+    let mut i: i64 = 0;
+    while i < cap {
+        slots.push(LogRec { seq: -1, level: 0, msg: "".to_string() });
+        i = i + 1;
+    }
+    let mut counts = Vec::new();
+    i = 0;
+    while i < LOG_LEVELS {
+        counts.push(0);
+        i = i + 1;
+    }
+    return Logger {
+        min_level: min_level,
+        tag: tag,
+        slots: slots,
+        cap: cap,
+        head: 0,
+        size: 0,
+        dropped: 0,
+        next_seq: 0,
+        counts: counts,
+    };
+}
+
+# Would a record at this level be stored?
+fn log_enabled(l: &Logger, level: i64) -> bool {
+    if l.min_level == LOG_OFF { return false; }
+    if level < LOG_TRACE || level > LOG_ERROR { return false; }
+    return level >= l.min_level;
+}
+
+# Store one record if its level passes the floor. Returns true when the
+# record was stored, false when filtered. On a full ring the oldest
+# record is evicted and counted as dropped.
+fn log_msg(l: &mut Logger, level: i64, msg: String) -> bool {
+    if !log_enabled(l, level) { return false; }
+    let rec = LogRec { seq: l.next_seq, level: level, msg: msg };
+    l.next_seq = l.next_seq + 1;
+    if l.size == l.cap {
+        l.head = (l.head + 1) % l.cap;
+        l.size = l.size - 1;
+        l.dropped = l.dropped + 1;
+    }
+    let tail = (l.head + l.size) % l.cap;
+    l.slots[tail] = rec;
+    l.size = l.size + 1;
+    l.counts[level] = l.counts[level] + 1;
+    return true;
+}
+
+# "[LEVEL] tag: msg", or "[LEVEL] msg" when the tag is empty. The format
+# is part of the contract: tests and parsers may match it exactly.
+fn format_rec(l: &Logger, rec: &LogRec) -> String {
+    let mut s = "[".to_string() + &level_name(rec.level) + "] ";
+    if l.tag != "".to_string() {
+        s = s + &l.tag + ": ";
+    }
+    return s + &rec.msg;
+}
+
+# All stored records, oldest first.
+fn render(l: &Logger) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut k: i64 = 0;
+    while k < l.size {
+        let idx = (l.head + k) % l.cap;
+        out.push(format_rec(l, &l.slots[idx]));
+        k = k + 1;
+    }
+    return out;
+}
+
+# Render + clear. Cumulative state (dropped, counters, next_seq) survives;
+# only the ring empties.
+fn drain(l: &mut Logger) -> Vec<String> {
+    let out = render(l);
+    l.head = 0;
+    l.size = 0;
+    return out;
+}
+
+fn log_len(l: &Logger) -> i64 { return l.size; }
+fn dropped_count(l: &Logger) -> i64 { return l.dropped; }
+
+fn count_for(l: &Logger, level: i64) -> i64 {
+    if level < 0 || level >= LOG_LEVELS { return 0; }
+    return l.counts[level];
+}
+
+fn clear_log(l: &mut Logger) {
+    l.head = 0;
+    l.size = 0;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn run_log_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # level names round-trip, unknown names fail
+    let mut lv: i64 = 0;
+    while lv < LOG_LEVELS {
+        let back = level_from_name(level_name(lv));
+        if back != lv { fails = fails + 1; }
+        lv = lv + 1;
+    }
+    if level_from_name("nope") != -1 { fails = fails + 1; }
+    if level_name(99) != "?" { fails = fails + 1; }
+
+    # filtering: below the floor is not stored, at/above is
+    let mut g = logger_new(8, LOG_INFO, "net".to_string());
+    if log_msg(&mut g, LOG_DEBUG, "hidden".to_string()) { fails = fails + 1; }
+    if log_len(&g) != 0 { fails = fails + 1; }
+    if !log_msg(&mut g, LOG_INFO, "listening on 8080".to_string()) { fails = fails + 1; }
+    if !log_msg(&mut g, LOG_WARN, "slow disk".to_string()) { fails = fails + 1; }
+    if !log_msg(&mut g, LOG_ERROR, "connection lost".to_string()) { fails = fails + 1; }
+    if log_len(&g) != 3 { fails = fails + 1; }
+    if count_for(&g, LOG_DEBUG) != 0 { fails = fails + 1; }
+    if count_for(&g, LOG_INFO) != 1 { fails = fails + 1; }
+    if count_for(&g, LOG_ERROR) != 1 { fails = fails + 1; }
+
+    # render: oldest first, exact format with tag
+    let lines = render(&g);
+    if (lines.len() as i64) != 3 { fails = fails + 1; }
+    if lines[0] != "[INFO] net: listening on 8080".to_string() { fails = fails + 1; }
+    if lines[1] != "[WARN] net: slow disk".to_string() { fails = fails + 1; }
+    if lines[2] != "[ERROR] net: connection lost".to_string() { fails = fails + 1; }
+
+    # no tag: no "tag: " segment
+    let mut bare = logger_new(4, LOG_TRACE, "".to_string());
+    log_msg(&mut bare, LOG_TRACE, "boot".to_string());
+    let bline = render(&bare);
+    if (bline.len() as i64) != 1 || bline[0] != "[TRACE] boot".to_string() { fails = fails + 1; }
+
+    # sequence numbers are monotonic across filtering and eviction
+    if g.slots[0].seq != 0 || g.slots[1].seq != 1 || g.slots[2].seq != 2 {
+        fails = fails + 1;
+    }
+
+    # overflow: cap 2, push 4 -> newest 2 kept, 2 dropped, order kept
+    let mut small = logger_new(2, LOG_TRACE, "ring".to_string());
+    log_msg(&mut small, LOG_INFO, "one".to_string());
+    log_msg(&mut small, LOG_INFO, "two".to_string());
+    log_msg(&mut small, LOG_INFO, "three".to_string());
+    log_msg(&mut small, LOG_INFO, "four".to_string());
+    if log_len(&small) != 2 { fails = fails + 1; }
+    if dropped_count(&small) != 2 { fails = fails + 1; }
+    let slines = render(&small);
+    if (slines.len() as i64) != 2 { fails = fails + 1; }
+    if slines[0] != "[INFO] ring: three".to_string() { fails = fails + 1; }
+    if slines[1] != "[INFO] ring: four".to_string() { fails = fails + 1; }
+    if small.slots[0].seq != 2 || small.slots[1].seq != 3 { fails = fails + 1; }
+    # wrap-around arithmetic survives repeated eviction
+    log_msg(&mut small, LOG_INFO, "five".to_string());
+    if log_len(&small) != 2 || dropped_count(&small) != 3 { fails = fails + 1; }
+    let slines2 = render(&small);
+    if slines2[0] != "[INFO] ring: four".to_string() { fails = fails + 1; }
+
+    # OFF disables everything, including ERROR
+    let mut silent = logger_new(4, LOG_OFF, "x".to_string());
+    if log_enabled(&silent, LOG_ERROR) { fails = fails + 1; }
+    if log_msg(&mut silent, LOG_ERROR, "seen".to_string()) { fails = fails + 1; }
+    if log_len(&silent) != 0 { fails = fails + 1; }
+
+    # out-of-range levels are never stored
+    let mut rng = logger_new(4, LOG_TRACE, "y".to_string());
+    if log_msg(&mut rng, 7, "bad".to_string()) { fails = fails + 1; }
+    if log_msg(&mut rng, -1, "bad".to_string()) { fails = fails + 1; }
+    if log_len(&rng) != 0 { fails = fails + 1; }
+
+    # drain clears the ring but keeps cumulative state
+    let d = drain(&mut g);
+    if (d.len() as i64) != 3 { fails = fails + 1; }
+    if log_len(&g) != 0 { fails = fails + 1; }
+    if dropped_count(&g) != 0 { fails = fails + 1; }
+    if count_for(&g, LOG_WARN) != 1 { fails = fails + 1; }   # counters survive
+    if g.next_seq != 3 { fails = fails + 1; }
+    log_msg(&mut g, LOG_INFO, "after drain".to_string());
+    let d2 = render(&g);
+    if (d2.len() as i64) != 1 || d2[0] != "[INFO] net: after drain".to_string() { fails = fails + 1; }
+    if g.slots[0].seq != 3 { fails = fails + 1; }            # seq continues
+
+    # clear_log behaves like drain without the return value
+    clear_log(&mut g);
+    if log_len(&g) != 0 { fails = fails + 1; }
+
+    # count_for bounds
+    if count_for(&g, -1) != 0 { fails = fails + 1; }
+    if count_for(&g, 99) != 0 { fails = fails + 1; }
+
+    # cap 1: every push evicts
+    let mut one = logger_new(1, LOG_TRACE, "s".to_string());
+    log_msg(&mut one, LOG_ERROR, "a".to_string());
+    log_msg(&mut one, LOG_WARN, "b".to_string());
+    if log_len(&one) != 1 || dropped_count(&one) != 1 { fails = fails + 1; }
+    let olines = render(&one);
+    if olines[0] != "[WARN] s: b".to_string() { fails = fails + 1; }
+
+    # determinism: same calls -> same ring
+    let mut ra = logger_new(3, LOG_INFO, "d".to_string());
+    let mut rb = logger_new(3, LOG_INFO, "d".to_string());
+    log_msg(&mut ra, LOG_WARN, "w1".to_string());
+    log_msg(&mut rb, LOG_WARN, "w1".to_string());
+    let la = render(&ra);
+    let lb = render(&rb);
+    if (la.len() as i64) != (lb.len() as i64) { fails = fails + 1; }
+    if la[0] != lb[0] { fails = fails + 1; }
+
+    return fails;
+}

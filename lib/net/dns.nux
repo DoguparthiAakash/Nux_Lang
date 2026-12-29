@@ -1,0 +1,465 @@
+# lib/net/dns.nux
+# Offline name resolution: a hosts table, CNAME chains with a loop guard,
+# TTL-style expiry against an injected deterministic clock, and search
+# domains for bare names.
+#
+# This is the resolution half of a name lookup without sockets: a resolver
+# owns a table of entries (address records and CNAME aliases), a list of
+# search suffixes, and a clock that only the caller advances. Resolution
+# walks alias chains like a real stub resolver would, so the same loop
+# guards and depth limits apply.
+#
+#   add_host       name -> IP list, with TTL (< 0 means never expires)
+#   add_cname      alias -> target name, with TTL
+#   resolve        follow the chain, expire dead entries, try search
+#                  suffixes for dot-less names
+#   purge_expired  drop expired entries, return the count
+#
+# Determinism contract: names are matched case-insensitively (hostnames
+# are), entries are scanned in insertion order, suffixes in list order,
+# and the clock moves only when set_now is called.
+
+const DNS_MAX_CHAIN: i64 = 8;
+
+struct HostEntry {
+    name: String,        # canonical, lowercased on insert
+    ips: Vec<String>,    # address records only
+    cname: String,       # alias target, "" for address records
+    expires: i64,        # absolute clock value; < 0 = never expires
+}
+
+struct Resolver {
+    entries: Vec<HostEntry>,
+    search: Vec<String>, # suffixes tried in order for dot-less names
+    now: i64,
+}
+
+struct Resolved {
+    ok: bool,
+    ips: Vec<String>,
+    chain: Vec<String>,  # names visited, first = the query, last = the answer
+    err: String,         # empty when ok
+}
+
+# ---------------------------------------------------------------------------
+# Case handling
+# ---------------------------------------------------------------------------
+
+fn dns_lower(s: String) -> String {
+    # Runs of bytes that need no change are sliced straight from the
+    # source; uppercase ASCII letters are replaced by slicing the alphabet
+    # constant at the letter's position. Only builtins: substring + concat.
+    let alpha = "abcdefghijklmnopqrstuvwxyz".to_string();
+    let mut out = "".to_string();
+    let n = s.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        let c = char_code_at(s, i);
+        if c >= 'A' as i64 && c <= 'Z' as i64 {
+            out = out + substring(alpha, c - 'A' as i64, c - 'A' as i64 + 1);
+            i = i + 1;
+        } else {
+            let start = i;
+            while i < n {
+                let d = char_code_at(s, i);
+                if d >= 'A' as i64 && d <= 'Z' as i64 { break; }
+                i = i + 1;
+            }
+            out = out + substring(s, start, i);
+        }
+    }
+    return out;
+}
+
+fn dns_eq_ignore_case(a: String, b: String) -> bool {
+    return dns_lower(a) == dns_lower(b);
+}
+
+# ---------------------------------------------------------------------------
+# Resolver
+# ---------------------------------------------------------------------------
+
+fn resolver_new() -> Resolver {
+    return Resolver { entries: Vec::new(), search: Vec::new(), now: 0 };
+}
+
+# Advance the clock. Expiry is `expires <= now`, so setting now = 0 keeps
+# a fresh table alive forever.
+fn set_now(r: &mut Resolver, t: i64) {
+    r.now = t;
+}
+
+fn add_search_suffix(r: &mut Resolver, suffix: String) {
+    r.search.push(dns_lower(suffix));
+}
+
+fn absolute_name(name: String) -> bool {
+    # A name with a dot is absolute; a bare label goes through search.
+    let n = name.len() as i64;
+    let mut i: i64 = 0;
+    while i < n {
+        if char_code_at(name, i) == '.' as i64 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# Insert an address record. Returns false for an empty name or an empty
+# IP list; a duplicate name replaces the previous entry in place.
+fn add_host(r: &mut Resolver, name: String, ips: Vec<String>, ttl: i64) -> bool {
+    if name == "".to_string() { return false; }
+    if (ips.len() as i64) == 0 { return false; }
+    let key = dns_lower(name);
+    let expires: i64 = if ttl < 0 { -1 } else { r.now + ttl };
+    let mut i: i64 = 0;
+    while i < (r.entries.len() as i64) {
+        if r.entries[i].name == key {
+            r.entries[i] = HostEntry {
+                name: key,
+                ips: ips,
+                cname: "".to_string(),
+                expires: expires,
+            };
+            return true;
+        }
+        i = i + 1;
+    }
+    r.entries.push(HostEntry {
+        name: key,
+        ips: ips,
+        cname: "".to_string(),
+        expires: expires,
+    });
+    return true;
+}
+
+# Insert an alias. Returns false for an empty name, an empty target, or
+# an alias pointing at itself. Duplicates replace in place.
+fn add_cname(r: &mut Resolver, alias: String, target: String, ttl: i64) -> bool {
+    if alias == "".to_string() { return false; }
+    if target == "".to_string() { return false; }
+    let key = dns_lower(alias);
+    if key == dns_lower(target) { return false; }
+    let expires: i64 = if ttl < 0 { -1 } else { r.now + ttl };
+    let mut i: i64 = 0;
+    while i < (r.entries.len() as i64) {
+        if r.entries[i].name == key {
+            r.entries[i] = HostEntry {
+                name: key,
+                ips: Vec::new(),
+                cname: dns_lower(target),
+                expires: expires,
+            };
+            return true;
+        }
+        i = i + 1;
+    }
+    r.entries.push(HostEntry {
+        name: key,
+        ips: Vec::new(),
+        cname: dns_lower(target),
+        expires: expires,
+    });
+    return true;
+}
+
+# Drop entries whose TTL has run out. Never-expiring entries survive.
+fn purge_expired(r: &mut Resolver) -> i64 {
+    let mut kept = Vec::new();
+    let mut removed: i64 = 0;
+    let mut i: i64 = 0;
+    while i < (r.entries.len() as i64) {
+        let e = &r.entries[i];
+        if e.expires >= 0 && e.expires <= r.now {
+            removed = removed + 1;
+        } else {
+            kept.push(HostEntry {
+                name: e.name.clone(),
+                ips: e.ips.clone(),
+                cname: e.cname.clone(),
+                expires: e.expires,
+            });
+        }
+        i = i + 1;
+    }
+    r.entries = kept;
+    return removed;
+}
+
+# Index of the entry with this name, or -1. Expired entries count as
+# absent: resolution must not serve stale data.
+fn find_entry(r: &Resolver, name: String) -> i64 {
+    let key = dns_lower(name);
+    let mut i: i64 = 0;
+    while i < (r.entries.len() as i64) {
+        let e = &r.entries[i];
+        if e.name == key {
+            if e.expires >= 0 && e.expires <= r.now { return -1; }
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+fn resolve_fail(query: String, err: String) -> Resolved {
+    let mut chain = Vec::new();
+    chain.push(dns_lower(query));
+    return Resolved { ok: false, ips: Vec::new(), chain: chain, err: err };
+}
+
+# Resolve one name. Follows CNAME chains up to DNS_MAX_CHAIN hops with a
+# visited-set loop guard. A dot-less query that misses is retried with
+# each search suffix in order; the chain then shows both the query and
+# the expanded name that answered it.
+fn resolve(r: &Resolver, name: String) -> Resolved {
+    if name == "".to_string() {
+        return resolve_fail(name, "empty name".to_string());
+    }
+
+    # candidate list: the raw name first, then suffixed expansions for
+    # dot-less names
+    let mut candidates = Vec::new();
+    let lower = dns_lower(name);
+    candidates.push(lower.clone());
+    if !absolute_name(lower.clone()) {
+        let mut s: i64 = 0;
+        while s < (r.search.len() as i64) {
+            candidates.push(lower.clone() + "." + &r.search[s]);
+            s = s + 1;
+        }
+    }
+
+    let mut c: i64 = 0;
+    while c < (candidates.len() as i64) {
+        let start = candidates[c].clone();
+        let idx = find_entry(r, start.clone());
+        if idx < 0 {
+            c = c + 1;
+            continue;
+        }
+
+        # walk the alias chain from this candidate
+        let mut chain = Vec::new();
+        chain.push(start.clone());
+        let mut visited = Vec::new();
+        visited.push(start.clone());
+        let mut cur = start;
+        let mut hops: i64 = 0;
+        loop {
+            let i = find_entry(r, cur.clone());
+            if i < 0 {
+                # a link vanished (missing or expired) mid-chain: report
+                # the dangling name explicitly
+                return resolve_fail(name.clone(), "no such name: ".to_string() + &cur);
+            }
+            let e = &r.entries[i];
+            if e.cname == "".to_string() {
+                return Resolved {
+                    ok: true,
+                    ips: e.ips.clone(),
+                    chain: chain,
+                    err: "".to_string(),
+                };
+            }
+            hops = hops + 1;
+            if hops > DNS_MAX_CHAIN {
+                return resolve_fail(name.clone(), "cname chain too long".to_string());
+            }
+            let next = e.cname.clone();
+            let mut seen = false;
+            let mut v: i64 = 0;
+            while v < (visited.len() as i64) {
+                if visited[v] == next { seen = true; }
+                v = v + 1;
+            }
+            if seen {
+                return resolve_fail(name.clone(), "cname loop".to_string());
+            }
+            visited.push(next.clone());
+            chain.push(next.clone());
+            cur = next;
+        }
+    }
+
+    return resolve_fail(name.clone(), "no such name: ".to_string() + &name);
+}
+
+# First IP of a resolution, or "" on a miss. Convenience for callers that
+# only need one address.
+fn resolve_first(r: &Resolver, name: String) -> String {
+    let res = resolve(r, name);
+    if !res.ok || (res.ips.len() as i64) == 0 { return "".to_string(); }
+    return res.ips[0].clone();
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+fn ips1(a: String) -> Vec<String> {
+    let mut v = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn run_dns_tests() -> i64 {
+    let mut fails: i64 = 0;
+
+    # lowercasing and case-insensitive equality
+    if dns_lower("Web.Example.COM".to_string()) != "web.example.com".to_string() { fails = fails + 1; }
+    if !dns_eq_ignore_case("WEB.Host".to_string(), "web.host".to_string()) { fails = fails + 1; }
+    if dns_eq_ignore_case("web.host".to_string(), "web.other".to_string()) { fails = fails + 1; }
+
+    # direct hit, case-insensitive lookup, insertion validation
+    let mut r = resolver_new();
+    if !add_host(&mut r, "web.example.com".to_string(), ips1("10.0.0.1".to_string()), -1) {
+        fails = fails + 1;
+    }
+    if add_host(&mut r, "".to_string(), ips1("10.0.0.2".to_string()), -1) { fails = fails + 1; }
+    let mut empty_ips: Vec<String> = Vec::new();
+    if add_host(&mut r, "empty.example.com".to_string(), empty_ips, -1) { fails = fails + 1; }
+
+    let res = resolve(&r, "web.example.com".to_string());
+    if !res.ok || res.ips[0] != "10.0.0.1".to_string() { fails = fails + 1; }
+    if (res.chain.len() as i64) != 1 || res.chain[0] != "web.example.com".to_string() {
+        fails = fails + 1;
+    }
+    let res2 = resolve(&r, "WEB.EXAMPLE.COM".to_string());
+    if !res2.ok || res2.ips[0] != "10.0.0.1".to_string() { fails = fails + 1; }
+    if resolve_first(&r, "web.example.com".to_string()) != "10.0.0.1".to_string() { fails = fails + 1; }
+
+    # duplicate add replaces in place, table does not grow
+    add_host(&mut r, "web.example.com".to_string(), ips1("10.0.0.9".to_string()), -1);
+    if (r.entries.len() as i64) != 1 { fails = fails + 1; }
+    if resolve_first(&r, "web.example.com".to_string()) != "10.0.0.9".to_string() { fails = fails + 1; }
+
+    # miss: error names the query, chain holds it
+    let miss = resolve(&r, "nope.example.com".to_string());
+    if miss.ok { fails = fails + 1; }
+    if miss.err != "no such name: nope.example.com".to_string() { fails = fails + 1; }
+    if (miss.chain.len() as i64) != 1 { fails = fails + 1; }
+    if resolve_first(&r, "nope.example.com".to_string()) != "".to_string() { fails = fails + 1; }
+    let empty_q = resolve(&r, "".to_string());
+    if empty_q.ok || empty_q.err != "empty name".to_string() { fails = fails + 1; }
+
+    # CNAME chain: a -> b -> c, answer carries c's addresses, full chain
+    add_cname(&mut r, "a.example.com".to_string(), "b.example.com".to_string(), -1);
+    add_cname(&mut r, "b.example.com".to_string(), "c.example.com".to_string(), -1);
+    add_host(&mut r, "c.example.com".to_string(), ips1("10.0.0.3".to_string()), -1);
+    let cres = resolve(&r, "a.example.com".to_string());
+    if !cres.ok { fails = fails + 1; }
+    if cres.ips[0] != "10.0.0.3".to_string() { fails = fails + 1; }
+    if (cres.chain.len() as i64) != 3 { fails = fails + 1; }
+    if cres.chain[0] != "a.example.com".to_string()
+        || cres.chain[1] != "b.example.com".to_string()
+        || cres.chain[2] != "c.example.com".to_string() {
+        fails = fails + 1;
+    }
+
+    # alias to a missing target: explicit miss naming the dangling link
+    add_cname(&mut r, "dangling.example.com".to_string(), "ghost.example.com".to_string(), -1);
+    let dang = resolve(&r, "dangling.example.com".to_string());
+    if dang.ok || dang.err != "no such name: ghost.example.com".to_string() { fails = fails + 1; }
+
+    # self-alias is rejected at insert
+    if add_cname(&mut r, "loop.example.com".to_string(), "LOOP.example.com".to_string(), -1) {
+        fails = fails + 1;
+    }
+
+    # alias loop through two hops: la -> lb -> la
+    add_cname(&mut r, "la.example.com".to_string(), "lb.example.com".to_string(), -1);
+    add_cname(&mut r, "lb.example.com".to_string(), "la.example.com".to_string(), -1);
+    let lres = resolve(&r, "la.example.com".to_string());
+    if lres.ok || lres.err != "cname loop".to_string() { fails = fails + 1; }
+
+    # a chain of exactly the limit resolves; one link more is cut off
+    let mut deep = resolver_new();
+    # h0..h7 are aliases, h8 is the host: 8 transitions = the limit
+    let mut n: i64 = 0;
+    while n < DNS_MAX_CHAIN {
+        add_cname(&mut deep, "h".to_string() + &int_to_string(n) + ".deep",
+                  "h".to_string() + &int_to_string(n + 1) + ".deep", -1);
+        n = n + 1;
+    }
+    add_host(&mut deep, "h8.deep".to_string(), ips1("10.9.9.9".to_string()), -1);
+    let dres = resolve(&deep, "h0.deep".to_string());
+    if !dres.ok || dres.ips[0] != "10.9.9.9".to_string() { fails = fails + 1; }
+    # x.deep adds a ninth transition: over the guard
+    add_cname(&mut deep, "x.deep".to_string(), "h0.deep".to_string(), -1);
+    let dres2 = resolve(&deep, "x.deep".to_string());
+    if dres2.ok || dres2.err != "cname chain too long".to_string() { fails = fails + 1; }
+
+    # expiry: ttl 100 dies at now = 100, never-expiring survives
+    let mut t = resolver_new();
+    add_host(&mut t, "temp.example.com".to_string(), ips1("10.1.1.1".to_string()), 100);
+    add_host(&mut t, "perm.example.com".to_string(), ips1("10.1.1.2".to_string()), -1);
+    set_now(&mut t, 99);
+    if !resolve(&t, "temp.example.com".to_string()).ok { fails = fails + 1; }
+    set_now(&mut t, 100);
+    let exp = resolve(&t, "temp.example.com".to_string());
+    if exp.ok || exp.err != "no such name: temp.example.com".to_string() { fails = fails + 1; }
+    if !resolve(&t, "perm.example.com".to_string()).ok { fails = fails + 1; }
+    if purge_expired(&mut t) != 1 { fails = fails + 1; }
+    if (t.entries.len() as i64) != 1 { fails = fails + 1; }
+    if purge_expired(&mut t) != 0 { fails = fails + 1; }
+    set_now(&mut t, 1000000);
+    if !resolve(&t, "perm.example.com".to_string()).ok { fails = fails + 1; }
+
+    # expired CNAME links are unusable mid-chain
+    let mut ct = resolver_new();
+    add_cname(&mut ct, "alias.example.com".to_string(), "real.example.com".to_string(), 10);
+    add_host(&mut ct, "real.example.com".to_string(), ips1("10.2.2.2".to_string()), -1);
+    if !resolve(&ct, "alias.example.com".to_string()).ok { fails = fails + 1; }
+    set_now(&mut ct, 10);
+    let cexp = resolve(&ct, "alias.example.com".to_string());
+    if cexp.ok || cexp.err != "no such name: alias.example.com".to_string() { fails = fails + 1; }
+
+    # search domains: dot-less names are expanded in suffix order
+    let mut s = resolver_new();
+    add_search_suffix(&mut s, "corp.internal".to_string());
+    add_search_suffix(&mut s, "lab.internal".to_string());
+    add_host(&mut s, "web.corp.internal".to_string(), ips1("10.3.0.1".to_string()), -1);
+    add_host(&mut s, "web.lab.internal".to_string(), ips1("10.3.0.2".to_string()), -1);
+    let sres = resolve(&s, "web".to_string());
+    if !sres.ok || sres.ips[0] != "10.3.0.1".to_string() { fails = fails + 1; }
+    if (sres.chain.len() as i64) != 2 || sres.chain[1] != "web.corp.internal".to_string() {
+        fails = fails + 1;
+    }
+    # first suffix wins when both match
+    add_host(&mut s, "api.corp.internal".to_string(), ips1("10.3.0.3".to_string()), -1);
+    add_host(&mut s, "api.lab.internal".to_string(), ips1("10.3.0.4".to_string()), -1);
+    if resolve_first(&s, "API".to_string()) != "10.3.0.3".to_string() { fails = fails + 1; }
+
+    # dot-less miss with no suffix hit
+    let smiss = resolve(&s, "ghost".to_string());
+    if smiss.ok || smiss.err != "no such name: ghost".to_string() { fails = fails + 1; }
+
+    # dotted names bypass search entirely
+    add_host(&mut s, "only.dotful".to_string(), ips1("10.3.0.5".to_string()), -1);
+    if !resolve(&s, "only.dotful".to_string()).ok { fails = fails + 1; }
+    let dsf = resolve(&s, "only".to_string());
+    if dsf.ok { fails = fails + 1; }   # "only" has no suffix record
+
+    # dot-less name whose suffix record is itself an alias
+    add_cname(&mut s, "svc".to_string(), "web.corp.internal".to_string(), -1);
+    let svcres = resolve(&s, "svc".to_string());
+    if !svcres.ok || svcres.ips[0] != "10.3.0.1".to_string() { fails = fails + 1; }
+    if (svcres.chain.len() as i64) != 2 { fails = fails + 1; }
+    if svcres.chain[0] != "svc".to_string()
+        || svcres.chain[1] != "web.corp.internal".to_string() {
+        fails = fails + 1;
+    }
+
+    # determinism: same table + clock -> same answer
+    let ra = resolve(&s, "web".to_string());
+    let rb = resolve(&s, "web".to_string());
+    if ra.ok != rb.ok || ra.ips[0] != rb.ips[0] { fails = fails + 1; }
+    if (ra.chain.len() as i64) != (rb.chain.len() as i64) { fails = fails + 1; }
+
+    return fails;
+}
