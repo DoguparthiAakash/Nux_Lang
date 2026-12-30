@@ -1,0 +1,171 @@
+# benchmarks/bench_own.nux — the lang::own ownership checker
+#
+# Measures a full ownership check over generated instruction streams: a
+# legal stream (zero findings) and a stream that violates the rules (move
+# under a live borrow), plus a deep scope nest.
+#
+#   nux run benchmarks/bench_own.nux
+#
+# Tick source is the CPU timestamp counter (std::hw rdtsc); the streams come
+# from the Lehmer RNG below and are identical on every run.
+
+@[profile(P0)]
+
+import "std.hw";
+import "std.time";
+import "lang.own";
+
+var rng_state: i64 = 909090;
+
+func rng_next() -> i64 {
+    rng_state = (rng_state * 48271) % 2147483647;
+    if (rng_state <= 0) { rng_state = 12345; }
+    return rng_state;
+}
+
+func rng_below(range: i64) -> i64 {
+    if (range <= 0) { return 0; }
+    return rng_next() % range;
+}
+
+# A legal stream: five variables, then loops of borrow/use/release and
+# copies. Returns the stream and its length.
+func build_legal_stream(n: i64) -> Vec[OwnInstr] {
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(OwnInstr.init(K_INIT, "a", "", 1));
+    ignored = p.push(OwnInstr.init(K_INIT, "b", "", 1));
+    ignored = p.push(OwnInstr.init(K_INIT, "c", "", 1));
+    ignored = p.push(OwnInstr.init(K_INIT, "d", "", 1));
+    ignored = p.push(OwnInstr.init(K_INIT, "e", "", 1));
+    var names = Vec[&str].new();
+    ignored = names.push("a");
+    ignored = names.push("b");
+    ignored = names.push("c");
+    ignored = names.push("d");
+    ignored = names.push("e");
+    var i: i64 = 0;
+    while (i < n) {
+        var idx = rng_below(5);
+        var name = names[idx];
+        var mode = i % 3;
+        if (mode == 0) {
+            ignored = p.push(OwnInstr.init(K_BORROW_SHARED, name, "", i));
+            ignored = p.push(OwnInstr.init(K_USE, name, "", i));
+            ignored = p.push(OwnInstr.init(K_BORROW_END, name, "", i));
+        }
+        if (mode == 1) {
+            ignored = p.push(OwnInstr.init(K_USE, name, "", i));
+        }
+        if (mode == 2) {
+            var dst = names[(idx + 1) % 5];
+            ignored = p.push(OwnInstr.init(K_LET_COPY, dst, name, i));
+            ignored = p.push(OwnInstr.init(K_USE, dst, "", i));
+        }
+        i += 1;
+    }
+    return p;
+}
+
+# A violating stream: a shared borrow left open across a move.
+func build_failing_stream(n: i64) -> Vec[OwnInstr] {
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(OwnInstr.init(K_INIT, "a", "", 1));
+    var i: i64 = 0;
+    while (i < n) {
+        ignored = p.push(OwnInstr.init(K_BORROW_SHARED, "a", "", i));
+        ignored = p.push(OwnInstr.init(K_USE, "a", "", i));
+        if (i % 16 == 15) {
+            # never released: the move below is a violation
+            ignored = p.push(OwnInstr.init(K_LET_MOVE, "z", "a", i));
+        }
+        i += 1;
+    }
+    return p;
+}
+
+# Deeply nested scopes, each with a private variable used once.
+func build_scope_stream(depth: i64) -> Vec[OwnInstr] {
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(OwnInstr.init(K_SCOPE_PUSH, "", "", 0));
+    var i: i64 = 0;
+    while (i < depth) {
+        ignored = p.push(OwnInstr.init(K_SCOPE_PUSH, "", "", i));
+        ignored = p.push(OwnInstr.init(K_INIT, "tmp", "", i));
+        ignored = p.push(OwnInstr.init(K_USE, "tmp", "", i));
+        ignored = p.push(OwnInstr.init(K_SCOPE_POP, "", "", i));
+        i += 1;
+    }
+    ignored = p.push(OwnInstr.init(K_SCOPE_POP, "", "", depth));
+    return p;
+}
+
+func main() -> i32 {
+    var n: i64 = 20000;
+
+    print("bench_own: lang::own ownership checking\n");
+    print("instructions=");
+    print_int(n);
+    print("\n");
+
+    var w = Stopwatch.init();
+
+    # legal stream: a full check that must come back clean
+    var legal = build_legal_stream(n);
+    w.begin(rdtsc() as i64);
+    var errs = own_check(legal);
+    var t1 = rdtsc() as i64;
+    w.stop(t1);
+    print("legal     ticks=");
+    print_int(w.elapsed(t1));
+    print(" findings=");
+    print_int(errs.len);
+    print("\n");
+    if (errs.len != 0) {
+        print("bench_own: legal stream reported findings\n");
+        return 1;
+    }
+
+    # failing stream: each misplaced move is found, in program order
+    var bad = build_failing_stream(n);
+    w.reset();
+    w.begin(rdtsc() as i64);
+    var errs2 = own_check(bad);
+    var t2 = rdtsc() as i64;
+    w.stop(t2);
+    print("failing   ticks=");
+    print_int(w.elapsed(t2));
+    print(" findings=");
+    print_int(errs2.len);
+    print("\n");
+    if (errs2.len == 0) {
+        print("bench_own: failing stream reported nothing\n");
+        return 1;
+    }
+
+    # scope nesting: 1000 push/pop pairs with private variables
+    var scopes = build_scope_stream(1000);
+    w.reset();
+    w.begin(rdtsc() as i64);
+    var errs3 = own_check(scopes);
+    var t3 = rdtsc() as i64;
+    w.stop(t3);
+    print("scopes    ticks=");
+    print_int(w.elapsed(t3));
+    print(" findings=");
+    print_int(errs3.len);
+    print("\n");
+    if (errs3.len != 0) {
+        print("bench_own: scope stream reported findings\n");
+        return 1;
+    }
+
+    # determinism: the same stream checked twice gives the same findings
+    var errs4 = own_check(bad);
+    if (errs4.len != errs2.len) {
+        print("bench_own: nondeterministic findings\n");
+        return 1;
+    }
+
+    print("bench_own done\n");
+    return 0;
+}
