@@ -1,0 +1,979 @@
+# lib/os/win.nux — Windows resources as a testable model
+#
+# Windows exposes a family of resources other systems do not have: a
+# configuration registry laid out as five predefined hives, resources
+# embedded in PE images (icons, version blocks, manifests), services under
+# the service control manager, and an event log with fixed levels. This
+# module models each of them in pure Nux, with the same rules and the same
+# refusals the real resource has, so that programs against Windows
+# resources can be written, checked and tested without a Windows machine
+# and without any FFI in the test loop.
+#
+#   registry    five roots (HKCR, HKCU, HKLM, HKU, HKCC); keys live in a
+#               flat parent-indexed table and values in a flat table
+#               keyed by owner index, so no structure points at its own
+#               type; values are typed (SZ, DWORD, QWORD, BINARY),
+#               setting an existing name overwrites it, deleting only
+#               works on an empty non-root key, and deletes are
+#               tombstones so every outstanding index stays valid
+#   pe          named resources by (type, name, language) with the real
+#               RT_* type numbers; duplicates, unknown standard types and
+#               negative sizes are refused
+#   services    install / start / stop with the control manager's pending
+#               states advanced by ticks; disable and uninstall demand
+#               the stopped state
+#   events      a fixed-capacity ring with the three classic levels,
+#               evict-oldest on overflow, drop accounting, level floor,
+#               and a zero-capacity log that counts drops without ever
+#               dividing by zero
+#
+# Separator note: the canonical registry separator is the backslash. The
+# Nux lexer keeps string bytes verbatim and no literal carries exactly one
+# backslash byte, so the one-byte separator is built at runtime by slicing
+# a two-byte literal (see reg_sep). Paths written in source like
+# "HKLM\Software\Nux" carry the single backslash bytes just as written.
+#
+# Everything is deterministic: same calls, same hive, same answers.
+
+const RV_SZ: i64 = 1;
+const RV_DWORD: i64 = 2;
+const RV_QWORD: i64 = 3;
+const RV_BINARY: i64 = 4;
+
+const RT_CURSOR: i64 = 1;
+const RT_BITMAP: i64 = 2;
+const RT_ICON: i64 = 3;
+const RT_MENU: i64 = 4;
+const RT_DIALOG: i64 = 5;
+const RT_STRING: i64 = 6;
+const RT_ACCELERATOR: i64 = 9;
+const RT_VERSION: i64 = 16;
+const RT_MANIFEST: i64 = 24;
+
+const SVC_BOOT_START: i64 = 0;
+const SVC_SYSTEM_START: i64 = 1;
+const SVC_AUTO_START: i64 = 2;
+const SVC_DEMAND_START: i64 = 3;
+const SVC_DISABLED: i64 = 4;
+
+const SVC_STOPPED: i64 = 1;
+const SVC_START_PENDING: i64 = 2;
+const SVC_RUNNING: i64 = 3;
+const SVC_STOP_PENDING: i64 = 4;
+
+const EVT_ERROR: i64 = 0;
+const EVT_WARNING: i64 = 1;
+const EVT_INFO: i64 = 2;
+const EVT_LEVELS: i64 = 3;
+
+const REG_MAX_PATH: i64 = 260;
+const REG_MAX_COMPONENT: i64 = 255;
+const REG_MAX_VALUE_NAME: i64 = 16383;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# The two-byte literal is raw source: two backslash bytes. Slice it down
+# to the one-byte separator the registry canonically uses.
+var two_backslashes: &str = "\\";
+
+func reg_sep() -> &str {
+    return slice(two_backslashes, 0, 1);
+}
+
+# Split a registry path on the backslash byte (92). A trailing separator
+# yields an empty final component, which callers treat as invalid,
+# matching the real registry parser.
+func split_registry_path(path: &str) -> Vec[&str] {
+    var parts = Vec[&str].new();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) {
+        if (path.byte_at(i) == 92) {
+            var ignored = parts.push(slice(path, start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var ignored_tail = parts.push(slice(path, start, path.len));
+    return parts;
+}
+
+func root_name(id: i64) -> &str {
+    if (id == 0) { return "HKCR"; }
+    if (id == 1) { return "HKCU"; }
+    if (id == 2) { return "HKLM"; }
+    if (id == 3) { return "HKU"; }
+    if (id == 4) { return "HKCC"; }
+    return "";
+}
+
+func root_from_name(name: &str) -> i64 {
+    if (name == "HKCR") { return 0; }
+    if (name == "HKCU") { return 1; }
+    if (name == "HKLM") { return 2; }
+    if (name == "HKU") { return 3; }
+    if (name == "HKCC") { return 4; }
+    return -1;
+}
+
+func value_kind_name(kind: i64) -> &str {
+    if (kind == RV_SZ) { return "REG_SZ"; }
+    if (kind == RV_DWORD) { return "REG_DWORD"; }
+    if (kind == RV_QWORD) { return "REG_QWORD"; }
+    if (kind == RV_BINARY) { return "REG_BINARY"; }
+    return "unknown";
+}
+
+# One key in the hive table. The parent index is -1 for the five roots and
+# -2 for a deleted key. Values live in the hive-level table, matched by
+# owner index, so no class points at its own type.
+class RegKey {
+    var parent: i64;
+    var name: &str;
+
+    func init(parent: i64, name: &str) {
+        return RegKey { parent: parent, name: name };
+    }
+}
+
+# One value in the hive-level value table.
+class RegValue {
+    var key_idx: i64;
+    var name: &str;
+    var kind: i64;
+    var num: i64;
+    var text: &str;
+
+    func init(key_idx: i64, name: &str, kind: i64, num: i64, text: &str) {
+        return RegValue { key_idx: key_idx, name: name, kind: kind, num: num, text: text };
+    }
+}
+
+# One registry hive. Indices 0..4 of the key table are the predefined
+# roots and never move; every later key and value is appended, so an
+# index obtained from open_key stays valid for the life of the hive.
+class RegHive {
+    var keys: Vec[RegKey];
+    var vals: Vec[RegValue];
+
+    func init() {
+        var h = RegHive { keys: Vec[RegKey].new(), vals: Vec[RegValue].new() };
+        var id: i64 = 0;
+        while (id < 5) {
+            var fresh = RegKey.init(-1, root_name(id));
+            var ignored = h.keys.push(fresh);
+            id += 1;
+        }
+        return h;
+    }
+
+    # The live key count: roots plus appended keys, minus tombstones.
+    func key_count() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.keys[i].parent != -2) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    func find_child(parent: i64, name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.keys[i].parent == parent && this.keys[i].name == name) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func add_key(parent: i64, name: &str) -> i64 {
+        var fresh = RegKey.init(parent, name);
+        var ignored = this.keys.push(fresh);
+        return this.keys.len - 1;
+    }
+
+    # Open a key by path, optionally creating intermediate keys. The path
+    # starts at a root name ("HKLM\Software\Vendor"). Returns the key
+    # index, or -1 when the path is malformed, too long, names an unknown
+    # root, or (without create) names a key that does not exist.
+    func open_key(path: &str, create: bool) -> i64 {
+        if (path.len == 0) { return -1; }
+        if (path.len > REG_MAX_PATH) { return -1; }
+        var parts = split_registry_path(path);
+        if (parts.len == 0) { return -1; }
+        var idx = root_from_name(parts[0]);
+        if (idx < 0) { return -1; }
+        var i: i64 = 1;
+        while (i < parts.len) {
+            var part = parts[i];
+            if (part.len == 0) { return -1; }
+            if (part.len > REG_MAX_COMPONENT) { return -1; }
+            var child = this.find_child(idx, part);
+            if (child < 0) {
+                if (create == false) { return -1; }
+                child = this.add_key(idx, part);
+            }
+            idx = child;
+            i += 1;
+        }
+        return idx;
+    }
+
+    # The full canonical path of a key index: root name first, components
+    # joined by the runtime backslash separator. Empty for a tombstone.
+    func full_path(idx: i64) -> &str {
+        if (idx < 0 || idx >= this.keys.len) { return ""; }
+        if (this.keys[idx].parent == -2) { return ""; }
+        var chain = Vec[&str].new();
+        var cur = idx;
+        while (cur >= 0) {
+            var ignored = chain.push(this.keys[cur].name);
+            cur = this.keys[cur].parent;
+        }
+        var out: &str = "";
+        var i: i64 = (chain.len as i64);
+        while (i > 0) {
+            i = i - 1;
+            if (out.len > 0) { out = out + reg_sep(); }
+            out = out + chain[i];
+        }
+        return out;
+    }
+
+    # Number of live children of a key.
+    func child_count(idx: i64) -> i64 {
+        if (idx < 0 || idx >= this.keys.len) { return -1; }
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.keys[i].parent == idx) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # The name of the nth live child, in table order. Empty out of range.
+    func child_name(idx: i64, n: i64) -> &str {
+        if (idx < 0 || idx >= this.keys.len) { return ""; }
+        var seen: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.keys[i].parent == idx) {
+                if (seen == n) { return this.keys[i].name; }
+                seen += 1;
+            }
+            i += 1;
+        }
+        return "";
+    }
+
+    # The live value count of a key.
+    func value_count(idx: i64) -> i64 {
+        if (idx < 0 || idx >= this.keys.len) { return -1; }
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.vals.len) {
+            if (this.vals[i].key_idx == idx && this.vals[i].kind != 0) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # The name of the nth live value of a key, in table order.
+    func value_name(idx: i64, n: i64) -> &str {
+        if (idx < 0 || idx >= this.keys.len) { return ""; }
+        var seen: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.vals.len) {
+            if (this.vals[i].key_idx == idx && this.vals[i].kind != 0) {
+                if (seen == n) { return this.vals[i].name; }
+                seen += 1;
+            }
+            i += 1;
+        }
+        return "";
+    }
+
+    func find_value(idx: i64, name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.vals.len) {
+            if (this.vals[i].key_idx == idx && this.vals[i].kind != 0
+                && this.vals[i].name == name) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # Set one value on an existing key: a known RV_* kind, a non-empty
+    # name within the limit, and the key must already exist. Setting an
+    # existing name overwrites it in place; value order is stable.
+    # Returns 0 or -1.
+    func set_value(path: &str, name: &str, kind: i64, num: i64, text: &str) -> i64 {
+        if (kind < RV_SZ || kind > RV_BINARY) { return -1; }
+        if (name.len == 0 || name.len > REG_MAX_VALUE_NAME) { return -1; }
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return -1; }
+        var existing = this.find_value(idx, name);
+        if (existing >= 0) {
+            this.vals[existing].kind = kind;
+            this.vals[existing].num = num;
+            this.vals[existing].text = text;
+            return 0;
+        }
+        var fresh = RegValue.init(idx, name, kind, num, text);
+        var ignored = this.vals.push(fresh);
+        return 0;
+    }
+
+    func has_value(path: &str, name: &str) -> bool {
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return false; }
+        return this.find_value(idx, name) >= 0;
+    }
+
+    # The numeric value stored under name. -1 when the key or the value
+    # is missing; the stored kinds are unsigned, so -1 is unambiguous.
+    func value_num(path: &str, name: &str) -> i64 {
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return -1; }
+        var v = this.find_value(idx, name);
+        if (v < 0) { return -1; }
+        return this.vals[v].num;
+    }
+
+    func value_text(path: &str, name: &str) -> &str {
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return ""; }
+        var v = this.find_value(idx, name);
+        if (v < 0) { return ""; }
+        return this.vals[v].text;
+    }
+
+    func value_kind(path: &str, name: &str) -> i64 {
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return -1; }
+        var v = this.find_value(idx, name);
+        if (v < 0) { return -1; }
+        return this.vals[v].kind;
+    }
+
+    # Delete one value: a tombstone, so other value indices never shift.
+    # Returns 0, or -1 when the key or the value is missing.
+    func delete_value(path: &str, name: &str) -> i64 {
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return -1; }
+        var v = this.find_value(idx, name);
+        if (v < 0) { return -1; }
+        this.vals[v].name = "";
+        this.vals[v].kind = 0;
+        this.vals[v].num = 0;
+        this.vals[v].text = "";
+        return 0;
+    }
+
+    # Delete a key. Only an empty, non-root key can be deleted; the slot
+    # becomes a tombstone so every outstanding index stays valid and the
+    # key's values are tombstoned with it.
+    func delete_key(path: &str) -> i64 {
+        var idx = this.open_key(path, false);
+        if (idx < 0) { return -1; }
+        if (this.keys[idx].parent < 0) { return -1; }
+        if (this.child_count(idx) > 0) { return -1; }
+        this.keys[idx].parent = -2;
+        var i: i64 = 0;
+        while (i < this.vals.len) {
+            if (this.vals[i].key_idx == idx) {
+                this.vals[i].name = "";
+                this.vals[i].kind = 0;
+                this.vals[i].num = 0;
+                this.vals[i].text = "";
+            }
+            i += 1;
+        }
+        return 0;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# PE image resources
+# ---------------------------------------------------------------------------
+
+# Is rtype a resource type this model accepts? The standard types below
+# RT_MANIFEST must be one of the named constants; values above it are
+# custom types and are allowed, because applications define their own.
+func resource_type_known(t: i64) -> bool {
+    if (t == RT_CURSOR) { return true; }
+    if (t == RT_BITMAP) { return true; }
+    if (t == RT_ICON) { return true; }
+    if (t == RT_MENU) { return true; }
+    if (t == RT_DIALOG) { return true; }
+    if (t == RT_STRING) { return true; }
+    if (t == RT_ACCELERATOR) { return true; }
+    if (t == RT_VERSION) { return true; }
+    if (t == RT_MANIFEST) { return true; }
+    if (t > RT_MANIFEST) { return true; }
+    return false;
+}
+
+func resource_type_name(t: i64) -> &str {
+    if (t == RT_CURSOR) { return "RT_CURSOR"; }
+    if (t == RT_BITMAP) { return "RT_BITMAP"; }
+    if (t == RT_ICON) { return "RT_ICON"; }
+    if (t == RT_MENU) { return "RT_MENU"; }
+    if (t == RT_DIALOG) { return "RT_DIALOG"; }
+    if (t == RT_STRING) { return "RT_STRING"; }
+    if (t == RT_ACCELERATOR) { return "RT_ACCELERATOR"; }
+    if (t == RT_VERSION) { return "RT_VERSION"; }
+    if (t == RT_MANIFEST) { return "RT_MANIFEST"; }
+    return "RT_CUSTOM";
+}
+
+class PeResource {
+    var rtype: i64;
+    var name: &str;
+    var lang: i64;
+    var size: i64;
+
+    func init(rtype: i64, name: &str, lang: i64, size: i64) {
+        return PeResource { rtype: rtype, name: name, lang: lang, size: size };
+    }
+}
+
+class PeResources {
+    var items: Vec[PeResource];
+
+    func init() {
+        return PeResources { items: Vec[PeResource].new() };
+    }
+
+    # Add one resource: a known type, a non-empty name within 64 bytes,
+    # a non-negative size, and the (type, name, language) triple unique.
+    # Returns the item index or -1.
+    func add(rtype: i64, name: &str, lang: i64, size: i64) -> i64 {
+        if (resource_type_known(rtype) == false) { return -1; }
+        if (name.len == 0 || name.len > 64) { return -1; }
+        if (size < 0) { return -1; }
+        var i: i64 = 0;
+        while (i < this.items.len) {
+            if (this.items[i].rtype == rtype && this.items[i].name == name
+                && this.items[i].lang == lang) {
+                return -1;
+            }
+            i += 1;
+        }
+        var fresh = PeResource.init(rtype, name, lang, size);
+        var ignored = this.items.push(fresh);
+        return this.items.len - 1;
+    }
+
+    # First item with this type and name in any language, or -1.
+    func find(rtype: i64, name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.items.len) {
+            if (this.items[i].rtype == rtype && this.items[i].name == name) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func count_type(rtype: i64) -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.items.len) {
+            if (this.items[i].rtype == rtype) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    func total_bytes() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.items.len) {
+            n += this.items[i].size;
+            i += 1;
+        }
+        return n;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Services under the service control manager
+# ---------------------------------------------------------------------------
+
+func service_state_name(state: i64) -> &str {
+    if (state == SVC_STOPPED) { return "STOPPED"; }
+    if (state == SVC_START_PENDING) { return "START_PENDING"; }
+    if (state == SVC_RUNNING) { return "RUNNING"; }
+    if (state == SVC_STOP_PENDING) { return "STOP_PENDING"; }
+    return "UNKNOWN";
+}
+
+func start_type_name(t: i64) -> &str {
+    if (t == SVC_BOOT_START) { return "BOOT_START"; }
+    if (t == SVC_SYSTEM_START) { return "SYSTEM_START"; }
+    if (t == SVC_AUTO_START) { return "AUTO_START"; }
+    if (t == SVC_DEMAND_START) { return "DEMAND_START"; }
+    if (t == SVC_DISABLED) { return "DISABLED"; }
+    return "UNKNOWN";
+}
+
+class WinService {
+    var name: &str;
+    var display: &str;
+    var start_type: i64;
+    var state: i64;
+
+    func init(name: &str, display: &str, start_type: i64) {
+        return WinService { name: name, display: display, start_type: start_type,
+                            state: SVC_STOPPED };
+    }
+}
+
+# The service table. Transitions follow the control manager: start moves
+# STOPPED to START_PENDING and nothing else; the pending states are
+# advanced by tick calls; disable and uninstall demand the stopped state.
+# Uninstall tombstones the record, so installed order never shifts.
+class ServiceTable {
+    var services: Vec[WinService];
+
+    func init() {
+        return ServiceTable { services: Vec[WinService].new() };
+    }
+
+    func find(name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.services.len) {
+            if (this.services[i].name == name) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # Install a service. Refuses an empty name, an unknown start type,
+    # and a name that is already installed. Returns 0 or -1.
+    func install(name: &str, display: &str, start_type: i64) -> i64 {
+        if (name.len == 0 || name.len > 64) { return -1; }
+        if (start_type < SVC_BOOT_START || start_type > SVC_DISABLED) { return -1; }
+        if (this.find(name) >= 0) { return -1; }
+        var fresh = WinService.init(name, display, start_type);
+        var ignored = this.services.push(fresh);
+        return 0;
+    }
+
+    func uninstall(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].state != SVC_STOPPED) { return -1; }
+        this.services[idx].name = "";
+        this.services[idx].display = "";
+        return 0;
+    }
+
+    func request_start(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].start_type == SVC_DISABLED) { return -1; }
+        if (this.services[idx].state != SVC_STOPPED) { return -1; }
+        this.services[idx].state = SVC_START_PENDING;
+        return 0;
+    }
+
+    func tick_start(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].state != SVC_START_PENDING) { return -1; }
+        this.services[idx].state = SVC_RUNNING;
+        return 0;
+    }
+
+    func request_stop(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].state != SVC_RUNNING) { return -1; }
+        this.services[idx].state = SVC_STOP_PENDING;
+        return 0;
+    }
+
+    func tick_stop(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].state != SVC_STOP_PENDING) { return -1; }
+        this.services[idx].state = SVC_STOPPED;
+        return 0;
+    }
+
+    # Disable a service. Only a stopped service can be disabled; a
+    # disabled service refuses every start.
+    func disable(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].state != SVC_STOPPED) { return -1; }
+        this.services[idx].start_type = SVC_DISABLED;
+        return 0;
+    }
+
+    func is_running(name: &str) -> bool {
+        var idx = this.find(name);
+        if (idx < 0) { return false; }
+        return this.services[idx].state == SVC_RUNNING;
+    }
+
+    func running_count() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.services.len) {
+            if (this.services[i].name.len > 0 && this.services[i].state == SVC_RUNNING) {
+                n += 1;
+            }
+            i += 1;
+        }
+        return n;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The event log
+# ---------------------------------------------------------------------------
+
+func event_level_name(level: i64) -> &str {
+    if (level == EVT_ERROR) { return "Error"; }
+    if (level == EVT_WARNING) { return "Warning"; }
+    if (level == EVT_INFO) { return "Information"; }
+    return "Unknown";
+}
+
+class EventRec {
+    var source: &str;
+    var level: i64;
+    var code: i64;
+    var seq: i64;
+
+    func init(source: &str, level: i64, code: i64, seq: i64) {
+        return EventRec { source: source, level: level, code: code, seq: seq };
+    }
+}
+
+# A fixed-capacity event log ring. Records at or above the floor are
+# kept; a full ring evicts the oldest record and counts the drop; the
+# slots are written field-wise, in place. A zero-capacity log keeps
+# nothing and counts every record as dropped.
+class EventLog {
+    var slots: Vec[EventRec];
+    var cap: i64;
+    var head: i64;
+    var size: i64;
+    var dropped: i64;
+    var next_seq: i64;
+    var min_level: i64;
+
+    func init(capacity: i64, min_level: i64) {
+        var c = capacity;
+        if (c < 0) { c = 0; }
+        var log = EventLog { slots: Vec[EventRec].new(), cap: c, head: 0, size: 0,
+                             dropped: 0, next_seq: 0, min_level: min_level };
+        var i: i64 = 0;
+        while (i < c) {
+            var fresh = EventRec.init("", EVT_INFO, 0, -1);
+            var ignored = log.slots.push(fresh);
+            i += 1;
+        }
+        return log;
+    }
+
+    func write(source: &str, level: i64, code: i64) -> bool {
+        if (level < EVT_ERROR || level > EVT_INFO) { return false; }
+        if (level < this.min_level) { return false; }
+        if (this.cap == 0) {
+            this.dropped += 1;
+            return false;
+        }
+        if (this.size == this.cap) {
+            this.head = (this.head + 1) % this.cap;
+            this.size = this.size - 1;
+            this.dropped += 1;
+        }
+        var tail = (this.head + this.size) % this.cap;
+        this.slots[tail].source = source;
+        this.slots[tail].level = level;
+        this.slots[tail].code = code;
+        this.slots[tail].seq = this.next_seq;
+        this.next_seq += 1;
+        this.size += 1;
+        return true;
+    }
+
+    func count() -> i64 {
+        return this.size;
+    }
+
+    func count_level(level: i64) -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.size) {
+            var idx = (this.head + i) % this.cap;
+            if (this.slots[idx].level == level) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # The nth record, oldest first, by field. Empty or -1 out of range.
+    func record_source(i: i64) -> &str {
+        if (i < 0 || i >= this.size) { return ""; }
+        return this.slots[(this.head + i) % this.cap].source;
+    }
+
+    func record_level(i: i64) -> i64 {
+        if (i < 0 || i >= this.size) { return -1; }
+        return this.slots[(this.head + i) % this.cap].level;
+    }
+
+    func record_code(i: i64) -> i64 {
+        if (i < 0 || i >= this.size) { return -1; }
+        return this.slots[(this.head + i) % this.cap].code;
+    }
+
+    func record_seq(i: i64) -> i64 {
+        if (i < 0 || i >= this.size) { return -1; }
+        return this.slots[(this.head + i) % this.cap].seq;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests. Each returns a count of failed assertions; 0 is a pass.
+# ---------------------------------------------------------------------------
+
+func test_registry_basics() -> i64 {
+    var fails: i64 = 0;
+    var h = RegHive.init();
+    if (h.key_count() != 5) { fails += 1; }
+
+    if (h.open_key("HKLM\Software\Nux", true) < 0) { fails += 1; }
+    if (h.open_key("HKLM\Software\Nux", false) < 0) { fails += 1; }
+    if (h.open_key("HKLM\Software\Absent", false) != -1) { fails += 1; }
+
+    if (h.set_value("HKLM\Software\Nux", "Version", RV_SZ, 0, "1.0.0") != 0) { fails += 1; }
+    if (h.set_value("HKLM\Software\Nux", "Bitness", RV_DWORD, 64, "") != 0) { fails += 1; }
+    if (h.value_text("HKLM\Software\Nux", "Version") != "1.0.0") { fails += 1; }
+    if (h.value_num("HKLM\Software\Nux", "Bitness") != 64) { fails += 1; }
+    if (h.value_kind("HKLM\Software\Nux", "Bitness") != RV_DWORD) { fails += 1; }
+    if (h.has_value("HKLM\Software\Nux", "Missing") == true) { fails += 1; }
+    if (h.value_num("HKLM\Software\Nux", "Missing") != -1) { fails += 1; }
+
+    if (h.set_value("HKLM\Software\Nux", "Version", RV_SZ, 0, "1.1.0") != 0) { fails += 1; }
+    if (h.value_count(h.open_key("HKLM\Software\Nux", false)) != 2) { fails += 1; }
+    if (h.value_text("HKLM\Software\Nux", "Version") != "1.1.0") { fails += 1; }
+
+    if (h.set_value("HKLM\Absent\Deep", "V", RV_SZ, 0, "") != -1) { fails += 1; }
+    if (h.set_value("HKLM\Software\Nux", "", RV_SZ, 0, "x") != -1) { fails += 1; }
+    if (h.set_value("HKLM\Software\Nux", "Bad", 7, 0, "") != -1) { fails += 1; }
+    if (value_kind_name(RV_DWORD) != "REG_DWORD") { fails += 1; }
+    return fails;
+}
+
+func test_registry_structure() -> i64 {
+    var fails: i64 = 0;
+    var h = RegHive.init();
+
+    var deep = h.open_key("HKCU\Software\Vendor\App\Cache", true);
+    if (deep < 0) { fails += 1; }
+    if (h.full_path(deep) != "HKCU\Software\Vendor\App\Cache") { fails += 1; }
+    var vendor = h.open_key("HKCU\Software\Vendor", false);
+    if (vendor < 0) { fails += 1; }
+    if (h.child_count(vendor) != 1) { fails += 1; }
+    if (h.child_name(vendor, 0) != "App") { fails += 1; }
+    if (h.child_name(vendor, 1) != "") { fails += 1; }
+    if (h.child_count(-1) != -1) { fails += 1; }
+    if (h.full_path(-1) != "") { fails += 1; }
+
+    if (h.delete_key("HKCU\Software\Vendor\App\Cache") != 0) { fails += 1; }
+    if (h.open_key("HKCU\Software\Vendor\App\Cache", false) != -1) { fails += 1; }
+    if (h.open_key("HKCU\Software\Vendor\App", false) < 0) { fails += 1; }
+    if (h.delete_key("HKCU\Software\Vendor\App") != 0) { fails += 1; }
+    if (h.delete_key("HKCU\Software\Vendor") != 0) { fails += 1; }
+    if (h.delete_key("HKCU\Software") != 0) { fails += 1; }
+    if (h.delete_key("HKCU") != -1) { fails += 1; }          # a root never deletes
+    if (h.key_count() != 5) { fails += 1; }                   # only the roots remain live
+
+    if (h.open_key("NotARoot\Software", false) != -1) { fails += 1; }
+    if (h.open_key("HKLM" + reg_sep(), true) != -1) { fails += 1; }   # empty component
+    if (h.open_key("", false) != -1) { fails += 1; }
+    var long_path: &str = "HKLM\Software" + reg_sep();
+    var i: i64 = 0;
+    while (i < 300) {
+        long_path = long_path + "a";
+        i += 1;
+    }
+    if (h.open_key(long_path, true) != -1) { fails += 1; }    # over MAX_PATH
+    return fails;
+}
+
+func test_registry_delete_value() -> i64 {
+    var fails: i64 = 0;
+    var h = RegHive.init();
+    var ignored = h.open_key("HKLM\Software\Nux", true);
+    ignored = h.set_value("HKLM\Software\Nux", "A", RV_SZ, 0, "a");
+    ignored = h.set_value("HKLM\Software\Nux", "B", RV_DWORD, 7, "");
+    ignored = h.set_value("HKLM\Software\Nux", "C", RV_QWORD, 9, "");
+
+    var nux = h.open_key("HKLM\Software\Nux", false);
+    if (h.delete_value("HKLM\Software\Nux", "B") != 0) { fails += 1; }
+    if (h.has_value("HKLM\Software\Nux", "B") == true) { fails += 1; }
+    if (h.value_count(nux) != 2) { fails += 1; }
+    if (h.value_name(nux, 0) != "A") { fails += 1; }
+    if (h.value_name(nux, 1) != "C") { fails += 1; }
+    if (h.delete_value("HKLM\Software\Nux", "B") != -1) { fails += 1; }
+    if (h.delete_value("HKLM\Software\Absent", "B") != -1) { fails += 1; }
+    if (h.value_num("HKLM\Software\Nux", "C") != 9) { fails += 1; }
+    if (h.value_kind("HKLM\Software\Nux", "C") != RV_QWORD) { fails += 1; }
+    return fails;
+}
+
+func test_pe_resources() -> i64 {
+    var fails: i64 = 0;
+    var pe = PeResources.init();
+    if (pe.add(RT_ICON, "APPICON", 1033, 4096) < 0) { fails += 1; }
+    if (pe.add(RT_ICON, "APPICON2", 1033, 4096) < 0) { fails += 1; }
+    if (pe.add(RT_VERSION, "1", 1033, 768) < 0) { fails += 1; }
+    if (pe.add(RT_MANIFEST, "1", 1033, 1024) < 0) { fails += 1; }
+    if (pe.add(9000, "CUSTOM", 1033, 128) < 0) { fails += 1; }   # custom type ok
+    if (pe.add(RT_ICON, "APPICON", 1033, 8) != -1) { fails += 1; }   # duplicate
+    if (pe.add(7, "X", 0, 8) != -1) { fails += 1; }                  # unknown type
+    if (pe.add(RT_ICON, "", 0, 8) != -1) { fails += 1; }             # empty name
+    if (pe.add(RT_ICON, "NEG", 0, -5) != -1) { fails += 1; }         # bad size
+
+    if (pe.find(RT_ICON, "APPICON") != 0) { fails += 1; }
+    if (pe.find(RT_ICON, "NOPE") != -1) { fails += 1; }
+    if (pe.count_type(RT_ICON) != 2) { fails += 1; }
+    if (pe.count_type(RT_BITMAP) != 0) { fails += 1; }
+    if (pe.total_bytes() != 4096 + 4096 + 768 + 1024 + 128) { fails += 1; }
+    if (resource_type_known(RT_MANIFEST) == false) { fails += 1; }
+    if (resource_type_known(7) == true) { fails += 1; }
+    if (resource_type_known(9000) == false) { fails += 1; }
+    if (resource_type_name(RT_VERSION) != "RT_VERSION") { fails += 1; }
+    return fails;
+}
+
+func test_services() -> i64 {
+    var fails: i64 = 0;
+    var t = ServiceTable.init();
+    if (t.install("nuxd", "Nux Daemon", SVC_DEMAND_START) != 0) { fails += 1; }
+    if (t.install("nuxd", "dup", SVC_AUTO_START) != -1) { fails += 1; }
+    if (t.install("", "empty", SVC_AUTO_START) != -1) { fails += 1; }
+    if (t.install("bad", "x", 9) != -1) { fails += 1; }
+    if (t.uninstall("missing") != -1) { fails += 1; }
+    if (t.request_start("missing") != -1) { fails += 1; }
+    if (t.is_running("missing") == true) { fails += 1; }
+    if (t.running_count() != 0) { fails += 1; }
+    if (t.tick_start("missing") != -1) { fails += 1; }
+    if (t.tick_stop("missing") != -1) { fails += 1; }
+    if (t.disable("missing") != -1) { fails += 1; }
+    if (service_state_name(SVC_STOP_PENDING) != "STOP_PENDING") { fails += 1; }
+    if (start_type_name(SVC_DEMAND_START) != "DEMAND_START") { fails += 1; }
+    return fails;
+}
+
+func test_service_lifecycle() -> i64 {
+    var fails: i64 = 0;
+    var t = ServiceTable.init();
+    var ignored = t.install("nuxd", "Nux Daemon", SVC_DEMAND_START);
+    ignored = t.install("sleepy", "Disabled One", SVC_DEMAND_START);
+
+    if (t.request_start("nuxd") != 0) { fails += 1; }
+    if (t.request_start("nuxd") != -1) { fails += 1; }      # already pending
+    if (t.tick_start("nuxd") != 0) { fails += 1; }
+    if (t.tick_start("nuxd") != -1) { fails += 1; }
+    if (t.is_running("nuxd") == false) { fails += 1; }
+    if (t.running_count() != 1) { fails += 1; }
+    if (t.uninstall("nuxd") != -1) { fails += 1; }          # must stop first
+
+    if (t.request_stop("nuxd") != 0) { fails += 1; }
+    if (t.tick_stop("nuxd") != 0) { fails += 1; }
+    if (t.is_running("nuxd") == true) { fails += 1; }
+    if (t.uninstall("nuxd") != 0) { fails += 1; }
+    if (t.request_start("nuxd") != -1) { fails += 1; }
+
+    if (t.disable("sleepy") != 0) { fails += 1; }
+    if (t.request_start("sleepy") != -1) { fails += 1; }    # disabled refuses
+    return fails;
+}
+
+func test_service_states() -> i64 {
+    var fails: i64 = 0;
+    var t = ServiceTable.init();
+    var ignored = t.install("web", "Web", SVC_AUTO_START);
+    if (t.request_stop("web") != -1) { fails += 1; }        # not running yet
+    if (t.tick_stop("web") != -1) { fails += 1; }
+    ignored = t.request_start("web");
+    if (t.request_stop("web") != -1) { fails += 1; }        # pending start, not running
+    if (t.tick_start("web") != 0) { fails += 1; }
+    ignored = t.request_stop("web");
+    if (t.request_start("web") != -1) { fails += 1; }       # pending stop
+    if (t.tick_stop("web") != 0) { fails += 1; }
+    return fails;
+}
+
+func test_event_log() -> i64 {
+    var fails: i64 = 0;
+    var log = EventLog.init(4, EVT_INFO);
+    var ignored = log.write("kernel", EVT_INFO, 100);
+    ignored = log.write("disk", EVT_WARNING, 200);
+    ignored = log.write("net", EVT_ERROR, 300);
+    if (log.count() != 3) { fails += 1; }
+    if (log.record_source(0) != "kernel") { fails += 1; }
+    if (log.record_source(2) != "net") { fails += 1; }
+    if (log.record_seq(2) != 2) { fails += 1; }
+    if (log.count_level(EVT_ERROR) != 1) { fails += 1; }
+
+    ignored = log.write("a", EVT_INFO, 1);
+    ignored = log.write("b", EVT_INFO, 2);                  # ring is now full
+    if (log.count() != 4) { fails += 1; }
+    if (log.dropped != 0) { fails += 1; }
+    ignored = log.write("c", EVT_INFO, 3);                  # evicts the oldest
+    if (log.dropped != 1) { fails += 1; }
+    if (log.record_source(0) != "disk") { fails += 1; }     # kernel evicted
+    if (log.record_seq(0) != 1) { fails += 1; }
+
+    var quiet = EventLog.init(4, EVT_ERROR);
+    if (quiet.write("k", EVT_INFO, 1) == true) { fails += 1; }    # below floor
+    if (quiet.write("k", EVT_ERROR, 1) == false) { fails += 1; }
+    if (quiet.count() != 1) { fails += 1; }
+    if (quiet.write("k", 9, 1) == true) { fails += 1; }           # bad level
+
+    var tiny = EventLog.init(0, EVT_INFO);
+    if (tiny.write("k", EVT_INFO, 1) == true) { fails += 1; }
+    if (tiny.dropped != 1) { fails += 1; }
+    if (tiny.count() != 0) { fails += 1; }
+    if (event_level_name(EVT_WARNING) != "Warning") { fails += 1; }
+    return fails;
+}
+
+func run_win_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_registry_basics();
+    fails += test_registry_structure();
+    fails += test_registry_delete_value();
+    fails += test_pe_resources();
+    fails += test_services();
+    fails += test_service_lifecycle();
+    fails += test_service_states();
+    fails += test_event_log();
+    return fails;
+}

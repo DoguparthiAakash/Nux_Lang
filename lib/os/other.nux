@@ -1,0 +1,849 @@
+# lib/os/other.nux — the rest of the operating systems, as models
+#
+# Nux runs on more than the big three. This module carries the resource
+# models for the platforms around them: the BSDs with their kqueue event
+# queues and rc.d service scripts, WASI with its capability-based preopen
+# filesystem, bare-metal targets with interrupt vector tables and
+# memory-mapped device blocks, and one generic OS object table that every
+# handle-based resource in the other modules could share.
+#
+#   kqueue     filters with the real negative EVFILT numbers, an injected
+#              kevent queue consumed FIFO through a head index, notes
+#              accepted for any ident and filter as kqueue does
+#   rc.d       services with the rcvar convention (name_enable), start
+#              refused while disabled or already running, stop refused
+#              while stopped
+#   wasi       preopened directories as the only capability roots, path
+#              opens resolved by longest preopen prefix, relative paths
+#              and dot-dot components refused with the real WASI errno
+#              numbers (ENOTCAPABLE = 76 for a capability violation)
+#   irq        a 256-entry vector table, duplicate assignment refused,
+#              disabled lines never fire, fire order is priority first
+#              and lowest vector on ties, always deterministic
+#   mmio       device blocks by base and size, overlapping registration
+#              refused, read and write permission checked per address
+#   handles    one generic object table: typed handles with reference
+#              counts, dup and close, tombstone reuse at the lowest free
+#              index, exhaustion reported instead of growing
+#
+# Everything is deterministic: same notes, same queue, same order.
+
+const KF_READ: i64 = -1;
+const KF_WRITE: i64 = -2;
+const KF_TIMER: i64 = -3;
+const KF_SIGNAL: i64 = -4;
+
+const RC_STOPPED: i64 = 0;
+const RC_RUNNING: i64 = 1;
+
+const ERRNO_EPERM: i64 = 1;
+const ERRNO_ENOENT: i64 = 2;
+const ERRNO_EBADF: i64 = 8;
+const ERRNO_EACCES: i64 = 13;
+const ERRNO_ENOTDIR: i64 = 20;
+const ERRNO_ENOTCAPABLE: i64 = 76;
+
+const IRQ_VECTORS: i64 = 256;
+
+const HT_NONE: i64 = 0;
+const HT_FILE: i64 = 1;
+const HT_SOCKET: i64 = 2;
+const HT_PROCESS: i64 = 3;
+const HT_PORT: i64 = 4;
+const HT_TIMER: i64 = 5;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+func matches_at(text: &str, offset: usize, needle: &str) -> bool {
+    if (offset + needle.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < needle.len) {
+        if (text.byte_at(offset + i) != needle.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func filter_name(f: i64) -> &str {
+    if (f == KF_READ) { return "EVFILT_READ"; }
+    if (f == KF_WRITE) { return "EVFILT_WRITE"; }
+    if (f == KF_TIMER) { return "EVFILT_TIMER"; }
+    if (f == KF_SIGNAL) { return "EVFILT_SIGNAL"; }
+    return "EVFILT_UNKNOWN";
+}
+
+# ---------------------------------------------------------------------------
+# kqueue
+# ---------------------------------------------------------------------------
+
+class Kevent {
+    var ident: i64;
+    var filter: i64;
+    var data: i64;
+
+    func init(ident: i64, filter: i64, data: i64) {
+        return Kevent { ident: ident, filter: filter, data: data };
+    }
+}
+
+# A kqueue with an injected event queue. Real kqueue accepts a note for
+# any identifier and filter and delivers kevents in queue order; this
+# model does the same, FIFO through a head index, nothing shifted.
+# wait_one returns the ident and leaves the filter and data of the event
+# it just delivered in last_filter and last_data.
+class Kqueue {
+    var events: Vec[Kevent];
+    var head: i64;
+    var last_filter: i64;
+    var last_data: i64;
+
+    func init() {
+        return Kqueue { events: Vec[Kevent].new(), head: 0, last_filter: 0, last_data: 0 };
+    }
+
+    func note(ident: i64, filter: i64, data: i64) {
+        var fresh = Kevent.init(ident, filter, data);
+        var ignored = this.events.push(fresh);
+        return;
+    }
+
+    # Events still waiting.
+    func pending() -> i64 {
+        return this.events.len - this.head;
+    }
+
+    # Pop the oldest kevent and return its ident, -1 when the queue is
+    # empty. The delivered event's filter and data land in the fields.
+    func wait_one() -> i64 {
+        if (this.head >= this.events.len) { return -1; }
+        var ev = this.events[this.head];
+        this.head += 1;
+        this.last_filter = ev.filter;
+        this.last_data = ev.data;
+        return ev.ident;
+    }
+
+    # How many queued kevents carry this filter.
+    func count_filter(filter: i64) -> i64 {
+        var n: i64 = 0;
+        var i: i64 = this.head;
+        while (i < this.events.len) {
+            if (this.events[i].filter == filter) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# rc.d services
+# ---------------------------------------------------------------------------
+
+class RcService {
+    var name: &str;
+    var rcvar: &str;
+    var flags: &str;
+    var enabled: bool;
+    var running: bool;
+
+    func init(name: &str, flags: &str) {
+        return RcService { name: name, rcvar: name + "_enable", flags: flags,
+                           enabled: false, running: false };
+    }
+}
+
+# The rc.d model. A service is enabled through rc.conf (the rcvar), and
+# the script refuses to start a disabled service or an already running
+# one, refuses to stop a stopped one, exactly as a well-formed rc script
+# does.
+class RcTable {
+    var services: Vec[RcService];
+
+    func init() {
+        return RcTable { services: Vec[RcService].new() };
+    }
+
+    func find(name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.services.len) {
+            if (this.services[i].name == name) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # Register a service script. Refuses an empty name and a duplicate.
+    func add(name: &str, flags: &str) -> i64 {
+        if (name.len == 0) { return -1; }
+        if (this.find(name) >= 0) { return -1; }
+        var fresh = RcService.init(name, flags);
+        var ignored = this.services.push(fresh);
+        return 0;
+    }
+
+    # The rc.conf line for a service: rcvar="YES" style, returned as the
+    # rcvar name; the caller spells the value side.
+    func rcvar_of(name: &str) -> &str {
+        var idx = this.find(name);
+        if (idx < 0) { return ""; }
+        return this.services[idx].rcvar;
+    }
+
+    func enable(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        this.services[idx].enabled = true;
+        return 0;
+    }
+
+    func disable(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].running == true) { return -1; }
+        this.services[idx].enabled = false;
+        return 0;
+    }
+
+    func start(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].enabled == false) { return -1; }
+        if (this.services[idx].running == true) { return -1; }
+        this.services[idx].running = true;
+        return 0;
+    }
+
+    func stop(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        if (this.services[idx].running == false) { return -1; }
+        this.services[idx].running = false;
+        return 0;
+    }
+
+    func is_running(name: &str) -> bool {
+        var idx = this.find(name);
+        if (idx < 0) { return false; }
+        return this.services[idx].running;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# WASI
+# ---------------------------------------------------------------------------
+
+class Preopen {
+    var fd: i64;
+    var path: &str;
+
+    func init(fd: i64, path: &str) {
+        return Preopen { fd: fd, path: path };
+    }
+}
+
+# A WASI environment. The preopen table is the whole capability story: a
+# path_open only succeeds inside the longest matching preopen prefix, a
+# relative path is a type error, and a dot-dot component is a capability
+# violation, because there is no way to name it without escaping a grant.
+class WasiEnv {
+    var preopens: Vec[Preopen];
+    var next_fd: i64;
+
+    func init() {
+        return WasiEnv { preopens: Vec[Preopen].new(), next_fd: 3 };
+    }
+
+    # Does path name upward traversal? A ".." component is the pair of
+    # bytes delimited by the start, an end, or a slash on both sides.
+    func has_dotdot(path: &str) -> bool {
+        var i: usize = 0;
+        while (i + 2 <= path.len) {
+            if (path.byte_at(i) == 46 && path.byte_at(i + 1) == 46) {
+                var before_ok = false;
+                if (i == 0) { before_ok = true; }
+                else {
+                    if (path.byte_at(i - 1) == 47) { before_ok = true; }
+                }
+                var after_ok = false;
+                if (i + 2 == path.len) { after_ok = true; }
+                else {
+                    if (path.byte_at(i + 2) == 47) { after_ok = true; }
+                }
+                if (before_ok == true && after_ok == true) { return true; }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    func is_absolute(path: &str) -> bool {
+        if (path.len == 0) { return false; }
+        return path.byte_at(0) == 47;
+    }
+
+    # Register a preopen. The path must be absolute, must not traverse
+    # upward, and carries no trailing slash except for the root itself.
+    # Returns the preopen fd, or -1.
+    func add_preopen(path: &str) -> i64 {
+        if (this.is_absolute(path) == false) { return -1; }
+        if (this.has_dotdot(path) == true) { return -1; }
+        if (path.len > 1 && path.byte_at(path.len - 1) == 47) { return -1; }
+        var fd = this.next_fd;
+        this.next_fd += 1;
+        var fresh = Preopen.init(fd, path);
+        var ignored = this.preopens.push(fresh);
+        return fd;
+    }
+
+    # The preopen fd that grants the longest matching prefix of path,
+    # -1 when nothing grants it. The root preopen grants everything.
+    func preopen_for(path: &str) -> i64 {
+        var best: i64 = -1;
+        var best_len: i64 = -1;
+        var i: i64 = 0;
+        while (i < this.preopens.len) {
+            var p = this.preopens[i].path;
+            var match_len: i64 = -1;
+            if (p == path) {
+                match_len = (p.len as i64);
+            } else {
+                if (p.len == 1) {
+                    match_len = 1;   # the root preopen grants every absolute path
+                } else {
+                    if (path.len > p.len && matches_at(path, 0, p)
+                        && path.byte_at(p.len) == 47) {
+                        match_len = (p.len as i64);
+                    }
+                }
+            }
+            if (match_len > best_len) {
+                best_len = match_len;
+                best = this.preopens[i].fd;
+            }
+            i += 1;
+        }
+        return best;
+    }
+
+    # Open a path inside the capability sandbox. Returns the new fd, or
+    # the negated errno: -ENOTDIR for a relative path, -ENOTCAPABLE for
+    # an upward traversal or a path no preopen grants.
+    func path_open(path: &str) -> i64 {
+        if (path.len == 0) { return 0 - ERRNO_ENOTDIR; }
+        if (this.is_absolute(path) == false) { return 0 - ERRNO_ENOTDIR; }
+        if (this.has_dotdot(path) == true) { return 0 - ERRNO_ENOTCAPABLE; }
+        if (this.preopen_for(path) < 0) { return 0 - ERRNO_ENOTCAPABLE; }
+        var fd = this.next_fd;
+        this.next_fd += 1;
+        return fd;
+    }
+
+    func preopen_count() -> i64 {
+        return this.preopens.len;
+    }
+
+    func preopen_path(i: i64) -> &str {
+        if (i < 0 || i >= this.preopens.len) { return ""; }
+        return this.preopens[i].path;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Interrupts and memory-mapped devices
+# ---------------------------------------------------------------------------
+
+class IrqSlot {
+    var vector: i64;
+    var handler: &str;
+    var priority: i64;
+    var enabled: bool;
+
+    func init(vector: i64, handler: &str, priority: i64) {
+        return IrqSlot { vector: vector, handler: handler, priority: priority,
+                         enabled: false };
+    }
+}
+
+# The interrupt vector table. Lines are assigned a handler and a
+# priority, armed by enable, and the fire order is deterministic: highest
+# priority first, lowest vector on ties. Disabled lines never fire.
+class IrqTable {
+    var slots: Vec[IrqSlot];
+
+    func init() {
+        return IrqTable { slots: Vec[IrqSlot].new() };
+    }
+
+    func find(vector: i64) -> i64 {
+        var i: i64 = 0;
+        while (i < this.slots.len) {
+            if (this.slots[i].vector == vector) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # Assign a handler to a vector. Refuses vectors out of range, an
+    # empty handler name, and a re-assignment of a live vector.
+    func assign(vector: i64, handler: &str, priority: i64) -> i64 {
+        if (vector < 0 || vector >= IRQ_VECTORS) { return -1; }
+        if (handler.len == 0) { return -1; }
+        if (this.find(vector) >= 0) { return -1; }
+        var fresh = IrqSlot.init(vector, handler, priority);
+        var ignored = this.slots.push(fresh);
+        return 0;
+    }
+
+    func enable(vector: i64) -> i64 {
+        var idx = this.find(vector);
+        if (idx < 0) { return -1; }
+        this.slots[idx].enabled = true;
+        return 0;
+    }
+
+    func disable(vector: i64) -> i64 {
+        var idx = this.find(vector);
+        if (idx < 0) { return -1; }
+        this.slots[idx].enabled = false;
+        return 0;
+    }
+
+    func is_enabled(vector: i64) -> bool {
+        var idx = this.find(vector);
+        if (idx < 0) { return false; }
+        return this.slots[idx].enabled;
+    }
+
+    # The fire order of the requested vectors: only assigned, enabled
+    # lines, ordered by priority descending, then vector ascending.
+    func fire_order(requested: Vec[i64]) -> Vec[i64] {
+        var rem = Vec[i64].new();
+        var i: i64 = 0;
+        while (i < requested.len) {
+            var idx = this.find(requested[i]);
+            if (idx >= 0 && this.slots[idx].enabled == true) {
+                var ignored = rem.push(idx);
+            }
+            i += 1;
+        }
+        var out = Vec[i64].new();
+        while (out.len < rem.len) {
+            var best: i64 = -1;
+            var j: i64 = 0;
+            while (j < rem.len) {
+                var idx = rem[j];
+                if (idx < 0) {
+                    j += 1;
+                    continue;
+                }
+                if (best < 0) {
+                    best = j;
+                    j += 1;
+                    continue;
+                }
+                var bidx = rem[best];
+                if (this.slots[idx].priority > this.slots[bidx].priority) {
+                    best = j;
+                } else {
+                    if (this.slots[idx].priority == this.slots[bidx].priority
+                        && this.slots[idx].vector < this.slots[bidx].vector) {
+                        best = j;
+                    }
+                }
+                j += 1;
+            }
+            var ignored2 = out.push(this.slots[rem[best]].vector);
+            rem[best] = -1;
+        }
+        return out;
+    }
+}
+
+class MmioBlock {
+    var base: i64;
+    var size: i64;        # in bytes, end-exclusive
+    var readable: bool;
+    var writable: bool;
+
+    func init(base: i64, size: i64, readable: bool, writable: bool) {
+        return MmioBlock { base: base, size: size, readable: readable, writable: writable };
+    }
+
+    func end() -> i64 {
+        return this.base + this.size;
+    }
+
+    func contains(addr: i64) -> bool {
+        return addr >= this.base && addr < this.end();
+    }
+}
+
+# The memory map. Device blocks may not overlap: registering a range
+# that intersects an existing block is refused, because two devices
+# decoding the same address is a hardware bug, not a lookup order.
+class MmioMap {
+    var blocks: Vec[MmioBlock];
+
+    func init() {
+        return MmioMap { blocks: Vec[MmioBlock].new() };
+    }
+
+    func overlaps(base1: i64, end1: i64, base2: i64, end2: i64) -> bool {
+        if (base1 >= end2) { return false; }
+        if (base2 >= end1) { return false; }
+        return true;
+    }
+
+    # Register a device block. Refuses a non-positive size and any
+    # overlap with an existing block. Returns the block index or -1.
+    func add(base: i64, size: i64, readable: bool, writable: bool) -> i64 {
+        if (size <= 0) { return -1; }
+        var end = base + size;
+        var i: i64 = 0;
+        while (i < this.blocks.len) {
+            if (this.overlaps(base, end, this.blocks[i].base, this.blocks[i].end())) {
+                return -1;
+            }
+            i += 1;
+        }
+        var fresh = MmioBlock.init(base, size, readable, writable);
+        var ignored = this.blocks.push(fresh);
+        return this.blocks.len - 1;
+    }
+
+    func block_of(addr: i64) -> i64 {
+        var i: i64 = 0;
+        while (i < this.blocks.len) {
+            if (this.blocks[i].contains(addr) == true) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func can_read(addr: i64) -> bool {
+        var idx = this.block_of(addr);
+        if (idx < 0) { return false; }
+        return this.blocks[idx].readable;
+    }
+
+    func can_write(addr: i64) -> bool {
+        var idx = this.block_of(addr);
+        if (idx < 0) { return false; }
+        return this.blocks[idx].writable;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The generic OS object table
+# ---------------------------------------------------------------------------
+
+class OsHandle {
+    var kind: i64;
+    var refs: i64;
+
+    func init(kind: i64) {
+        return OsHandle { kind: kind, refs: 1 };
+    }
+}
+
+# One handle table for every OS object kind: files, sockets, processes,
+# ports, timers. Handles are typed, reference-counted, dup-able, closed
+# to a tombstone that the next allocation reuses at the lowest free
+# index, and the table refuses to grow past its cap instead of silently
+# reallocating. This is the substrate the platform models above share.
+class HandleTable {
+    var slots: Vec[OsHandle];
+    var cap: i64;
+    var used: i64;
+
+    func init(capacity: i64) {
+        var c = capacity;
+        if (c < 0) { c = 0; }
+        return HandleTable { slots: Vec[OsHandle].new(), cap: c, used: 0 };
+    }
+
+    func live_count() -> i64 {
+        return this.used;
+    }
+
+    # Allocate a handle of a kind. Reuses the lowest tombstone first;
+    # refuses an unknown kind and a full table.
+    func alloc(kind: i64) -> i64 {
+        if (kind < HT_FILE || kind > HT_TIMER) { return -1; }
+        var i: i64 = 0;
+        while (i < this.slots.len) {
+            if (this.slots[i].kind == HT_NONE) {
+                this.slots[i].kind = kind;
+                this.slots[i].refs = 1;
+                this.used += 1;
+                return i;
+            }
+            i += 1;
+        }
+        if (this.slots.len >= this.cap) { return -1; }
+        var fresh = OsHandle.init(kind);
+        var ignored = this.slots.push(fresh);
+        this.used += 1;
+        return this.slots.len - 1;
+    }
+
+    func is_live(idx: i64) -> bool {
+        if (idx < 0 || idx >= this.slots.len) { return false; }
+        return this.slots[idx].kind != HT_NONE;
+    }
+
+    func kind_of(idx: i64) -> i64 {
+        if (this.is_live(idx) == false) { return -1; }
+        return this.slots[idx].kind;
+    }
+
+    func refs_of(idx: i64) -> i64 {
+        if (this.is_live(idx) == false) { return -1; }
+        return this.slots[idx].refs;
+    }
+
+    # Duplicate a live handle: one more reference.
+    func dup(idx: i64) -> i64 {
+        if (this.is_live(idx) == false) { return -1; }
+        this.slots[idx].refs += 1;
+        return 0;
+    }
+
+    # Close one reference. The last close frees the slot for reuse; a
+    # close of an already dead handle is refused, not silently ignored.
+    func close(idx: i64) -> i64 {
+        if (this.is_live(idx) == false) { return -1; }
+        this.slots[idx].refs -= 1;
+        if (this.slots[idx].refs == 0) {
+            this.slots[idx].kind = HT_NONE;
+            this.used -= 1;
+        }
+        return 0;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests. Each returns a count of failed assertions; 0 is a pass.
+# ---------------------------------------------------------------------------
+
+func test_kqueue() -> i64 {
+    var fails: i64 = 0;
+    var k = Kqueue.init();
+    if (k.wait_one() != -1) { fails += 1; }              # empty queue
+    k.note(7, KF_READ, 0);
+    k.note(9, KF_TIMER, 500);
+    k.note(7, KF_WRITE, 0);
+    if (k.pending() != 3) { fails += 1; }
+    if (k.count_filter(KF_READ) != 1) { fails += 1; }
+    if (k.count_filter(KF_TIMER) != 1) { fails += 1; }
+    if (k.wait_one() != 7) { fails += 1; }               # FIFO
+    if (k.last_filter != KF_READ) { fails += 1; }
+    if (k.wait_one() != 9) { fails += 1; }
+    if (k.last_filter != KF_TIMER) { fails += 1; }
+    if (k.last_data != 500) { fails += 1; }
+    if (k.wait_one() != 7) { fails += 1; }
+    if (k.last_filter != KF_WRITE) { fails += 1; }
+    if (k.pending() != 0) { fails += 1; }
+    if (k.wait_one() != -1) { fails += 1; }
+    if (filter_name(KF_SIGNAL) != "EVFILT_SIGNAL") { fails += 1; }
+    return fails;
+}
+
+func test_rc_services() -> i64 {
+    var fails: i64 = 0;
+    var t = RcTable.init();
+    if (t.add("nuxd", "--port 7300") != 0) { fails += 1; }
+    if (t.add("nuxd", "dup") != -1) { fails += 1; }
+    if (t.add("", "x") != -1) { fails += 1; }
+    if (t.rcvar_of("nuxd") != "nuxd_enable") { fails += 1; }
+    if (t.rcvar_of("missing") != "") { fails += 1; }
+
+    if (t.start("nuxd") != -1) { fails += 1; }           # disabled refuses
+    if (t.enable("nuxd") != 0) { fails += 1; }
+    if (t.start("nuxd") != 0) { fails += 1; }
+    if (t.start("nuxd") != -1) { fails += 1; }           # already running
+    if (t.is_running("nuxd") == false) { fails += 1; }
+    if (t.disable("nuxd") != -1) { fails += 1; }         # cannot disable while running
+    if (t.stop("nuxd") != 0) { fails += 1; }
+    if (t.is_running("nuxd") == true) { fails += 1; }
+    if (t.stop("nuxd") != -1) { fails += 1; }
+    if (t.disable("nuxd") != 0) { fails += 1; }
+    if (t.start("nuxd") != -1) { fails += 1; }
+
+    if (t.start("missing") != -1) { fails += 1; }
+    if (t.enable("missing") != -1) { fails += 1; }
+    if (t.stop("missing") != -1) { fails += 1; }
+    if (t.is_running("missing") == true) { fails += 1; }
+    return fails;
+}
+
+func test_wasi() -> i64 {
+    var fails: i64 = 0;
+    var env = WasiEnv.init();
+    if (env.preopen_count() != 0) { fails += 1; }
+
+    var fd_root = env.add_preopen("/");
+    if (fd_root < 0) { fails += 1; }
+    var fd_tmp = env.add_preopen("/tmp");
+    if (fd_tmp != fd_root + 1) { fails += 1; }
+    if (env.add_preopen("relative/path") != -1) { fails += 1; }    # not absolute
+    if (env.add_preopen("/tmp/../etc") != -1) { fails += 1; }      # traversal
+    if (env.add_preopen("/tmp/") != -1) { fails += 1; }            # trailing slash
+    if (env.preopen_count() != 2) { fails += 1; }
+
+    if (env.path_open("/tmp/work.txt") < 0) { fails += 1; }
+    if (env.path_open("/tmp") < 0) { fails += 1; }                 # the preopen itself
+    if (env.path_open("/anything/at/all") < 0) { fails += 1; }     # root grants all
+    if (env.path_open("tmp/work.txt") != 0 - ERRNO_ENOTDIR) { fails += 1; }
+    if (env.path_open("") != 0 - ERRNO_ENOTDIR) { fails += 1; }
+    if (env.path_open("/x/../../etc") != 0 - ERRNO_ENOTCAPABLE) { fails += 1; }
+    if (env.path_open("/a/../b") != 0 - ERRNO_ENOTCAPABLE) { fails += 1; }
+
+    var sandbox = WasiEnv.init();
+    var ignored = sandbox.add_preopen("/tmp");
+    if (sandbox.path_open("/etc/passwd") != 0 - ERRNO_ENOTCAPABLE) { fails += 1; }
+    if (sandbox.path_open("/tmpwork") != 0 - ERRNO_ENOTCAPABLE) { fails += 1; }  # prefix is not enough
+    if (sandbox.path_open("/tmp/x") < 0) { fails += 1; }           # proper prefix works
+    if (sandbox.preopen_for("/tmp/deep/file") != ignored) { fails += 1; }
+    if (sandbox.preopen_for("/etc/x") != -1) { fails += 1; }
+    if (sandbox.has_dotdot("/a/../b") == false) { fails += 1; }
+    if (sandbox.has_dotdot("/a..b") == true) { fails += 1; }
+    if (sandbox.has_dotdot("..") == false) { fails += 1; }
+    if (sandbox.has_dotdot("/..") == false) { fails += 1; }
+    if (sandbox.has_dotdot("/normal") == true) { fails += 1; }
+    return fails;
+}
+
+func test_irq() -> i64 {
+    var fails: i64 = 0;
+    var t = IrqTable.init();
+    if (t.assign(32, "timer0", 3) != 0) { fails += 1; }
+    if (t.assign(33, "uart0", 5) != 0) { fails += 1; }
+    if (t.assign(34, "gpio0", 5) != 0) { fails += 1; }
+    if (t.assign(32, "dup", 1) != -1) { fails += 1; }      # duplicate vector
+    if (t.assign(-1, "neg", 1) != -1) { fails += 1; }
+    if (t.assign(256, "oob", 1) != -1) { fails += 1; }
+    if (t.assign(35, "", 1) != -1) { fails += 1; }         # empty handler
+
+    var req = Vec[i64].new();
+    var ignored = req.push(32);
+    var ignored2 = req.push(33);
+    var ignored3 = req.push(34);
+    var order = t.fire_order(req);
+    if (order.len != 0) { fails += 1; }                    # nothing armed yet
+
+    ignored2 = t.enable(33);
+    ignored2 = t.enable(34);
+    ignored2 = t.enable(32);
+    order = t.fire_order(req);
+    if (order.len != 3) { fails += 1; }
+    if (order[0] != 33) { fails += 1; }                    # priority 5, lower vector first
+    if (order[1] != 34) { fails += 1; }
+    if (order[2] != 32) { fails += 1; }                    # priority 3 last
+
+    if (t.disable(33) != 0) { fails += 1; }
+    order = t.fire_order(req);
+    if (order.len != 2) { fails += 1; }
+    if (order[0] != 34) { fails += 1; }
+    if (order[1] != 32) { fails += 1; }
+
+    if (t.is_enabled(34) == false) { fails += 1; }
+    if (t.is_enabled(999) == true) { fails += 1; }
+    if (t.enable(999) != -1) { fails += 1; }
+    if (t.disable(999) != -1) { fails += 1; }
+
+    var none = Vec[i64].new();
+    if (t.fire_order(none).len != 0) { fails += 1; }
+    var unknown = Vec[i64].new();
+    ignored3 = unknown.push(250);
+    if (t.fire_order(unknown).len != 0) { fails += 1; }    # never assigned
+    return fails;
+}
+
+func test_mmio() -> i64 {
+    var fails: i64 = 0;
+    var m = MmioMap.init();
+    if (m.add(4096, 256, true, true) != 0) { fails += 1; }       # uart block
+    if (m.add(8192, 64, true, false) != 1) { fails += 1; }       # rom block
+    if (m.add(4224, 16, true, true) != -1) { fails += 1; }       # overlaps uart
+    if (m.add(4032, 128, true, true) != -1) { fails += 1; }      # overlaps uart low
+    if (m.add(8192 + 64, 16, true, true) < 0) { fails += 1; }    # abuts rom: fine
+    if (m.add(0, 0, true, true) != -1) { fails += 1; }           # empty block
+    if (m.add(0, -8, true, true) != -1) { fails += 1; }          # negative size
+
+    if (m.block_of(4096) != 0) { fails += 1; }
+    if (m.block_of(4096 + 255) != 0) { fails += 1; }
+    if (m.block_of(4096 + 256) != -1) { fails += 1; }            # end-exclusive
+    if (m.block_of(100) != -1) { fails += 1; }
+    if (m.can_read(4096) == false) { fails += 1; }
+    if (m.can_write(4096) == false) { fails += 1; }
+    if (m.can_write(8192) == true) { fails += 1; }               # rom is read-only
+    if (m.can_read(8192) == false) { fails += 1; }
+    if (m.can_read(999999) == true) { fails += 1; }
+    return fails;
+}
+
+func test_handles() -> i64 {
+    var fails: i64 = 0;
+    var t = HandleTable.init(4);
+    var a = t.alloc(HT_FILE);
+    var b = t.alloc(HT_SOCKET);
+    var c = t.alloc(HT_PROCESS);
+    if (a != 0 || b != 1 || c != 2) { fails += 1; }
+    if (t.kind_of(a) != HT_FILE) { fails += 1; }
+    if (t.refs_of(a) != 1) { fails += 1; }
+    if (t.live_count() != 3) { fails += 1; }
+
+    if (t.dup(a) != 0) { fails += 1; }
+    if (t.refs_of(a) != 2) { fails += 1; }
+    if (t.close(a) != 0) { fails += 1; }
+    if (t.is_live(a) == false) { fails += 1; }           # one ref left
+    if (t.close(a) != 0) { fails += 1; }
+    if (t.is_live(a) == true) { fails += 1; }            # freed
+    if (t.close(a) != -1) { fails += 1; }                # double close refused
+    if (t.live_count() != 2) { fails += 1; }
+
+    var d = t.alloc(HT_PORT);
+    if (d != 0) { fails += 1; }                          # lowest tombstone reused
+    var e = t.alloc(HT_TIMER);
+    if (e != 3) { fails += 1; }                          # new slot
+    var f = t.alloc(HT_FILE);
+    if (f != -1) { fails += 1; }                         # table full: refused
+    if (t.live_count() != 4) { fails += 1; }
+
+    if (t.dup(e) != 0) { fails += 1; }
+    if (t.close(e) != 0) { fails += 1; }
+    if (t.kind_of(e) != HT_TIMER) { fails += 1; }        # still one ref left
+    if (t.close(e) != 0) { fails += 1; }
+    if (t.kind_of(e) != -1) { fails += 1; }
+    if (t.kind_of(99) != -1) { fails += 1; }
+    if (t.dup(99) != -1) { fails += 1; }
+
+    var zero = HandleTable.init(0);
+    if (zero.alloc(HT_FILE) != -1) { fails += 1; }
+    if (zero.live_count() != 0) { fails += 1; }
+    var bad = HandleTable.init(8);
+    if (bad.alloc(HT_NONE) != -1) { fails += 1; }        # the tombstone kind
+    if (bad.alloc(99) != -1) { fails += 1; }             # out of range
+    return fails;
+}
+
+func run_other_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_kqueue();
+    fails += test_rc_services();
+    fails += test_wasi();
+    fails += test_irq();
+    fails += test_mmio();
+    fails += test_handles();
+    return fails;
+}

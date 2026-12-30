@@ -1,0 +1,1100 @@
+# lib/os/mac.nux — macOS resources as a testable model
+#
+# macOS organizes applications and system services around a family of
+# resources other systems do not have: application bundles with a fixed
+# Contents layout, property lists as the universal configuration format,
+# launchd jobs, Mach port rights as the kernel's message channels, and
+# extended attributes on files. This module models each in pure Nux with
+# the real resource rules, so programs against macOS resources are
+# written and tested without a Mac in the loop.
+#
+#   bundles    the /Contents/{MacOS,Resources,Frameworks} layout, the four
+#               Info.plist keys every application bundle needs, and the
+#               reverse-DNS identifier rule
+#   plist      the flat property-list dialect: strings, integers, reals
+#               (fixed point, three decimals), booleans and dates, emitted
+#               and parsed with XML escaping, round-trip exact
+#   launchd    job labels validated as reverse-DNS, jobs rendered as plist
+#               fragments through the same encoder, disabled jobs refuse
+#               to bootstrap
+#   mach       port rights: one receive right per port at creation, send
+#               rights copied from a live receive right, send-once rights
+#               burn on use, destroying a receive right kills every name
+#               to that port
+#   xattr      named attributes per file with the real 127-byte name
+#               limit, a documented value cap, and the resource fork
+#               attribute spelled the way macOS spells it
+#
+# Quote-byte note. The Nux lexer keeps string bytes verbatim and a quote
+# byte cannot appear bare in any literal, so the one-byte quote the plist
+# header needs is built at runtime by slicing the two-byte literal the
+# escape form produces (see xml_quote). The backslash byte has the same
+# treatment over in os.win and os.platform; these are language facts the
+# model states openly instead of working around silently.
+#
+# Everything is deterministic: same entries, same bytes, every run.
+
+const PV_STRING: i64 = 0;
+const PV_INTEGER: i64 = 1;
+const PV_REAL: i64 = 2;
+const PV_BOOL: i64 = 3;
+const PV_DATE: i64 = 4;
+
+const PR_RECEIVE: i64 = 0;
+const PR_SEND: i64 = 1;
+const PR_SEND_ONCE: i64 = 2;
+
+const XATTR_MAX_NAME: i64 = 127;
+const XATTR_MAX_VALUE: i64 = 4096;
+const XATTR_RESOURCE_FORK: &str = "com.apple.ResourceFork";
+
+const BUNDLE_MAX: i64 = 255;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+@[builtin = "int_to_str"]
+func int_to_str(value: i64) -> &str;
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+func join_slash(a: &str, b: &str) -> &str {
+    if (a.len == 0) { return b; }
+    if (b.len == 0) { return a; }
+    var left = a;
+    if (left.byte_at(left.len - 1) == 47) {
+        left = slice(left, 0, left.len - 1);
+    }
+    var right = b;
+    if (right.byte_at(0) == 47) {
+        right = slice(right, 1, right.len);
+    }
+    return left + "/" + right;
+}
+
+# The source literal below carries two raw bytes: a backslash and a quote
+# (the lexer skips the escaped byte but keeps the bytes). Slice off the
+# backslash and the one-byte quote the XML header needs is ready.
+var bs_quote: &str = "\"";
+
+func xml_quote() -> &str {
+    return slice(bs_quote, 1, 2);
+}
+
+func matches_at(text: &str, offset: usize, needle: &str) -> bool {
+    if (offset + needle.len > text.len) { return false; }
+    var i: usize = 0;
+    while (i < needle.len) {
+        if (text.byte_at(offset + i) != needle.byte_at(i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func is_digit_byte(b: i64) -> bool {
+    if (b < 48) { return false; }
+    if (b > 57) { return false; }
+    return true;
+}
+
+func is_name_byte(b: i64) -> bool {
+    if (b >= 48 && b <= 57) { return true; }
+    if (b >= 65 && b <= 90) { return true; }
+    if (b >= 97 && b <= 122) { return true; }
+    if (b == 45 || b == 95) { return true; }    # dash and underscore
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# XML escaping
+# ---------------------------------------------------------------------------
+
+func xml_escape(s: &str) -> &str {
+    var out: &str = "";
+    var i: usize = 0;
+    while (i < s.len) {
+        var b = s.byte_at(i);
+        if (b == 38) {
+            out = out + "&amp;";
+        } else {
+            if (b == 60) {
+                out = out + "&lt;";
+            } else {
+                if (b == 62) {
+                    out = out + "&gt;";
+                } else {
+                    out = out + slice(s, i, i + 1);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+func xml_unescape(s: &str) -> &str {
+    var out: &str = "";
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s.byte_at(i) == 38) {
+            if (matches_at(s, i, "&amp;")) {
+                out = out + "&";
+                i = i + 5;
+                continue;
+            }
+            if (matches_at(s, i, "&lt;")) {
+                out = out + "<";
+                i = i + 4;
+                continue;
+            }
+            if (matches_at(s, i, "&gt;")) {
+                out = out + ">";
+                i = i + 4;
+                continue;
+            }
+        }
+        out = out + slice(s, i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Property lists
+# ---------------------------------------------------------------------------
+
+class PlistValue {
+    var kind: i64;
+    var text: &str;      # PV_STRING and PV_DATE payload
+    var num: i64;        # PV_INTEGER payload
+    var scaled: i64;     # PV_REAL payload, value times 1000
+    var flag: bool;      # PV_BOOL payload
+
+    func init(kind: i64) {
+        return PlistValue { kind: kind, text: "", num: 0, scaled: 0, flag: false };
+    }
+
+    func with_text(kind: i64, text: &str) -> PlistValue {
+        var v = PlistValue.init(kind);
+        v.text = text;
+        return v;
+    }
+
+    func with_num(kind: i64, num: i64) -> PlistValue {
+        var v = PlistValue.init(kind);
+        v.num = num;
+        return v;
+    }
+
+    func with_scaled(kind: i64, scaled: i64) -> PlistValue {
+        var v = PlistValue.init(kind);
+        v.scaled = scaled;
+        return v;
+    }
+
+    func with_flag(kind: i64, flag: bool) -> PlistValue {
+        var v = PlistValue.init(kind);
+        v.flag = flag;
+        return v;
+    }
+}
+
+class PlistEntry {
+    var key: &str;
+    var value: PlistValue;
+
+    func init(key: &str, value: PlistValue) {
+        return PlistEntry { key: key, value: value };
+    }
+}
+
+# A decoded document. ok is false when the dict structure is broken or a
+# value tag is unknown; entries hold everything decoded before the break,
+# so a partial document is still inspectable.
+class PlistDoc {
+    var ok: bool;
+    var entries: Vec[PlistEntry];
+
+    func init() {
+        return PlistDoc { ok: false, entries: Vec[PlistEntry].new() };
+    }
+
+    func count() -> i64 {
+        return this.entries.len;
+    }
+
+    func key_at(i: i64) -> &str {
+        if (i < 0 || i >= this.entries.len) { return ""; }
+        return this.entries[i].key;
+    }
+
+    func kind_of(key: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.entries.len) {
+            if (this.entries[i].key == key) { return this.entries[i].value.kind; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func text_of(key: &str) -> &str {
+        var i: i64 = 0;
+        while (i < this.entries.len) {
+            if (this.entries[i].key == key) { return this.entries[i].value.text; }
+            i += 1;
+        }
+        return "";
+    }
+
+    func num_of(key: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.entries.len) {
+            if (this.entries[i].key == key) { return this.entries[i].value.num; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func scaled_of(key: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.entries.len) {
+            if (this.entries[i].key == key) { return this.entries[i].value.scaled; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func flag_of(key: &str) -> bool {
+        var i: i64 = 0;
+        while (i < this.entries.len) {
+            if (this.entries[i].key == key) { return this.entries[i].value.flag; }
+            i += 1;
+        }
+        return false;
+    }
+}
+
+func pad3(n: i64) -> &str {
+    if (n >= 100) { return int_to_str(n); }
+    if (n >= 10) { return "0" + int_to_str(n); }
+    return "00" + int_to_str(n);
+}
+
+# A fixed-point real as text: sign, whole part, dot, three decimals.
+# -1.5 renders as -1.500, exactly reversible by parse_scaled.
+func scaled_text(scaled: i64) -> &str {
+    var sign: &str = "";
+    var v = scaled;
+    if (v < 0) {
+        sign = "-";
+        v = 0 - v;
+    }
+    return sign + int_to_str(v / 1000) + "." + pad3(v % 1000);
+}
+
+# The inverse of scaled_text: whole part, optional dot, up to three
+# decimals; anything past three decimals is truncated. 0 when no digits.
+func parse_scaled(text: &str) -> i64 {
+    var i: usize = 0;
+    var sign: i64 = 1;
+    if (i < text.len && text.byte_at(i) == 45) {
+        sign = 0 - 1;
+        i = i + 1;
+    }
+    var whole: i64 = 0;
+    var seen = false;
+    while (i < text.len && is_digit_byte(text.byte_at(i))) {
+        if (whole > 9223372036854775) {
+            return sign * 9223372036854775807;
+        }
+        whole = whole * 10 + (text.byte_at(i) - 48);
+        seen = true;
+        i = i + 1;
+    }
+    if (seen == false) { return 0; }
+    var scaled = whole * 1000;
+    if (i < text.len && text.byte_at(i) == 46) {
+        i = i + 1;
+        var k: i64 = 0;
+        var frac: i64 = 0;
+        while (i < text.len && k < 3 && is_digit_byte(text.byte_at(i))) {
+            frac = frac * 10 + (text.byte_at(i) - 48);
+            k += 1;
+            i = i + 1;
+        }
+        while (k < 3) {
+            frac = frac * 10;
+            k += 1;
+        }
+        scaled = scaled + frac;
+    }
+    return sign * scaled;
+}
+
+# A plist date is exactly twenty bytes in UTC form:
+# YYYY-MM-DDTHH:MM:SSZ. Anything else is not a date.
+func date_text_valid(t: &str) -> bool {
+    if (t.len != 20) { return false; }
+    if (t.byte_at(4) != 45) { return false; }
+    if (t.byte_at(7) != 45) { return false; }
+    if (t.byte_at(10) != 84) { return false; }
+    if (t.byte_at(13) != 58) { return false; }
+    if (t.byte_at(16) != 58) { return false; }
+    if (t.byte_at(19) != 90) { return false; }
+    return true;
+}
+
+# Render one typed value with its XML tag.
+func plist_value_text(v: PlistValue) -> &str {
+    if (v.kind == PV_STRING) {
+        return "<string>" + xml_escape(v.text) + "</string>";
+    }
+    if (v.kind == PV_INTEGER) {
+        return "<integer>" + int_to_str(v.num) + "</integer>";
+    }
+    if (v.kind == PV_REAL) {
+        return "<real>" + scaled_text(v.scaled) + "</real>";
+    }
+    if (v.kind == PV_BOOL) {
+        if (v.flag == true) { return "<true/>"; }
+        return "<false/>";
+    }
+    if (v.kind == PV_DATE) {
+        return "<date>" + xml_escape(v.text) + "</date>";
+    }
+    return "<string></string>";
+}
+
+# Encode a flat dict. Keys and string values are XML-escaped on the way
+# out; the canonical header carries the standard version attribute, built
+# with the runtime quote byte.
+func plist_encode(entries: Vec[PlistEntry]) -> &str {
+    var q = xml_quote();
+    var out: &str = "<?xml version=" + q + "1.0" + q + "?>";
+    out = out + "<plist version=" + q + "1.0" + q + "><dict>";
+    var i: i64 = 0;
+    while (i < entries.len) {
+        out = out + "<key>" + xml_escape(entries[i].key) + "</key>";
+        out = out + plist_value_text(entries[i].value);
+        i += 1;
+    }
+    out = out + "</dict></plist>";
+    return out;
+}
+
+# The index of the next occurrence of needle at or after start, -1 when
+# absent.
+func find_from(text: &str, start: usize, needle: &str) -> i64 {
+    var i = start;
+    while (i + needle.len <= text.len) {
+        if (matches_at(text, i, needle)) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# Decode the flat dict dialect plist_encode emits. Lenient about the
+# header, strict about the dict structure: a key without a value, an
+# unknown value tag, or a missing close tag ends the document with
+# ok = false. Everything decoded before the break is kept.
+func plist_decode(text: &str) -> PlistDoc {
+    var doc = PlistDoc.init();
+    var dict_start = find_from(text, 0, "<dict>");
+    if (dict_start < 0) { return doc; }
+    var pos: usize = dict_start + 6;
+    while (true) {
+        var key_tag = find_from(text, pos, "<key>");
+        if (key_tag < 0) {
+            doc.ok = true;
+            return doc;
+        }
+        var key_start: usize = key_tag + 5;
+        var key_close = find_from(text, key_start, "</key>");
+        if (key_close < 0) { return doc; }
+        var key = xml_unescape(slice(text, key_start, key_close));
+        pos = key_close + 6;
+
+        if (matches_at(text, pos, "<string>")) {
+            var close = find_from(text, pos + 8, "</string>");
+            if (close < 0) { return doc; }
+            var fresh = PlistValue.with_text(PV_STRING, xml_unescape(slice(text, pos + 8, close)));
+            var ignored = doc.entries.push(PlistEntry.init(key, fresh));
+            pos = close + 9;
+            continue;
+        }
+        if (matches_at(text, pos, "<integer>")) {
+            var close = find_from(text, pos + 9, "</integer>");
+            if (close < 0) { return doc; }
+            var body = slice(text, pos + 9, close);
+            var sign: i64 = 1;
+            var j: usize = 0;
+            if (j < body.len && body.byte_at(j) == 45) {
+                sign = 0 - 1;
+                j = j + 1;
+            }
+            var v = parse_unsigned(body, j);
+            if (v < 0) { return doc; }
+            var fresh2 = PlistValue.with_num(PV_INTEGER, sign * v);
+            var ignored2 = doc.entries.push(PlistEntry.init(key, fresh2));
+            pos = close + 10;
+            continue;
+        }
+        if (matches_at(text, pos, "<real>")) {
+            var close = find_from(text, pos + 6, "</real>");
+            if (close < 0) { return doc; }
+            var scaled = parse_scaled(slice(text, pos + 6, close));
+            var fresh3 = PlistValue.with_scaled(PV_REAL, scaled);
+            var ignored3 = doc.entries.push(PlistEntry.init(key, fresh3));
+            pos = close + 7;
+            continue;
+        }
+        if (matches_at(text, pos, "<date>")) {
+            var close = find_from(text, pos + 6, "</date>");
+            if (close < 0) { return doc; }
+            var fresh4 = PlistValue.with_text(PV_DATE, xml_unescape(slice(text, pos + 6, close)));
+            var ignored4 = doc.entries.push(PlistEntry.init(key, fresh4));
+            pos = close + 7;
+            continue;
+        }
+        if (matches_at(text, pos, "<true/>")) {
+            var fresh5 = PlistValue.with_flag(PV_BOOL, true);
+            var ignored5 = doc.entries.push(PlistEntry.init(key, fresh5));
+            pos = pos + 7;
+            continue;
+        }
+        if (matches_at(text, pos, "<false/>")) {
+            var fresh6 = PlistValue.with_flag(PV_BOOL, false);
+            var ignored6 = doc.entries.push(PlistEntry.init(key, fresh6));
+            pos = pos + 8;
+            continue;
+        }
+        return doc;   # unknown value tag: the document stops here, not ok
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Bundles
+# ---------------------------------------------------------------------------
+
+func bundle_layout_valid(root: &str) -> bool {
+    if (root.len == 0) { return false; }
+    if (root.len > BUNDLE_MAX) { return false; }
+    if (root.len < 5) { return false; }
+    if (root.byte_at(root.len - 4) != 46) { return false; }   # .app suffix
+    if (root.byte_at(root.len - 3) != 97) { return false; }
+    if (root.byte_at(root.len - 2) != 112) { return false; }
+    if (root.byte_at(root.len - 1) != 112) { return false; }
+    var i: usize = 0;
+    while (i + 1 < root.len) {
+        if (root.byte_at(i) == 47 && root.byte_at(i + 1) == 47) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+class Bundle {
+    var root: &str;
+
+    func init(root: &str) {
+        return Bundle { root: root };
+    }
+
+    func exe_path(name: &str) -> &str {
+        return join_slash(join_slash(join_slash(this.root, "Contents"), "MacOS"), name);
+    }
+
+    func info_plist_path() -> &str {
+        return join_slash(join_slash(this.root, "Contents"), "Info.plist");
+    }
+
+    func resources_dir() -> &str {
+        return join_slash(join_slash(this.root, "Contents"), "Resources");
+    }
+
+    func frameworks_dir() -> &str {
+        return join_slash(join_slash(this.root, "Contents"), "Frameworks");
+    }
+}
+
+# The four keys every application bundle's Info.plist must carry.
+const K_IDENTIFIER: &str = "CFBundleIdentifier";
+const K_NAME: &str = "CFBundleName";
+const K_VERSION: &str = "CFBundleVersion";
+const K_EXECUTABLE: &str = "CFBundleExecutable";
+
+# Reverse-DNS validity: at least one dot, dot-separated components that
+# are non-empty and made of letters, digits, dashes and underscores.
+func rdn_valid(s: &str) -> bool {
+    if (s.len == 0) { return false; }
+    if (s.len > BUNDLE_MAX) { return false; }
+    var dots: i64 = 0;
+    var comp: i64 = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        var b = s.byte_at(i);
+        if (b == 46) {
+            if (comp == 0) { return false; }
+            dots += 1;
+            comp = 0;
+        } else {
+            if (is_name_byte(b) == false) { return false; }
+            comp += 1;
+        }
+        i = i + 1;
+    }
+    if (comp == 0) { return false; }
+    if (dots < 1) { return false; }
+    return true;
+}
+
+class InfoPlist {
+    var identifier: &str;
+    var name: &str;
+    var version: &str;
+    var executable: &str;
+
+    func init(identifier: &str, name: &str, version: &str, executable: &str) {
+        return InfoPlist { identifier: identifier, name: name, version: version,
+                           executable: executable };
+    }
+
+    # Complete means the four required keys all carry a value.
+    func complete() -> bool {
+        if (this.identifier.len == 0) { return false; }
+        if (this.name.len == 0) { return false; }
+        if (this.version.len == 0) { return false; }
+        if (this.executable.len == 0) { return false; }
+        return true;
+    }
+
+    func to_entries() -> Vec[PlistEntry] {
+        var entries = Vec[PlistEntry].new();
+        var ignored = entries.push(PlistEntry.init(K_IDENTIFIER, PlistValue.with_text(PV_STRING, this.identifier)));
+        var ignored2 = entries.push(PlistEntry.init(K_NAME, PlistValue.with_text(PV_STRING, this.name)));
+        var ignored3 = entries.push(PlistEntry.init(K_VERSION, PlistValue.with_text(PV_STRING, this.version)));
+        var ignored4 = entries.push(PlistEntry.init(K_EXECUTABLE, PlistValue.with_text(PV_STRING, this.executable)));
+        return entries;
+    }
+}
+
+# Does a decoded Info.plist carry the four required keys?
+func bundle_plist_complete(doc: PlistDoc) -> bool {
+    if (doc.ok == false) { return false; }
+    if (doc.kind_of(K_IDENTIFIER) != PV_STRING) { return false; }
+    if (doc.kind_of(K_NAME) != PV_STRING) { return false; }
+    if (doc.kind_of(K_VERSION) != PV_STRING) { return false; }
+    if (doc.kind_of(K_EXECUTABLE) != PV_STRING) { return false; }
+    return true;
+}
+
+# ---------------------------------------------------------------------------
+# launchd jobs
+# ---------------------------------------------------------------------------
+
+class LaunchdJob {
+    var label: &str;
+    var program: &str;
+    var args: Vec[&str];
+    var run_at_load: bool;
+    var keep_alive: bool;
+    var disabled: bool;
+
+    func init(label: &str, program: &str) {
+        return LaunchdJob { label: label, program: program, args: Vec[&str].new(),
+                            run_at_load: false, keep_alive: false, disabled: false };
+    }
+
+    func add_arg(a: &str) {
+        var ignored = this.args.push(a);
+        return;
+    }
+
+    func arg_count() -> i64 {
+        return this.args.len;
+    }
+
+    # A disabled job refuses to bootstrap; that is what the disabled key
+    # means to launchd.
+    func can_bootstrap() -> bool {
+        if (this.disabled == true) { return false; }
+        return rdn_valid(this.label);
+    }
+
+    # The job as a plist fragment, through the same encoder every other
+    # plist goes through. ProgramArguments is an array in a real plist;
+    # this dialect keeps the flat shape, so each argument is carried as
+    # its own numbered key (ProgramArgument0, ProgramArgument1, ...).
+    func to_entries() -> Vec[PlistEntry] {
+        var entries = Vec[PlistEntry].new();
+        var ignored = entries.push(PlistEntry.init("Label", PlistValue.with_text(PV_STRING, this.label)));
+        var ignored2 = entries.push(PlistEntry.init("Program", PlistValue.with_text(PV_STRING, this.program)));
+        var i: i64 = 0;
+        while (i < this.args.len) {
+            var name = "ProgramArgument" + int_to_str(i);
+            var ignored3 = entries.push(PlistEntry.init(name, PlistValue.with_text(PV_STRING, this.args[i])));
+            i += 1;
+        }
+        var ignored4 = entries.push(PlistEntry.init("RunAtLoad", PlistValue.with_flag(PV_BOOL, this.run_at_load)));
+        var ignored5 = entries.push(PlistEntry.init("KeepAlive", PlistValue.with_flag(PV_BOOL, this.keep_alive)));
+        var ignored6 = entries.push(PlistEntry.init("Disabled", PlistValue.with_flag(PV_BOOL, this.disabled)));
+        return entries;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Mach ports
+# ---------------------------------------------------------------------------
+
+class PortRight {
+    var port: i64;
+    var kind: i64;
+    var alive: bool;
+
+    func init(port: i64, kind: i64) {
+        return PortRight { port: port, kind: kind, alive: true };
+    }
+}
+
+# The port table. Creating a port grants exactly one receive right; send
+# and send-once rights are minted only against a live receive right; a
+# send-once right burns on its first send; destroying the receive right
+# invalidates every name to that port, which is what the kernel does.
+class PortTable {
+    var rights: Vec[PortRight];
+    var next_port: i64;
+    var burned: i64;
+    var dead_names: i64;
+
+    func init() {
+        return PortTable { rights: Vec[PortRight].new(), next_port: 1,
+                           burned: 0, dead_names: 0 };
+    }
+
+    # A new port: the port number and its receive right's index. -1 never
+    # happens here; creation always succeeds in this model.
+    func create() -> i64 {
+        var port = this.next_port;
+        this.next_port += 1;
+        var fresh = PortRight.init(port, PR_RECEIVE);
+        var ignored = this.rights.push(fresh);
+        return port;
+    }
+
+    func receive_right_of(port: i64) -> i64 {
+        var i: i64 = 0;
+        while (i < this.rights.len) {
+            if (this.rights[i].port == port && this.rights[i].kind == PR_RECEIVE) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func has_live_receive(port: i64) -> bool {
+        var idx = this.receive_right_of(port);
+        if (idx < 0) { return false; }
+        return this.rights[idx].alive;
+    }
+
+    # Mint a send right. Requires a live receive right on the port.
+    func make_send(port: i64) -> i64 {
+        if (this.has_live_receive(port) == false) { return -1; }
+        var fresh = PortRight.init(port, PR_SEND);
+        var ignored = this.rights.push(fresh);
+        return this.rights.len - 1;
+    }
+
+    func make_send_once(port: i64) -> i64 {
+        if (this.has_live_receive(port) == false) { return -1; }
+        var fresh = PortRight.init(port, PR_SEND_ONCE);
+        var ignored = this.rights.push(fresh);
+        return this.rights.len - 1;
+    }
+
+    # Send through a right. A receive right cannot send; a dead right
+    # cannot send; a send right survives; a send-once right burns.
+    # Returns 0 or -1.
+    func send(right_idx: i64) -> i64 {
+        if (right_idx < 0 || right_idx >= this.rights.len) { return -1; }
+        var r = this.rights[right_idx];
+        if (r.alive == false) { return -1; }
+        if (r.kind == PR_RECEIVE) { return -1; }
+        if (r.kind == PR_SEND_ONCE) {
+            this.rights[right_idx].alive = false;
+            this.burned += 1;
+        }
+        return 0;
+    }
+
+    func right_alive(right_idx: i64) -> bool {
+        if (right_idx < 0 || right_idx >= this.rights.len) { return false; }
+        return this.rights[right_idx].alive;
+    }
+
+    # Destroy the receive right of a port: every right naming that port
+    # dies with it. Returns 0, or -1 when the port has no live receive
+    # right to destroy.
+    func destroy_receive(port: i64) -> i64 {
+        var idx = this.receive_right_of(port);
+        if (idx < 0) { return -1; }
+        if (this.rights[idx].alive == false) { return -1; }
+        var i: i64 = 0;
+        while (i < this.rights.len) {
+            if (this.rights[i].port == port && this.rights[i].alive == true) {
+                this.rights[i].alive = false;
+                this.dead_names += 1;
+            }
+            i += 1;
+        }
+        return 0;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Extended attributes
+# ---------------------------------------------------------------------------
+
+# Extended attributes of one file. Names are unique and limited to the
+# real 127-byte xattr name limit; values carry the model's 4096-byte cap;
+# setting an existing name overwrites; removing tombstones with an empty
+# name so order never shifts.
+class XattrTable {
+    var names: Vec[&str];
+    var vals: Vec[&str];
+
+    func init() {
+        return XattrTable { names: Vec[&str].new(), vals: Vec[&str].new() };
+    }
+
+    func find(name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.names.len) {
+            if (this.names[i] == name) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func set(name: &str, value: &str) -> i64 {
+        if (name.len == 0 || name.len > XATTR_MAX_NAME) { return -1; }
+        if (value.len > XATTR_MAX_VALUE) { return -1; }
+        var idx = this.find(name);
+        if (idx >= 0) {
+            this.vals[idx] = value;
+            return 0;
+        }
+        var ignored = this.names.push(name);
+        var ignored2 = this.vals.push(value);
+        return 0;
+    }
+
+    func get(name: &str) -> &str {
+        var idx = this.find(name);
+        if (idx < 0) { return ""; }
+        return this.vals[idx];
+    }
+
+    func has(name: &str) -> bool {
+        return this.find(name) >= 0;
+    }
+
+    func remove(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx < 0) { return -1; }
+        this.names[idx] = "";
+        this.vals[idx] = "";
+        return 0;
+    }
+
+    func count() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.names.len) {
+            if (this.names[i].len > 0) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # The nth live attribute name, in table order.
+    func name_at(n: i64) -> &str {
+        var seen: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.names.len) {
+            if (this.names[i].len > 0) {
+                if (seen == n) { return this.names[i]; }
+                seen += 1;
+            }
+            i += 1;
+        }
+        return "";
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests. Each returns a count of failed assertions; 0 is a pass.
+# ---------------------------------------------------------------------------
+
+func test_xml_escape() -> i64 {
+    var fails: i64 = 0;
+    if (xml_escape("plain") != "plain") { fails += 1; }
+    if (xml_escape("a<b") != "a&lt;b") { fails += 1; }
+    if (xml_escape("a&b") != "a&amp;b") { fails += 1; }
+    if (xml_escape("a>b") != "a&gt;b") { fails += 1; }
+    if (xml_escape("") != "") { fails += 1; }
+    if (xml_unescape("a&lt;b") != "a<b") { fails += 1; }
+    if (xml_unescape("a&amp;b") != "a&b") { fails += 1; }
+    if (xml_unescape("a&gt;b") != "a>b") { fails += 1; }
+    if (xml_unescape("plain") != "plain") { fails += 1; }
+    if (xml_escape(xml_unescape("&lt;&amp;&gt;")) != "&lt;&amp;&gt;") { fails += 1; }
+    var q = xml_quote();
+    if (q.len != 1) { fails += 1; }
+    if (q.byte_at(0) != 34) { fails += 1; }
+    return fails;
+}
+
+func test_plist_roundtrip() -> i64 {
+    var fails: i64 = 0;
+    var entries = Vec[PlistEntry].new();
+    var ignored = entries.push(PlistEntry.init("Name", PlistValue.with_text(PV_STRING, "nux")));
+    var ignored2 = entries.push(PlistEntry.init("Count", PlistValue.with_num(PV_INTEGER, 42)));
+    var ignored3 = entries.push(PlistEntry.init("Ratio", PlistValue.with_scaled(PV_REAL, 1500)));
+    var ignored4 = entries.push(PlistEntry.init("Live", PlistValue.with_flag(PV_BOOL, true)));
+    var ignored5 = entries.push(PlistEntry.init("Dead", PlistValue.with_flag(PV_BOOL, false)));
+    var ignored6 = entries.push(PlistEntry.init("Born", PlistValue.with_text(PV_DATE, "2026-12-31T00:00:00Z")));
+    var text = plist_encode(entries);
+
+    var doc = plist_decode(text);
+    if (doc.ok == false) { fails += 1; }
+    if (doc.count() != 6) { fails += 1; }
+    if (doc.text_of("Name") != "nux") { fails += 1; }
+    if (doc.num_of("Count") != 42) { fails += 1; }
+    if (doc.scaled_of("Ratio") != 1500) { fails += 1; }
+    if (doc.flag_of("Live") == false) { fails += 1; }
+    if (doc.flag_of("Dead") == true) { fails += 1; }
+    if (doc.text_of("Born") != "2026-12-31T00:00:00Z") { fails += 1; }
+    if (doc.kind_of("Name") != PV_STRING) { fails += 1; }
+    if (doc.kind_of("Count") != PV_INTEGER) { fails += 1; }
+    if (doc.kind_of("Ratio") != PV_REAL) { fails += 1; }
+    if (doc.kind_of("Live") != PV_BOOL) { fails += 1; }
+    if (doc.kind_of("Born") != PV_DATE) { fails += 1; }
+    if (doc.kind_of("Missing") != -1) { fails += 1; }
+
+    var again = plist_decode(plist_encode(doc.entries));
+    if (again.count() != 6) { fails += 1; }
+    if (again.text_of("Name") != "nux") { fails += 1; }
+    return fails;
+}
+
+func test_plist_escape() -> i64 {
+    var fails: i64 = 0;
+    var entries = Vec[PlistEntry].new();
+    var ignored = entries.push(PlistEntry.init("a<b&c>d", PlistValue.with_text(PV_STRING, "x<y&z>w")));
+    var text = plist_encode(entries);
+    var doc = plist_decode(text);
+    if (doc.ok == false) { fails += 1; }
+    if (doc.count() != 1) { fails += 1; }
+    if (doc.key_at(0) != "a<b&c>d") { fails += 1; }
+    if (doc.text_of("a<b&c>d") != "x<y&z>w") { fails += 1; }
+    return fails;
+}
+
+func test_plist_numbers() -> i64 {
+    var fails: i64 = 0;
+    if (scaled_text(1500) != "1.500") { fails += 1; }
+    if (scaled_text(0) != "0.000") { fails += 1; }
+    if (scaled_text(-1500) != "-1.500") { fails += 1; }
+    if (scaled_text(1000000) != "1000.000") { fails += 1; }
+    if (scaled_text(7) != "0.007") { fails += 1; }
+    if (scaled_text(70) != "0.070") { fails += 1; }
+    if (parse_scaled("1.500") != 1500) { fails += 1; }
+    if (parse_scaled("-1.500") != -1500) { fails += 1; }
+    if (parse_scaled("2") != 2000) { fails += 1; }
+    if (parse_scaled("0.25") != 250) { fails += 1; }
+    if (parse_scaled("1.2345") != 1234) { fails += 1; }   # truncated at 3
+    if (parse_scaled("") != 0) { fails += 1; }
+    if (parse_scaled("x") != 0) { fails += 1; }
+
+    var neg = Vec[PlistEntry].new();
+    var ignored = neg.push(PlistEntry.init("Debt", PlistValue.with_num(PV_INTEGER, -40)));
+    var doc = plist_decode(plist_encode(neg));
+    if (doc.num_of("Debt") != -40) { fails += 1; }
+    if (date_text_valid("2026-12-31T00:00:00Z") == false) { fails += 1; }
+    if (date_text_valid("2026-12-31 00:00:00") == true) { fails += 1; }
+    if (date_text_valid("short") == true) { fails += 1; }
+    return fails;
+}
+
+func test_plist_broken() -> i64 {
+    var fails: i64 = 0;
+    var d1 = plist_decode("not a plist at all");
+    if (d1.ok == true) { fails += 1; }
+    if (d1.count() != 0) { fails += 1; }
+
+    var d2 = plist_decode("<plist><dict><key>K</key></dict></plist>");
+    if (d2.ok == true) { fails += 1; }                   # a key with no value
+
+    var d3 = plist_decode("<plist><dict><key>K</key><string>v</string>");
+    if (d3.ok == false) { fails += 1; }                  # missing close is lenient
+    if (d3.count() != 1) { fails += 1; }
+
+    var d4 = plist_decode("<plist><dict><key>K</key><widget>x</widget>");
+    if (d4.ok == true) { fails += 1; }                   # unknown value tag
+    if (d4.count() != 0) { fails += 1; }
+    return fails;
+}
+
+func test_bundles() -> i64 {
+    var fails: i64 = 0;
+    if (bundle_layout_valid("/Applications/Nux.app") == false) { fails += 1; }
+    if (bundle_layout_valid("/Applications/Nux") == true) { fails += 1; }
+    if (bundle_layout_valid("") == true) { fails += 1; }
+    if (bundle_layout_valid("/Applications//Nux.app") == true) { fails += 1; }
+    if (bundle_layout_valid("/Applications/nux.application") == true) { fails += 1; }
+
+    var b = Bundle.init("/Applications/Nux.app");
+    if (b.exe_path("nux") != "/Applications/Nux.app/Contents/MacOS/nux") { fails += 1; }
+    if (b.info_plist_path() != "/Applications/Nux.app/Contents/Info.plist") { fails += 1; }
+    if (b.resources_dir() != "/Applications/Nux.app/Contents/Resources") { fails += 1; }
+    if (b.frameworks_dir() != "/Applications/Nux.app/Contents/Frameworks") { fails += 1; }
+
+    if (rdn_valid("org.nuxlang.nux") == false) { fails += 1; }
+    if (rdn_valid("org.nuxlang") == false) { fails += 1; }
+    if (rdn_valid("nodots") == true) { fails += 1; }
+    if (rdn_valid(".org") == true) { fails += 1; }
+    if (rdn_valid("org.") == true) { fails += 1; }
+    if (rdn_valid("org..nux") == true) { fails += 1; }
+    if (rdn_valid("") == true) { fails += 1; }
+    if (rdn_valid("org.nux lang") == true) { fails += 1; }   # space refused
+    if (rdn_valid("org.nux-lang_x") == false) { fails += 1; }
+
+    var p = InfoPlist.init("org.nuxlang.nux", "Nux", "1.0", "nux");
+    if (p.complete() == false) { fails += 1; }
+    if (p.to_entries().len != 4) { fails += 1; }
+    var doc = plist_decode(plist_encode(p.to_entries()));
+    if (bundle_plist_complete(doc) == false) { fails += 1; }
+
+    var broken = InfoPlist.init("org.nuxlang.nux", "Nux", "", "nux");
+    if (broken.complete() == true) { fails += 1; }
+    var bdoc = plist_decode(plist_encode(broken.to_entries()));
+    if (bundle_plist_complete(bdoc) == true) { fails += 1; }
+    return fails;
+}
+
+func test_launchd() -> i64 {
+    var fails: i64 = 0;
+    var job = LaunchdJob.init("org.nuxlang.nuxd", "/usr/local/bin/nuxd");
+    job.add_arg("--port");
+    job.add_arg("7300");
+    job.run_at_load = true;
+    if (job.arg_count() != 2) { fails += 1; }
+    if (job.can_bootstrap() == false) { fails += 1; }
+
+    var entries = job.to_entries();
+    if (entries.len != 7) { fails += 1; }   # label, program, 2 args, 3 flags
+    var doc = plist_decode(plist_encode(entries));
+    if (doc.ok == false) { fails += 1; }
+    if (doc.text_of("Label") != "org.nuxlang.nuxd") { fails += 1; }
+    if (doc.text_of("ProgramArgument0") != "--port") { fails += 1; }
+    if (doc.text_of("ProgramArgument1") != "7300") { fails += 1; }
+    if (doc.flag_of("RunAtLoad") == false) { fails += 1; }
+    if (doc.flag_of("KeepAlive") == true) { fails += 1; }
+
+    var bad = LaunchdJob.init("no-dots", "/bin/x");
+    if (bad.can_bootstrap() == true) { fails += 1; }
+    bad.label = "org.nuxlang.nuxd";
+    bad.disabled = true;
+    if (bad.can_bootstrap() == true) { fails += 1; }   # disabled refuses
+    return fails;
+}
+
+func test_mach_ports() -> i64 {
+    var fails: i64 = 0;
+    var t = PortTable.init();
+    var port = t.create();
+    if (port != 1) { fails += 1; }
+    var port2 = t.create();
+    if (port2 != 2) { fails += 1; }
+
+    var send1 = t.make_send(port);
+    if (send1 < 0) { fails += 1; }
+    var once1 = t.make_send_once(port);
+    if (once1 < 0) { fails += 1; }
+    if (t.make_send(99) != -1) { fails += 1; }          # unknown port
+    if (t.make_send_once(99) != -1) { fails += 1; }
+
+    if (t.send(send1) != 0) { fails += 1; }
+    if (t.right_alive(send1) == false) { fails += 1; }  # send rights persist
+    if (t.send(send1) != 0) { fails += 1; }
+    if (t.send(once1) != 0) { fails += 1; }
+    if (t.right_alive(once1) == true) { fails += 1; }   # send-once burned
+    if (t.burned != 1) { fails += 1; }
+    if (t.send(once1) != -1) { fails += 1; }            # a burned right cannot send
+
+    var recv = t.receive_right_of(port);
+    if (t.send(recv) != -1) { fails += 1; }             # receive rights cannot send
+
+    if (t.destroy_receive(port) != 0) { fails += 1; }
+    if (t.right_alive(send1) == true) { fails += 1; }   # every name died
+    if (t.dead_names != 2) { fails += 1; }              # receive + send; the send-once was already burned
+    if (t.make_send(port) != -1) { fails += 1; }        # no live receive right left
+    if (t.destroy_receive(port) != -1) { fails += 1; }
+    if (t.destroy_receive(port2) != 0) { fails += 1; }
+    return fails;
+}
+
+func test_xattr() -> i64 {
+    var fails: i64 = 0;
+    var x = XattrTable.init();
+    if (x.set(XATTR_RESOURCE_FORK, "forkdata") != 0) { fails += 1; }
+    if (x.set("com.example.metadata", "v1") != 0) { fails += 1; }
+    if (x.count() != 2) { fails += 1; }
+    if (x.get(XATTR_RESOURCE_FORK) != "forkdata") { fails += 1; }
+    if (x.get("missing") != "") { fails += 1; }
+    if (x.set("com.example.metadata", "v2") != 0) { fails += 1; }
+    if (x.count() != 2) { fails += 1; }
+    if (x.get("com.example.metadata") != "v2") { fails += 1; }
+    if (x.name_at(0) != XATTR_RESOURCE_FORK) { fails += 1; }
+    if (x.name_at(1) != "com.example.metadata") { fails += 1; }
+    if (x.name_at(2) != "") { fails += 1; }
+
+    if (x.remove("missing") != -1) { fails += 1; }
+    if (x.remove("com.example.metadata") != 0) { fails += 1; }
+    if (x.count() != 1) { fails += 1; }
+    if (x.name_at(0) != XATTR_RESOURCE_FORK) { fails += 1; }
+    if (x.set("", "v") != -1) { fails += 1; }
+    var long_name: &str = "com.example.";
+    var i: i64 = 0;
+    while (i < 130) {
+        long_name = long_name + "a";
+        i += 1;
+    }
+    if (x.set(long_name, "v") != -1) { fails += 1; }    # over the 127-byte limit
+    if (x.has(XATTR_RESOURCE_FORK) == false) { fails += 1; }
+    if (x.has("com.example.metadata") == true) { fails += 1; }
+    return fails;
+}
+
+func run_mac_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_xml_escape();
+    fails += test_plist_roundtrip();
+    fails += test_plist_escape();
+    fails += test_plist_numbers();
+    fails += test_plist_broken();
+    fails += test_bundles();
+    fails += test_launchd();
+    fails += test_mach_ports();
+    fails += test_xattr();
+    return fails;
+}

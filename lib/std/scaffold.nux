@@ -1,0 +1,612 @@
+# std::scaffold — blueprints for building anything
+#
+# Nux already ships libraries for games (game.grid, physics.world), web
+# (net.url, std.http), services (std.log, std.tasks), GUIs (std.gui),
+# embedded work (std.hw, nuxstd.bare) and data (std.json, db.kv). What it
+# did not have was the piece that turns those parts into a project: one
+# type that says what you are building, which platforms it runs on, which
+# operating-system resources it needs, and what it is allowed to ask for.
+#
+# A Blueprint is that type. validate() is the whole point:
+#
+#   the name must be a legal project name
+#   there must be at least one target platform
+#   a registry resource requires a windows target
+#   a plist or Mach-port resource requires a macos target
+#   a systemd unit requires a linux target
+#   gpio, irq and mmio resources require an embedded target
+#   an embedded application may not take sockets
+#   a GUI application requires a target with a window server
+#   the same resource may not be declared twice
+#
+# The rules come straight from the capability matrix in os.platform, so
+# the platform truth lives in one place and the blueprint layer only
+# consumes it. When validate() returns 0, emit_manifest() renders the
+# blueprint as deterministic text and emit_tree() lists the project files
+# to create, per kind and per target, in a fixed order.
+#
+# Everything is deterministic: same blueprint, same text, every run.
+
+import "os.platform";
+
+const K_CLI: i64 = 0;
+const K_GUI: i64 = 1;
+const K_SERVICE: i64 = 2;
+const K_GAME: i64 = 3;
+const K_WEB: i64 = 4;
+const K_EMBEDDED: i64 = 5;
+const K_LIB: i64 = 6;
+const K_COUNT: i64 = 7;
+
+const R_FILE: i64 = 0;
+const R_SOCKET: i64 = 1;
+const R_REGISTRY: i64 = 2;
+const R_PLIST: i64 = 3;
+const R_MACH_PORT: i64 = 4;
+const R_UNIT: i64 = 5;
+const R_GPIO: i64 = 6;
+const R_IRQ: i64 = 7;
+const R_MMIO: i64 = 8;
+const R_COUNT: i64 = 9;
+
+# Validation result codes. 0 is valid; everything else names the rule
+# that refused the blueprint, in the order validate checks them.
+const BP_OK: i64 = 0;
+const E_EMPTY_NAME: i64 = 1;
+const E_BAD_NAME: i64 = 2;
+const E_NO_TARGETS: i64 = 3;
+const E_BAD_TARGET: i64 = 4;
+const E_REGISTRY_NEEDS_WIN: i64 = 5;
+const E_PLIST_NEEDS_MAC: i64 = 6;
+const E_MACH_NEEDS_MAC: i64 = 7;
+const E_UNIT_NEEDS_LINUX: i64 = 8;
+const E_GPIO_NEEDS_EMBEDDED: i64 = 9;
+const E_IRQ_NEEDS_EMBEDDED: i64 = 10;
+const E_MMIO_NEEDS_EMBEDDED: i64 = 11;
+const E_GUI_NEEDS_WINDOW: i64 = 12;
+const E_EMBEDDED_NO_SOCKETS: i64 = 13;
+const E_DUP_RESOURCE: i64 = 14;
+const E_BAD_RESOURCE: i64 = 15;
+
+func kind_name(kind: i64) -> &str {
+    if (kind == K_CLI) { return "cli"; }
+    if (kind == K_GUI) { return "gui"; }
+    if (kind == K_SERVICE) { return "service"; }
+    if (kind == K_GAME) { return "game"; }
+    if (kind == K_WEB) { return "web"; }
+    if (kind == K_EMBEDDED) { return "embedded"; }
+    if (kind == K_LIB) { return "lib"; }
+    return "unknown";
+}
+
+func kind_from_name(name: &str) -> i64 {
+    if (name == "cli") { return K_CLI; }
+    if (name == "gui") { return K_GUI; }
+    if (name == "service") { return K_SERVICE; }
+    if (name == "game") { return K_GAME; }
+    if (name == "web") { return K_WEB; }
+    if (name == "embedded") { return K_EMBEDDED; }
+    if (name == "lib") { return K_LIB; }
+    return -1;
+}
+
+func res_kind_name(kind: i64) -> &str {
+    if (kind == R_FILE) { return "file"; }
+    if (kind == R_SOCKET) { return "socket"; }
+    if (kind == R_REGISTRY) { return "registry"; }
+    if (kind == R_PLIST) { return "plist"; }
+    if (kind == R_MACH_PORT) { return "mach-port"; }
+    if (kind == R_UNIT) { return "unit"; }
+    if (kind == R_GPIO) { return "gpio"; }
+    if (kind == R_IRQ) { return "irq"; }
+    if (kind == R_MMIO) { return "mmio"; }
+    return "unknown";
+}
+
+# A project name: one to sixty-three bytes, starting with a letter, then
+# letters, digits, dashes and underscores. The same rule a file name and
+# a package name both follow.
+func project_name_valid(name: &str) -> bool {
+    if (name.len == 0) { return false; }
+    if (name.len > 63) { return false; }
+    var first = name.byte_at(0);
+    if (first < 65) { return false; }
+    if (first > 90 && first < 97) { return false; }
+    if (first > 122) { return false; }
+    var i: usize = 1;
+    while (i < name.len) {
+        var b = name.byte_at(i);
+        var ok = false;
+        if (b >= 48 && b <= 57) { ok = true; }
+        if (b >= 65 && b <= 90) { ok = true; }
+        if (b >= 97 && b <= 122) { ok = true; }
+        if (b == 45 || b == 95) { ok = true; }
+        if (ok == false) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+class ResDecl {
+    var kind: i64;
+    var name: &str;
+
+    func init(kind: i64, name: &str) {
+        return ResDecl { kind: kind, name: name };
+    }
+}
+
+# One application blueprint: what it is, where it runs, which
+# operating-system resources it claims, and which libraries it composes.
+class Blueprint {
+    var name: &str;
+    var kind: i64;
+    var targets: Vec[i64];
+    var resources: Vec[ResDecl];
+    var deps: Vec[&str];
+
+    func init(name: &str, kind: i64) {
+        return Blueprint { name: name, kind: kind, targets: Vec[i64].new(),
+                           resources: Vec[ResDecl].new(), deps: Vec[&str].new() };
+    }
+
+    func count_targets() -> i64 {
+        return this.targets.len;
+    }
+
+    func count_resources() -> i64 {
+        return this.resources.len;
+    }
+
+    func count_deps() -> i64 {
+        return this.deps.len;
+    }
+
+    func add_target(id: i64) -> i64 {
+        if (id < 0 || id >= PL_COUNT) { return -1; }
+        if (id == PL_UNKNOWN) { return -1; }
+        var i: i64 = 0;
+        while (i < this.targets.len) {
+            if (this.targets[i] == id) { return -1; }
+            i += 1;
+        }
+        var ignored = this.targets.push(id);
+        return 0;
+    }
+
+    func add_resource(kind: i64, name: &str) -> i64 {
+        var fresh = ResDecl.init(kind, name);
+        var ignored = this.resources.push(fresh);
+        return 0;
+    }
+
+    func add_dep(dep: &str) -> i64 {
+        if (dep.len == 0) { return -1; }
+        var i: i64 = 0;
+        while (i < this.deps.len) {
+            if (this.deps[i] == dep) { return -1; }
+            i += 1;
+        }
+        var ignored = this.deps.push(dep);
+        return 0;
+    }
+
+    func has_target(id: i64) -> bool {
+        var i: i64 = 0;
+        while (i < this.targets.len) {
+            if (this.targets[i] == id) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    # The first resource of a kind, -1 when there is none.
+    func find_resource(kind: i64) -> i64 {
+        var i: i64 = 0;
+        while (i < this.resources.len) {
+            if (this.resources[i].kind == kind) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # The full validation walk, in the documented order. 0 means the
+    # blueprint is buildable.
+    func validate() -> i64 {
+        if (this.name.len == 0) { return E_EMPTY_NAME; }
+        if (project_name_valid(this.name) == false) { return E_BAD_NAME; }
+        if (this.targets.len == 0) { return E_NO_TARGETS; }
+        var i: i64 = 0;
+        while (i < this.targets.len) {
+            var t = this.targets[i];
+            if (t < 0 || t >= PL_COUNT) { return E_BAD_TARGET; }
+            if (t == PL_UNKNOWN) { return E_BAD_TARGET; }
+            i += 1;
+        }
+        i = 0;
+        while (i < this.resources.len) {
+            var r = this.resources[i];
+            if (r.kind < 0 || r.kind >= R_COUNT) { return E_BAD_RESOURCE; }
+            if (r.name.len == 0) { return E_BAD_RESOURCE; }
+            var j: i64 = 0;
+            while (j < i) {
+                if (this.resources[j].kind == r.kind && this.resources[j].name == r.name) {
+                    return E_DUP_RESOURCE;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        if (this.find_resource(R_REGISTRY) >= 0 && this.has_target(PL_WINDOWS) == false) {
+            return E_REGISTRY_NEEDS_WIN;
+        }
+        if (this.find_resource(R_PLIST) >= 0 && this.has_target(PL_MACOS) == false) {
+            return E_PLIST_NEEDS_MAC;
+        }
+        if (this.find_resource(R_MACH_PORT) >= 0 && this.has_target(PL_MACOS) == false) {
+            return E_MACH_NEEDS_MAC;
+        }
+        if (this.find_resource(R_UNIT) >= 0 && this.has_target(PL_LINUX) == false) {
+            return E_UNIT_NEEDS_LINUX;
+        }
+        if (this.find_resource(R_GPIO) >= 0 && this.has_target(PL_EMBEDDED) == false) {
+            return E_GPIO_NEEDS_EMBEDDED;
+        }
+        if (this.find_resource(R_IRQ) >= 0 && this.has_target(PL_EMBEDDED) == false) {
+            return E_IRQ_NEEDS_EMBEDDED;
+        }
+        if (this.find_resource(R_MMIO) >= 0 && this.has_target(PL_EMBEDDED) == false) {
+            return E_MMIO_NEEDS_EMBEDDED;
+        }
+        if (this.kind == K_EMBEDDED && this.find_resource(R_SOCKET) >= 0) {
+            return E_EMBEDDED_NO_SOCKETS;
+        }
+        if (this.kind == K_GUI) {
+            var windowed = false;
+            var k: i64 = 0;
+            while (k < this.targets.len) {
+                if (platform_has(this.targets[k], CAP_WINDOWING) == true) {
+                    windowed = true;
+                }
+                k += 1;
+            }
+            if (windowed == false) { return E_GUI_NEEDS_WINDOW; }
+        }
+        return BP_OK;
+    }
+
+    # The libraries this kind composes, in a fixed order. Every entry is
+    # a module the repository actually ships.
+    func use_matrix() -> Vec[&str] {
+        var mods = Vec[&str].new();
+        if (this.kind == K_CLI) {
+            var ignored = mods.push("std.io");
+            var ignored2 = mods.push("std.path");
+            var ignored3 = mods.push("std.env");
+            var ignored4 = mods.push("text.json");
+        }
+        if (this.kind == K_GUI) {
+            var ignored = mods.push("std.gui");
+            var ignored2 = mods.push("std.io");
+            var ignored3 = mods.push("std.time");
+        }
+        if (this.kind == K_SERVICE) {
+            var ignored = mods.push("std.log");
+            var ignored2 = mods.push("std.tasks");
+            var ignored3 = mods.push("std.config");
+            var ignored4 = mods.push("std.time");
+        }
+        if (this.kind == K_GAME) {
+            var ignored = mods.push("game.grid");
+            var ignored2 = mods.push("game.window");
+            var ignored3 = mods.push("game.sprite");
+            var ignored4 = mods.push("game.input");
+            var ignored5 = mods.push("physics.world");
+        }
+        if (this.kind == K_WEB) {
+            var ignored = mods.push("net.url");
+            var ignored2 = mods.push("net.ip");
+            var ignored3 = mods.push("std.http");
+            var ignored4 = mods.push("std.json");
+        }
+        if (this.kind == K_EMBEDDED) {
+            var ignored = mods.push("std.hw");
+            var ignored2 = mods.push("std.io");
+        }
+        if (this.kind == K_LIB) {
+            var ignored = mods.push("std.testing");
+            var ignored2 = mods.push("std.tape");
+        }
+        return mods;
+    }
+
+    # The deterministic manifest text, one record per line: the name, the
+    # kind, each target, each resource, each dependency.
+    func emit_manifest() -> &str {
+        var out: &str = "blueprint " + this.name;
+        out = out + "\n" + "kind " + kind_name(this.kind);
+        var i: i64 = 0;
+        while (i < this.targets.len) {
+            out = out + "\n" + "target " + platform_name(this.targets[i]);
+            i += 1;
+        }
+        i = 0;
+        while (i < this.resources.len) {
+            out = out + "\n" + "resource " + res_kind_name(this.resources[i].kind)
+                + " " + this.resources[i].name;
+            i += 1;
+        }
+        i = 0;
+        while (i < this.deps.len) {
+            out = out + "\n" + "dep " + this.deps[i];
+            i += 1;
+        }
+        out = out + "\n";
+        return out;
+    }
+
+    # The project files to create, in a fixed order: sources per kind,
+    # the package manifest, a smoke test, then one resource file per
+    # target platform that needs one.
+    func emit_tree() -> Vec[&str] {
+        var files = Vec[&str].new();
+        var ignored = files.push("src/main.nux");
+        if (this.kind == K_GUI) { var ignored2 = files.push("src/view.nux"); }
+        if (this.kind == K_SERVICE) { var ignored3 = files.push("src/daemon.nux"); }
+        if (this.kind == K_GAME) { var ignored4 = files.push("src/scene.nux"); }
+        if (this.kind == K_WEB) { var ignored5 = files.push("src/server.nux"); }
+        if (this.kind == K_EMBEDDED) { var ignored6 = files.push("src/board.nux"); }
+        if (this.kind == K_LIB) { var ignored7 = files.push("src/lib.nux"); }
+        var ignored8 = files.push("Bonfort.toml");
+        var ignored9 = files.push("tests/smoke.nux");
+        var ignored10 = files.push("README.md");
+        var i: i64 = 0;
+        while (i < this.targets.len) {
+            var t = this.targets[i];
+            if (t == PL_WINDOWS) { var ignored11 = files.push("res/app.rc"); }
+            if (t == PL_LINUX) {
+                var ignored12 = files.push("res/" + this.name + ".service");
+            }
+            if (t == PL_MACOS) { var ignored13 = files.push("res/Info.plist"); }
+            if (t == PL_BSD) { var ignored14 = files.push("rc.d/" + this.name); }
+            if (t == PL_EMBEDDED) { var ignored15 = files.push("res/irq_table.nux"); }
+            i += 1;
+        }
+        return files;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests. Each returns a count of failed assertions; 0 is a pass.
+# ---------------------------------------------------------------------------
+
+func test_project_names() -> i64 {
+    var fails: i64 = 0;
+    if (project_name_valid("nux-tool") == false) { fails += 1; }
+    if (project_name_valid("Nux2") == false) { fails += 1; }
+    if (project_name_valid("nux_tool") == false) { fails += 1; }
+    if (project_name_valid("") == true) { fails += 1; }
+    if (project_name_valid("2tool") == true) { fails += 1; }      # digit first
+    if (project_name_valid("-tool") == true) { fails += 1; }      # dash first
+    if (project_name_valid("tool space") == true) { fails += 1; }
+    if (project_name_valid("tool.dot") == true) { fails += 1; }
+    var long: &str = "T";
+    var i: i64 = 0;
+    while (i < 63) {
+        long = long + "a";
+        i += 1;
+    }
+    if (project_name_valid(long) == true) { fails += 1; }         # 64 bytes
+    return fails;
+}
+
+func test_kind_names() -> i64 {
+    var fails: i64 = 0;
+    var k: i64 = 0;
+    while (k < K_COUNT) {
+        var n = kind_name(k);
+        if (kind_from_name(n) != k) { fails += 1; }
+        k += 1;
+    }
+    if (kind_from_name("daemon") != -1) { fails += 1; }
+    if (kind_name(99) != "unknown") { fails += 1; }
+    if (res_kind_name(R_MMIO) != "mmio") { fails += 1; }
+    if (res_kind_name(99) != "unknown") { fails += 1; }
+    return fails;
+}
+
+func test_blueprint_validate() -> i64 {
+    var fails: i64 = 0;
+    var b = Blueprint.init("", K_CLI);
+    if (b.validate() != E_EMPTY_NAME) { fails += 1; }
+
+    b.name = "2bad";
+    if (b.validate() != E_BAD_NAME) { fails += 1; }
+
+    b.name = "tool";
+    if (b.validate() != E_NO_TARGETS) { fails += 1; }
+
+    if (b.add_target(PL_UNKNOWN) != -1) { fails += 1; }
+    if (b.add_target(99) != -1) { fails += 1; }
+    if (b.add_target(PL_LINUX) != 0) { fails += 1; }
+    if (b.add_target(PL_LINUX) != -1) { fails += 1; }             # duplicate target
+    if (b.validate() != BP_OK) { fails += 1; }
+    if (b.count_targets() != 1) { fails += 1; }
+
+    b.kind = K_GUI;
+    if (b.validate() != E_GUI_NEEDS_WINDOW) { fails += 1; }       # linux has no window server here
+    if (b.add_target(PL_MACOS) != 0) { fails += 1; }
+    if (b.validate() != BP_OK) { fails += 1; }                    # macos is windowed
+    b.kind = K_CLI;
+    return fails;
+}
+
+func test_blueprint_resources() -> i64 {
+    var fails: i64 = 0;
+    var b = Blueprint.init("winapp", K_CLI);
+    var ignored = b.add_target(PL_LINUX);
+    if (b.validate() != BP_OK) { fails += 1; }
+
+    ignored = b.add_resource(R_REGISTRY, "HKCU\Nux");
+    if (b.validate() != E_REGISTRY_NEEDS_WIN) { fails += 1; }
+    if (b.add_target(PL_WINDOWS) != 0) { fails += 1; }
+    if (b.validate() != BP_OK) { fails += 1; }
+
+    var m = Blueprint.init("macapp", K_CLI);
+    ignored = m.add_target(PL_LINUX);
+    ignored = m.add_resource(R_PLIST, "prefs");
+    if (m.validate() != E_PLIST_NEEDS_MAC) { fails += 1; }
+    ignored = m.add_resource(R_MACH_PORT, "com.nux.port");
+    if (m.validate() != E_MACH_NEEDS_MAC) { fails += 1; }
+    ignored = m.add_target(PL_MACOS);
+    if (m.validate() != BP_OK) { fails += 1; }
+
+    var s = Blueprint.init("unitapp", K_CLI);
+    ignored = s.add_target(PL_WINDOWS);
+    ignored = s.add_resource(R_UNIT, "nux.service");
+    if (s.validate() != E_UNIT_NEEDS_LINUX) { fails += 1; }
+    if (s.add_target(PL_LINUX) != 0) { fails += 1; }
+    if (s.validate() != BP_OK) { fails += 1; }
+
+    var g = Blueprint.init("board", K_CLI);
+    ignored = g.add_target(PL_LINUX);
+    ignored = g.add_resource(R_GPIO, "pin17");
+    if (g.validate() != E_GPIO_NEEDS_EMBEDDED) { fails += 1; }
+    ignored = g.add_resource(R_IRQ, "irq32");
+    if (g.validate() != E_GPIO_NEEDS_EMBEDDED) { fails += 1; }    # gpio checked first
+    if (g.add_target(PL_EMBEDDED) != 0) { fails += 1; }
+    if (g.validate() != BP_OK) { fails += 1; }
+
+    var mm = Blueprint.init("soc", K_CLI);
+    ignored = mm.add_target(PL_EMBEDDED);
+    ignored = mm.add_resource(R_MMIO, "uart0");
+    if (mm.validate() != BP_OK) { fails += 1; }
+
+    var no_socket = Blueprint.init("mcu", K_EMBEDDED);
+    ignored = no_socket.add_target(PL_EMBEDDED);
+    ignored = no_socket.add_resource(R_SOCKET, "net0");
+    if (no_socket.validate() != E_EMBEDDED_NO_SOCKETS) { fails += 1; }
+    return fails;
+}
+
+func test_blueprint_dup_bad() -> i64 {
+    var fails: i64 = 0;
+    var b = Blueprint.init("dup", K_CLI);
+    var ignored = b.add_target(PL_LINUX);
+    ignored = b.add_resource(R_FILE, "config.toml");
+    ignored = b.add_resource(R_FILE, "config.toml");
+    if (b.validate() != E_DUP_RESOURCE) { fails += 1; }
+
+    var bad = Blueprint.init("badres", K_CLI);
+    ignored = bad.add_target(PL_LINUX);
+    ignored = bad.add_resource(99, "x");
+    if (bad.validate() != E_BAD_RESOURCE) { fails += 1; }
+
+    var empty = Blueprint.init("emptyres", K_CLI);
+    ignored = empty.add_target(PL_LINUX);
+    ignored = empty.add_resource(R_FILE, "");
+    if (empty.validate() != E_BAD_RESOURCE) { fails += 1; }
+
+    var ok = Blueprint.init("clean", K_CLI);
+    ignored = ok.add_target(PL_LINUX);
+    ignored = ok.add_resource(R_FILE, "a.txt");
+    ignored = ok.add_resource(R_SOCKET, "net0");
+    ignored = ok.add_resource(R_FILE, "b.txt");
+    if (ok.validate() != BP_OK) { fails += 1; }        # same kind, different names: fine
+    if (ok.find_resource(R_SOCKET) != 1) { fails += 1; }
+    if (ok.find_resource(R_UNIT) != -1) { fails += 1; }
+    return fails;
+}
+
+func test_blueprint_manifest() -> i64 {
+    var fails: i64 = 0;
+    var b = Blueprint.init("tool", K_CLI);
+    var ignored = b.add_target(PL_LINUX);
+    ignored = b.add_target(PL_WINDOWS);
+    ignored = b.add_resource(R_FILE, "config.toml");
+    ignored = b.add_dep("std.io");
+
+    var one = b.emit_manifest();
+    var two = b.emit_manifest();
+    if (one != two) { fails += 1; }                    # deterministic
+    var starts = "blueprint tool\n";
+    if (one.len < starts.len) { fails += 1; }
+    if (b.count_targets() != 2) { fails += 1; }
+    if (b.count_resources() != 1) { fails += 1; }
+    if (b.count_deps() != 1) { fails += 1; }
+    if (b.add_dep("std.io") != -1) { fails += 1; }     # duplicate dep refused
+    if (b.add_dep("") != -1) { fails += 1; }
+
+    var web = Blueprint.init("site", K_WEB);
+    ignored = web.add_target(PL_LINUX);
+    var mods = web.use_matrix();
+    if (mods.len != 4) { fails += 1; }
+    if (mods[0] != "net.url") { fails += 1; }
+    var game = Blueprint.init("game", K_GAME);
+    ignored = game.add_target(PL_WINDOWS);
+    var gmods = game.use_matrix();
+    if (gmods.len != 5) { fails += 1; }
+    if (gmods[0] != "game.grid") { fails += 1; }
+    var lib = Blueprint.init("mylib", K_LIB);
+    ignored = lib.add_target(PL_LINUX);
+    if (lib.use_matrix().len != 2) { fails += 1; }
+    var emb = Blueprint.init("fw", K_EMBEDDED);
+    ignored = emb.add_target(PL_EMBEDDED);
+    if (emb.use_matrix().len != 2) { fails += 1; }
+    return fails;
+}
+
+func test_blueprint_tree() -> i64 {
+    var fails: i64 = 0;
+    var b = Blueprint.init("tool", K_CLI);
+    var ignored = b.add_target(PL_LINUX);
+    ignored = b.add_target(PL_WINDOWS);
+    var files = b.emit_tree();
+    if (files.len != 6) { fails += 1; }    # main, Bonfort, smoke, README, service, rc
+    if (files[0] != "src/main.nux") { fails += 1; }
+    if (files[1] != "Bonfort.toml") { fails += 1; }
+    if (files[2] != "tests/smoke.nux") { fails += 1; }
+    if (files[3] != "README.md") { fails += 1; }
+    if (files[4] != "res/tool.service") { fails += 1; }   # linux was added first
+    if (files[5] != "res/app.rc") { fails += 1; }
+
+    var again = b.emit_tree();
+    if (again.len != files.len) { fails += 1; }
+    if (again[5] != files[5]) { fails += 1; }          # deterministic
+
+    var gui = Blueprint.init("paint", K_GUI);
+    ignored = gui.add_target(PL_MACOS);
+    var gfiles = gui.emit_tree();
+    if (gfiles.len != 6) { fails += 1; }   # main, view, Bonfort, smoke, README, Info.plist
+    if (gfiles[1] != "src/view.nux") { fails += 1; }
+    if (gfiles[5] != "res/Info.plist") { fails += 1; }
+
+    var emb = Blueprint.init("fw", K_EMBEDDED);
+    ignored = emb.add_target(PL_EMBEDDED);
+    var efiles = emb.emit_tree();
+    if (efiles[1] != "src/board.nux") { fails += 1; }
+    if (efiles[5] != "res/irq_table.nux") { fails += 1; }
+
+    var bsd = Blueprint.init("daemon", K_SERVICE);
+    ignored = bsd.add_target(PL_BSD);
+    var sfiles = bsd.emit_tree();
+    if (sfiles[1] != "src/daemon.nux") { fails += 1; }
+    if (sfiles[5] != "rc.d/daemon") { fails += 1; }
+
+    var wasi = Blueprint.init("wasmapp", K_CLI);
+    ignored = wasi.add_target(PL_WASI);
+    if (wasi.emit_tree().len != 4) { fails += 1; }     # no resource files for wasi
+    return fails;
+}
+
+func run_scaffold_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_project_names();
+    fails += test_kind_names();
+    fails += test_blueprint_validate();
+    fails += test_blueprint_resources();
+    fails += test_blueprint_dup_bad();
+    fails += test_blueprint_manifest();
+    fails += test_blueprint_tree();
+    return fails;
+}

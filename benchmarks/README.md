@@ -13,6 +13,7 @@ nux run benchmarks/bench_tape.nux
 nux run benchmarks/bench_tasks.nux
 nux run benchmarks/bench_model.nux
 nux run benchmarks/bench_own.nux
+nux run benchmarks/bench_os.nux
 ```
 
 Each harness prints one line per phase: elapsed ticks, and for the tape
@@ -30,6 +31,7 @@ wrapping subtraction (`-%`), which is how `std::hw` itself does it.
 | `bench_tasks.nux` | `std::tasks` | spawn+wait_all (2,000 tasks), 64 tasks x 64 step(1), 500 races, 500 timeouts |
 | `bench_model.nux` | `verify::model` | graph build (4,000 states, ring + 3 chords each), clean check, counterexample check, bound-limited check |
 | `bench_own.nux` | `lang::own` | full ownership check of a 20,000-instruction legal stream, a violating stream, and a 1,000-deep scope nest |
+| `bench_os.nux` | `os::win` `os::linux` `os::mac` `os::other` | registry set/get pairs over rotating names (20,000), poller inject/wait across eight fds (20,000), plist encode/decode round trips (2,000), handle alloc/dup/close/close windows (20,000) |
 
 ## Recording results
 
@@ -43,11 +45,15 @@ definition.
 
 ## Scope
 
-These four harnesses cover the modules that are written in Nux syntax and
+These five harnesses cover the modules that are written in Nux syntax and
 therefore actually run. Modules still written in Rust syntax (`std.sort`,
 `std.hash`, `text.regex` and the rest of the quarantine list) get benches
 when they are ported — benching a module the compiler cannot read would be
-a claim, not a measurement.
+a claim, not a measurement. `bench_os.nux` measures the OS resource models
+from `lib/os/` and the generic handle table; every one of those modules
+runs an unmeasured correctness pass before its measured pass, so a broken
+module reports `bad=` next to its tick count instead of reporting a
+number alone.
 
 ## The resource budget
 

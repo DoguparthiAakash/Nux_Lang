@@ -1,0 +1,398 @@
+# lib/os/platform.nux — the platform layer front door
+#
+# One question every operating-system module asks first: which platform is
+# this, and what does that platform give me? This module answers both. It
+# maps a kernel name to a Platform record carrying the path, executable and
+# configuration-directory conventions for that system, plus a capability
+# matrix saying which operating-system resources the platform exposes.
+#
+# The capability matrix is the contract the other os.* modules are written
+# against: os.win speaks registry only where the matrix says CAP_REGISTRY,
+# os.mac speaks property lists and Mach ports only where it says CAP_PLIST
+# and CAP_MACH, and lib/std/scaffold refuses any blueprint that asks a
+# platform for a resource the matrix does not grant.
+#
+# detect() takes a kernel name the way uname reports it: "Windows_NT",
+# "Linux", "Darwin", "FreeBSD", "WASI", or "none" for a bare-metal target.
+# Anything else yields a conservative UNKNOWN platform: POSIX paths and no
+# special capabilities, so code that runs on it never assumes a registry
+# or a proc filesystem that is not there.
+#
+# Everything is a pure function of its input: same kernel string, same
+# Platform record, every run. No environment reads, no clock, no syscalls.
+#
+# A note on the backslash separator. The Nux lexer keeps string bytes
+# verbatim: an escape sequence is skipped over but never decoded, so the
+# literal "\\" carries two backslash bytes and no literal carries exactly
+# one. The one-byte windows path separator is therefore built at runtime
+# by slicing that two-byte literal, and windows_path_separator() is the
+# only place the trick lives. Callers never write a lone backslash.
+
+const PL_WINDOWS: i64 = 0;
+const PL_LINUX: i64 = 1;
+const PL_MACOS: i64 = 2;
+const PL_BSD: i64 = 3;
+const PL_WASI: i64 = 4;
+const PL_EMBEDDED: i64 = 5;
+const PL_UNKNOWN: i64 = 6;
+const PL_COUNT: i64 = 7;
+
+# Capability codes. One row per platform, one column per code; the matrix
+# lives in platform_has() and nowhere else.
+const CAP_REGISTRY: i64 = 0;    # a system configuration registry (os.win)
+const CAP_PLIST: i64 = 1;       # bundles and property lists (os.mac)
+const CAP_PROCFS: i64 = 2;      # a proc filesystem exposing kernel state (os.linux)
+const CAP_MACH: i64 = 3;        # Mach port rights (os.mac)
+const CAP_KQUEUE: i64 = 4;      # kqueue event queues (os.other)
+const CAP_EPOLL: i64 = 5;       # readiness polling (os.linux)
+const CAP_SERVICES: i64 = 6;    # a service manager (os.win, os.linux, os.other)
+const CAP_SOCKETS: i64 = 7;     # network sockets
+const CAP_MMIO: i64 = 8;        # memory-mapped device I/O (os.other, bare metal)
+const CAP_WINDOWING: i64 = 9;   # a window server for GUI applications
+const CAP_COUNT: i64 = 10;
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+# A substring of text covering bytes [start, end). Empty when the range is
+# empty; the bounds are clamped, never faulted.
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# The two-byte literal below is the raw source text: two backslash bytes.
+var two_backslashes: &str = "\\";
+
+# The one-byte windows path separator, sliced out of the literal above.
+func windows_path_separator() -> &str {
+    return slice(two_backslashes, 0, 1);
+}
+
+func platform_name(id: i64) -> &str {
+    if (id == PL_WINDOWS) { return "windows"; }
+    if (id == PL_LINUX) { return "linux"; }
+    if (id == PL_MACOS) { return "macos"; }
+    if (id == PL_BSD) { return "bsd"; }
+    if (id == PL_WASI) { return "wasi"; }
+    if (id == PL_EMBEDDED) { return "embedded"; }
+    return "unknown";
+}
+
+# Inverse of platform_name; -1 for names the table does not carry.
+func platform_from_name(name: &str) -> i64 {
+    if (name == "windows") { return PL_WINDOWS; }
+    if (name == "linux") { return PL_LINUX; }
+    if (name == "macos") { return PL_MACOS; }
+    if (name == "bsd") { return PL_BSD; }
+    if (name == "wasi") { return PL_WASI; }
+    if (name == "embedded") { return PL_EMBEDDED; }
+    return -1;
+}
+
+# The capability matrix. One branch per platform; the answer for a
+# capability the platform does not carry is false, never an error, because
+# "does not have it" is a normal answer, not a failure.
+func platform_has(id: i64, cap: i64) -> bool {
+    if (id == PL_WINDOWS) {
+        if (cap == CAP_REGISTRY) { return true; }
+        if (cap == CAP_SERVICES) { return true; }
+        if (cap == CAP_SOCKETS) { return true; }
+        if (cap == CAP_WINDOWING) { return true; }
+        return false;
+    }
+    if (id == PL_LINUX) {
+        if (cap == CAP_PROCFS) { return true; }
+        if (cap == CAP_EPOLL) { return true; }
+        if (cap == CAP_SERVICES) { return true; }
+        if (cap == CAP_SOCKETS) { return true; }
+        if (cap == CAP_MMIO) { return true; }
+        return false;
+    }
+    if (id == PL_MACOS) {
+        if (cap == CAP_PLIST) { return true; }
+        if (cap == CAP_MACH) { return true; }
+        if (cap == CAP_SOCKETS) { return true; }
+        if (cap == CAP_WINDOWING) { return true; }
+        return false;
+    }
+    if (id == PL_BSD) {
+        if (cap == CAP_KQUEUE) { return true; }
+        if (cap == CAP_SERVICES) { return true; }
+        if (cap == CAP_SOCKETS) { return true; }
+        return false;
+    }
+    if (id == PL_WASI) {
+        return false;   # a sandbox: no kernel resources are granted by default
+    }
+    if (id == PL_EMBEDDED) {
+        if (cap == CAP_MMIO) { return true; }
+        return false;
+    }
+    return false;
+}
+
+# The byte used to separate path components on this platform.
+# 47 is the slash, 92 is the backslash.
+func path_separator_byte(id: i64) -> i64 {
+    if (id == PL_WINDOWS) { return 92; }
+    return 47;
+}
+
+func path_separator(id: i64) -> &str {
+    if (id == PL_WINDOWS) { return windows_path_separator(); }
+    return "/";
+}
+
+# How lines end on this platform, by name. The bytes themselves are an
+# output concern and live in the io layer; this is the contract value.
+func line_ending_name(id: i64) -> &str {
+    if (id == PL_WINDOWS) { return "crlf"; }
+    return "lf";
+}
+
+# What an executable is called on this platform: the base name, plus the
+# suffix the loader expects. A base that already carries the suffix comes
+# back unchanged.
+func exe_name(id: i64, base: &str) -> &str {
+    if (id != PL_WINDOWS) { return base; }
+    var n = base.len;
+    if (n >= 4) {
+        if (base.byte_at(n - 4) == 46 && base.byte_at(n - 3) == 101
+            && base.byte_at(n - 2) == 120 && base.byte_at(n - 1) == 101) {
+            return base;
+        }
+    }
+    return base + ".exe";
+}
+
+# Join two path components with the platform separator. A component that
+# already ends or begins with the separator does not get a second one;
+# joining "dir" and "file" on windows yields dir\file, not dir\\file.
+func join_paths(id: i64, a: &str, b: &str) -> &str {
+    if (a.len == 0) { return b; }
+    if (b.len == 0) { return a; }
+    var sep = path_separator(id);
+    var sepb = path_separator_byte(id);
+    var left = a;
+    if (left.byte_at(left.len - 1) == sepb) {
+        left = slice(left, 0, left.len - 1);
+    }
+    var right = b;
+    if (right.byte_at(0) == sepb) {
+        right = slice(right, 1, right.len);
+    }
+    if (left.len == 0) { return right; }
+    if (right.len == 0) { return left; }
+    return left + sep + right;
+}
+
+# Where per-user configuration lives on this platform, given the user home
+# directory. The embedded answer is the empty string: there is no
+# filesystem, and pretending there is one would be a lie.
+func config_dir(id: i64, home: &str) -> &str {
+    if (id == PL_WINDOWS) { return join_paths(id, home, "AppData\Roaming"); }
+    if (id == PL_MACOS) { return join_paths(id, home, "Library/Application Support"); }
+    if (id == PL_LINUX) { return join_paths(id, home, ".config"); }
+    if (id == PL_BSD) { return join_paths(id, home, ".config"); }
+    if (id == PL_WASI) { return "/tmp"; }
+    return "";
+}
+
+# Where system-wide service definitions live, for the platforms whose
+# service manager is file-based. Windows services are registered through
+# the registry and the service control manager (os.win), not files, so the
+# windows answer is the empty string on purpose.
+func service_dir(id: i64) -> &str {
+    if (id == PL_LINUX) { return "/etc/systemd/system"; }
+    if (id == PL_BSD) { return "/usr/local/etc/rc.d"; }
+    if (id == PL_MACOS) { return "/Library/LaunchDaemons"; }
+    return "";
+}
+
+# One platform record. The capability answer is delegated to the matrix so
+# that there is exactly one place the truth lives.
+class Platform {
+    var id: i64;
+    var kernel: &str;
+    var separator: &str;
+    var ending: &str;
+
+    func init(id: i64, kernel: &str) {
+        var p = Platform { id: id, kernel: kernel, separator: "/", ending: "lf" };
+        if (id == PL_WINDOWS) {
+            p.separator = windows_path_separator();
+            p.ending = "crlf";
+        }
+        return p;
+    }
+
+    func has(cap: i64) -> bool {
+        return platform_has(this.id, cap);
+    }
+
+    func is_posix() -> bool {
+        if (this.id == PL_LINUX) { return true; }
+        if (this.id == PL_MACOS) { return true; }
+        if (this.id == PL_BSD) { return true; }
+        return false;
+    }
+
+    func name() -> &str {
+        return platform_name(this.id);
+    }
+
+    func join(a: &str, b: &str) -> &str {
+        return join_paths(this.id, a, b);
+    }
+
+    func exe(base: &str) -> &str {
+        return exe_name(this.id, base);
+    }
+}
+
+# Map a kernel name the way uname reports it to a platform record.
+# "Windows_NT", "Linux", "Darwin", "FreeBSD", "WASI" and "none" are the
+# recognized spellings; anything else is a conservative UNKNOWN platform.
+func detect(kernel_text: &str) -> Platform {
+    if (kernel_text == "Windows_NT") { return Platform.init(PL_WINDOWS, kernel_text); }
+    if (kernel_text == "Linux") { return Platform.init(PL_LINUX, kernel_text); }
+    if (kernel_text == "Darwin") { return Platform.init(PL_MACOS, kernel_text); }
+    if (kernel_text == "FreeBSD") { return Platform.init(PL_BSD, kernel_text); }
+    if (kernel_text == "WASI") { return Platform.init(PL_WASI, kernel_text); }
+    if (kernel_text == "none") { return Platform.init(PL_EMBEDDED, kernel_text); }
+    return Platform.init(PL_UNKNOWN, kernel_text);
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests. Each returns a count of failed assertions; 0 is a pass.
+# ---------------------------------------------------------------------------
+
+func test_platform_detect() -> i64 {
+    var fails: i64 = 0;
+    var w = detect("Windows_NT");
+    if (w.id != PL_WINDOWS) { fails += 1; }
+    if (w.has(CAP_REGISTRY) == false) { fails += 1; }
+    if (w.has(CAP_PLIST) == true) { fails += 1; }
+    if (w.is_posix() == true) { fails += 1; }
+
+    var l = detect("Linux");
+    if (l.id != PL_LINUX) { fails += 1; }
+    if (l.has(CAP_EPOLL) == false) { fails += 1; }
+    if (l.has(CAP_REGISTRY) == true) { fails += 1; }
+    if (l.is_posix() == false) { fails += 1; }
+
+    var m = detect("Darwin");
+    if (m.id != PL_MACOS) { fails += 1; }
+    if (m.has(CAP_MACH) == false) { fails += 1; }
+    if (m.has(CAP_REGISTRY) == true) { fails += 1; }
+
+    var b = detect("FreeBSD");
+    if (b.id != PL_BSD) { fails += 1; }
+    if (b.has(CAP_KQUEUE) == false) { fails += 1; }
+    if (b.has(CAP_EPOLL) == true) { fails += 1; }
+
+    var s = detect("WASI");
+    if (s.id != PL_WASI) { fails += 1; }
+    var cap: i64 = 0;
+    while (cap < CAP_COUNT) {
+        if (s.has(cap) == true) { fails += 1; }
+        cap += 1;
+    }
+
+    var e = detect("none");
+    if (e.id != PL_EMBEDDED) { fails += 1; }
+    if (e.has(CAP_MMIO) == false) { fails += 1; }
+    if (e.has(CAP_SOCKETS) == true) { fails += 1; }
+
+    var u = detect("Plan9");
+    if (u.id != PL_UNKNOWN) { fails += 1; }
+    if (u.has(CAP_SOCKETS) == true) { fails += 1; }
+    return fails;
+}
+
+func test_platform_names() -> i64 {
+    var fails: i64 = 0;
+    var id: i64 = 0;
+    while (id < PL_COUNT) {
+        var n = platform_name(id);
+        if (platform_from_name(n) != id) { fails += 1; }
+        id += 1;
+    }
+    if (platform_from_name("OpenBSD") != -1) { fails += 1; }
+    if (platform_name(99) != "unknown") { fails += 1; }
+    if (platform_name(PL_UNKNOWN) != "unknown") { fails += 1; }
+    return fails;
+}
+
+func test_platform_paths() -> i64 {
+    var fails: i64 = 0;
+    var sep = windows_path_separator();
+    if (sep.len != 1) { fails += 1; }
+    if (sep.byte_at(0) != 92) { fails += 1; }
+
+    var lw = join_paths(PL_WINDOWS, "C:", "Program Files");
+    if (lw.len != 16) { fails += 1; }                # 2 + separator + 13
+    if (lw.byte_at(2) != 92) { fails += 1; }         # C: then one backslash
+
+    var l = join_paths(PL_LINUX, "usr", "local");
+    if (l != "usr/local") { fails += 1; }
+    var trailing = join_paths(PL_LINUX, "usr/", "/local");
+    if (trailing != "usr/local") { fails += 1; }     # no doubled separator
+    var empty = join_paths(PL_LINUX, "", "local");
+    if (empty != "local") { fails += 1; }
+    var empty2 = join_paths(PL_LINUX, "usr", "");
+    if (empty2 != "usr") { fails += 1; }
+
+    if (exe_name(PL_WINDOWS, "app") != "app.exe") { fails += 1; }
+    if (exe_name(PL_WINDOWS, "app.exe") != "app.exe") { fails += 1; }
+    if (exe_name(PL_LINUX, "app") != "app") { fails += 1; }
+    if (exe_name(PL_MACOS, "app") != "app") { fails += 1; }
+    if (exe_name(PL_UNKNOWN, "app") != "app") { fails += 1; }
+
+    var cd = config_dir(PL_LINUX, "/home/nux");
+    if (cd != "/home/nux/.config") { fails += 1; }
+    var cw = config_dir(PL_WINDOWS, "C:\Users\nux");
+    if (cw.byte_at(cw.len - 1) != 103) { fails += 1; }   # ends in Roaming
+    var cm = config_dir(PL_MACOS, "/Users/nux");
+    if (cm.byte_at(cm.len - 1) != 116) { fails += 1; }   # ends in Support
+    if (config_dir(PL_EMBEDDED, "/") != "") { fails += 1; }
+    if (config_dir(PL_WASI, "/") != "/tmp") { fails += 1; }
+
+    if (service_dir(PL_LINUX) != "/etc/systemd/system") { fails += 1; }
+    if (service_dir(PL_BSD) != "/usr/local/etc/rc.d") { fails += 1; }
+    if (service_dir(PL_MACOS) != "/Library/LaunchDaemons") { fails += 1; }
+    if (service_dir(PL_WINDOWS) != "") { fails += 1; }
+    if (line_ending_name(PL_WINDOWS) != "crlf") { fails += 1; }
+    if (line_ending_name(PL_LINUX) != "lf") { fails += 1; }
+    return fails;
+}
+
+func test_platform_record() -> i64 {
+    var fails: i64 = 0;
+    var p = Platform.init(PL_LINUX, "Linux");
+    if (p.name() != "linux") { fails += 1; }
+    if (p.join("a", "b") != "a/b") { fails += 1; }
+    if (p.exe("app") != "app") { fails += 1; }
+    var d = detect("Darwin");
+    if (d.name() != "macos") { fails += 1; }
+    if (d.kernel != "Darwin") { fails += 1; }
+    if (d.ending != "lf") { fails += 1; }
+    var w = detect("Windows_NT");
+    if (w.ending != "crlf") { fails += 1; }
+    if (w.exe("tool") != "tool.exe") { fails += 1; }
+    if (w.separator.byte_at(0) != 92) { fails += 1; }
+    return fails;
+}
+
+func run_platform_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_platform_detect();
+    fails += test_platform_names();
+    fails += test_platform_paths();
+    fails += test_platform_record();
+    return fails;
+}
