@@ -1,0 +1,222 @@
+# capability_test.nux — the capability modules: ownership, tasks, model, tape, time
+#
+# What CI checks without a compiler is structure; what this suite checks
+# once a seed compiler exists is behavior. Each capability module is pinned
+# here on the cases that define it:
+#
+#   lang::own    the ownership rules fire on violations and stay silent on
+#                legal programs, with the documented error texts
+#   std::tasks   the race resolves, the timeout fires, cancellation leaves
+#                nothing pending, and the schedule is reproducible
+#   std::tape    the cursor reads back what it wrote and refuses the edges
+#   std::time    the stopwatch accounts for closed and open intervals, the
+#                duration decomposition is exact, expiry is at the deadline
+#   verify::model the shortest counterexample is found, the bound is honest
+#
+#   nux run nux/compiler/tests/capability_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "lang.own";
+import "std.tasks";
+import "std.tape";
+import "std.time";
+import "verify.model";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+# ─── ownership ─────────────────────────────────────────────────────────────────────
+
+func test_own_suite() {
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(OwnInstr.init(K_INIT, "a", "", 1));
+    ignored = p.push(OwnInstr.init(K_LET_COPY, "b", "a", 2));
+    ignored = p.push(OwnInstr.init(K_LET_MOVE, "c", "a", 3));
+    ignored = p.push(OwnInstr.init(K_USE, "c", "", 4));
+    ignored = p.push(OwnInstr.init(K_DROP, "c", "", 5));
+    ignored = p.push(OwnInstr.init(K_DROP, "b", "", 6));
+    check(own_ok(p) == true, "own: copy then move leaves a clean program");
+
+    var q = Vec[OwnInstr].new();
+    ignored = q.push(OwnInstr.init(K_INIT, "a", "", 1));
+    ignored = q.push(OwnInstr.init(K_LET_MOVE, "b", "a", 2));
+    ignored = q.push(OwnInstr.init(K_USE, "a", "", 3));
+    var errs = own_check(q);
+    check(errs.len == 1, "own: use after move is exactly one finding");
+    if (errs.len == 1) {
+        check(errs[0].code == E_USE_MOVED, "own: the finding is use-of-moved");
+        check(error_text(errs[0].code) == "use of moved value", "own: the text is the documented one");
+    }
+
+    var r = Vec[OwnInstr].new();
+    ignored = r.push(OwnInstr.init(K_INIT, "a", "", 1));
+    ignored = r.push(OwnInstr.init(K_BORROW_SHARED, "a", "", 2));
+    ignored = r.push(OwnInstr.init(K_BORROW_MUT, "a", "", 3));
+    errs = own_check(r);
+    check(errs.len == 1, "own: mutable under a shared borrow is rejected");
+
+    var s = Vec[OwnInstr].new();
+    ignored = s.push(OwnInstr.init(K_INIT, "a", "", 1));
+    ignored = s.push(OwnInstr.init(K_BORROW_SHARED, "a", "", 2));
+    ignored = s.push(OwnInstr.init(K_BORROW_END, "a", "", 3));
+    ignored = s.push(OwnInstr.init(K_LET_MOVE, "b", "a", 4));
+    check(own_ok(s) == true, "own: a borrow that ends before the move is fine");
+}
+
+# ─── tasks ───────────────────────────────────────────────────────────────────────
+
+func test_tasks_suite() {
+    var s = TaskScope.init(1000);
+    var slow = s.spawn("slow", 9);
+    var fast = s.spawn("fast", 2);
+    var ids = Vec[i64].new();
+    var ignored = ids.push(slow);
+    ignored = ids.push(fast);
+    var winner = s.race(ids);
+    check(winner == fast, "tasks: the race is won by the finisher");
+    check(s.tasks[1].state == TS_DONE, "tasks: the winner is done");
+    check(s.tasks[0].state == TS_CANCELLED, "tasks: the loser is cancelled");
+    check(s.pending() == 0, "tasks: a raced scope has nothing pending");
+
+    var t = TaskScope.init(1000);
+    var b = t.spawn("slowjob", 10);
+    t.step(4);
+    var r = t.with_timeout(b, 5);
+    check(r == R_TIMEOUT, "tasks: a missed deadline is flagged");
+    check(t.tasks[0].state == TS_TIMEOUT, "tasks: the task carries the timeout");
+
+    var u = TaskScope.init(5);
+    ignored = u.spawn("big1", 50);
+    ignored = u.spawn("big2", 50);
+    var tie_ids = Vec[i64].new();
+    var t1 = u.spawn("left", 4);
+    ignored = tie_ids.push(t1);
+    check(u.pending() == 3, "tasks: pending counts live work");
+    u.cancel_all();
+    check(u.pending() == 0, "tasks: cancel_all clears the scope");
+
+    var v = TaskScope.init(100);
+    var v1 = v.spawn("a", 3);
+    var v2 = v.spawn("b", 3);
+    v.step(2);
+    check(v.tasks[0].ticks_done == v.tasks[1].ticks_done, "tasks: round-robin shares ticks by id");
+    check(v1 == 1 && v2 == 2, "tasks: ids follow spawn order");
+}
+
+# ─── tape ────────────────────────────────────────────────────────────────────────
+
+func test_tape_suite() {
+    var t = Tape.init(16);
+    var i: i64 = 1;
+    while (i <= 5) {
+        var ignored = t.put(i as u8);
+        i += 1;
+    }
+    check(t.size() == 5, "tape: five puts fill five bytes");
+    t.seek(0);
+    check(t.read() == 1 && t.read() == 2, "tape: reads come back in order");
+    t.set_mark();
+    t.skip(2);
+    t.rewind();
+    check(t.tell() == 2, "tape: rewind returns to the mark");
+    t.seek(100);
+    check(t.tell() == 5, "tape: seek clamps to the filled region");
+
+    var full = Tape.init(2);
+    var ignored = full.put(1 as u8);
+    ignored = full.put(2 as u8);
+    check(full.put(3 as u8) == -1, "tape: a full tape refuses and does not grow");
+    check(full.size() == 2, "tape: the refused byte is not stored");
+}
+
+# ─── time ────────────────────────────────────────────────────────────────────────
+
+func test_time_suite() {
+    var w = Stopwatch.init();
+    w.begin(100);
+    if (w.lap(150) != 50) { FAILED = FAILED + 1; print("  FAIL  time: first lap interval\n"); return; }
+    if (w.lap(180) != 30) { FAILED = FAILED + 1; print("  FAIL  time: second lap interval\n"); return; }
+    w.stop(250);
+    check(w.elapsed(999) == 150, "time: elapsed freezes after stop");
+
+    var p = DurationParts.from_ns(3723456789123);
+    check(p.h == 1 && p.m == 2 && p.s == 3, "time: decomposition is exact (h m s)");
+    check(p.ms == 456 && p.us == 789 && p.ns == 123, "time: decomposition is exact (ms us ns)");
+
+    var t = Timeout.init(100);
+    check(t.expired(99) == false, "time: not expired before the deadline");
+    check(t.expired(100) == true, "time: expired at the deadline, exactly");
+
+    var c = Clock.init(10);
+    c.advance(5);
+    c.advance(-3);
+    check(c.now_ticks() == 5, "time: the clock never runs backwards");
+}
+
+# ─── model ───────────────────────────────────────────────────────────────────────
+
+func test_model_suite() {
+    var g = Digraph.init(4);
+    var ignored = g.add_edge(0, 1);
+    ignored = g.add_edge(1, 2);
+    ignored = g.add_edge(2, 3);
+    ignored = g.mark_bad(3);
+    var r = model_check(&g, 100);
+    check(r.found == true, "model: the violation is reachable");
+    check(r.depth == 3, "model: the counterexample is the shortest walk");
+    check(r.path.len == 4, "model: the path covers every step");
+
+    var h = Digraph.init(60);
+    var i: i64 = 0;
+    while (i < 59) {
+        var ignored2 = h.add_edge(i, i + 1);
+        i += 1;
+    }
+    ignored2 = h.mark_bad(59);
+    var cut = model_check(&h, 10);
+    check(cut.found == false, "model: the bounded check does not fake an answer");
+    check(cut.bounded == true, "model: the bound is reported, not hidden");
+
+    var r2 = model_check(&h, 100);
+    check(r2.found == true && r2.depth == 59, "model: a generous bound finds it");
+
+    var again = model_check(&g, 100);
+    check(again.path.len == r.path.len && again.path[1] == r.path[1], "model: the same graph gives the same counterexample");
+}
+
+func main() -> i32 {
+    print("capability suite\n");
+
+    test_own_suite();
+    test_tasks_suite();
+    test_tape_suite();
+    test_time_suite();
+    test_model_suite();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
