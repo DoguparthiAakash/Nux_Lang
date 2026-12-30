@@ -167,10 +167,13 @@ func suites() {
     ignored = list.push(Suite.init("fault-injection", "nux/compiler/tests/fault_injection_test.nux",
         "each injected hardware fault reaches a defined state"));
 
+    ignored = list.push(Suite.init("capabilities", "nux/compiler/tests/capability_test.nux",
+        "ownership rules fire and pass, tasks race and time out, models yield shortest counterexamples, tape and stopwatch behave"));
+
     return list;
 }
 
-# ─── Checks ────────────────────────────────────────────────────────────────
+# ─── Checks ────────────────────────────────────────────────────────────────────
 
 var SOURCE: [u8; 1048576];
 
@@ -286,7 +289,7 @@ func main() -> i32 {
     return 0;
 }
 
-# ─── Helpers ───────────────────────────────────────────────────────────────
+# ─── Helpers ───────────────────────────────────────────────────────────────────
 
 func contains(haystack: &str, needle: &str) -> bool {
     if (needle.len > haystack.len) { return false; }
