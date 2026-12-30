@@ -1,0 +1,59 @@
+# Nux benchmarks
+
+Micro-benchmarks for the capability modules, written to be run and recorded,
+not to be claimed. Every harness is deterministic: the workload comes from a
+Lehmer RNG (state = state * 48271 mod 2147483647) with a fixed seed, so the
+same file produces the same operation sequence on every run and every target.
+Only the tick counts differ, because only the machine differs.
+
+## Running
+
+```sh
+nux run benchmarks/bench_tape.nux
+nux run benchmarks/bench_tasks.nux
+nux run benchmarks/bench_model.nux
+nux run benchmarks/bench_own.nux
+```
+
+Each harness prints one line per phase: elapsed ticks, and for the tape
+harness ticks-per-1000-operations (`tk/kop`). Tick source is the CPU
+timestamp counter (`std::hw` `rdtsc`). It is a 32-bit counter and wraps
+about every 1.4 seconds on a 3 GHz part; the harnesses here finish well
+inside that window, and a longer benchmark should diff the counter with
+wrapping subtraction (`-%`), which is how `std::hw` itself does it.
+
+## What each file measures
+
+| File | Module | Phases |
+| --- | --- | --- |
+| `bench_tape.nux` | `std::tape` | put, read, seek+peek, mark+rewind over a 50,000-byte buffer |
+| `bench_tasks.nux` | `std::tasks` | spawn+wait_all (2,000 tasks), 64 tasks x 64 step(1), 500 races, 500 timeouts |
+| `bench_model.nux` | `verify::model` | graph build (4,000 states, ring + 3 chords each), clean check, counterexample check, bound-limited check |
+| `bench_own.nux` | `lang::own` | full ownership check of a 20,000-instruction legal stream, a violating stream, and a 1,000-deep scope nest |
+
+## Recording results
+
+Fill the table below from an actual run and commit it with the machine
+named. A number in this file without a machine name next to it is wrong by
+definition.
+
+| Date | Machine | File | Phase | Ticks | Notes |
+| --- | --- | --- | --- | --- | --- |
+| — | — | — | — | — | — |
+
+## Scope
+
+These four harnesses cover the modules that are written in Nux syntax and
+therefore actually run. Modules still written in Rust syntax (`std.sort`,
+`std.hash`, `text.regex` and the rest of the quarantine list) get benches
+when they are ported — benching a module the compiler cannot read would be
+a claim, not a measurement.
+
+## The resource budget
+
+The language's constraint is a footprint under 2% of the smallest target it
+ships for; `docs/FOOTPRINT.md` tracks that at the compiler level. These
+harnesses exist so the library layer can be held to the same discipline:
+the modules under measurement preallocate everything at construction
+(`std::tape` capacity, `std::tasks` task list, `verify::model` visited
+sets) and none of them allocate during a measured phase.

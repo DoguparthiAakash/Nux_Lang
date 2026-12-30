@@ -1,0 +1,340 @@
+# std::tape — a cursor over a byte buffer
+#
+# A Tape is a preallocated byte buffer with a position inside it. Parsers,
+# encoders and encoders-of-encoders walk data with one: read forward, peek
+# without consuming, mark a spot and come back to it, seek anywhere, skip
+# past what does not matter.
+#
+# The capacity is fixed at construction and never grows. That is the point:
+# a tape has a worst-case memory cost known before it is built, and `put`
+# reports a full tape instead of silently reallocating. Everything else is
+# O(1) arithmetic on the cursor.
+#
+#   put        write one byte at the cursor, growing the filled region
+#   read       take the byte under the cursor and advance, -1 at the end
+#   peek       look at the byte under the cursor without advancing
+#   seek/skip  move the cursor (absolute, clamped / relative, clamped)
+#   mark       remember the cursor; rewind returns to the mark
+#   at_end     true when the cursor sits at the end of the filled region
+#
+# `read` and `peek` return the byte (0..255) or -1 at the end. Bytes are
+# unsigned, so -1 cannot be a real value and the sentinel stays unambiguous.
+# Same calls, same buffer, same cursor: deterministic by construction.
+
+class Tape {
+    var data: Vec[u8];
+    var filled: i64;   # bytes actually written, 0..cap
+    var cap: i64;      # fixed at construction, never changes
+    var pos: i64;      # cursor, always 0..filled
+    var mark: i64;     # remembered cursor position
+
+    func init(capacity: i64) {
+        var t = Tape { data: Vec[u8].new(), filled: 0, cap: 0, pos: 0, mark: 0 };
+        if (capacity < 0) { capacity = 0; }
+        var i: i64 = 0;
+        while (i < capacity) {
+            var ignored = t.data.push(0);
+            i += 1;
+        }
+        t.cap = capacity;
+        return t;
+    }
+
+    # Write one byte at the cursor. Returns 0 when stored, -1 when the
+    # tape is full (or the cursor was already past the end).
+    func put(b: u8) -> i64 {
+        if (this.pos >= this.cap) { return -1; }
+        this.data[this.pos] = b;
+        if (this.pos == this.filled) {
+            this.filled = this.filled + 1;
+        }
+        this.pos += 1;
+        return 0;
+    }
+
+    # The byte under the cursor; the cursor advances past it. -1 at the end.
+    func read() -> i64 {
+        if (this.pos >= this.filled) { return -1; }
+        var b = this.data[this.pos] as i64;
+        this.pos += 1;
+        return b;
+    }
+
+    # The byte under the cursor without consuming it. -1 at the end.
+    func peek() -> i64 {
+        if (this.pos >= this.filled) { return -1; }
+        return this.data[this.pos] as i64;
+    }
+
+    # Absolute byte read that never moves the cursor. -1 out of range.
+    func get_at(i: i64) -> i64 {
+        if (i < 0 || i >= this.filled) { return -1; }
+        return this.data[i] as i64;
+    }
+
+    # Absolute byte write inside the filled region. -1 out of range.
+    func set_at(i: i64, b: u8) -> i64 {
+        if (i < 0 || i >= this.filled) { return -1; }
+        this.data[i] = b;
+        return 0;
+    }
+
+    # Move the cursor; clamped into [0, filled]. Returns the new position.
+    func seek(p: i64) -> i64 {
+        if (p < 0) { p = 0; }
+        if (p > this.filled) { p = this.filled; }
+        this.pos = p;
+        return this.pos;
+    }
+
+    # Move the cursor relative to here; clamped into [0, filled].
+    func skip(n: i64) -> i64 {
+        return this.seek(this.pos + n);
+    }
+
+    func tell() -> i64 {
+        return this.pos;
+    }
+
+    func size() -> i64 {
+        return this.filled;
+    }
+
+    func remaining() -> i64 {
+        return this.filled - this.pos;
+    }
+
+    func at_end() -> bool {
+        return this.pos >= this.filled;
+    }
+
+    func capacity() -> i64 {
+        return this.cap;
+    }
+
+    func free() -> i64 {
+        return this.cap - this.filled;
+    }
+
+    # Remember where we are.
+    func set_mark() {
+        this.mark = this.pos;
+        return;
+    }
+
+    # Return to the remembered spot. The mark survives rewinding, so the
+    # same mark can be returned to again.
+    func rewind() {
+        this.pos = this.mark;
+        return;
+    }
+
+    # Cursor to zero, mark to zero. The bytes stay; a reset tape can be
+    # read again from the start.
+    func reset() {
+        this.pos = 0;
+        this.mark = 0;
+        return;
+    }
+
+    # Drop the filled region and start over. The capacity is unchanged.
+    func clear() {
+        this.filled = 0;
+        this.pos = 0;
+        this.mark = 0;
+        return;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func test_tape_write_read() -> i64 {
+    var fails: i64 = 0;
+    var t = Tape.init(16);
+
+    if (t.size() != 0) { fails += 1; }
+    if (t.at_end() == false) { fails += 1; }
+    if (t.read() != -1) { fails += 1; }          # empty tape reads as end
+
+    var i: i64 = 1;
+    while (i <= 5) {
+        if (t.put(i as u8) != 0) { fails += 1; }
+        i += 1;
+    }
+    if (t.size() != 5) { fails += 1; }
+    if (t.tell() != 5) { fails += 1; }
+    if (t.at_end() == false) { fails += 1; }
+
+    t.reset();
+    i = 1;
+    while (i <= 5) {
+        if (t.read() != i) { fails += 1; }
+        i += 1;
+    }
+    if (t.read() != -1) { fails += 1; }          # exactly five bytes, then end
+    if (t.at_end() == false) { fails += 1; }
+    return fails;
+}
+
+func test_tape_peek_get_set() -> i64 {
+    var fails: i64 = 0;
+    var t = Tape.init(8);
+    var ignored = t.put(10 as u8);
+    ignored = t.put(20 as u8);
+    ignored = t.put(30 as u8);
+    t.seek(0);
+
+    if (t.peek() != 10) { fails += 1; }
+    if (t.tell() != 0) { fails += 1; }           # peek did not consume
+    if (t.read() != 10) { fails += 1; }
+    if (t.tell() != 1) { fails += 1; }
+
+    if (t.get_at(0) != 10) { fails += 1; }
+    if (t.get_at(2) != 30) { fails += 1; }
+    if (t.get_at(3) != -1) { fails += 1; }       # beyond the filled region
+    if (t.get_at(-1) != -1) { fails += 1; }
+
+    if (t.set_at(1, 99 as u8) != 0) { fails += 1; }
+    if (t.get_at(1) != 99) { fails += 1; }
+    if (t.set_at(3, 1 as u8) != -1) { fails += 1; }   # write past end refused
+    if (t.set_at(-1, 1 as u8) != -1) { fails += 1; }
+
+    # overwriting inside the filled region does not change its size
+    if (t.set_at(0, 7 as u8) != 0) { fails += 1; }
+    if (t.size() != 3) { fails += 1; }
+    return fails;
+}
+
+func test_tape_seek_skip() -> i64 {
+    var fails: i64 = 0;
+    var t = Tape.init(8);
+    var i: i64 = 0;
+    while (i < 4) {
+        var ignored = t.put((i + 1) * 10 as u8);
+        i += 1;
+    }
+
+    if (t.seek(2) != 2) { fails += 1; }
+    if (t.peek() != 30) { fails += 1; }
+    if (t.seek(100) != 4) { fails += 1; }        # clamped to the end
+    if (t.seek(-5) != 0) { fails += 1; }         # clamped to the start
+
+    t.seek(0);
+    if (t.skip(2) != 2) { fails += 1; }
+    if (t.peek() != 30) { fails += 1; }
+    if (t.skip(100) != 4) { fails += 1; }        # clamped again
+    if (t.skip(-1) != 3) { fails += 1; }         # backwards works too
+
+    if (t.remaining() != 1) { fails += 1; }
+    if (t.seek(0) != 0) { fails += 1; }
+    if (t.remaining() != 4) { fails += 1; }
+    return fails;
+}
+
+func test_tape_mark_rewind() -> i64 {
+    var fails: i64 = 0;
+    var t = Tape.init(16);
+    var i: i64 = 1;
+    while (i <= 6) {
+        var ignored = t.put(i as u8);
+        i += 1;
+    }
+
+    t.seek(2);
+    t.set_mark();
+    if (t.read() != 3) { fails += 1; }
+    if (t.read() != 4) { fails += 1; }
+    t.rewind();
+    if (t.tell() != 2) { fails += 1; }
+    if (t.read() != 3) { fails += 1; }           # the mark survives rewinding
+    t.rewind();
+    if (t.read() != 3) { fails += 1; }
+
+    t.seek(0);
+    t.reset();
+    if (t.tell() != 0) { fails += 1; }
+    if (t.read() != 1) { fails += 1; }           # bytes survived the reset
+
+    t.clear();
+    if (t.size() != 0) { fails += 1; }
+    if (t.read() != -1) { fails += 1; }
+    if (t.capacity() != 16) { fails += 1; }      # capacity unchanged by clear
+    return fails;
+}
+
+func test_tape_bounds() -> i64 {
+    var fails: i64 = 0;
+    var t = Tape.init(3);
+
+    if (t.put(1 as u8) != 0) { fails += 1; }
+    if (t.put(2 as u8) != 0) { fails += 1; }
+    if (t.put(3 as u8) != 0) { fails += 1; }
+    if (t.put(4 as u8) != -1) { fails += 1; }    # full: refused, not grown
+    if (t.size() != 3) { fails += 1; }
+    if (t.free() != 0) { fails += 1; }
+
+    # a cursor pushed past the end cannot put either
+    var z = Tape.init(4);
+    var ignored = z.put(9 as u8);
+    if (z.seek(4) != 1) { fails += 1; }          # seek clamps to filled
+    if (z.put(5 as u8) != 0) { fails += 1; }     # writing at the end grows
+    if (z.size() != 2) { fails += 1; }
+
+    # zero-capacity tape: everything refused, nothing crashes
+    var e = Tape.init(0);
+    if (e.put(1 as u8) != -1) { fails += 1; }
+    if (e.read() != -1) { fails += 1; }
+    if (e.capacity() != 0) { fails += 1; }
+
+    # negative capacity is treated as zero
+    var n = Tape.init(-5);
+    if (n.capacity() != 0) { fails += 1; }
+    if (n.put(1 as u8) != -1) { fails += 1; }
+    return fails;
+}
+
+func test_tape_determinism() -> i64 {
+    var fails: i64 = 0;
+
+    # two tapes fed the same operations end in the same state
+    var a = Tape.init(16);
+    var b = Tape.init(16);
+    var i: i64 = 0;
+    while (i < 5) {
+        var ignored = a.put((i * 3) as u8);
+        ignored = b.put((i * 3) as u8);
+        i += 1;
+    }
+    a.seek(1);
+    b.seek(1);
+    if (a.read() != b.read()) { fails += 1; }
+    if (a.tell() != b.tell()) { fails += 1; }
+    if (a.size() != b.size()) { fails += 1; }
+    if (a.peek() != b.peek()) { fails += 1; }
+
+    # overwrite then read: same result both times
+    var c = Tape.init(8);
+    ignored = c.put(42 as u8);
+    c.seek(0);
+    c.set_mark();
+    if (c.read() != 42) { fails += 1; }
+    c.seek(0);
+    if (c.put(7 as u8) != 0) { fails += 1; }     # overwrite byte 0
+    c.seek(0);
+    if (c.read() != 7) { fails += 1; }
+    if (c.size() != 1) { fails += 1; }
+    return fails;
+}
+
+func run_tape_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_tape_write_read();
+    fails += test_tape_peek_get_set();
+    fails += test_tape_seek_skip();
+    fails += test_tape_mark_rewind();
+    fails += test_tape_bounds();
+    fails += test_tape_determinism();
+    return fails;
+}

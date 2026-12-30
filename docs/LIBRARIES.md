@@ -12,6 +12,9 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `std.sort` | insertion sort, median-of-three quicksort, binary search, lower bound |
 | `std.utf8` | strict UTF-8 decode/encode: per-codepoint scan, overlong/surrogate rejection, byte-to-codepoint mapping |
 | `std.log` | leveled logger (TRACE..ERROR, OFF) with a fixed-capacity ring sink, drop accounting, per-level counters |
+| `std.tasks` | structured concurrency on a deterministic scheduler: spawn/join, race with a documented tie rule, timeouts, cancellation, pending() == 0 scope guarantee |
+| `std.time` | injected monotonic clock, stopwatch with lap accounting, exact duration decomposition, timeout deadlines, integer benchmark helper |
+| `std.tape` | preallocated byte cursor: put/read/peek, clamped seek/skip, mark/rewind, full-tape refusal - fixed capacity, O(1) cursor moves |
 | `std.math` | abs/min/max, pow, sqrt, gcd/lcm, bit tricks |
 | `std.mem` | alloc/free/realloc, alignment, heap accounting |
 | `std.string` | length, compare, concat, search, number conversion |
@@ -35,6 +38,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `lang.types` | static type checker for the expression core: bottom-up kind inference, operator contract, exact error strings |
 | `lang.eval` | tree-walking evaluator for the expression core: checked arithmetic, short-circuit logic, user functions with bounded recursion |
 | `lang.optimize` | O2 passes: algebraic identities, strength reduction, copy propagation, branch threading |
+| `lang.own` | the ownership and borrow checker as a library: init/copy/move/use/borrow/drop over scoped variables, counted shared borrows, exclusive mutable borrows, nine exact error strings |
 | `lang.engine` | IR virtual machine with checked arithmetic and step budgets |
 | `lang.wasm`, `lang.target`, `lang.disasm`, `lang.compact` | backends: wasm32 encoder, multi-target tables, disassembler, 5-byte bytecode |
 | `lang.driver`, `lang.runtime`, `lang.measure` | nuxc pipeline, runtime profiles, resource accounting |
@@ -86,8 +90,18 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `synapse` | nn, tensor, autograd, optim, gpu |
 | `nova` | realtime |
 | `nuxstd` | bare-metal stdlib variants (bare, core, tiny) |
-| `verify` | properties |
+| `verify` | properties, model (bounded explicit-state model checking with shortest counterexample paths) |
 | `tools` | docs |
+
+## Benchmarks
+
+Micro-benchmarks for the capability modules live in `benchmarks/`:
+`bench_tape.nux`, `bench_tasks.nux`, `bench_model.nux`, `bench_own.nux`.
+Each is deterministic (Lehmer RNG workload, fixed seed) and reports ticks
+from the CPU timestamp counter; `benchmarks/README.md` is the ledger where
+recorded runs are committed with their machine. How the language's
+capabilities compare with other systems languages is tracked in
+`docs/BEATS_BLOOD.md`.
 
 ## Example: importing across categories
 

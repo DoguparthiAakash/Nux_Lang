@@ -1,0 +1,409 @@
+# std::time — clocks, stopwatches and timeouts on an injected tick source
+#
+# There is no wall clock in this module, on purpose. A program receives a
+# Clock whose tick source is injected — rdtsc on bare metal (std::hw), the
+# monotonic counter of the host when one exists — and every measurement in
+# here is arithmetic on ticks. That is what makes timing testable: the same
+# tick sequence produces the same stopwatch readings, every run, on every
+# target.
+#
+#   Clock        monotonic tick counter with a nanoseconds-per-tick rate
+#   Stopwatch    start / stop / lap accounting over any tick source
+#   Timeout      a deadline checked against a tick count
+#   parts_ns     exact decomposition of a duration into h/m/s/ms/us/ns
+#   ticks_per_kop integer ticks-per-1000-operations for benchmarks
+#
+# Nothing in here can trap: the clock saturates at the i64 maximum instead
+# of overflowing, `advance` refuses to run the clock backwards, and every
+# conversion guards its divisor. Benchmarks stay honest: they report what
+# the tick source said, in ticks, and say so.
+
+const NS_PER_MS: i64 = 1000000;
+const NS_PER_SECOND: i64 = 1000000000;
+const NS_PER_MINUTE: i64 = 60000000000;
+const NS_PER_HOUR: i64 = 3600000000000;
+const I64_MAX: i64 = 9223372036854775807;
+
+# A monotonic tick source with a fixed rate. `ticks` only ever grows.
+class Clock {
+    var ticks: i64;
+    var tick_ns: i64;    # nanoseconds per tick; 0 means "ticks only"
+
+    func init(tick_ns: i64) {
+        if (tick_ns < 0) { tick_ns = 0; }
+        return Clock { ticks: 0, tick_ns: tick_ns };
+    }
+
+    # Advance the clock. Moving it backwards is refused: a monotonic clock
+    # that can go backwards is the bug this module exists to prevent.
+    func advance(n: i64) {
+        if (n <= 0) { return; }
+        this.ticks += n;
+        return;
+    }
+
+    func now_ticks() -> i64 {
+        return this.ticks;
+    }
+
+    # Nanoseconds for the current tick count, saturating at i64 max rather
+    # than overflowing. With tick_ns = 0 the answer is always 0.
+    func now_ns() -> i64 {
+        if (this.tick_ns == 0) { return 0; }
+        if (this.ticks > I64_MAX / this.tick_ns) { return I64_MAX; }
+        return this.ticks * this.tick_ns;
+    }
+
+    func rate() -> i64 {
+        return this.tick_ns;
+    }
+}
+
+# Interval accounting over any tick source. The caller reads the tick count
+# and hands it in; the stopwatch never reads a clock by itself.
+class Stopwatch {
+    var start: i64;
+    var last_lap: i64;
+    var acc: i64;
+    var running: i64;    # 1 while timing
+    var laps: Vec[i64];  # intervals between successive laps
+
+    func init() {
+        return Stopwatch { start: 0, last_lap: 0, acc: 0, running: 0, laps: Vec[i64].new() };
+    }
+
+    # Begin timing from the given tick. A second begin on a running
+    # stopwatch is ignored, so a double-start cannot corrupt the account.
+    func begin(now_ticks: i64) {
+        if (this.running == 1) { return; }
+        this.start = now_ticks;
+        this.last_lap = now_ticks;
+        this.running = 1;
+        return;
+    }
+
+    # Stop timing. A stopped stopwatch ignores further stops.
+    func stop(now_ticks: i64) {
+        if (this.running == 0) { return; }
+        this.acc += now_ticks - this.start;
+        this.running = 0;
+        return;
+    }
+
+    # Record an interval since the previous lap (or the start) and return
+    # it. -1 when the stopwatch is not running.
+    func lap(now_ticks: i64) -> i64 {
+        if (this.running == 0) { return -1; }
+        var interval = now_ticks - this.last_lap;
+        var ignored = this.laps.push(interval);
+        this.last_lap = now_ticks;
+        return interval;
+    }
+
+    # Ticks accumulated so far, including the open interval while running.
+    func elapsed(now_ticks: i64) -> i64 {
+        if (this.running == 1) {
+            return this.acc + (now_ticks - this.start);
+        }
+        return this.acc;
+    }
+
+    func is_running() -> bool {
+        return this.running == 1;
+    }
+
+    func lap_count() -> i64 {
+        return this.laps.len;
+    }
+
+    func lap_at(i: i64) -> i64 {
+        if (i < 0 || i >= this.laps.len) { return -1; }
+        return this.laps[i];
+    }
+
+    # Zero everything, laps included.
+    func reset() {
+        this.start = 0;
+        this.last_lap = 0;
+        this.acc = 0;
+        this.running = 0;
+        this.laps = Vec[i64].new();
+        return;
+    }
+}
+
+# A deadline in ticks. The expiry rule is exact: a timeout is expired at
+# the tick it names, not the tick after it.
+class Timeout {
+    var deadline: i64;
+
+    func init(deadline: i64) {
+        return Timeout { deadline: deadline };
+    }
+
+    func expired(now_ticks: i64) -> bool {
+        return now_ticks >= this.deadline;
+    }
+
+    # Ticks until expiry, 0 once expired.
+    func remaining(now_ticks: i64) -> i64 {
+        if (now_ticks >= this.deadline) { return 0; }
+        return this.deadline - now_ticks;
+    }
+}
+
+# One exact decomposition of a duration. from_ns(3723456789123) is
+# 1h 2m 3s 456ms 789us 123ns, and every field is in [0, its base).
+class DurationParts {
+    var h: i64;
+    var m: i64;
+    var s: i64;
+    var ms: i64;
+    var us: i64;
+    var ns: i64;
+
+    func init(h: i64, m: i64, s: i64, ms: i64, us: i64, ns: i64) {
+        return DurationParts { h: h, m: m, s: s, ms: ms, us: us, ns: ns };
+    }
+
+    func from_ns(ns: i64) {
+        if (ns < 0) {
+            return DurationParts.init(0, 0, 0, 0, 0, 0);
+        }
+        var h = ns / NS_PER_HOUR;
+        var rem = ns - h * NS_PER_HOUR;
+        var m = rem / NS_PER_MINUTE;
+        rem = rem - m * NS_PER_MINUTE;
+        var s = rem / NS_PER_SECOND;
+        rem = rem - s * NS_PER_SECOND;
+        var ms = rem / NS_PER_MS;
+        rem = rem - ms * NS_PER_MS;
+        var us = rem / 1000;
+        rem = rem - us * 1000;
+        return DurationParts.init(h, m, s, ms, us, rem);
+    }
+}
+
+# Benchmark helper: ticks consumed per 1000 operations. Scaled by 1000 so
+# sub-tick costs stay visible in integer arithmetic. -1 for a bad iteration
+# count. Contract: when even the scaled result would overflow, the answer
+# is the unscaled ticks-per-operation instead of a wrapped lie.
+func ticks_per_kop(elapsed_ticks: i64, iterations: i64) -> i64 {
+    if (iterations <= 0) { return -1; }
+    if (elapsed_ticks < 0) { return -1; }
+    if (elapsed_ticks > I64_MAX / 1000) {
+        return elapsed_ticks / iterations;
+    }
+    return (elapsed_ticks * 1000) / iterations;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func test_time_clock() -> i64 {
+    var fails: i64 = 0;
+
+    var c = Clock.init(10);
+    if (c.now_ticks() != 0) { fails += 1; }
+    if (c.now_ns() != 0) { fails += 1; }
+    c.advance(5);
+    if (c.now_ticks() != 5) { fails += 1; }
+    if (c.now_ns() != 50) { fails += 1; }
+
+    # going backwards is refused: the clock is monotonic
+    c.advance(-3);
+    if (c.now_ticks() != 5) { fails += 1; }
+    c.advance(0);
+    if (c.now_ticks() != 5) { fails += 1; }
+
+    # rate 0 means ticks only
+    var raw = Clock.init(0);
+    raw.advance(1000);
+    if (raw.now_ns() != 0) { fails += 1; }
+
+    # negative rate is clamped to 0 at construction
+    var bad = Clock.init(-7);
+    if (bad.rate() != 0) { fails += 1; }
+
+    # saturation instead of overflow
+    var huge = Clock.init(I64_MAX / 4);
+    huge.advance(8);
+    if (huge.now_ns() != I64_MAX) { fails += 1; }
+
+    # two clocks fed the same advances read the same
+    var a = Clock.init(3);
+    var b = Clock.init(3);
+    a.advance(9);
+    b.advance(9);
+    if (a.now_ticks() != b.now_ticks()) { fails += 1; }
+    if (a.now_ns() != b.now_ns()) { fails += 1; }
+    return fails;
+}
+
+func test_time_stopwatch() -> i64 {
+    var fails: i64 = 0;
+
+    var w = Stopwatch.init();
+    if (w.is_running() == true) { fails += 1; }
+    if (w.elapsed(100) != 0) { fails += 1; }     # never started: zero
+
+    w.begin(100);
+    if (w.is_running() == false) { fails += 1; }
+    if (w.elapsed(150) != 50) { fails += 1; }
+    if (w.elapsed(175) != 75) { fails += 1; }    # still running: grows
+
+    # a second begin is ignored while running
+    w.begin(999);
+    if (w.elapsed(200) != 100) { fails += 1; }
+
+    # laps are intervals since the previous lap
+    if (w.lap(150) != 50) { fails += 1; }
+    if (w.lap(180) != 30) { fails += 1; }
+    if (w.lap(200) != 20) { fails += 1; }
+    if (w.lap_count() != 3) { fails += 1; }
+    if (w.lap_at(1) != 30) { fails += 1; }
+    if (w.lap_at(99) != -1) { fails += 1; }
+    if (w.lap_at(-1) != -1) { fails += 1; }
+
+    w.stop(250);
+    if (w.is_running() == true) { fails += 1; }
+    if (w.elapsed(250) != 150) { fails += 1; }   # 100..250
+    if (w.elapsed(999) != 150) { fails += 1; }   # stopped: frozen
+
+    # a second stop is ignored; a lap while stopped is -1
+    w.stop(9999);
+    if (w.elapsed(9999) != 150) { fails += 1; }
+    if (w.lap(9999) != -1) { fails += 1; }
+
+    # restart accumulates on top of the closed interval
+    w.begin(1000);
+    if (w.elapsed(1050) != 200) { fails += 1; }  # 150 + 50
+    w.stop(1100);
+    if (w.elapsed(1100) != 250) { fails += 1; }  # 150 + 100
+
+    # reset zeroes everything, laps included
+    if (w.lap_count() != 3) { fails += 1; }
+    w.reset();
+    if (w.elapsed(1100) != 0) { fails += 1; }
+    if (w.lap_count() != 0) { fails += 1; }
+    if (w.is_running() == true) { fails += 1; }
+    return fails;
+}
+
+func test_time_timeout() -> i64 {
+    var fails: i64 = 0;
+
+    var t = Timeout.init(100);
+    if (t.expired(0) == true) { fails += 1; }
+    if (t.expired(99) == true) { fails += 1; }
+    if (t.expired(100) == false) { fails += 1; } # expired AT the deadline
+    if (t.expired(101) == false) { fails += 1; }
+
+    if (t.remaining(0) != 100) { fails += 1; }
+    if (t.remaining(40) != 60) { fails += 1; }
+    if (t.remaining(100) != 0) { fails += 1; }
+    if (t.remaining(500) != 0) { fails += 1; }
+
+    # a deadline in the past is already expired
+    var past = Timeout.init(0);
+    if (past.expired(0) == false) { fails += 1; }
+    if (past.remaining(10) != 0) { fails += 1; }
+    return fails;
+}
+
+func test_time_parts() -> i64 {
+    var fails: i64 = 0;
+
+    # 1h 2m 3s 456ms 789us 123ns
+    var p = DurationParts.from_ns(3723456789123);
+    if (p.h != 1) { fails += 1; }
+    if (p.m != 2) { fails += 1; }
+    if (p.s != 3) { fails += 1; }
+    if (p.ms != 456) { fails += 1; }
+    if (p.us != 789) { fails += 1; }
+    if (p.ns != 123) { fails += 1; }
+
+    # exact multiples decompose exactly
+    var q = DurationParts.from_ns(NS_PER_HOUR);
+    if (q.h != 1 || q.m != 0 || q.s != 0) { fails += 1; }
+    if (q.ms != 0 || q.us != 0 || q.ns != 0) { fails += 1; }
+
+    var r = DurationParts.from_ns(2 * NS_PER_MINUTE + 500);
+    if (r.m != 2) { fails += 1; }
+    if (r.us != 0) { fails += 1; }
+    if (r.ns != 500) { fails += 1; }
+
+    # zero and the sub-microsecond edge
+    var z = DurationParts.from_ns(0);
+    if (z.h != 0 || z.ns != 0) { fails += 1; }
+    var n = DurationParts.from_ns(999);
+    if (n.us != 0) { fails += 1; }
+    if (n.ns != 999) { fails += 1; }
+    var u = DurationParts.from_ns(1000);
+    if (u.us != 1) { fails += 1; }
+    if (u.ns != 0) { fails += 1; }
+
+    # negative input yields all-zero parts, never a negative field
+    var neg = DurationParts.from_ns(-5);
+    if (neg.h != 0 || neg.ns != 0) { fails += 1; }
+    return fails;
+}
+
+func test_time_bench() -> i64 {
+    var fails: i64 = 0;
+
+    # 40 ticks over 10 operations: 4 ticks/op, 4000 per 1000 ops
+    if (ticks_per_kop(40, 10) != 4000) { fails += 1; }
+    if (ticks_per_kop(3, 2) != 1500) { fails += 1; }
+    if (ticks_per_kop(1, 1) != 1000) { fails += 1; }
+
+    # integer floor: 7 ticks / 2 ops = 3.5 -> 3500
+    if (ticks_per_kop(7, 2) != 3500) { fails += 1; }
+
+    # guards
+    if (ticks_per_kop(10, 0) != -1) { fails += 1; }
+    if (ticks_per_kop(10, -3) != -1) { fails += 1; }
+    if (ticks_per_kop(-1, 10) != -1) { fails += 1; }
+
+    # the overflow path answers with the unscaled ticks-per-op
+    if (ticks_per_kop(I64_MAX, 4) != I64_MAX / 4) { fails += 1; }
+    var slow = (I64_MAX / 4) * 2;
+    var r = ticks_per_kop(slow, 4);
+    if (r != I64_MAX / 8) { fails += 1; }
+    return fails;
+}
+
+func test_time_determinism() -> i64 {
+    var fails: i64 = 0;
+
+    # the same tick sequence gives the same stopwatch account
+    var w1 = Stopwatch.init();
+    var w2 = Stopwatch.init();
+    w1.begin(10);
+    w2.begin(10);
+    w1.lap(20);
+    w2.lap(20);
+    w1.stop(35);
+    w2.stop(35);
+    if (w1.elapsed(999) != w2.elapsed(999)) { fails += 1; }
+    if (w1.lap_count() != w2.lap_count()) { fails += 1; }
+    if (w1.lap_at(0) != w2.lap_at(0)) { fails += 1; }
+
+    # the same duration decomposes identically every time
+    var p1 = DurationParts.from_ns(3723456789123);
+    var p2 = DurationParts.from_ns(3723456789123);
+    if (p1.h != p2.h || p1.s != p2.s || p1.ns != p2.ns) { fails += 1; }
+    return fails;
+}
+
+func run_time_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_time_clock();
+    fails += test_time_stopwatch();
+    fails += test_time_timeout();
+    fails += test_time_parts();
+    fails += test_time_bench();
+    fails += test_time_determinism();
+    return fails;
+}

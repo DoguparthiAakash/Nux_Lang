@@ -1,0 +1,112 @@
+# benchmarks/bench_model.nux — the verify::model checker
+#
+# Measures bounded reachability over generated graphs: build time, check
+# time on a clean property, check time that finds a counterexample, and the
+# bound-limited check that stops early.
+#
+#   nux run benchmarks/bench_model.nux
+#
+# Tick source is the CPU timestamp counter (std::hw rdtsc); the graphs come
+# from the Lehmer RNG below and are identical on every run.
+
+@[profile(P0)]
+
+import "std.hw";
+import "std.time";
+import "verify.model";
+
+var rng_state: i64 = 777777;
+
+func rng_next() -> i64 {
+    rng_state = (rng_state * 48271) % 2147483647;
+    if (rng_state <= 0) { rng_state = 12345; }
+    return rng_state;
+}
+
+func main() -> i32 {
+    var n: i64 = 4000;
+
+    print("bench_model: verify::model bounded reachability\n");
+    print("states=");
+    print_int(n);
+    print("\n");
+
+    # construction: a ring plus 3 random chords per state
+    var w = Stopwatch.init();
+    w.begin(rdtsc() as i64);
+    var g = Digraph.init(n);
+    var i: i64 = 0;
+    while (i < n) {
+        var ignored = g.add_edge(i, (i + 1) % n);
+        var k: i64 = 0;
+        while (k < 3) {
+            ignored = g.add_edge(i, rng_next() % n);
+            k += 1;
+        }
+        i += 1;
+    }
+    var t1 = rdtsc() as i64;
+    w.stop(t1);
+    var build_ticks = w.elapsed(t1);
+    print("build     ticks=");
+    print_int(build_ticks);
+    print("\n");
+
+    # clean check: nothing is marked bad, everything is visited
+    w.reset();
+    w.begin(rdtsc() as i64);
+    var clean = model_check(&g, n * 2);
+    var t2 = rdtsc() as i64;
+    w.stop(t2);
+    print("clean     ticks=");
+    print_int(w.elapsed(t2));
+    print(" found=");
+    if (clean.found == true) {
+        print_int(1);
+    } else {
+        print_int(0);
+    }
+    print("\n");
+
+    # counterexample check: one deep state is bad, the path is reported
+    if (g.mark_bad((n / 2) as i64) != 0) {
+        print("bench_model: mark failed\n");
+        return 1;
+    }
+    w.reset();
+    w.begin(rdtsc() as i64);
+    var bad = model_check(&g, n * 2);
+    var t3 = rdtsc() as i64;
+    w.stop(t3);
+    print("counterex ticks=");
+    print_int(w.elapsed(t3));
+    print(" depth=");
+    print_int(bad.depth);
+    print("\n");
+
+    # bounded check: a tiny bound stops the search early
+    w.reset();
+    w.begin(rdtsc() as i64);
+    var cut = model_check(&g, 64);
+    var t4 = rdtsc() as i64;
+    w.stop(t4);
+    print("bounded   ticks=");
+    print_int(w.elapsed(t4));
+    print(" bounded=");
+    if (cut.bounded == true) {
+        print_int(1);
+    } else {
+        print_int(0);
+    }
+    print("\n");
+
+    # determinism: the same graph checked twice gives the same answer
+    var again = model_check(&g, n * 2);
+    if (again.state != bad.state || again.depth != bad.depth) {
+        print("bench_model: nondeterministic result\n");
+        return 1;
+    }
+
+    print("bench_model done\n");
+    return 0;
+}
