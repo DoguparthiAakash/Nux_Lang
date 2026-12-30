@@ -8,4 +8,3 @@ int main() {
     cudaMallocManaged((void**)&(ptr), 1024);
     printf("GPU unified memory mapped successfully!\n");
 }
-

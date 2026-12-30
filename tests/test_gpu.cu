@@ -6,4 +6,3 @@ fn main() {
     cudaMallocManaged((void**)&(data_ptr), 1024);
     print("Mapped data_ptr to CUDA managed memory!\n");
 }
-
