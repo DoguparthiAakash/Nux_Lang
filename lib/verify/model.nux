@@ -1,0 +1,410 @@
+# verify::model — bounded model checking over explicit states
+#
+# Blood made its name with a verify library that tests a condition in every
+# reachable state. This module is the Nux counterpart: a system under test is
+# a directed graph of states, reachability is searched breadth-first from the
+# initial state, and the first state that violates the invariant yields the
+# shortest counterexample path — the sequence of transitions that breaks the
+# property, not just the fact that it breaks.
+#
+# The graph is explicit: state ids 0..n-1, `succ` lists successors per state,
+# `bad` marks states that violate the invariant. Callers whose states are
+# vectors of integers build the graph from their transition relation with the
+# help of `states_equal` and `vec_hash` for deduplication.
+#
+#   model_check(&g, max_states)  breadth-first reachability, bounded
+#   Counterexample              found / bounded / depth / path
+#   states_equal                element-wise equality of two state vectors
+#   vec_hash                    order-sensitive rolling hash over a state
+#
+# Determinism contract: neighbours are visited in stored order, the queue is
+# FIFO, and the reported path is the first shortest path in that order — the
+# same graph always yields the same counterexample. The bound keeps a runaway
+# transition relation from running forever: when `max_states` distinct states
+# have been visited with work still queued, the result says so (`bounded`)
+# instead of pretending the property held.
+
+class Digraph {
+    var succ: Vec[Vec[i64]];
+    var bad: Vec[i64];
+
+    func init(n: i64) {
+        var g = Digraph { succ: Vec[Vec[i64]].new(), bad: Vec[i64].new() };
+        var i: i64 = 0;
+        while (i < n) {
+            var ignored = g.succ.push(Vec[i64].new());
+            ignored = g.bad.push(0);
+            i += 1;
+        }
+        return g;
+    }
+
+    # Add an edge. Returns 0 on success, -1 when either endpoint is out of
+    # range: the caller learns the edge was dropped, not silently stored.
+    func add_edge(from: i64, to: i64) -> i64 {
+        if (from < 0 || from >= this.succ.len) { return -1; }
+        if (to < 0 || to >= this.succ.len) { return -1; }
+        var ignored = this.succ[from].push(to);
+        return 0;
+    }
+
+    # Mark a state as violating the invariant. Returns 0 or -1 out of range.
+    func mark_bad(id: i64) -> i64 {
+        if (id < 0 || id >= this.bad.len) { return -1; }
+        this.bad[id] = 1;
+        return 0;
+    }
+
+    func state_count() -> i64 {
+        return this.succ.len;
+    }
+}
+
+# The result of a bounded check.
+class Counterexample {
+    var found: bool;     # a violating state is reachable
+    var bounded: bool;   # the search stopped at max_states with work left
+    var state: i64;      # the violating state, -1 when none was reached
+    var depth: i64;      # path length minus one, -1 when none was reached
+    var path: Vec[i64];  # states from the initial state to the violation
+
+    func init() {
+        return Counterexample { found: false, bounded: false, state: -1, depth: -1, path: Vec[i64].new() };
+    }
+}
+
+# Breadth-first reachability from state 0. Neighbours are queued in stored
+# order, so the first shortest path to a bad state is deterministic.
+func model_check(g: &Digraph, max_states: i64) {
+    var result = Counterexample.init();
+    var n = g.state_count();
+    if (n == 0) { return result; }
+
+    var visited = Vec[i64].new();
+    var parent = Vec[i64].new();
+    var queue = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < n) {
+        var ignored = visited.push(0);
+        ignored = parent.push(-1);
+        i += 1;
+    }
+
+    var head: i64 = 0;
+    var seen: i64 = 0;
+    var ignored2 = queue.push(0);
+    visited[0] = 1;
+    seen = 1;
+
+    while (head < queue.len) {
+        # the bound is checked while work remains: reaching it means the
+        # answer is "stopped early", not "checked everything"
+        if (seen > max_states) {
+            result.bounded = true;
+            break;
+        }
+        var cur = queue[head];
+        head += 1;
+
+        if (g.bad[cur] == 1) {
+            result.found = true;
+            result.state = cur;
+            # walk parents back to the initial state, then flip the path
+            var rev = Vec[i64].new();
+            var at = cur;
+            while (at != -1) {
+                var ignored3 = rev.push(at);
+                at = parent[at];
+            }
+            var k = rev.len - 1;
+            while (k >= 0) {
+                var ignored4 = result.path.push(rev[k]);
+                k -= 1;
+            }
+            result.depth = result.path.len - 1;
+            return result;
+        }
+
+        var d: i64 = 0;
+        while (d < g.succ[cur].len) {
+            var nxt = g.succ[cur][d];
+            if (visited[nxt] == 0) {
+                visited[nxt] = 1;
+                seen += 1;
+                parent[nxt] = cur;
+                var ignored5 = queue.push(nxt);
+            }
+            d += 1;
+        }
+    }
+
+    # the queue drained: everything reachable was checked
+    if (seen > max_states) { result.bounded = true; }
+    return result;
+}
+
+# Element-wise equality of two state vectors. Different lengths are not
+# equal; nothing here traps on length mismatch.
+func states_equal(a: Vec[i64], b: Vec[i64]) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: i64 = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# Order-sensitive rolling hash over a state vector: same elements in the
+# same order hash identically, any change moves the hash. Multiply-and-add
+# only — no bit tricks, so it behaves identically on every target.
+func vec_hash(v: Vec[i64]) -> u64 {
+    var h: u64 = 2166136261;
+    var i: i64 = 0;
+    while (i < v.len) {
+        h = h * 16777619;
+        h = h + (v[i] as u64);
+        i += 1;
+    }
+    return h;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+# A chain that walks straight into the violation.
+func test_model_chain() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(4);
+    if (g.add_edge(0, 1) != 0) { fails += 1; }
+    if (g.add_edge(1, 2) != 0) { fails += 1; }
+    if (g.add_edge(2, 3) != 0) { fails += 1; }
+    if (g.mark_bad(3) != 0) { fails += 1; }
+
+    var r = model_check(&g, 100);
+    if (r.found == false) { fails += 1; }
+    if (r.bounded != false) { fails += 1; }
+    if (r.state != 3) { fails += 1; }
+    if (r.depth != 3) { fails += 1; }
+    if (r.path.len != 4) { fails += 1; }
+    if (r.path.len == 4) {
+        if (r.path[0] != 0 || r.path[1] != 1 || r.path[2] != 2 || r.path[3] != 3) { fails += 1; }
+    }
+    return fails;
+}
+
+# A violation that no transition can reach is not a violation.
+func test_model_unreachable() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(10);
+    var ignored = g.add_edge(0, 1);
+    ignored = g.add_edge(1, 2);
+    ignored = g.add_edge(2, 0);
+    if (g.mark_bad(9) != 0) { fails += 1; }
+
+    var r = model_check(&g, 100);
+    if (r.found != false) { fails += 1; }
+    if (r.bounded != false) { fails += 1; }
+    if (r.state != -1) { fails += 1; }
+    if (r.depth != -1) { fails += 1; }
+    if (r.path.len != 0) { fails += 1; }
+    return fails;
+}
+
+# The bound stops the search and says so, instead of lying.
+func test_model_bound() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(60);
+    var i: i64 = 0;
+    while (i < 59) {
+        var ignored = g.add_edge(i, i + 1);
+        i += 1;
+    }
+    if (g.mark_bad(59) != 0) { fails += 1; }
+
+    var r = model_check(&g, 10);
+    if (r.found != false) { fails += 1; }
+    if (r.bounded == false) { fails += 1; }
+
+    # with a generous bound the same graph is fully checked
+    var r2 = model_check(&g, 100);
+    if (r2.found == false) { fails += 1; }
+    if (r2.bounded != false) { fails += 1; }
+    if (r2.depth != 59) { fails += 1; }
+    return fails;
+}
+
+# Shortest path wins: through the lower-numbered branch, by construction.
+func test_model_diamond() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(4);
+    var ignored = g.add_edge(0, 1);
+    ignored = g.add_edge(0, 2);
+    ignored = g.add_edge(1, 3);
+    ignored = g.add_edge(2, 3);
+    ignored = g.mark_bad(3);
+
+    var r = model_check(&g, 100);
+    if (r.found == false) { fails += 1; }
+    if (r.depth != 2) { fails += 1; }
+    if (r.path.len == 3) {
+        if (r.path[1] != 1) { fails += 1; }
+    }
+    return fails;
+}
+
+# The initial state itself violating is found immediately.
+func test_model_start_bad() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(3);
+    var ignored = g.add_edge(0, 1);
+    ignored = g.mark_bad(0);
+
+    var r = model_check(&g, 100);
+    if (r.found == false) { fails += 1; }
+    if (r.state != 0) { fails += 1; }
+    if (r.depth != 0) { fails += 1; }
+    if (r.path.len != 1) { fails += 1; }
+    return fails;
+}
+
+# Out-of-range edges and marks are reported, not stored.
+func test_model_guards() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(3);
+    if (g.add_edge(0, 7) != -1) { fails += 1; }
+    if (g.add_edge(-1, 0) != -1) { fails += 1; }
+    if (g.add_edge(2, 2) != 0) { fails += 1; }
+    if (g.mark_bad(3) != -1) { fails += 1; }
+    if (g.mark_bad(2) != 0) { fails += 1; }
+    if (g.state_count() != 3) { fails += 1; }
+
+    # an empty graph has nothing to check
+    var empty = Digraph.init(0);
+    var r = model_check(&empty, 10);
+    if (r.found != false) { fails += 1; }
+    if (r.bounded != false) { fails += 1; }
+    return fails;
+}
+
+# The vector-state workflow: build states from a counter, dedupe with
+# states_equal, and check a property over the reachable set.
+func test_model_vector_states() -> i64 {
+    var fails: i64 = 0;
+
+    # a two-digit base-3 counter: states are [a, b], it steps by one
+    var ids = Vec[Vec[i64]].new();
+    var succ = Vec[Vec[i64]].new();
+
+    # build all 9 states by hand, index = a * 3 + b
+    var a: i64 = 0;
+    while (a < 3) {
+        var b: i64 = 0;
+        while (b < 3) {
+            var st = Vec[i64].new();
+            var ignored = st.push(a);
+            ignored = st.push(b);
+            ignored = ids.push(st);
+            ignored = succ.push(Vec[i64].new());
+            b += 1;
+        }
+        a += 1;
+    }
+    if (ids.len != 9) { fails += 1; }
+
+    # transitions: +1 with carry; the state that wraps back to [0, 0] is
+    # the interesting one, and the invariant "the counter never wraps"
+    # is violated on the path that reaches the top state [2, 2]
+    var i: i64 = 0;
+    while (i < ids.len) {
+        var na = ids[i][0];
+        var nb = ids[i][1] + 1;
+        if (nb == 3) { nb = 0; na = na + 1; }
+        if (na == 3) { na = 0; }
+        var j = na * 3 + nb;
+        var ignored = succ[i].push(j);
+        i += 1;
+    }
+
+    # the invariant under test: the counter never reaches its top state.
+    # Mark state 8 = [2, 2] as the violation; from [0, 0] the counter walks
+    # 1, 2, 3 ... up to it, so the shortest counterexample has 8 steps.
+    var g = Digraph.init(9);
+    i = 0;
+    while (i < 9) {
+        var d: i64 = 0;
+        while (d < succ[i].len) {
+            var ignored = g.add_edge(i, succ[i][d]);
+            d += 1;
+        }
+        i += 1;
+    }
+    if (g.mark_bad(8) != 0) { fails += 1; }    # state 8 = [2, 2]
+
+    var r = model_check(&g, 100);
+    if (r.found == false) { fails += 1; }
+    if (r.state != 8) { fails += 1; }
+    # from [0, 0] the counter walks 1..8 in order: path is 0,1,...,8
+    if (r.depth != 8) { fails += 1; }
+    if (r.path.len == 9) {
+        if (r.path[1] != 1) { fails += 1; }
+        if (r.path[8] != 8) { fails += 1; }
+    }
+
+    # hashes and equality behave
+    var x = Vec[i64].new();
+    var ignored = x.push(1);
+    ignored = x.push(2);
+    var y = Vec[i64].new();
+    ignored = y.push(1);
+    ignored = y.push(2);
+    var z = Vec[i64].new();
+    ignored = z.push(2);
+    ignored = z.push(1);
+    if (states_equal(x, y) == false) { fails += 1; }
+    if (states_equal(x, z) != false) { fails += 1; }
+    if (states_equal(x, x) == false) { fails += 1; }
+    if (vec_hash(x) != vec_hash(y)) { fails += 1; }
+    if (vec_hash(x) == vec_hash(z)) { fails += 1; }
+
+    return fails;
+}
+
+# The same graph, checked twice, yields the same counterexample.
+func test_model_determinism() -> i64 {
+    var fails: i64 = 0;
+    var g = Digraph.init(6);
+    var ignored = g.add_edge(0, 2);
+    ignored = g.add_edge(0, 1);
+    ignored = g.add_edge(1, 4);
+    ignored = g.add_edge(2, 3);
+    ignored = g.add_edge(3, 4);
+    ignored = g.add_edge(4, 5);
+    ignored = g.mark_bad(4);
+
+    var r1 = model_check(&g, 100);
+    var r2 = model_check(&g, 100);
+    if (r1.state != r2.state) { fails += 1; }
+    if (r1.depth != r2.depth) { fails += 1; }
+    if (r1.path.len != r2.path.len) { fails += 1; }
+    if (r1.path.len == 3) {
+        if (r1.path[1] != r2.path[1]) { fails += 1; }
+        # shortest path is 0 -> 1 -> 4
+        if (r1.path[1] != 1) { fails += 1; }
+    }
+    return fails;
+}
+
+func run_model_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_model_chain();
+    fails += test_model_unreachable();
+    fails += test_model_bound();
+    fails += test_model_diamond();
+    fails += test_model_start_bad();
+    fails += test_model_guards();
+    fails += test_model_vector_states();
+    fails += test_model_determinism();
+    return fails;
+}
