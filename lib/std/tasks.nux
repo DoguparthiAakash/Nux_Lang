@@ -1,0 +1,480 @@
+# std::tasks — structured concurrency on a deterministic scheduler
+#
+# Tasks are spawned inside a scope, run under that scope, and must be
+# accounted for before the scope is left: there are no detached tasks.
+# The scheduler is cooperative and fully deterministic — no wall clock,
+# no thread ordering — so the same calls in the same order produce the
+# same states, which is what makes the semantics testable and the races
+# reproducible.
+#
+#   spawn        add a task that needs `ticks` ticks of work
+#   step         advance the clock n ticks, round-robin in id order
+#   join         run one task to completion, bounded by the scope budget
+#   race         run several until the FIRST finishes; losers are cancelled
+#   with_timeout run one task until done or a deadline, then flag it
+#   wait_all     run every task in id order
+#   cancel       abandon a task (and cancel_all for the whole scope)
+#   pending      the structured-concurrency guarantee: zero when joinable
+#
+# The scheduler is a strict round-robin: each tick goes to the next
+# incomplete task in id order, wrapping. A race with two tasks that would
+# finish on the same tick therefore resolves to the lower id — the tie is
+# a documented rule, not an accident. Budget exhaustion returns -1 instead
+# of hanging. Nothing allocates during a run: the task list is fixed after
+# the last spawn.
+
+const TS_READY: i64 = 0;
+const TS_RUNNING: i64 = 1;
+const TS_DONE: i64 = 2;
+const TS_CANCELLED: i64 = 3;
+const TS_TIMEOUT: i64 = 4;
+
+const R_OK: i64 = 0;          # finished its ticks
+const R_CANCELLED: i64 = 1;   # lost a race or the scope was cancelled
+const R_TIMEOUT: i64 = 2;     # deadline passed before completion
+
+class Task {
+    var id: i64;
+    var name: &str;
+    var ticks_needed: i64;
+    var ticks_done: i64;
+    var state: i64;
+    var result: i64;
+
+    func init(id: i64, name: &str, ticks_needed: i64) {
+        return Task { id: id, name: name, ticks_needed: ticks_needed, ticks_done: 0, state: TS_READY, result: R_OK };
+    }
+}
+
+class TaskScope {
+    var tasks: Vec[Task];
+    var now: i64;
+    var next_id: i64;
+    var budget: i64;      # the most ticks one join/race/wait may consume
+    var cursor: i64;      # round-robin hand: next scan starts here
+
+    func init(budget: i64) {
+        return TaskScope { tasks: Vec[Task].new(), now: 0, next_id: 1, budget: budget, cursor: 0 };
+    }
+
+    func spawn(name: &str, ticks_needed: i64) -> i64 {
+        var id = this.next_id;
+        var ignored = this.tasks.push(Task.init(id, name, ticks_needed));
+        this.next_id = this.next_id + 1;
+        return id;
+    }
+
+    func index_of(id: i64) -> i64 {
+        var i: i64 = 0;
+        while (i < this.tasks.len) {
+            if (this.tasks[i].id == id) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # One tick: the next incomplete task in id order receives it, and the
+    # cursor moves past it. With no runnable task the clock still moves.
+    func tick_once() {
+        var n = this.tasks.len;
+        if (n == 0) {
+            this.now += 1;
+            return;
+        }
+        var k: i64 = 0;
+        while (k < n) {
+            var i = (this.cursor + k) % n;
+            var t = this.tasks[i];
+            var runnable = (t.state == TS_READY || t.state == TS_RUNNING) && t.ticks_done < t.ticks_needed;
+            if (runnable == true) {
+                this.tasks[i].ticks_done = this.tasks[i].ticks_done + 1;
+                this.tasks[i].state = TS_RUNNING;
+                if (this.tasks[i].ticks_done == this.tasks[i].ticks_needed) {
+                    this.tasks[i].state = TS_DONE;
+                    this.tasks[i].result = R_OK;
+                }
+                this.now += 1;
+                this.cursor = (i + 1) % n;
+                return;
+            }
+            k += 1;
+        }
+        this.now += 1;
+        return;
+    }
+
+    func step(n: i64) {
+        var k: i64 = 0;
+        while (k < n) {
+            this.tick_once();
+            k += 1;
+        }
+        return;
+    }
+
+    # Consume ticks until the task reaches a terminal state or the limit
+    # is spent. Returns the ticks actually consumed.
+    func run_for(id: i64, limit: i64) -> i64 {
+        var idx = this.index_of(id);
+        if (idx == -1) { return 0; }
+        var spent: i64 = 0;
+        while (spent < limit) {
+            var st = this.tasks[idx].state;
+            if (st == TS_DONE || st == TS_CANCELLED || st == TS_TIMEOUT) { return spent; }
+            this.tick_once();
+            spent += 1;
+        }
+        return spent;
+    }
+
+    # Run one task to completion. Returns its result code, or -1 when the
+    # budget ran out with the task still unfinished.
+    func join(id: i64) -> i64 {
+        var idx = this.index_of(id);
+        if (idx == -1) { return -1; }
+        var spent = this.run_for(id, this.budget);
+        var st = this.tasks[idx].state;
+        if (st == TS_DONE || st == TS_CANCELLED || st == TS_TIMEOUT) {
+            return this.tasks[idx].result;
+        }
+        return -1;
+    }
+
+    # Race: run until the first task finishes, then cancel the others.
+    # A same-tick finish resolves to the lower id. Returns the winning id,
+    # or -1 when the budget ran out with nobody finished.
+    func race(ids: Vec[i64]) -> i64 {
+        var spent: i64 = 0;
+        while (spent < this.budget) {
+            this.tick_once();
+            spent += 1;
+            var winner: i64 = -1;
+            var k: i64 = 0;
+            while (k < ids.len) {
+                var idx = this.index_of(ids[k]);
+                if (idx != -1) {
+                    if (this.tasks[idx].state == TS_DONE) {
+                        winner = ids[k];
+                        k = ids.len;
+                    }
+                }
+                k += 1;
+            }
+            if (winner != -1) {
+                this.cancel_others(winner);
+                return winner;
+            }
+        }
+        return -1;
+    }
+
+    # Cancel every task except the winner. Losers carry R_CANCELLED.
+    func cancel_others(winner: i64) {
+        var i: i64 = 0;
+        while (i < this.tasks.len) {
+            var st = this.tasks[i].state;
+            if (this.tasks[i].id != winner) {
+                if (st == TS_READY || st == TS_RUNNING) {
+                    this.tasks[i].state = TS_CANCELLED;
+                    this.tasks[i].result = R_CANCELLED;
+                }
+            }
+            i += 1;
+        }
+        return;
+    }
+
+    # Run one task until done or the deadline, whichever comes first.
+    # Rule: a tick is only taken while this.now < deadline; the first tick
+    # that would start at or past the deadline flags the task TS_TIMEOUT.
+    func with_timeout(id: i64, deadline: i64) -> i64 {
+        var idx = this.index_of(id);
+        if (idx == -1) { return -1; }
+        var spent: i64 = 0;
+        while (spent < this.budget) {
+            var st = this.tasks[idx].state;
+            if (st == TS_DONE || st == TS_CANCELLED || st == TS_TIMEOUT) {
+                return this.tasks[idx].result;
+            }
+            if (this.now >= deadline) {
+                this.tasks[idx].state = TS_TIMEOUT;
+                this.tasks[idx].result = R_TIMEOUT;
+                return R_TIMEOUT;
+            }
+            this.tick_once();
+            spent += 1;
+        }
+        return -1;
+    }
+
+    # Every live task runs to completion, in id order. Returns 0, or -1
+    # when the budget stopped some task short.
+    func wait_all() -> i64 {
+        var i: i64 = 0;
+        while (i < this.tasks.len) {
+            var st = this.tasks[i].state;
+            if (st == TS_READY || st == TS_RUNNING) {
+                var spent = this.run_for(this.tasks[i].id, this.budget);
+                if (this.tasks[i].state != TS_DONE) { return -1; }
+            }
+            i += 1;
+        }
+        return 0;
+    }
+
+    # Cancel one live task: 0 when it was cancelled, 1 when it had already
+    # finished, -1 when the id is unknown.
+    func cancel(id: i64) -> i64 {
+        var idx = this.index_of(id);
+        if (idx == -1) { return -1; }
+        var st = this.tasks[idx].state;
+        if (st == TS_READY || st == TS_RUNNING) {
+            this.tasks[idx].state = TS_CANCELLED;
+            this.tasks[idx].result = R_CANCELLED;
+            return 0;
+        }
+        return 1;
+    }
+
+    func cancel_all() {
+        var i: i64 = 0;
+        while (i < this.tasks.len) {
+            var st = this.tasks[i].state;
+            if (st == TS_READY || st == TS_RUNNING) {
+                this.tasks[i].state = TS_CANCELLED;
+                this.tasks[i].result = R_CANCELLED;
+            }
+            i += 1;
+        }
+        return;
+    }
+
+    # The structured-concurrency guarantee: 0 means every task is finished
+    # or explicitly cancelled, so the scope can be left safely.
+    func pending() -> i64 {
+        var count: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.tasks.len) {
+            var st = this.tasks[i].state;
+            if (st == TS_READY || st == TS_RUNNING) { count += 1; }
+            i += 1;
+        }
+        return count;
+    }
+
+    func count_in(state: i64) -> i64 {
+        var count: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.tasks.len) {
+            if (this.tasks[i].state == state) { count += 1; }
+            i += 1;
+        }
+        return count;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func test_tasks_basic() -> i64 {
+    var fails: i64 = 0;
+
+    var s = TaskScope.init(1000);
+    var a = s.spawn("load", 3);
+    var b = s.spawn("parse", 5);
+    if (a != 1 || b != 2) { fails += 1; }
+    if (s.pending() != 2) { fails += 1; }
+
+    # round-robin over three ticks: a gets 2, b gets 1
+    s.step(3);
+    if (s.tasks[0].ticks_done != 2) { fails += 1; }
+    if (s.tasks[0].state == TS_DONE) { fails += 1; }
+    if (s.tasks[1].ticks_done != 1) { fails += 1; }
+    if (s.now != 3) { fails += 1; }
+
+    # join runs its target to completion; the rest keep interleaving
+    var ra = s.join(a);
+    if (ra != R_OK) { fails += 1; }
+    if (s.tasks[0].state != TS_DONE) { fails += 1; }
+    if (s.tasks[0].ticks_done != 3) { fails += 1; }
+
+    var rb = s.join(b);
+    if (rb != R_OK) { fails += 1; }
+    if (s.pending() != 0) { fails += 1; }
+    if (s.tasks[1].ticks_done != 5) { fails += 1; }
+
+    # spawning after everything finished still works; the clock moves
+    var c = s.spawn("audit", 2);
+    var rc = s.join(c);
+    if (rc != R_OK) { fails += 1; }
+    if (s.tasks[2].ticks_done != 2) { fails += 1; }
+
+    return fails;
+}
+
+func test_tasks_race() -> i64 {
+    var fails: i64 = 0;
+
+    var s = TaskScope.init(1000);
+    var slow = s.spawn("slow", 9);
+    var fast = s.spawn("fast", 2);
+    var ids = Vec[i64].new();
+    var ignored = ids.push(slow);
+    ignored = ids.push(fast);
+
+    var winner = s.race(ids);
+    if (winner != fast) { fails += 1; }
+    if (s.tasks[1].state != TS_DONE) { fails += 1; }
+    if (s.tasks[0].state != TS_CANCELLED) { fails += 1; }
+    if (s.tasks[0].result != R_CANCELLED) { fails += 1; }
+    if (s.pending() != 0) { fails += 1; }
+
+    # a tie resolves to the lower id, by rule
+    var t = TaskScope.init(1000);
+    var t1 = t.spawn("left", 4);
+    var t2 = t.spawn("right", 4);
+    var tids = Vec[i64].new();
+    ignored = tids.push(t1);
+    ignored = tids.push(t2);
+    var w2 = t.race(tids);
+    if (w2 != t1) { fails += 1; }
+    if (t.tasks[1].state != TS_CANCELLED) { fails += 1; }
+    if (t.tasks[0].result != R_OK) { fails += 1; }
+
+    # budget exhaustion: the race reports nobody won instead of hanging
+    var u = TaskScope.init(5);
+    var u1 = u.spawn("big1", 50);
+    var u2 = u.spawn("big2", 50);
+    var uids = Vec[i64].new();
+    ignored = uids.push(u1);
+    ignored = uids.push(u2);
+    var w3 = u.race(uids);
+    if (w3 != -1) { fails += 1; }
+    if (u.now != 5) { fails += 1; }
+    if (u.pending() != 2) { fails += 1; }
+
+    return fails;
+}
+
+func test_tasks_timeout() -> i64 {
+    var fails: i64 = 0;
+
+    var s = TaskScope.init(1000);
+    var a = s.spawn("job", 10);
+
+    # deadline after the work: completes normally
+    var r = s.with_timeout(a, 100);
+    if (r != R_OK) { fails += 1; }
+    if (s.tasks[0].state != TS_DONE) { fails += 1; }
+
+    # deadline before the work: flagged, not run forever
+    var t = TaskScope.init(1000);
+    var b = t.spawn("slowjob", 10);
+    t.step(4);
+    var r2 = t.with_timeout(b, 5);
+    if (r2 != R_TIMEOUT) { fails += 1; }
+    if (t.tasks[0].state != TS_TIMEOUT) { fails += 1; }
+    if (t.tasks[0].result != R_TIMEOUT) { fails += 1; }
+    if (t.tasks[0].ticks_done != 5) { fails += 1; }
+    if (t.now != 5) { fails += 1; }
+
+    # join of an unknown id is -1, never a crash
+    var s2 = TaskScope.init(10);
+    if (s2.join(999) != -1) { fails += 1; }
+    if (s2.with_timeout(999, 1) != -1) { fails += 1; }
+    if (s2.cancel(999) != -1) { fails += 1; }
+
+    return fails;
+}
+
+func test_tasks_structured() -> i64 {
+    var fails: i64 = 0;
+
+    # cancel_all leaves nothing pending
+    var s = TaskScope.init(1000);
+    var ignored = s.spawn("a", 10);
+    ignored = s.spawn("b", 10);
+    ignored = s.spawn("c", 10);
+    if (s.pending() != 3) { fails += 1; }
+    s.cancel_all();
+    if (s.pending() != 0) { fails += 1; }
+    if (s.count_in(TS_CANCELLED) != 3) { fails += 1; }
+    var i: i64 = 0;
+    while (i < s.tasks.len) {
+        if (s.tasks[i].result != R_CANCELLED) { fails += 1; }
+        i += 1;
+    }
+
+    # wait_all finishes everything
+    var t = TaskScope.init(1000);
+    ignored = t.spawn("w1", 2);
+    ignored = t.spawn("w2", 3);
+    if (t.wait_all() != 0) { fails += 1; }
+    if (t.pending() != 0) { fails += 1; }
+    if (t.tasks[0].ticks_done != 2) { fails += 1; }
+    if (t.tasks[1].ticks_done != 3) { fails += 1; }
+
+    # a budget smaller than the work stops wait_all deterministically
+    var u = TaskScope.init(4);
+    ignored = u.spawn("x", 2);
+    ignored = u.spawn("y", 10);
+    if (u.wait_all() != -1) { fails += 1; }
+    if (u.tasks[0].state != TS_DONE) { fails += 1; }
+    if (u.tasks[1].state == TS_DONE) { fails += 1; }
+    if (u.pending() != 1) { fails += 1; }
+
+    # cancel of a finished task reports 1; of a live one, 0
+    var v = TaskScope.init(1000);
+    var v1 = v.spawn("live", 5);
+    var v2 = v.spawn("dead", 1);
+    v.join(v2);
+    if (v.cancel(v1) != 0) { fails += 1; }
+    if (v.cancel(v2) != 1) { fails += 1; }
+
+    return fails;
+}
+
+func test_tasks_determinism() -> i64 {
+    var fails: i64 = 0;
+
+    # same calls, same order -> identical states and clock
+    var s1 = TaskScope.init(100);
+    var s2 = TaskScope.init(100);
+    var a1 = s1.spawn("a", 3);
+    var a2 = s2.spawn("a", 3);
+    var b1 = s1.spawn("b", 7);
+    var b2 = s2.spawn("b", 7);
+    s1.step(5);
+    s2.step(5);
+    if (s1.now != s2.now) { fails += 1; }
+    if (s1.tasks[0].ticks_done != s2.tasks[0].ticks_done) { fails += 1; }
+    if (s1.tasks[1].ticks_done != s2.tasks[1].ticks_done) { fails += 1; }
+    if (s1.tasks[1].state != s2.tasks[1].state) { fails += 1; }
+
+    # the ids are allocated in spawn order, always
+    if (a1 != a2 || b1 != b2) { fails += 1; }
+
+    # round-robin is by id, not by name
+    var r1 = TaskScope.init(100);
+    var r2 = TaskScope.init(100);
+    var ignored = r1.spawn("first", 2);
+    ignored = r1.spawn("second", 2);
+    ignored = r2.spawn("zzz-later-name", 2);
+    ignored = r2.spawn("aaa-earlier-name", 2);
+    r1.step(1);
+    r2.step(1);
+    if (r1.tasks[0].ticks_done != r2.tasks[0].ticks_done) { fails += 1; }
+
+    return fails;
+}
+
+func run_tasks_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_tasks_basic();
+    fails += test_tasks_race();
+    fails += test_tasks_timeout();
+    fails += test_tasks_structured();
+    fails += test_tasks_determinism();
+    return fails;
+}

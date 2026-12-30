@@ -1,0 +1,585 @@
+# lang::own — the ownership and borrow checker
+#
+# Nux checks ownership the way it checks types: before the program runs,
+# with no garbage collector and no lifetime annotations. This module is the
+# checker as a library, so the rules are executable, testable and shared by
+# the compiler pipeline and the playground instead of living in one pass.
+#
+# A program under check is a linear list of instructions over named
+# variables. Each variable is in exactly one of four states:
+#
+#     UNINIT  declared but never given a value
+#     OWNED   holds a value; usable, borrowable, movable, droppable
+#     MOVED   its value was moved elsewhere; using it is an error
+#     DROPPED gone; using it again is an error
+#
+# Borrows are counted, not tracked by lifetime: shared borrows stack,
+# a mutable borrow is exclusive. A scope pop drops the variables declared
+# in that scope, and a borrow that would outlive its owner is an error.
+#
+# The rules, and the exact error each one reports:
+#
+#   use of a MOVED variable        -> "use of moved value"
+#   use of an UNINIT variable      -> "use of uninitialized value"
+#   use of a DROPPED variable      -> "use after drop"
+#   move out of a borrowed var     -> "cannot move out of borrowed content"
+#   second mutable borrow          -> "cannot borrow as mutable more than once"
+#   mutable under shared borrows   -> "cannot borrow as mutable because it is also borrowed as immutable"
+#   drop while borrowed            -> "cannot drop while borrowed"
+#   scope pop with a live borrow   -> "borrow outlives its owner"
+#   use of an unknown variable     -> "cannot find value in this scope"
+#
+# Copy kinds (plain integers) copy instead of move: the source stays usable.
+# Everything is deterministic: one instruction list, one error list, in
+# program order, every run.
+
+const ST_UNINIT: i64 = 0;
+const ST_OWNED: i64 = 1;
+const ST_MOVED: i64 = 2;
+const ST_DROPPED: i64 = 3;
+
+const K_INIT: i64 = 1;            # name is given a fresh owned value
+const K_LET_COPY: i64 = 2;        # name := copy of src (source stays usable)
+const K_LET_MOVE: i64 = 3;        # name := src, source is moved out
+const K_USE: i64 = 4;             # read name
+const K_BORROW_SHARED: i64 = 5;   # take a shared borrow of name
+const K_BORROW_MUT: i64 = 6;      # take the exclusive borrow of name
+const K_BORROW_END: i64 = 7;      # release one borrow of name
+const K_DROP: i64 = 8;            # release the value in name
+const K_SCOPE_PUSH: i64 = 9;      # enter a nested scope
+const K_SCOPE_POP: i64 = 10;      # leave the scope; its variables are dropped
+
+const E_USE_MOVED: i64 = 1;
+const E_USE_UNINIT: i64 = 2;
+const E_USE_DROPPED: i64 = 3;
+const E_MOVE_BORROWED: i64 = 4;
+const E_MUT_TWICE: i64 = 5;
+const E_MUT_SHARED: i64 = 6;
+const E_DROP_BORROWED: i64 = 7;
+const E_BORROW_OUTLIVES: i64 = 8;
+const E_NO_SUCH_VAR: i64 = 9;
+
+# The exact text for each error code. Test suites and diagnostics match
+# these strings, so they are part of the contract.
+func error_text(code: i64) -> &str {
+    if (code == E_USE_MOVED) { return "use of moved value"; }
+    if (code == E_USE_UNINIT) { return "use of uninitialized value"; }
+    if (code == E_USE_DROPPED) { return "use after drop"; }
+    if (code == E_MOVE_BORROWED) { return "cannot move out of borrowed content"; }
+    if (code == E_MUT_TWICE) { return "cannot borrow as mutable more than once"; }
+    if (code == E_MUT_SHARED) { return "cannot borrow as mutable because it is also borrowed as immutable"; }
+    if (code == E_DROP_BORROWED) { return "cannot drop while borrowed"; }
+    if (code == E_BORROW_OUTLIVES) { return "borrow outlives its owner"; }
+    if (code == E_NO_SUCH_VAR) { return "cannot find value in this scope"; }
+    return "unknown ownership error";
+}
+
+# One instruction under check.
+class OwnInstr {
+    var kind: i64;
+    var name: &str;
+    var src: &str;
+    var line: i64;
+
+    func init(kind: i64, name: &str, src: &str, line: i64) {
+        return OwnInstr { kind: kind, name: name, src: src, line: line };
+    }
+}
+
+# One tracked variable.
+class OwnVar {
+    var name: &str;
+    var state: i64;
+    var shared: i64;
+    var mutable: i64;
+    var depth: i64;
+
+    func init(name: &str, depth: i64) {
+        return OwnVar { name: name, state: ST_UNINIT, shared: 0, mutable: 0, depth: depth };
+    }
+}
+
+# One finding: what happened, where, and to which variable.
+class OwnError {
+    var code: i64;
+    var line: i64;
+    var name: &str;
+    var src: &str;
+
+    func init(code: i64, line: i64, name: &str, src: &str) {
+        return OwnError { code: code, line: line, name: name, src: src };
+    }
+}
+
+class OwnChecker {
+    var vars: Vec[OwnVar];
+    var errors: Vec[OwnError];
+    var depth: i64;
+
+    func init() {
+        return OwnChecker { vars: Vec[OwnVar].new(), errors: Vec[OwnError].new(), depth: 0 };
+    }
+
+    # Index of the named variable, or -1 when it was never declared here.
+    func find(name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.vars.len) {
+            if (this.vars[i].name == name) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func add_error(code: i64, line: i64, name: &str, src: &str) {
+        var ignored = this.errors.push(OwnError.init(code, line, name, src));
+        return;
+    }
+
+    func declare(name: &str) -> i64 {
+        var idx = this.find(name);
+        if (idx == -1) {
+            var fresh = OwnVar.init(name, this.depth);
+            var ignored = this.vars.push(fresh);
+            return this.vars.len - 1;
+        }
+        # Re-declaration in the same scope starts the variable over.
+        this.vars[idx].state = ST_UNINIT;
+        this.vars[idx].shared = 0;
+        this.vars[idx].mutable = 0;
+        this.vars[idx].depth = this.depth;
+        return idx;
+    }
+
+    # Read access. The one check every other rule falls back to.
+    func require_usable(idx: i64, line: i64) -> bool {
+        var st = this.vars[idx].state;
+        if (st == ST_MOVED) {
+            this.add_error(E_USE_MOVED, line, this.vars[idx].name, "");
+            return false;
+        }
+        if (st == ST_UNINIT) {
+            this.add_error(E_USE_UNINIT, line, this.vars[idx].name, "");
+            return false;
+        }
+        if (st == ST_DROPPED) {
+            this.add_error(E_USE_DROPPED, line, this.vars[idx].name, "");
+            return false;
+        }
+        return true;
+    }
+
+    # A source variable must be OWNED with no live borrows to be moved out of.
+    func movable_src(name: &str, line: i64) -> bool {
+        var idx = this.find(name);
+        if (idx == -1) {
+            this.add_error(E_NO_SUCH_VAR, line, name, "");
+            return false;
+        }
+        var v = this.vars[idx];
+        if (v.state == ST_MOVED) {
+            this.add_error(E_USE_MOVED, line, name, "");
+            return false;
+        }
+        if (v.state == ST_UNINIT) {
+            this.add_error(E_USE_UNINIT, line, name, "");
+            return false;
+        }
+        if (v.state == ST_DROPPED) {
+            this.add_error(E_USE_DROPPED, line, name, "");
+            return false;
+        }
+        if (v.shared > 0 || v.mutable > 0) {
+            this.add_error(E_MOVE_BORROWED, line, name, "");
+            return false;
+        }
+        return true;
+    }
+
+    func exec(ins: &OwnInstr) {
+        if (ins.kind == K_SCOPE_PUSH) {
+            this.depth += 1;
+            return;
+        }
+        if (ins.kind == K_SCOPE_POP) {
+            # Drop everything declared in the scope being left. A borrow still
+            # alive on any of them outlives its owner.
+            var i: i64 = 0;
+            while (i < this.vars.len) {
+                if (this.vars[i].depth == this.depth) {
+                    if (this.vars[i].shared > 0 || this.vars[i].mutable > 0) {
+                        this.add_error(E_BORROW_OUTLIVES, ins.line, this.vars[i].name, "");
+                    }
+                    if (this.vars[i].state == ST_OWNED) {
+                        this.vars[i].state = ST_DROPPED;
+                    }
+                    this.vars[i].shared = 0;
+                    this.vars[i].mutable = 0;
+                }
+                i += 1;
+            }
+            if (this.depth > 0) { this.depth -= 1; }
+            return;
+        }
+        if (ins.kind == K_INIT) {
+            var idx = this.declare(ins.name);
+            this.vars[idx].state = ST_OWNED;
+            return;
+        }
+        if (ins.kind == K_LET_COPY) {
+            if (ins.src != "") {
+                var src_idx = this.find(ins.src);
+                if (src_idx == -1) {
+                    this.add_error(E_NO_SUCH_VAR, ins.line, ins.src, "");
+                    return;
+                }
+                # Copying reads the source; it stays usable afterwards.
+                if (this.require_usable(src_idx, ins.line) == false) { return; }
+            }
+            var idx = this.declare(ins.name);
+            this.vars[idx].state = ST_OWNED;
+            return;
+        }
+        if (ins.kind == K_LET_MOVE) {
+            if (this.movable_src(ins.src, ins.line) == false) { return; }
+            var src_idx = this.find(ins.src);
+            var idx = this.declare(ins.name);
+            this.vars[idx].state = ST_OWNED;
+            this.vars[src_idx].state = ST_MOVED;
+            return;
+        }
+        if (ins.kind == K_USE) {
+            var idx = this.find(ins.name);
+            if (idx == -1) {
+                this.add_error(E_NO_SUCH_VAR, ins.line, ins.name, "");
+                return;
+            }
+            this.require_usable(idx, ins.line);
+            return;
+        }
+        if (ins.kind == K_BORROW_SHARED) {
+            var idx = this.find(ins.name);
+            if (idx == -1) {
+                this.add_error(E_NO_SUCH_VAR, ins.line, ins.name, "");
+                return;
+            }
+            if (this.require_usable(idx, ins.line) == false) { return; }
+            this.vars[idx].shared = this.vars[idx].shared + 1;
+            return;
+        }
+        if (ins.kind == K_BORROW_MUT) {
+            var idx = this.find(ins.name);
+            if (idx == -1) {
+                this.add_error(E_NO_SUCH_VAR, ins.line, ins.name, "");
+                return;
+            }
+            if (this.require_usable(idx, ins.line) == false) { return; }
+            if (this.vars[idx].mutable > 0) {
+                this.add_error(E_MUT_TWICE, ins.line, ins.name, "");
+                return;
+            }
+            if (this.vars[idx].shared > 0) {
+                this.add_error(E_MUT_SHARED, ins.line, ins.name, "");
+                return;
+            }
+            this.vars[idx].mutable = 1;
+            return;
+        }
+        if (ins.kind == K_BORROW_END) {
+            var idx = this.find(ins.name);
+            if (idx == -1) {
+                this.add_error(E_NO_SUCH_VAR, ins.line, ins.name, "");
+                return;
+            }
+            # Release the exclusive borrow first; shared borrows stack.
+            if (this.vars[idx].mutable > 0) {
+                this.vars[idx].mutable = 0;
+                return;
+            }
+            if (this.vars[idx].shared > 0) {
+                this.vars[idx].shared = this.vars[idx].shared - 1;
+                return;
+            }
+            return;
+        }
+        if (ins.kind == K_DROP) {
+            var idx = this.find(ins.name);
+            if (idx == -1) {
+                this.add_error(E_NO_SUCH_VAR, ins.line, ins.name, "");
+                return;
+            }
+            if (this.vars[idx].shared > 0 || this.vars[idx].mutable > 0) {
+                this.add_error(E_DROP_BORROWED, ins.line, this.vars[idx].name, "");
+                return;
+            }
+            if (this.vars[idx].state == ST_DROPPED) {
+                this.add_error(E_USE_DROPPED, ins.line, this.vars[idx].name, "");
+                return;
+            }
+            if (this.vars[idx].state == ST_OWNED) {
+                this.vars[idx].state = ST_DROPPED;
+            }
+            return;
+        }
+        return;
+    }
+}
+
+# Check one linear program. Returns the findings in program order; an empty
+# list means the program obeys the ownership rules.
+func own_check(instrs: Vec[OwnInstr]) -> Vec[OwnError] {
+    var c = OwnChecker.init();
+    var i: i64 = 0;
+    while (i < instrs.len) {
+        c.exec(&instrs[i]);
+        i += 1;
+    }
+    return c.errors;
+}
+
+# True when the instruction list is clean.
+func own_ok(instrs: Vec[OwnInstr]) -> bool {
+    var found = own_check(instrs);
+    return found.len == 0;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func mk(kind: i64, name: &str, src: &str, line: i64) {
+    return OwnInstr.init(kind, name, src, line);
+}
+
+# The happy path: init, use, copy, move, use the moved value, drop.
+func test_own_happy() -> i64 {
+    var fails: i64 = 0;
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(mk(K_INIT, "a", "", 1));
+    ignored = p.push(mk(K_USE, "a", "", 2));
+    ignored = p.push(mk(K_LET_COPY, "b", "a", 3));
+    ignored = p.push(mk(K_USE, "a", "", 4));      # copy source stays usable
+    ignored = p.push(mk(K_USE, "b", "", 5));
+    ignored = p.push(mk(K_LET_MOVE, "c", "a", 6));
+    ignored = p.push(mk(K_USE, "c", "", 7));
+    ignored = p.push(mk(K_DROP, "c", "", 8));
+    ignored = p.push(mk(K_DROP, "b", "", 9));
+    if (own_ok(p) == false) { fails += 1; }
+    return fails;
+}
+
+# Borrows: shared stack, mutable is exclusive, and borrows that end before
+# the move are fine (the NLL-shaped case).
+func test_own_borrows() -> i64 {
+    var fails: i64 = 0;
+
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(mk(K_INIT, "a", "", 1));
+    ignored = p.push(mk(K_BORROW_SHARED, "a", "", 2));
+    ignored = p.push(mk(K_USE, "a", "", 3));          # use while shared is fine
+    ignored = p.push(mk(K_BORROW_SHARED, "a", "", 4));
+    ignored = p.push(mk(K_BORROW_END, "a", "", 5));
+    ignored = p.push(mk(K_BORROW_END, "a", "", 6));
+    ignored = p.push(mk(K_LET_MOVE, "b", "a", 7));    # borrows ended first
+    if (own_ok(p) == false) { fails += 1; }
+
+    # mutable under a live shared borrow
+    var q = Vec[OwnInstr].new();
+    ignored = q.push(mk(K_INIT, "a", "", 1));
+    ignored = q.push(mk(K_BORROW_SHARED, "a", "", 2));
+    ignored = q.push(mk(K_BORROW_MUT, "a", "", 3));
+    var errs = own_check(q);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_MUT_SHARED) { fails += 1; }
+        if (error_text(errs[0].code) != "cannot borrow as mutable because it is also borrowed as immutable") { fails += 1; }
+    }
+
+    # a second mutable borrow while the first is live
+    var r = Vec[OwnInstr].new();
+    ignored = r.push(mk(K_INIT, "a", "", 1));
+    ignored = r.push(mk(K_BORROW_MUT, "a", "", 2));
+    ignored = r.push(mk(K_BORROW_MUT, "a", "", 3));
+    errs = own_check(r);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_MUT_TWICE) { fails += 1; }
+    }
+
+    # move out from under a live borrow
+    var s = Vec[OwnInstr].new();
+    ignored = s.push(mk(K_INIT, "a", "", 1));
+    ignored = s.push(mk(K_BORROW_SHARED, "a", "", 2));
+    ignored = s.push(mk(K_LET_MOVE, "b", "a", 3));
+    errs = own_check(s);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_MOVE_BORROWED) { fails += 1; }
+    }
+
+    # drop while borrowed
+    var t = Vec[OwnInstr].new();
+    ignored = t.push(mk(K_INIT, "a", "", 1));
+    ignored = t.push(mk(K_BORROW_MUT, "a", "", 2));
+    ignored = t.push(mk(K_DROP, "a", "", 3));
+    errs = own_check(t);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_DROP_BORROWED) { fails += 1; }
+    }
+
+    return fails;
+}
+
+# Move and drop misuse.
+func test_own_move_drop() -> i64 {
+    var fails: i64 = 0;
+
+    # use after the value moved away
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(mk(K_INIT, "a", "", 1));
+    ignored = p.push(mk(K_LET_MOVE, "b", "a", 2));
+    ignored = p.push(mk(K_USE, "a", "", 3));
+    var errs = own_check(p);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_USE_MOVED) { fails += 1; }
+        if (errs[0].name != "a") { fails += 1; }
+        if (error_text(errs[0].code) != "use of moved value") { fails += 1; }
+    }
+
+    # moving twice: the second move reads a moved variable
+    var q = Vec[OwnInstr].new();
+    ignored = q.push(mk(K_INIT, "a", "", 1));
+    ignored = q.push(mk(K_LET_MOVE, "b", "a", 2));
+    ignored = q.push(mk(K_LET_MOVE, "c", "a", 3));
+    errs = own_check(q);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_USE_MOVED) { fails += 1; }
+    }
+
+    # use of a never-initialized variable
+    var r = Vec[OwnInstr].new();
+    ignored = r.push(mk(K_USE, "x", "", 1));
+    errs = own_check(r);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_USE_UNINIT) { fails += 1; }
+    }
+
+    # use after drop, and a second drop
+    var s = Vec[OwnInstr].new();
+    ignored = s.push(mk(K_INIT, "a", "", 1));
+    ignored = s.push(mk(K_DROP, "a", "", 2));
+    ignored = s.push(mk(K_USE, "a", "", 3));
+    ignored = s.push(mk(K_DROP, "a", "", 4));
+    errs = own_check(s);
+    if (errs.len != 2) { fails += 1; }
+    if (errs.len == 2) {
+        if (errs[0].code != E_USE_DROPPED) { fails += 1; }
+        if (errs[1].code != E_USE_DROPPED) { fails += 1; }
+    }
+
+    # use of a name that was never declared
+    var t = Vec[OwnInstr].new();
+    ignored = t.push(mk(K_USE, "ghost", "", 1));
+    errs = own_check(t);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_NO_SUCH_VAR) { fails += 1; }
+    }
+
+    return fails;
+}
+
+# Scopes: variables die at scope exit, and a borrow must not outlive them.
+func test_own_scopes() -> i64 {
+    var fails: i64 = 0;
+
+    # a value used only inside its scope is clean
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(mk(K_SCOPE_PUSH, "", "", 1));
+    ignored = p.push(mk(K_INIT, "tmp", "", 2));
+    ignored = p.push(mk(K_USE, "tmp", "", 3));
+    ignored = p.push(mk(K_SCOPE_POP, "", "", 4));
+    ignored = p.push(mk(K_INIT, "outer", "", 5));
+    ignored = p.push(mk(K_USE, "outer", "", 6));
+    if (own_ok(p) == false) { fails += 1; }
+
+    # a borrow left alive across the scope pop
+    var q = Vec[OwnInstr].new();
+    ignored = q.push(mk(K_SCOPE_PUSH, "", "", 1));
+    ignored = q.push(mk(K_INIT, "tmp", "", 2));
+    ignored = q.push(mk(K_BORROW_SHARED, "tmp", "", 3));
+    ignored = q.push(mk(K_SCOPE_POP, "", "", 4));
+    var errs = own_check(q);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_BORROW_OUTLIVES) { fails += 1; }
+    }
+
+    # the variable is gone after its scope: using the name is an error
+    var r = Vec[OwnInstr].new();
+    ignored = r.push(mk(K_SCOPE_PUSH, "", "", 1));
+    ignored = r.push(mk(K_INIT, "tmp", "", 2));
+    ignored = r.push(mk(K_SCOPE_POP, "", "", 3));
+    ignored = r.push(mk(K_USE, "tmp", "", 4));
+    errs = own_check(r);
+    if (errs.len != 1) { fails += 1; }
+    if (errs.len == 1) {
+        if (errs[0].code != E_NO_SUCH_VAR) { fails += 1; }
+    }
+
+    # a value moved out of a scope before the pop keeps living outside
+    var s = Vec[OwnInstr].new();
+    ignored = s.push(mk(K_SCOPE_PUSH, "", "", 1));
+    ignored = s.push(mk(K_INIT, "tmp", "", 2));
+    ignored = s.push(mk(K_LET_MOVE, "keep", "tmp", 3));
+    ignored = s.push(mk(K_SCOPE_POP, "", "", 4));
+    ignored = s.push(mk(K_USE, "keep", "", 5));
+    if (own_ok(s) == false) { fails += 1; }
+
+    return fails;
+}
+
+# Determinism and the error-text contract.
+func test_own_determinism() -> i64 {
+    var fails: i64 = 0;
+
+    var p = Vec[OwnInstr].new();
+    var ignored = p.push(mk(K_INIT, "a", "", 1));
+    ignored = p.push(mk(K_LET_MOVE, "b", "a", 2));
+    ignored = p.push(mk(K_USE, "a", "", 3));
+
+    var e1 = own_check(p);
+    var e2 = own_check(p);
+    if (e1.len != e2.len) { fails += 1; }
+    if (e1.len == 1 && e2.len == 1) {
+        if (e1[0].code != e2[0].code) { fails += 1; }
+        if (e1[0].line != e2[0].line) { fails += 1; }
+        if (e1[0].name != e2[0].name) { fails += 1; }
+    }
+
+    # every code maps to its documented text, in order
+    if (error_text(E_USE_MOVED) != "use of moved value") { fails += 1; }
+    if (error_text(E_USE_UNINIT) != "use of uninitialized value") { fails += 1; }
+    if (error_text(E_USE_DROPPED) != "use after drop") { fails += 1; }
+    if (error_text(E_MOVE_BORROWED) != "cannot move out of borrowed content") { fails += 1; }
+    if (error_text(E_MUT_TWICE) != "cannot borrow as mutable more than once") { fails += 1; }
+    if (error_text(E_DROP_BORROWED) != "cannot drop while borrowed") { fails += 1; }
+    if (error_text(E_BORROW_OUTLIVES) != "borrow outlives its owner") { fails += 1; }
+    if (error_text(E_NO_SUCH_VAR) != "cannot find value in this scope") { fails += 1; }
+    if (error_text(99) != "unknown ownership error") { fails += 1; }
+
+    return fails;
+}
+
+func run_own_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_own_happy();
+    fails += test_own_borrows();
+    fails += test_own_move_drop();
+    fails += test_own_scopes();
+    fails += test_own_determinism();
+    return fails;
+}
