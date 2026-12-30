@@ -15,6 +15,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `std.tasks` | structured concurrency on a deterministic scheduler: spawn/join, race with a documented tie rule, timeouts, cancellation, pending() == 0 scope guarantee |
 | `std.time` | injected monotonic clock, stopwatch with lap accounting, exact duration decomposition, timeout deadlines, integer benchmark helper |
 | `std.tape` | preallocated byte cursor: put/read/peek, clamped seek/skip, mark/rewind, full-tape refusal - fixed capacity, O(1) cursor moves |
+| `std.scaffold` | application blueprints: validate a build against the platform capability matrix, per-kind library composition, deterministic manifest text and project file tree |
 | `std.math` | abs/min/max, pow, sqrt, gcd/lcm, bit tricks |
 | `std.mem` | alloc/free/realloc, alignment, heap accounting |
 | `std.string` | length, compare, concat, search, number conversion |
@@ -32,7 +33,7 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 
 | Module | Contents |
 | --- | --- |
-| `lang.modules` | the import system: parsing, resolution, link order, cycle detection |
+| `lang.Modules` | the import system: parsing, resolution, link order, cycle detection |
 | `lang.parse`, `lang.compile`, `lang.regalloc` | parser, IR lowering, register allocation |
 | `lang.control` | structured control flow: if/else (else-if chains), while, break, continue lowered to BR/JMP/LABEL |
 | `lang.types` | static type checker for the expression core: bottom-up kind inference, operator contract, exact error strings |
@@ -76,6 +77,21 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `physics.vec2` | deterministic integer-scaled 2D vectors: arithmetic, dot/cross, normalize, exact 90-degree rotation, AABB overlap |
 | `physics.math`, `physics.body`, `physics.world` | math helpers, rigid bodies, world stepping |
 
+## os — operating system resources
+
+The platform resource layer. `docs/OS_RESOURCES.md` is the guide and the
+capability matrix; the modules are models in pure Nux, testable on any
+machine without a kernel or FFI in the loop.
+
+| Module | Contents |
+| --- | --- |
+| `os.platform` | kernel name to Platform record: the capability matrix, path/exe/config/service conventions, the runtime one-byte backslash separator |
+| `os.win` | registry hive model (five roots, typed values, tombstone deletes), PE image resources (real RT_* types), service control manager states, fixed-capacity event log |
+| `os.linux` | procfs tables with lexer-style saturation, sysfs paths, cgroup v2 cpu.max/memory.max grammar, readiness poller with interest sets, signal mask and FIFO pending queue, systemd unit names and files |
+| `os.mac` | bundle layout and required Info.plist keys, property lists with XML escaping and exact round trips, launchd jobs, Mach port rights, extended attributes |
+| `os.other` | kqueue queues, rc.d services, WASI preopens with ENOTCAPABLE refusals, interrupt vector tables with deterministic fire order, MMIO block maps, the generic OS handle table |
+| `std.scaffold` | the front door: blueprints that validate resources against targets, compose the per-kind library stack, and emit the manifest and file tree |
+
 ## Other categories
 
 | Category | Modules |
@@ -96,7 +112,8 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 ## Benchmarks
 
 Micro-benchmarks for the capability modules live in `benchmarks/`:
-`bench_tape.nux`, `bench_tasks.nux`, `bench_model.nux`, `bench_own.nux`.
+`bench_tape.nux`, `bench_tasks.nux`, `bench_model.nux`, `bench_own.nux`,
+`bench_os.nux`.
 Each is deterministic (Lehmer RNG workload, fixed seed) and reports ticks
 from the CPU timestamp counter; `benchmarks/README.md` is the ledger where
 recorded runs are committed with their machine. How the language's
