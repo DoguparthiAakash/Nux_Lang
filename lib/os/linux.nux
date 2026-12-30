@@ -1,0 +1,933 @@
+# lib/os/linux.nux — Linux resources as a testable model
+#
+# Linux exposes kernel state through text: a proc filesystem of key-value
+# tables, a sysfs tree of device attributes, cgroup v2 limit files with
+# their "max 100000" grammar, an epoll-style readiness poller, POSIX
+# signals with a mask and a pending queue, and systemd unit files. This
+# module models each in pure Nux with the real resource semantics, so
+# programs against Linux resources are written and tested without a Linux
+# machine in the loop.
+#
+#   procfs     "key: value" tables parsed with the same saturation rule
+#              the compiler's own lexer uses on oversized integers;
+#              lookup returns the first entry, matching how cpuinfo
+#              repeats keys and readers take the first
+#   sysfs      canonical /sys/class paths, built by join, not concat
+#   cgroups    cpu.max and memory.max grammar: "max" means unlimited and
+#              a missing period defaults to 100000, as the kernel does
+#   poller     readiness interest sets with an injected event queue; a
+#              poller reports only what was registered, revents persist
+#              until modified or removed, and the queue is FIFO
+#   signals    the x86_64 Linux numbers; SIGKILL and SIGSTOP cannot be
+#              blocked, a blocked signal joins a FIFO pending queue, an
+#              unblocked signal is delivered at once
+#   systemd    unit names validated against the known suffixes, unit
+#              files with the canonical [Unit] [Service] [Install]
+#              sections, set/get with overwrite
+#
+# Line-ending note. The Nux lexer keeps string bytes verbatim: the escape
+# sequence in a literal is skipped over, never decoded, so "\n" in source
+# is the two raw bytes backslash and n, and a real newline byte cannot be
+# spelled in any literal. proc_parse therefore treats both as record
+# separators: the real newline byte (10) that a kernel file carries, and
+# the raw backslash-n pair that a Nux literal carries. A trailing
+# carriage-return byte, or its raw backslash-r pair, is stripped the same
+# way. That is not a compatibility guess; it is what the language's own
+# string semantics require.
+#
+# Everything is deterministic: same file text, same table, every run.
+
+const SIG_HUP: i64 = 1;
+const SIG_INT: i64 = 2;
+const SIG_KILL: i64 = 9;
+const SIG_SEGV: i64 = 11;
+const SIG_TERM: i64 = 15;
+const SIG_STOP: i64 = 19;
+
+const EP_IN: i64 = 1;
+const EP_OUT: i64 = 2;
+const EP_ERR: i64 = 4;
+
+const UNIT_SERVICE: i64 = 0;
+const UNIT_SOCKET: i64 = 1;
+const UNIT_TIMER: i64 = 2;
+const UNIT_TARGET: i64 = 3;
+
+const SU_UNIT: i64 = 0;
+const SU_SERVICE: i64 = 1;
+const SU_INSTALL: i64 = 2;
+const SU_COUNT: i64 = 3;
+
+const SYS_SECTION_UNIT: &str = "[Unit]";
+const SYS_SECTION_SERVICE: &str = "[Service]";
+const SYS_SECTION_INSTALL: &str = "[Install]";
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+@[builtin = "u32_to_str"]
+func u32_to_str(value: u32) -> &str;
+
+# Read decimal digits from start until the first non-digit. Returns the
+# value, saturating at the i64 maximum instead of wrapping, following the
+# rule the compiler's lexer applies to oversized literals. The guard is
+# strictly conservative so value * 10 + digit can never leave the range.
+# -1 when there is no digit at start at all.
+func parse_unsigned(text: &str, start: usize) -> i64 {
+    var value: i64 = 0;
+    var seen: i64 = 0;
+    var i: usize = start;
+    while (i < text.len) {
+        var b = text.byte_at(i);
+        if (b < 48 || b > 57) { break; }
+        if (value > 922337203685477578) {
+            return 9223372036854775807;
+        }
+        value = value * 10 + (b - 48);
+        seen += 1;
+        i = i + 1;
+    }
+    if (seen == 0) { return -1; }
+    return value;
+}
+
+# ---------------------------------------------------------------------------
+# procfs
+# ---------------------------------------------------------------------------
+
+# A parsed "key: value" table. Only lines whose value begins with a
+# decimal number are recorded; free-text lines (cpuinfo flags, for
+# example) are skipped. Keys are stored in file order; lookup returns the
+# first match, which is the entry a real reader acts on.
+class ProcTable {
+    var keys: Vec[&str];
+    var vals: Vec[i64];
+
+    func init() {
+        return ProcTable { keys: Vec[&str].new(), vals: Vec[i64].new() };
+    }
+
+    func count() -> i64 {
+        return this.keys.len;
+    }
+
+    func key_at(i: i64) -> &str {
+        if (i < 0 || i >= this.keys.len) { return ""; }
+        return this.keys[i];
+    }
+
+    func val_at(i: i64) -> i64 {
+        if (i < 0 || i >= this.vals.len) { return -1; }
+        return this.vals[i];
+    }
+
+    func lookup(key: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.keys[i] == key) { return this.vals[i]; }
+            i += 1;
+        }
+        return -1;
+    }
+}
+
+# One "key: value" line into the table. Skips: no colon, an empty key, no
+# numeric value. Trailing whitespace after the key is trimmed; a carriage
+# return byte or its raw backslash-r pair at the line end is stripped.
+func proc_line(text: &str, line_start: usize, line_end: usize, table: ProcTable) {
+    var end = line_end;
+    if (end > line_start) {
+        if (text.byte_at(end - 1) == 13) {
+            end = end - 1;
+        } else {
+            if (end - line_start >= 2 && text.byte_at(end - 2) == 92
+                && text.byte_at(end - 1) == 114) {
+                end = end - 2;
+            }
+        }
+    }
+    var colon: usize = line_start;
+    var found = false;
+    while (colon < end) {
+        if (text.byte_at(colon) == 58) {
+            found = true;
+            break;
+        }
+        colon = colon + 1;
+    }
+    if (found == false) { return; }
+    var key_end = colon;
+    while (key_end > line_start && text.byte_at(key_end - 1) == 32) {
+        key_end = key_end - 1;
+    }
+    var val_start = colon + 1;
+    while (val_start < end && text.byte_at(val_start) == 32) {
+        val_start = val_start + 1;
+    }
+    if (key_end == line_start) { return; }
+    if (val_start >= end) { return; }
+    var v = parse_unsigned(text, val_start);
+    if (v < 0) { return; }
+    var ignored = table.keys.push(slice(text, line_start, key_end));
+    var ignored2 = table.vals.push(v);
+    return;
+}
+
+# Parse a whole procfs file. Records end at a real newline byte or at the
+# raw backslash-n pair a Nux literal carries; the final record needs no
+# separator. Same text in, same table out, every run.
+func proc_parse(text: &str) -> ProcTable {
+    var table = ProcTable.init();
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        var sep_len: usize = 0;
+        if (text.byte_at(i) == 10) {
+            sep_len = 1;
+        } else {
+            if (text.byte_at(i) == 92 && i + 1 < text.len && text.byte_at(i + 1) == 110) {
+                sep_len = 2;
+            }
+        }
+        if (sep_len > 0) {
+            proc_line(text, line_start, i, table);
+            i = i + sep_len;
+            line_start = i;
+            continue;
+        }
+        i = i + 1;
+    }
+    proc_line(text, line_start, text.len, table);
+    return table;
+}
+
+# One-shot convenience: the first numeric value for key in text, -1 when
+# the key is absent or its value is not numeric.
+func proc_field(text: &str, key: &str) -> i64 {
+    return proc_parse(text).lookup(key);
+}
+
+# ---------------------------------------------------------------------------
+# sysfs
+# ---------------------------------------------------------------------------
+
+func join_slash(a: &str, b: &str) -> &str {
+    if (a.len == 0) { return b; }
+    if (b.len == 0) { return a; }
+    var left = a;
+    if (left.byte_at(left.len - 1) == 47) {
+        left = slice(left, 0, left.len - 1);
+    }
+    var right = b;
+    if (right.byte_at(0) == 47) {
+        right = slice(right, 1, right.len);
+    }
+    return left + "/" + right;
+}
+
+# The canonical attribute path under /sys/class. Building through joins
+# rather than one long concat keeps the separators single.
+func sysfs_path(class_dir: &str, item: &str, attribute: &str) -> &str {
+    var p = join_slash(join_slash("/sys/class", class_dir), item);
+    return join_slash(p, attribute);
+}
+
+# The sysfs interface of a GPIO pin: export writes the number to the
+# export file, then the pin is driven through its value file.
+func sysfs_gpio_export() -> &str {
+    return "/sys/class/gpio/export";
+}
+
+func sysfs_gpio_value(pin: i64) -> &str {
+    if (pin < 0) { return ""; }
+    var base = join_slash("/sys/class/gpio", "gpio" + u32_to_str(pin as u32));
+    return join_slash(base, "value");
+}
+
+# ---------------------------------------------------------------------------
+# cgroup v2
+# ---------------------------------------------------------------------------
+
+# cpu.max grammar: "<quota> <period>", or "max <period>", or "max". The
+# quota answer is -1 for "max". A malformed or empty text is also -1.
+func cpu_max_quota(text: &str) -> i64 {
+    var i: usize = 0;
+    while (i < text.len && text.byte_at(i) == 32) {
+        i = i + 1;
+    }
+    if (i >= text.len) { return -1; }
+    if (text.byte_at(i) == 109) {   # the m of "max"
+        return -1;
+    }
+    return parse_unsigned(text, i);
+}
+
+# The period half of cpu.max. A missing or non-numeric period defaults to
+# 100000, exactly as the kernel documents.
+func cpu_max_period(text: &str) -> i64 {
+    var i: usize = 0;
+    var past_space = false;
+    while (i < text.len) {
+        if (text.byte_at(i) == 32) {
+            past_space = true;
+            while (i < text.len && text.byte_at(i) == 32) {
+                i = i + 1;
+            }
+            break;
+        }
+        i = i + 1;
+    }
+    if (past_space == false) { return 100000; }
+    var p = parse_unsigned(text, i);
+    if (p <= 0) { return 100000; }
+    return p;
+}
+
+class Cgroup {
+    var mem_max: i64;      # bytes; -1 means unlimited
+    var cpu_quota: i64;    # microseconds per period; -1 means unlimited
+    var cpu_period: i64;   # microseconds, 100000 by default
+    var mem_used: i64;
+    var cpu_used: i64;     # microseconds consumed in the current period
+
+    func init(mem_max: i64, cpu_quota: i64, cpu_period: i64) {
+        return Cgroup { mem_max: mem_max, cpu_quota: cpu_quota, cpu_period: cpu_period,
+                        mem_used: 0, cpu_used: 0 };
+    }
+
+    func set_usage(mem: i64, cpu: i64) {
+        this.mem_used = mem;
+        this.cpu_used = cpu;
+        return;
+    }
+
+    # Within limits? An unlimited resource is always within its limit,
+    # and exactly at the limit is within it too.
+    func memory_ok() -> bool {
+        if (this.mem_max < 0) { return true; }
+        return this.mem_used <= this.mem_max;
+    }
+
+    func cpu_ok() -> bool {
+        if (this.cpu_quota < 0) { return true; }
+        return this.cpu_used <= this.cpu_quota;
+    }
+}
+
+func cgroup_from_cpu_max(text: &str) -> Cgroup {
+    return Cgroup.init(-1, cpu_max_quota(text), cpu_max_period(text));
+}
+
+# ---------------------------------------------------------------------------
+# The readiness poller (the epoll surface)
+# ---------------------------------------------------------------------------
+
+class PollFd {
+    var fd: i64;
+    var events: i64;     # the interest set
+    var revents: i64;    # what was last reported; persists until changed
+
+    func init(fd: i64, events: i64) {
+        return PollFd { fd: fd, events: events, revents: 0 };
+    }
+}
+
+# Is every bit of ev also in interest? Implemented with divide-and-modulo
+# over the single-bit event codes, so no bitwise operator is needed.
+func bits_allowed(ev: i64, interest: i64) -> bool {
+    var bit: i64 = 1;
+    while (bit <= ev) {
+        if ((ev / bit) % 2 == 1) {
+            if ((interest / bit) % 2 != 1) { return false; }
+        }
+        bit = bit * 2;
+    }
+    return true;
+}
+
+# A readiness poller with an injected event queue. Real epoll reports only
+# the events in the interest set; this model refuses to inject anything
+# else, keeps revents level-triggered (they persist until modify, remove
+# or clear), and delivers the queue strictly FIFO through a head index, so
+# a schedule of injections replays identically on every run and nothing
+# is ever shifted or removed mid-queue.
+class Poller {
+    var fds: Vec[PollFd];
+    var q_fd: Vec[i64];
+    var q_ev: Vec[i64];
+    var q_head: i64;
+
+    func init() {
+        return Poller { fds: Vec[PollFd].new(), q_fd: Vec[i64].new(),
+                        q_ev: Vec[i64].new(), q_head: 0 };
+    }
+
+    func find(fd: i64) -> i64 {
+        var i: i64 = 0;
+        while (i < this.fds.len) {
+            if (this.fds[i].fd == fd) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # Register an fd with an interest set. Duplicate registration and an
+    # empty interest set are refused, as epoll_ctl ADD would refuse them.
+    func register(fd: i64, events: i64) -> i64 {
+        if (events <= 0) { return -1; }
+        if (this.find(fd) >= 0) { return -1; }
+        var fresh = PollFd.init(fd, events);
+        var ignored = this.fds.push(fresh);
+        return 0;
+    }
+
+    # Change the interest set of a registered fd; clears revents, because
+    # what may be reported depends on the interest set.
+    func modify(fd: i64, events: i64) -> i64 {
+        var idx = this.find(fd);
+        if (idx < 0) { return -1; }
+        if (events <= 0) { return -1; }
+        this.fds[idx].events = events;
+        this.fds[idx].revents = 0;
+        return 0;
+    }
+
+    func remove(fd: i64) -> i64 {
+        var idx = this.find(fd);
+        if (idx < 0) { return -1; }
+        this.fds[idx].fd = -1;
+        this.fds[idx].events = 0;
+        this.fds[idx].revents = 0;
+        return 0;
+    }
+
+    func has(fd: i64) -> bool {
+        return this.find(fd) >= 0;
+    }
+
+    func registered_count() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.fds.len) {
+            if (this.fds[i].fd >= 0) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    func revents_of(fd: i64) -> i64 {
+        var idx = this.find(fd);
+        if (idx < 0) { return -1; }
+        return this.fds[idx].revents;
+    }
+
+    func clear_revents(fd: i64) -> i64 {
+        var idx = this.find(fd);
+        if (idx < 0) { return -1; }
+        this.fds[idx].revents = 0;
+        return 0;
+    }
+
+    # Queue a readiness event for a registered fd. Only bits in the
+    # interest set may be reported; anything else is refused, matching
+    # what a real poller would deliver.
+    func inject(fd: i64, events: i64) -> i64 {
+        var idx = this.find(fd);
+        if (idx < 0) { return -1; }
+        if (events <= 0) { return -1; }
+        if (bits_allowed(events, this.fds[idx].events) == false) { return -1; }
+        var ignored = this.q_fd.push(fd);
+        var ignored2 = this.q_ev.push(events);
+        return 0;
+    }
+
+    # Events still waiting in the queue.
+    func pending() -> i64 {
+        return this.q_fd.len - this.q_head;
+    }
+
+    # Pop the oldest queued event, set that fd's revents, and return the
+    # fd. -1 when the queue is empty. The queue is consumed through a
+    # head index, so nothing behind it ever moves.
+    func wait() -> i64 {
+        if (this.q_head >= this.q_fd.len) { return -1; }
+        var fd = this.q_fd[this.q_head];
+        var ev = this.q_ev[this.q_head];
+        this.q_head += 1;
+        var idx = this.find(fd);
+        if (idx >= 0) {
+            this.fds[idx].revents = ev;
+        }
+        return fd;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Signals
+# ---------------------------------------------------------------------------
+
+func signal_name(num: i64) -> &str {
+    if (num == SIG_HUP) { return "SIGHUP"; }
+    if (num == SIG_INT) { return "SIGINT"; }
+    if (num == SIG_KILL) { return "SIGKILL"; }
+    if (num == SIG_SEGV) { return "SIGSEGV"; }
+    if (num == SIG_TERM) { return "SIGTERM"; }
+    if (num == SIG_STOP) { return "SIGSTOP"; }
+    return "";
+}
+
+func signal_from_name(name: &str) -> i64 {
+    if (name == "SIGHUP") { return SIG_HUP; }
+    if (name == "SIGINT") { return SIG_INT; }
+    if (name == "SIGKILL") { return SIG_KILL; }
+    if (name == "SIGSEGV") { return SIG_SEGV; }
+    if (name == "SIGTERM") { return SIG_TERM; }
+    if (name == "SIGSTOP") { return SIG_STOP; }
+    return -1;
+}
+
+# The signal mask and pending queue. Delivery rule: a raise of an
+# unblocked signal returns 1 (delivered now); a raise of a blocked signal
+# returns 0 and joins the FIFO pending queue. SIGKILL and SIGSTOP refuse
+# to be blocked, exactly as the kernel refuses. The pending queue is
+# consumed through a head index, FIFO, nothing shifted.
+class SignalMask {
+    var blocked: Vec[i64];   # one slot per signal number 1..31
+    var pending: Vec[i64];
+    var p_head: i64;
+
+    func init() {
+        var m = SignalMask { blocked: Vec[i64].new(), pending: Vec[i64].new(), p_head: 0 };
+        var i: i64 = 0;
+        while (i < 32) {
+            var ignored = m.blocked.push(0);
+            i += 1;
+        }
+        return m;
+    }
+
+    func block(num: i64) -> i64 {
+        if (num < 1 || num > 31) { return -1; }
+        if (num == SIG_KILL || num == SIG_STOP) { return -1; }
+        this.blocked[num] = 1;
+        return 0;
+    }
+
+    func unblock(num: i64) -> i64 {
+        if (num < 1 || num > 31) { return -1; }
+        this.blocked[num] = 0;
+        return 0;
+    }
+
+    func is_blocked(num: i64) -> bool {
+        if (num < 1 || num > 31) { return false; }
+        return this.blocked[num] == 1;
+    }
+
+    # Raise num against the mask. 1 delivered now, 0 deferred, -1 refused.
+    func raise(num: i64) -> i64 {
+        if (num < 1 || num > 31) { return -1; }
+        if (this.blocked[num] == 1) {
+            var ignored = this.pending.push(num);
+            return 0;
+        }
+        return 1;
+    }
+
+    func pending_count() -> i64 {
+        return this.pending.len - this.p_head;
+    }
+
+    # Take the oldest pending signal, FIFO. -1 when nothing is pending.
+    func take_pending() -> i64 {
+        if (this.p_head >= this.pending.len) { return -1; }
+        var num = this.pending[this.p_head];
+        this.p_head += 1;
+        return num;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# systemd units
+# ---------------------------------------------------------------------------
+
+# The unit kind of a name, by suffix. The suffix must be attached to a
+# non-empty base: ".service" alone is not a unit name.
+func unit_kind(name: &str) -> i64 {
+    var n = name.len;
+    var k: i64 = 0;
+    while (k < 4) {
+        var sfx: &str = ".service";
+        if (k == 1) { sfx = ".socket"; }
+        if (k == 2) { sfx = ".timer"; }
+        if (k == 3) { sfx = ".target"; }
+        if (n > sfx.len) {
+            var matches = true;
+            var j: usize = 0;
+            while (j < sfx.len) {
+                if (name.byte_at(n - sfx.len + j) != sfx.byte_at(j)) {
+                    matches = false;
+                }
+                j = j + 1;
+            }
+            if (matches == true) { return k; }
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+func unit_kind_name(kind: i64) -> &str {
+    if (kind == UNIT_SERVICE) { return "service"; }
+    if (kind == UNIT_SOCKET) { return "socket"; }
+    if (kind == UNIT_TIMER) { return "timer"; }
+    if (kind == UNIT_TARGET) { return "target"; }
+    return "";
+}
+
+func unit_valid(name: &str) -> bool {
+    if (name.len == 0) { return false; }
+    return unit_kind(name) >= 0;
+}
+
+# Where the unit file installs, the canonical systemd path.
+func unit_install_path(name: &str) -> &str {
+    return "/etc/systemd/system/" + name;
+}
+
+# A unit file with the canonical sections. Keys are unique per section;
+# setting an existing key overwrites it; an empty key or an empty value
+# is refused (an empty value means unset in a unit file, so refusing it
+# keeps the model honest about what would be written).
+class UnitFile {
+    var sections: Vec[i64];
+    var keys: Vec[&str];
+    var vals: Vec[&str];
+
+    func init() {
+        return UnitFile { sections: Vec[i64].new(), keys: Vec[&str].new(),
+                          vals: Vec[&str].new() };
+    }
+
+    func find(section: i64, key: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.sections[i] == section && this.keys[i] == key) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    # Set key = value in a section. Returns 0, or -1 for an unknown
+    # section, an empty key, or an empty value.
+    func set(section: i64, key: &str, val: &str) -> i64 {
+        if (section < 0 || section >= SU_COUNT) { return -1; }
+        if (key.len == 0) { return -1; }
+        if (val.len == 0) { return -1; }
+        var idx = this.find(section, key);
+        if (idx >= 0) {
+            this.vals[idx] = val;
+            return 0;
+        }
+        var ignored = this.sections.push(section);
+        var ignored2 = this.keys.push(key);
+        var ignored3 = this.vals.push(val);
+        return 0;
+    }
+
+    func get(section: i64, key: &str) -> &str {
+        var idx = this.find(section, key);
+        if (idx < 0) { return ""; }
+        return this.vals[idx];
+    }
+
+    func has(section: i64, key: &str) -> bool {
+        return this.find(section, key) >= 0;
+    }
+
+    func count_in(section: i64) -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.keys.len) {
+            if (this.sections[i] == section) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    func total_count() -> i64 {
+        return this.keys.len;
+    }
+
+    # The header line for a section, the way the file would spell it.
+    func section_header(section: i64) -> &str {
+        if (section == SU_UNIT) { return SYS_SECTION_UNIT; }
+        if (section == SU_SERVICE) { return SYS_SECTION_SERVICE; }
+        if (section == SU_INSTALL) { return SYS_SECTION_INSTALL; }
+        return "";
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests. Each returns a count of failed assertions; 0 is a pass.
+# The record separators in these literals are the raw backslash-n pairs
+# that Nux string literals carry; proc_parse treats them as line breaks
+# exactly as it treats a real newline byte.
+# ---------------------------------------------------------------------------
+
+func test_proc_parse() -> i64 {
+    var fails: i64 = 0;
+    var meminfo = "MemTotal:       16384000 kB\nMemFree:         8192000 kB\nMemAvailable:   12288000 kB\nSwapTotal:            0 kB\nHugePages_Total:       0";
+    var t = proc_parse(meminfo);
+    if (t.count() != 5) { fails += 1; }
+    if (t.lookup("MemTotal") != 16384000) { fails += 1; }
+    if (t.lookup("MemFree") != 8192000) { fails += 1; }
+    if (t.lookup("MemAvailable") != 12288000) { fails += 1; }
+    if (t.lookup("SwapTotal") != 0) { fails += 1; }
+    if (t.lookup("HugePages_Total") != 0) { fails += 1; }
+    if (t.lookup("Missing") != -1) { fails += 1; }
+    if (t.key_at(0) != "MemTotal") { fails += 1; }
+    if (t.key_at(9) != "") { fails += 1; }
+    if (t.val_at(9) != -1) { fails += 1; }
+    if (proc_field(meminfo, "MemTotal") != 16384000) { fails += 1; }
+    return fails;
+}
+
+func test_proc_variants() -> i64 {
+    var fails: i64 = 0;
+    var cpuinfo = "processor : 0\nprocessor : 1\nflags : fpu vme\nvendor_id : GenuineSomething";
+    var c = proc_parse(cpuinfo);
+    if (c.count() != 1) { fails += 1; }        # only the numeric line lands
+    if (c.lookup("processor") != 0) { fails += 1; }
+
+    var crlf = "Uptime: 1234\r\nIdle: 99\r\n";
+    var r = proc_parse(crlf);
+    if (r.count() != 2) { fails += 1; }
+    if (r.lookup("Uptime") != 1234) { fails += 1; }
+    if (r.lookup("Idle") != 99) { fails += 1; }
+
+    var weird = "no colon here\nEmpty:\nEmptyVal:   \nSpaced:    42  \n";
+    var w = proc_parse(weird);
+    if (w.count() != 1) { fails += 1; }
+    if (w.lookup("Spaced") != 42) { fails += 1; }
+
+    var single = "One: 7";
+    var s = proc_parse(single);
+    if (s.count() != 1) { fails += 1; }
+    if (s.lookup("One") != 7) { fails += 1; }
+
+    var empty = proc_parse("");
+    if (empty.count() != 0) { fails += 1; }
+    return fails;
+}
+
+func test_proc_overflow() -> i64 {
+    var fails: i64 = 0;
+    var big = "Counter: 99999999999999999999\nSmall: 5";
+    var t = proc_parse(big);
+    if (t.count() != 2) { fails += 1; }
+    if (t.lookup("Counter") != 9223372036854775807) { fails += 1; }
+    if (t.lookup("Small") != 5) { fails += 1; }
+    return fails;
+}
+
+func test_sysfs() -> i64 {
+    var fails: i64 = 0;
+    if (sysfs_path("gpio", "chip0", "ngpio") != "/sys/class/gpio/chip0/ngpio") { fails += 1; }
+    if (sysfs_gpio_export() != "/sys/class/gpio/export") { fails += 1; }
+    var v = sysfs_gpio_value(17);
+    if (v != "/sys/class/gpio/gpio17/value") { fails += 1; }
+    if (sysfs_gpio_value(-1) != "") { fails += 1; }
+    var v2 = sysfs_gpio_value(0);
+    if (v2 != "/sys/class/gpio/gpio0/value") { fails += 1; }
+    if (join_slash("a", "b") != "a/b") { fails += 1; }
+    if (join_slash("a/", "/b") != "a/b") { fails += 1; }
+    if (join_slash("", "b") != "b") { fails += 1; }
+    if (join_slash("a", "") != "a") { fails += 1; }
+    return fails;
+}
+
+func test_cgroup_grammar() -> i64 {
+    var fails: i64 = 0;
+    if (cpu_max_quota("max 100000") != -1) { fails += 1; }
+    if (cpu_max_quota("200000 100000") != 200000) { fails += 1; }
+    if (cpu_max_quota("max") != -1) { fails += 1; }
+    if (cpu_max_quota("") != -1) { fails += 1; }
+    if (cpu_max_quota("   ") != -1) { fails += 1; }
+    if (cpu_max_period("max 50000") != 50000) { fails += 1; }
+    if (cpu_max_period("200000") != 100000) { fails += 1; }    # kernel default
+    if (cpu_max_period("max") != 100000) { fails += 1; }
+    if (cpu_max_period("max abc") != 100000) { fails += 1; }   # non-numeric period
+    if (cpu_max_period("200000 50000") != 50000) { fails += 1; }
+
+    var g = cgroup_from_cpu_max("150000 100000");
+    if (g.cpu_quota != 150000) { fails += 1; }
+    if (g.cpu_period != 100000) { fails += 1; }
+    if (g.cpu_ok() == false) { fails += 1; }                   # nothing used yet
+    if (g.memory_ok() == false) { fails += 1; }
+    return fails;
+}
+
+func test_cgroup_limits() -> i64 {
+    var fails: i64 = 0;
+    var g = Cgroup.init(1073741824, 150000, 100000);
+    g.set_usage(536870912, 100000);
+    if (g.memory_ok() == false) { fails += 1; }
+    if (g.cpu_ok() == false) { fails += 1; }
+    g.set_usage(2147483648, 100000);
+    if (g.memory_ok() == true) { fails += 1; }                 # over the memory cap
+    g.set_usage(1073741824, 150000);
+    if (g.memory_ok() == false) { fails += 1; }                # at the cap is within it
+    if (g.cpu_ok() == false) { fails += 1; }
+    g.set_usage(1073741824, 150001);
+    if (g.cpu_ok() == true) { fails += 1; }                    # one over
+
+    var un = Cgroup.init(-1, -1, 100000);
+    un.set_usage(999999999999, 999999999);
+    if (un.memory_ok() == false) { fails += 1; }
+    if (un.cpu_ok() == false) { fails += 1; }
+    return fails;
+}
+
+func test_poller() -> i64 {
+    var fails: i64 = 0;
+    var p = Poller.init();
+    if (p.register(3, EP_IN) != 0) { fails += 1; }
+    if (p.register(3, EP_IN) != -1) { fails += 1; }            # duplicate refused
+    if (p.register(7, EP_IN + EP_OUT) != 0) { fails += 1; }
+    if (p.register(9, 0) != -1) { fails += 1; }                # empty interest set
+    if (p.registered_count() != 2) { fails += 1; }
+    if (p.has(7) == false) { fails += 1; }
+    if (p.has(8) == true) { fails += 1; }
+
+    if (p.inject(3, EP_OUT) != -1) { fails += 1; }             # outside interest set
+    if (p.inject(8, EP_IN) != -1) { fails += 1; }              # unregistered
+    if (p.wait() != -1) { fails += 1; }                        # nothing queued
+    if (p.inject(3, EP_IN) != 0) { fails += 1; }
+    if (p.inject(7, EP_OUT) != 0) { fails += 1; }
+    if (p.pending() != 2) { fails += 1; }
+    if (p.wait() != 3) { fails += 1; }                         # FIFO: 3 first
+    if (p.revents_of(3) != EP_IN) { fails += 1; }
+    if (p.revents_of(7) != 0) { fails += 1; }                  # not yet delivered
+    if (p.wait() != 7) { fails += 1; }
+    if (p.revents_of(7) != EP_OUT) { fails += 1; }
+    if (p.pending() != 0) { fails += 1; }
+    if (p.wait() != -1) { fails += 1; }
+
+    if (p.modify(3, EP_IN + EP_OUT) != 0) { fails += 1; }
+    if (p.revents_of(3) != 0) { fails += 1; }                  # modify clears revents
+    if (p.inject(3, EP_OUT) != 0) { fails += 1; }              # now allowed
+    if (p.clear_revents(3) != 0) { fails += 1; }
+    if (p.revents_of(3) != 0) { fails += 1; }
+    if (p.clear_revents(99) != -1) { fails += 1; }
+    if (p.remove(3) != 0) { fails += 1; }
+    if (p.has(3) == true) { fails += 1; }
+    if (p.remove(3) != -1) { fails += 1; }
+    if (p.registered_count() != 1) { fails += 1; }
+
+    var q = Poller.init();
+    var i: i64 = 0;
+    while (i < 5) {
+        var ignored = q.register(10 + i, EP_IN);
+        ignored = q.inject(10 + i, EP_IN);
+        i += 1;
+    }
+    i = 0;
+    while (i < 5) {
+        if (q.wait() != 10 + i) { fails += 1; }                # strict FIFO order
+        i += 1;
+    }
+    return fails;
+}
+
+func test_signals() -> i64 {
+    var fails: i64 = 0;
+    var m = SignalMask.init();
+    if (m.block(SIG_KILL) != -1) { fails += 1; }               # the kernel refuses
+    if (m.block(SIG_STOP) != -1) { fails += 1; }
+    if (m.block(0) != -1) { fails += 1; }
+    if (m.block(32) != -1) { fails += 1; }
+    if (m.block(SIG_INT) != 0) { fails += 1; }
+    if (m.is_blocked(SIG_INT) == false) { fails += 1; }
+    if (m.is_blocked(SIG_TERM) == true) { fails += 1; }
+
+    if (m.raise(SIG_INT) != 0) { fails += 1; }                 # blocked: deferred
+    if (m.raise(SIG_TERM) != 1) { fails += 1; }                # unblocked: delivered
+    if (m.raise(99) != -1) { fails += 1; }
+    if (m.pending_count() != 1) { fails += 1; }
+
+    if (m.raise(SIG_INT) != 0) { fails += 1; }                 # second one queues
+    if (m.pending_count() != 2) { fails += 1; }
+    if (m.take_pending() != SIG_INT) { fails += 1; }           # FIFO
+    if (m.take_pending() != SIG_INT) { fails += 1; }
+    if (m.take_pending() != -1) { fails += 1; }
+
+    if (m.unblock(SIG_INT) != 0) { fails += 1; }
+    if (m.is_blocked(SIG_INT) == true) { fails += 1; }
+    if (m.raise(SIG_INT) != 1) { fails += 1; }                 # delivered now
+    if (m.unblock(64) != -1) { fails += 1; }
+    if (signal_name(SIG_TERM) != "SIGTERM") { fails += 1; }
+    if (signal_name(64) != "") { fails += 1; }
+    if (signal_from_name("SIGINT") != SIG_INT) { fails += 1; }
+    if (signal_from_name("SIGUNKNOWN") != -1) { fails += 1; }
+    return fails;
+}
+
+func test_units() -> i64 {
+    var fails: i64 = 0;
+    if (unit_kind("nux.service") != UNIT_SERVICE) { fails += 1; }
+    if (unit_kind("nux.socket") != UNIT_SOCKET) { fails += 1; }
+    if (unit_kind("nux.timer") != UNIT_TIMER) { fails += 1; }
+    if (unit_kind("multi-user.target") != UNIT_TARGET) { fails += 1; }
+    if (unit_kind("nux.conf") != -1) { fails += 1; }
+    if (unit_kind(".service") != -1) { fails += 1; }           # empty base refused
+    if (unit_valid("nux.service") == false) { fails += 1; }
+    if (unit_valid("nux.conf") == true) { fails += 1; }
+    if (unit_valid("") == true) { fails += 1; }
+    if (unit_kind_name(UNIT_TIMER) != "timer") { fails += 1; }
+    if (unit_install_path("nux.service") != "/etc/systemd/system/nux.service") { fails += 1; }
+
+    var u = UnitFile.init();
+    if (u.set(SU_UNIT, "Description", "Nux Daemon") != 0) { fails += 1; }
+    if (u.set(SU_SERVICE, "ExecStart", "/usr/bin/nuxd") != 0) { fails += 1; }
+    if (u.set(SU_SERVICE, "Restart", "on-failure") != 0) { fails += 1; }
+    if (u.set(SU_INSTALL, "WantedBy", "multi-user.target") != 0) { fails += 1; }
+    if (u.set(9, "Key", "V") != -1) { fails += 1; }            # unknown section
+    if (u.set(SU_UNIT, "", "V") != -1) { fails += 1; }         # empty key
+    if (u.set(SU_UNIT, "Key", "") != -1) { fails += 1; }       # empty value
+    if (u.get(SU_SERVICE, "Restart") != "on-failure") { fails += 1; }
+    if (u.get(SU_UNIT, "Missing") != "") { fails += 1; }
+    if (u.set(SU_SERVICE, "Restart", "always") != 0) { fails += 1; }   # overwrite
+    if (u.get(SU_SERVICE, "Restart") != "always") { fails += 1; }
+    if (u.count_in(SU_SERVICE) != 2) { fails += 1; }
+    if (u.count_in(SU_UNIT) != 1) { fails += 1; }
+    if (u.count_in(SU_INSTALL) != 1) { fails += 1; }
+    if (u.count_in(9) != 0) { fails += 1; }
+    if (u.total_count() != 4) { fails += 1; }
+    if (u.has(SU_INSTALL, "WantedBy") == false) { fails += 1; }
+    if (u.section_header(SU_SERVICE) != "[Service]") { fails += 1; }
+    if (u.section_header(9) != "") { fails += 1; }
+    return fails;
+}
+
+func run_linux_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_proc_parse();
+    fails += test_proc_variants();
+    fails += test_proc_overflow();
+    fails += test_sysfs();
+    fails += test_cgroup_grammar();
+    fails += test_cgroup_limits();
+    fails += test_poller();
+    fails += test_signals();
+    fails += test_units();
+    return fails;
+}
