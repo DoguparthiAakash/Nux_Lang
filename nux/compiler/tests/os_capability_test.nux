@@ -1,0 +1,314 @@
+# os_capability_test.nux — the OS resource modules: platform, win, linux, mac, other, scaffold
+#
+# What CI checks without a compiler is structure; what this suite checks
+# once a seed compiler exists is behavior. Each OS resource module is
+# pinned here on the cases that define it:
+#
+#   os::platform   the capability matrix, the path and exe conventions,
+#                  the runtime one-byte backslash separator
+#   os::win        the registry refuses what the registry refuses, the
+#                  service manager goes through its pending states, the
+#                  event log evicts and counts, PE resources stay unique
+#   os::linux      procfs tables parse with saturation, cgroup grammar
+#                  matches the kernel documents, the poller is FIFO with
+#                  interest sets, SIGKILL refuses to be blocked
+#   os::mac        plists round-trip through escape sequences, bundles
+#                  demand their four keys, send-once rights burn,
+#                  destroying a receive right kills every name
+#   os::other      kqueue is FIFO, WASI refuses what is not granted,
+#                  disabled IRQ lines never fire, the handle table
+#                  reuses tombstones and refuses to overbook
+#   std::scaffold  a blueprint is refused exactly when its resources and
+#                  its targets disagree, and the manifest is stable
+#
+#   nux run nux/compiler/tests/os_capability_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "os.platform";
+import "os.win";
+import "os.linux";
+import "os.mac";
+import "os.other";
+import "std.scaffold";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+# ─── platform ─────────────────────────────────────────────────────────────────
+
+func test_platform_suite() {
+    var w = detect("Windows_NT");
+    check(w.has(CAP_REGISTRY) == true, "platform: windows has a registry");
+    check(w.has(CAP_PLIST) == false, "platform: windows has no plists");
+    var m = detect("Darwin");
+    check(m.has(CAP_MACH) == true, "platform: macos has Mach ports");
+    var s = detect("WASI");
+    var cap: i64 = 0;
+    var granted: i64 = 0;
+    while (cap < CAP_COUNT) {
+        if (s.has(cap) == true) { granted += 1; }
+        cap += 1;
+    }
+    check(granted == 0, "platform: WASI grants nothing by default");
+    var u = detect("Plan9");
+    check(u.id == PL_UNKNOWN, "platform: an unknown kernel stays unknown");
+
+    var sep = windows_path_separator();
+    check(sep.len == 1 && sep.byte_at(0) == 92, "platform: the backslash separator is one byte at runtime");
+    check(join_paths(PL_LINUX, "usr/", "/local") == "usr/local", "platform: joins never double the separator");
+    check(exe_name(PL_WINDOWS, "app") == "app.exe", "platform: windows executables carry the suffix");
+    check(config_dir(PL_EMBEDDED, "/") == "", "platform: embedded has no config directory");
+    check(platform_from_name(platform_name(PL_BSD)) == PL_BSD, "platform: names round-trip");
+}
+
+# ─── windows ───────────────────────────────────────────────────────────────────
+
+func test_win_suite() {
+    var h = RegHive.init();
+    check(h.open_key("HKLM\Software\Nux", true) >= 0, "win: a key opens with create");
+    check(h.open_key("HKLM\Software\Nux", false) >= 0, "win: a created key opens without it");
+    check(h.open_key("HKLM\Software\Absent", false) == -1, "win: a missing key is -1, not a crash");
+    var ignored = h.set_value("HKLM\Software\Nux", "Version", RV_SZ, 0, "1.0.0");
+    ignored = h.set_value("HKLM\Software\Nux", "Bitness", RV_DWORD, 64, "");
+    check(h.value_text("HKLM\Software\Nux", "Version") == "1.0.0", "win: a string value reads back");
+    check(h.value_num("HKLM\Software\Nux", "Bitness") == 64, "win: a dword value reads back");
+    ignored = h.set_value("HKLM\Software\Nux", "Version", RV_SZ, 0, "1.1.0");
+    check(h.value_text("HKLM\Software\Nux", "Version") == "1.1.0", "win: setting an existing name overwrites");
+    check(h.delete_key("HKCU") == -1, "win: a root never deletes");
+    check(h.open_key("NotARoot\X", false) == -1, "win: an unknown root is refused");
+
+    var t = ServiceTable.init();
+    ignored = t.install("nuxd", "Nux Daemon", SVC_DEMAND_START);
+    check(t.request_start("nuxd") == 0, "win: a stopped service starts");
+    check(t.request_start("nuxd") == -1, "win: a pending start does not restart");
+    check(t.tick_start("nuxd") == 0, "win: the start advances through its pending state");
+    check(t.is_running("nuxd") == true, "win: the service is running");
+    check(t.uninstall("nuxd") == -1, "win: a running service does not uninstall");
+
+    var log = EventLog.init(2, EVT_INFO);
+    ignored = log.write("k", EVT_INFO, 1);
+    ignored = log.write("k", EVT_INFO, 2);
+    ignored = log.write("k", EVT_INFO, 3);
+    check(log.dropped == 1, "win: a full ring evicts the oldest and counts it");
+    check(log.record_source(0) == "k" && log.record_code(0) == 2, "win: the oldest survivor is second");
+
+    var pe = PeResources.init();
+    ignored = pe.add(RT_ICON, "APPICON", 1033, 4096);
+    check(pe.add(RT_ICON, "APPICON", 1033, 8) == -1, "win: a resource triple is unique");
+    check(pe.add(7, "X", 0, 8) == -1, "win: an unknown standard type is refused");
+}
+
+# ─── linux ──────────────────────────────────────────────────────────────────
+
+func test_linux_suite() {
+    var t = proc_parse("MemTotal:       16384000 kB\nMemFree:         8192000 kB");
+    check(t.count() == 2, "linux: a procfs table records the numeric lines");
+    check(t.lookup("MemTotal") == 16384000, "linux: meminfo fields read back");
+    check(t.lookup("Missing") == -1, "linux: a missing field is -1");
+    var big = proc_parse("Counter: 99999999999999999999");
+    check(big.lookup("Counter") == 9223372036854775807, "linux: oversized counters saturate, not wrap");
+
+    check(cpu_max_quota("max 100000") == -1, "linux: the kernel spells unlimited as max");
+    check(cpu_max_period("200000") == 100000, "linux: a missing period defaults to 100000");
+    var g = Cgroup.init(1024, -1, 100000);
+    g.set_usage(2048, 0);
+    check(g.memory_ok() == false, "linux: usage over the cap is refused");
+
+    var p = Poller.init();
+    var ignored = p.register(3, EP_IN);
+    check(p.inject(3, EP_OUT) == -1, "linux: a poller reports only the interest set");
+    ignored = p.inject(3, EP_IN);
+    check(p.wait() == 3 && p.revents_of(3) == EP_IN, "linux: the queue is FIFO and revents land");
+    check(p.register(3, EP_IN) == -1, "linux: a duplicate registration is refused");
+
+    var m = SignalMask.init();
+    check(m.block(SIG_KILL) == -1, "linux: SIGKILL refuses to be blocked");
+    ignored = m.block(SIG_INT);
+    check(m.raise(SIG_INT) == 0 && m.raise(SIG_TERM) == 1, "linux: blocked defers, unblocked delivers");
+    check(m.take_pending() == SIG_INT, "linux: pending signals drain FIFO");
+
+    check(unit_kind("nux.service") == UNIT_SERVICE, "linux: the unit suffix names the kind");
+    check(unit_valid("nux.conf") == false, "linux: an unknown suffix is not a unit");
+}
+
+# ─── mac ──────────────────────────────────────────────────────────────────
+
+func test_mac_suite() {
+    var entries = Vec[PlistEntry].new();
+    var ignored = entries.push(PlistEntry.init("Name", PlistValue.with_text(PV_STRING, "nux")));
+    ignored = entries.push(PlistEntry.init("Count", PlistValue.with_num(PV_INTEGER, 42)));
+    ignored = entries.push(PlistEntry.init("Ratio", PlistValue.with_scaled(PV_REAL, 1500)));
+    ignored = entries.push(PlistEntry.init("Live", PlistValue.with_flag(PV_BOOL, true)));
+    var text = plist_encode(entries);
+    var doc = plist_decode(text);
+    check(doc.ok == true, "mac: a plist round-trips");
+    check(doc.count() == 4, "mac: every entry survives the round trip");
+    check(doc.text_of("Name") == "nux", "mac: strings read back");
+    check(doc.num_of("Count") == 42, "mac: integers read back");
+    check(doc.scaled_of("Ratio") == 1500, "mac: fixed-point reals read back");
+    check(doc.flag_of("Live") == true, "mac: booleans read back");
+
+    var esc = Vec[PlistEntry].new();
+    ignored = esc.push(PlistEntry.init("a<b&c>d", PlistValue.with_text(PV_STRING, "x<y")));
+    var edoc = plist_decode(plist_encode(esc));
+    check(edoc.key_at(0) == "a<b&c>d", "mac: escaping is inverted exactly");
+    check(scaled_text(1500) == "1.500", "mac: reals render with three decimals");
+
+    var broken = plist_decode("<plist><dict><key>K</key></dict></plist>");
+    check(broken.ok == false, "mac: a key without a value stops the document");
+    check(bundle_layout_valid("/Applications/Nux.app") == true, "mac: a bundle path carries the suffix");
+    check(rdn_valid("org.nuxlang.nux") == true && rdn_valid("nodots") == false, "mac: identifiers are reverse-DNS");
+
+    var p = PortTable.init();
+    var port = p.create();
+    var send1 = p.make_send(port);
+    var once1 = p.make_send_once(port);
+    check(p.send(send1) == 0 && p.right_alive(send1) == true, "mac: send rights persist");
+    check(p.send(once1) == 0 && p.right_alive(once1) == false, "mac: a send-once right burns on use");
+    check(p.destroy_receive(port) == 0 && p.right_alive(send1) == false, "mac: killing the receive right kills every name");
+    check(p.make_send(port) == -1, "mac: nothing is minted against a dead port");
+}
+
+# ─── other ────────────────────────────────────────────────────────────────
+
+func test_other_suite() {
+    var k = Kqueue.init();
+    k.note(7, KF_READ, 0);
+    k.note(9, KF_TIMER, 500);
+    check(k.wait_one() == 7 && k.wait_one() == 9, "other: kqueue delivers FIFO");
+    check(k.last_filter == KF_TIMER && k.last_data == 500, "other: the kevent fields land");
+    check(k.pending() == 0, "other: the queue drains to empty");
+
+    var r = RcTable.init();
+    var ignored = r.add("nuxd", "--port 7300");
+    check(r.start("nuxd") == -1, "other: rc.d refuses a disabled service");
+    ignored = r.enable("nuxd");
+    check(r.start("nuxd") == 0 && r.is_running("nuxd") == true, "other: an enabled service starts");
+    check(r.rcvar_of("nuxd") == "nuxd_enable", "other: the rcvar follows the convention");
+
+    var env = WasiEnv.init();
+    var fd = env.add_preopen("/tmp");
+    check(env.path_open("/etc/passwd") == 0 - ERRNO_ENOTCAPABLE, "other: WASI refuses what is not granted");
+    check(env.path_open("/tmp/x") >= 0, "other: WASI opens inside a grant");
+    check(env.path_open("tmp/x") == 0 - ERRNO_ENOTDIR, "other: a relative path is a type error");
+    check(env.path_open("/a/../b") == 0 - ERRNO_ENOTCAPABLE, "other: upward traversal is a capability violation");
+    check(env.preopen_for("/tmp/deep/file") == fd, "other: the longest preopen prefix grants");
+
+    var t = IrqTable.init();
+    ignored = t.assign(32, "timer0", 3);
+    ignored = t.assign(33, "uart0", 5);
+    ignored = t.assign(34, "gpio0", 5);
+    var req = Vec[i64].new();
+    var ignored2 = req.push(32);
+    ignored2 = req.push(33);
+    ignored2 = req.push(34);
+    var dis = t.fire_order(req);
+    check(dis.len == 0, "other: disabled lines never fire");
+    ignored2 = t.enable(32);
+    ignored2 = t.enable(33);
+    ignored2 = t.enable(34);
+    var order = t.fire_order(req);
+    check(order.len == 3 && order[0] == 33 && order[2] == 32, "other: priority first, lowest vector on ties");
+
+    var m = MmioMap.init();
+    ignored = m.add(4096, 256, true, true);
+    check(m.add(4224, 16, true, true) == -1, "other: device blocks may not overlap");
+    check(m.can_write(8192) == false, "other: a read-only block refuses writes");
+
+    var h = HandleTable.init(4);
+    var a = h.alloc(HT_FILE);
+    var b = h.alloc(HT_SOCKET);
+    check(h.dup(a) == 0 && h.refs_of(a) == 2, "other: dup adds a reference");
+    check(h.close(a) == 0 && h.close(a) == 0 && h.is_live(a) == false, "other: the last close frees the slot");
+    check(h.close(a) == -1, "other: a double close is refused");
+    var c = h.alloc(HT_PORT);
+    check(c == a, "other: the lowest tombstone is reused");
+}
+
+# ─── scaffold ──────────────────────────────────────────────────────────────
+
+func test_scaffold_suite() {
+    var b = Blueprint.init("tool", K_CLI);
+    var ignored = b.add_target(PL_LINUX);
+    check(b.validate() == BP_OK, "scaffold: a plain cli tool validates");
+    check(b.validate() == BP_OK, "scaffold: validation is deterministic");
+
+    var w = Blueprint.init("winapp", K_CLI);
+    ignored = w.add_target(PL_LINUX);
+    ignored = w.add_resource(R_REGISTRY, "HKCU\Nux");
+    check(w.validate() == E_REGISTRY_NEEDS_WIN, "scaffold: a registry resource needs windows");
+    ignored = w.add_target(PL_WINDOWS);
+    check(w.validate() == BP_OK, "scaffold: add the target and the registry is granted");
+
+    var g = Blueprint.init("mcu", K_EMBEDDED);
+    ignored = g.add_target(PL_EMBEDDED);
+    ignored = g.add_resource(R_SOCKET, "net0");
+    check(g.validate() == E_EMBEDDED_NO_SOCKETS, "scaffold: an embedded app takes no sockets");
+
+    var gui = Blueprint.init("paint", K_GUI);
+    ignored = gui.add_target(PL_LINUX);
+    check(gui.validate() == E_GUI_NEEDS_WINDOW, "scaffold: a gui needs a window server");
+    ignored = gui.add_target(PL_MACOS);
+    check(gui.validate() == BP_OK, "scaffold: macos is windowed");
+
+    var d = Blueprint.init("dup", K_CLI);
+    ignored = d.add_target(PL_LINUX);
+    ignored = d.add_resource(R_FILE, "config.toml");
+    ignored = d.add_resource(R_FILE, "config.toml");
+    check(d.validate() != BP_OK, "scaffold: the same resource twice is refused");
+
+    var one = b.emit_manifest();
+    var two = b.emit_manifest();
+    check(one == two, "scaffold: the manifest text is stable");
+
+    var files = b.emit_tree();
+    check(files[0] == "src/main.nux", "scaffold: every project starts at src/main.nux");
+    check(files[1] == "Bonfort.toml", "scaffold: the package manifest is Bonfort's");
+    check(files.len == 5, "scaffold: linux contributes its unit file");
+    check(files[4] == "res/tool.service", "scaffold: a linux target installs a unit");
+
+    var mods = b.use_matrix();
+    check(mods.len == 4 && mods[0] == "std.io", "scaffold: a cli tool composes the io and json stack");
+    var gm = Blueprint.init("game", K_GAME);
+    ignored = gm.add_target(PL_WINDOWS);
+    var gmods = gm.use_matrix();
+    check(gmods[0] == "game.grid", "scaffold: a game composes the grid engine");
+}
+
+func main() -> i32 {
+    print("os capability suite\n");
+
+    test_platform_suite();
+    test_win_suite();
+    test_linux_suite();
+    test_mac_suite();
+    test_other_suite();
+    test_scaffold_suite();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
