@@ -1,0 +1,215 @@
+# utf8_test.nux — strict UTF-8: sequences, rejections, round trips
+#
+# What this suite checks is that std::utf8 holds:
+#
+#   ASCII is identity, two-byte and three-byte and four-byte sequences
+#   decode to their exact codepoints, overlong encodings and surrogates
+#   and beyond-plane leads are refused, a failure consumes exactly one
+#   byte so scans resynchronize, the 272-point plane grid round trips,
+#   and the byte guard refuses what is not a byte.
+#
+#   nux run nux/compiler/tests/utf8_test.nux
+#
+# Listed in tests.nux alongside the other suites. Every non-ASCII byte
+# is built as a number, never as a literal: the lexer keeps literal
+# bytes verbatim, so no test here depends on escape decoding.
+
+@[profile(P0)]
+
+import "std.utf8";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func suite_utf8_ascii() {
+    var a = bytes_of("AB");
+    check(a.length() == 2, "utf8: ascii text is one byte per character");
+    check(a.get(0) == 65 && a.get(1) == 66, "utf8: the ascii bytes are the codes");
+
+    var da = decode_at(&a, 0);
+    check(da.ok == true && da.cp == 65 && da.len == 1, "utf8: ascii decodes to itself in one byte");
+    check(utf8_len(&a) == 2, "utf8: two ascii bytes count two codepoints");
+    check(utf8_validate(&a) == true, "utf8: ascii validates");
+    var cps_a = decode_all(&a);
+    check(cps_a.len == 2 && cps_a[0] == 65 && cps_a[1] == 66, "utf8: decode_all gives the ascii codes back");
+
+    var e = Bytes.init();
+    check(utf8_len(&e) == 0, "utf8: the empty buffer counts zero codepoints");
+    check(utf8_validate(&e) == true, "utf8: the empty buffer is valid");
+    check(decode_all(&e).len == 0, "utf8: the empty buffer decodes to nothing");
+
+    var s = Bytes.init();
+    var cp: i64 = 32;
+    var enc_ok = true;
+    while (cp <= 126 && enc_ok == true) {
+        if (encode_cp(cp, &s) != 0) { enc_ok = false; }
+        cp += 1;
+    }
+    check(enc_ok == true, "utf8: every printable ascii codepoint encodes");
+    check(utf8_len(&s) == 95, "utf8: the printable range counts ninety-five");
+    var back_s = decode_all(&s);
+    var same = true;
+    var i: i64 = 0;
+    while (i < 95 && same == true) {
+        if (back_s[i] != 32 + i) { same = false; }
+        i += 1;
+    }
+    check(same == true, "utf8: the printable range round trips exactly");
+}
+
+func suite_utf8_sequences() {
+    var e = b2(195, 169);
+    check(e.length() == 2 && e.get(0) == 195 && e.get(1) == 169, "utf8: the two-byte buffer holds its bytes");
+    var de = decode_at(&e, 0);
+    check(de.ok == true && de.cp == 233 && de.len == 2, "utf8: 195 169 decodes to U+00E9 in two bytes");
+
+    var cjk = b3(228, 184, 173);
+    var dc = decode_at(&cjk, 0);
+    check(dc.ok == true && dc.cp == 20013 && dc.len == 3, "utf8: 228 184 173 decodes to U+4E2D in three bytes");
+
+    var emoji = b4(240, 159, 152, 128);
+    var dmoji = decode_at(&emoji, 0);
+    check(dmoji.ok == true && dmoji.cp == 128512 && dmoji.len == 4, "utf8: 240 159 152 128 decodes to U+1F600 in four bytes");
+
+    var mixed = Bytes.init();
+    var i1 = mixed.push_byte(97);
+    var i2 = mixed.push_byte(195);
+    var i3 = mixed.push_byte(169);
+    var i4 = mixed.push_byte(228);
+    var i5 = mixed.push_byte(184);
+    var i6 = mixed.push_byte(173);
+    check(utf8_len(&mixed) == 3, "utf8: one plus two plus three bytes count three codepoints");
+    check(utf8_validate(&mixed) == true, "utf8: the mixed text validates");
+    var cps = decode_all(&mixed);
+    check(cps.len == 3 && cps[0] == 97 && cps[1] == 233 && cps[2] == 20013, "utf8: the mixed text decodes to its three codepoints");
+
+    var dbmax = decode_at(&b4(244, 143, 191, 191), 0);
+    check(dbmax.ok == true && dbmax.cp == 1114111 && dbmax.len == 4, "utf8: U+10FFFF decodes exactly");
+    var dmin3 = decode_at(&b3(224, 160, 128), 0);
+    check(dmin3.ok == true && dmin3.cp == 2048 && dmin3.len == 3, "utf8: U+0800 is the smallest three-byte codepoint");
+    var dmin4 = decode_at(&b4(240, 144, 128, 128), 0);
+    check(dmin4.ok == true && dmin4.cp == 65536 && dmin4.len == 4, "utf8: U+10000 is the smallest four-byte codepoint");
+
+    var d1 = decode_at(&cjk, 0);
+    var d2 = decode_at(&cjk, 0);
+    check(d1.cp == d2.cp && d1.len == d2.len && d1.ok == d2.ok, "utf8: the same bytes decode to the same result, every run");
+}
+
+func suite_utf8_rejections() {
+    check(decode_at(&b4(192, 175, 0, 0), 0).ok == false, "utf8: the 2-byte overlong lead 192 is refused");
+    check(decode_at(&b4(193, 191, 0, 0), 0).ok == false, "utf8: the 2-byte overlong lead 193 is refused");
+    check(decode_at(&b4(224, 128, 175, 0), 0).ok == false, "utf8: the 3-byte overlong 224 128 is refused");
+    check(decode_at(&b4(224, 159, 191, 0), 0).ok == false, "utf8: the 3-byte overlong 224 159 is refused");
+    check(decode_at(&b4(240, 128, 128, 175), 0).ok == false, "utf8: the 4-byte overlong 240 128 is refused");
+
+    check(decode_at(&b4(237, 160, 128, 0), 0).ok == false, "utf8: the low surrogate lead 237 160 is refused");
+    check(decode_at(&b4(237, 191, 191, 0), 0).ok == false, "utf8: the high surrogate lead 237 191 is refused");
+    var sink = Bytes.init();
+    check(encode_cp(55296, &sink) == -1, "utf8: encoding U+D800 is refused");
+    check(encode_cp(57343, &sink) == -1, "utf8: encoding U+DFFF is refused");
+    check(sink.length() == 0, "utf8: a refused encode appends nothing");
+
+    check(decode_at(&b4(244, 144, 128, 128), 0).ok == false, "utf8: the beyond-plane lead 244 144 is refused");
+    check(decode_at(&b4(247, 191, 191, 191), 0).ok == false, "utf8: the lead 247 is refused");
+    check(encode_cp(1114112, &sink) == -1, "utf8: encoding U+110000 is refused");
+    check(encode_cp(-1, &sink) == -1, "utf8: encoding a negative codepoint is refused");
+    check(sink.length() == 0, "utf8: the refusals still appended nothing");
+
+    check(decode_at(&b4(128, 0, 0, 0), 0).ok == false, "utf8: a stray continuation byte is refused");
+    check(decode_at(&b4(191, 0, 0, 0), 0).ok == false, "utf8: a stray tail continuation is refused");
+    check(decode_at(&b4(194, 0, 0, 0), 0).ok == false, "utf8: a lead without its continuation is refused");
+    check(decode_at(&b4(226, 130, 0, 0), 0).ok == false, "utf8: a truncated 3-byte sequence is refused");
+    check(decode_at(&b3(240, 159, 152), 0).ok == false, "utf8: a truncated 4-byte sequence is refused");
+    check(decode_at(&b4(255, 0, 0, 0), 0).ok == false, "utf8: the lead 255 is refused");
+    check(decode_at(&b4(254, 0, 0, 0), 0).ok == false, "utf8: the lead 254 is refused");
+    check(decode_at(&b4(245, 0, 0, 0), 0).ok == false, "utf8: the lead 245 is refused");
+
+    var three = b3(228, 184, 173);
+    check(decode_at(&three, -1).ok == false, "utf8: a negative offset reads as a failure");
+    check(decode_at(&three, 3).ok == false, "utf8: an offset past the end reads as a failure");
+    check(decode_at(&three, 3).len == 1, "utf8: the out-of-range failure still consumes one byte");
+
+    var bad = b4(226, 130, 97, 98);
+    var dbad = decode_at(&bad, 0);
+    check(dbad.ok == false && dbad.len == 1, "utf8: a failure consumes exactly one byte so scans resynchronize");
+    check(utf8_len(&bad) == -1, "utf8: an invalid buffer counts minus one");
+    check(utf8_validate(&bad) == false, "utf8: an invalid buffer does not validate");
+    check(decode_all(&bad).len == 0, "utf8: an invalid buffer decodes to an empty vector");
+}
+
+func suite_utf8_roundtrip() {
+    var round = Bytes.init();
+    var cp: i64 = 0;
+    var enc_ok = true;
+    while (cp <= 1114111 && enc_ok == true) {
+        if (encode_cp(cp, &round) != 0) { enc_ok = false; }
+        cp += 4096;
+    }
+    check(enc_ok == true, "round trip: every multiple of 4096 encodes, none refused");
+    check(utf8_len(&round) == 272, "round trip: the grid counts two hundred seventy-two codepoints");
+    var back = decode_all(&round);
+    check(back.len == 272, "round trip: the grid decodes to two hundred seventy-two codepoints");
+    var k: i64 = 0;
+    var expect: i64 = 0;
+    var all_ok = true;
+    while (expect <= 1114111 && all_ok == true) {
+        if (back[k] != expect) { all_ok = false; }
+        k += 1;
+        expect += 4096;
+    }
+    check(all_ok == true, "round trip: the decoded grid is exactly the encoded grid");
+
+    check(round.length() == 1070, "round trip: the grid is 1070 bytes - one 1-byte, fifteen 3-byte, 256 4-byte sequences");
+
+    var bmax = Bytes.init();
+    check(encode_cp(1114111, &bmax) == 0, "round trip: U+10FFFF encodes");
+    check(bmax.length() == 4 && bmax.get(0) == 244 && bmax.get(1) == 143 && bmax.get(2) == 191 && bmax.get(3) == 191, "round trip: U+10FFFF encodes to 244 143 191 191");
+
+    check(utf8_byte_len(127) == 1, "lengths: U+007F is one byte");
+    check(utf8_byte_len(128) == 2, "lengths: U+0080 is two bytes");
+    check(utf8_byte_len(2047) == 2, "lengths: U+07FF is two bytes");
+    check(utf8_byte_len(2048) == 3, "lengths: U+0800 is three bytes");
+    check(utf8_byte_len(65535) == 3, "lengths: U+FFFF is three bytes");
+    check(utf8_byte_len(65536) == 4, "lengths: U+10000 is four bytes");
+    check(utf8_byte_len(-1) == 0 && utf8_byte_len(1114112) == 0, "lengths: impossible codepoints have no length");
+    check(utf8_byte_len(55296) == 0 && utf8_byte_len(57343) == 0, "lengths: surrogate codepoints have no length");
+    check(utf8_byte_len(1114111) == 4, "lengths: U+10FFFF is four bytes");
+
+    var guard = b2(1, 2);
+    check(guard.push_byte(256) == -1, "bytes: pushing 256 is refused");
+    check(guard.push_byte(-1) == -1, "bytes: pushing -1 is refused");
+    check(guard.length() == 2 && guard.get(0) == 1 && guard.get(1) == 2, "bytes: the refusals left the buffer untouched");
+}
+
+func main() -> i32 {
+    print("strict utf-8 suite\n");
+
+    suite_utf8_ascii();
+    suite_utf8_sequences();
+    suite_utf8_rejections();
+    suite_utf8_roundtrip();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
