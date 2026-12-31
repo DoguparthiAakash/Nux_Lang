@@ -1,220 +1,464 @@
 # lib/std/sort.nux
-# Sorting and searching over integer vectors.
+# Sorting and searching over integer vectors, in the house dialect.
 #
 # Three algorithms, chosen by the shape of the problem:
 #
 #   insertion_sort - O(n^2) but branch-predictable and allocation-free;
 #                    fastest choice under ~32 elements, and used as the
 #                    base case of the quicksort below.
-#   quick_sort     - O(n log n) average, in-place, median-of-three pivot,
+#   quick_sort     - O(n log n) average, in place, median-of-three pivot,
 #                    insertion sort below the small-run threshold.
-#   binary_search  - O(log n) on an already-sorted vector.
+#   binary_search  - O(log n) on an already-sorted vector, plus the
+#                    lower bound that names the insertion point.
+#
+# The Sorter owns the vector: every mutation goes through its methods,
+# so the element writes live in exactly one place. The sort_vec /
+# sort_desc_vec / binary_search_vec / lower_bound_vec free functions are
+# the face callers share with the rest of the library. The fuzz test
+# drives the workload with the repo-standard Lehmer generator at a fixed
+# seed, so the sequence is the same on every run and every target.
 
 const SMALL_RUN: i64 = 24;
 
-# ---------------------------------------------------------------------------
-# Insertion sort (in place, ascending)
-# ---------------------------------------------------------------------------
+# One search answer: whether the target is present, and where. A miss
+# reads index -1 - never an invented position.
+class SearchResult {
+    var found: bool;
+    var index: i64;
 
-fn insertion_sort(v: &mut Vec<i64>, lo: i64, hi: i64) {
-    let mut i = lo + 1;
-    while i <= hi {
-        let key = v[i];
-        let mut j = i - 1;
-        while j >= lo && v[j] > key {
-            v[j + 1] = v[j];
-            j = j - 1;
+    func init(found: bool, index: i64) {
+        return SearchResult { found: found, index: index };
+    }
+}
+
+# The sorter. One vector, owned; every algorithm below works in place.
+class Sorter {
+    var v: Vec[i64];
+
+    func init() {
+        return Sorter { v: Vec[i64].new() };
+    }
+
+    func push(x: i64) -> i64 {
+        var ignored = this.v.push(x);
+        return 0;
+    }
+
+    func get(i: i64) -> i64 {
+        if (i < 0 || i >= this.v.len) { return 0; }
+        return this.v[i];
+    }
+
+    func length() -> i64 {
+        return this.v.len;
+    }
+
+    # True when the whole vector is ascending; the fuzz check.
+    func is_sorted_asc() -> bool {
+        var i: i64 = 1;
+        while (i < this.v.len) {
+            if (this.v[i - 1] > this.v[i]) { return false; }
+            i += 1;
         }
-        v[j + 1] = key;
-        i = i + 1;
+        return true;
     }
-}
 
-# ---------------------------------------------------------------------------
-# Quicksort: median-of-three pivot, insertion sort on small runs
-# ---------------------------------------------------------------------------
-
-fn median_of_three(v: &Vec<i64>, lo: i64, hi: i64) -> i64 {
-    let mid = (lo + hi) / 2;
-    let a = v[lo];
-    let b = v[mid];
-    let c = v[hi];
-    if (a <= b && b <= c) || (c <= b && b <= a) { return b; }
-    if (b <= a && a <= c) || (c <= a && a <= b) { return a; }
-    return c;
-}
-
-fn partition(v: &mut Vec<i64>, lo: i64, hi: i64) -> i64 {
-    let pivot = median_of_three(v, lo, hi);
-    let mut i = lo;
-    let mut j = hi;
-    loop {
-        while v[i] < pivot { i = i + 1; }
-        while v[j] > pivot { j = j - 1; }
-        if i >= j { return j; }
-        let tmp = v[i];
-        v[i] = v[j];
-        v[j] = tmp;
-        i = i + 1;
-        j = j - 1;
-    }
-}
-
-fn quick_sort(v: &mut Vec<i64>, lo: i64, hi: i64) {
-    if lo < 0 || hi <= lo { return; }
-    if hi - lo < SMALL_RUN {
-        insertion_sort(v, lo, hi);
+    # Insertion sort over [lo, hi], in place, ascending.
+    func insertion_sort_range(lo: i64, hi: i64) {
+        var i = lo + 1;
+        while (i <= hi) {
+            var key = this.v[i];
+            var j = i - 1;
+            while (j >= lo && this.v[j] > key) {
+                this.v[j + 1] = this.v[j];
+                j -= 1;
+            }
+            this.v[j + 1] = key;
+            i += 1;
+        }
         return;
     }
-    let p = partition(v, lo, hi);
-    quick_sort(v, lo, p);
-    quick_sort(v, p + 1, hi);
-}
 
-# Convenience wrapper: sorts the whole vector ascending, in place.
-fn sort(v: &mut Vec<i64>) {
-    let n = v.len() as i64;
-    if n > 1 { quick_sort(v, 0, n - 1); }
-}
-
-# Descending variant: sort ascending, then reverse in place.
-fn sort_desc(v: &mut Vec<i64>) {
-    sort(v);
-    let n = v.len() as i64;
-    let mut i: i64 = 0;
-    while i < n / 2 {
-        let j = n - 1 - i;
-        let t = v[i];
-        v[i] = v[j];
-        v[j] = t;
-        i = i + 1;
-    }
-}
-
-# ---------------------------------------------------------------------------
-# Binary search on a sorted vector
-# ---------------------------------------------------------------------------
-
-struct SearchResult { found: bool, index: i64 }
-
-fn binary_search(v: &Vec<i64>, target: i64) -> SearchResult {
-    let mut lo: i64 = 0;
-    let mut hi = (v.len() as i64) - 1;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        if v[mid] == target {
-            return SearchResult { found: true, index: mid };
+    # The median value of the first, middle and last elements of the
+    # range: a pivot that already sits in the vector, so the partition
+    # walks always have an element to stop at.
+    func median_of_three(lo: i64, hi: i64) -> i64 {
+        var mid = (lo + hi) / 2;
+        var a = this.v[lo];
+        var b = this.v[mid];
+        var c = this.v[hi];
+        if (a <= b) {
+            if (b <= c) { return b; }
         }
-        if v[mid] < target { lo = mid + 1; } else { hi = mid - 1; }
+        if (c <= b) {
+            if (b <= a) { return b; }
+        }
+        if (b <= a) {
+            if (a <= c) { return a; }
+        }
+        if (c <= a) {
+            if (a <= b) { return a; }
+        }
+        return c;
     }
-    return SearchResult { found: false, index: -1 };
+
+    # Hoare partition over [lo, hi] around the median-of-three value.
+    # Each outer round either returns or swaps a misplaced pair and
+    # advances both walks, so it always makes progress.
+    func partition(lo: i64, hi: i64) -> i64 {
+        var pivot = this.median_of_three(lo, hi);
+        var i = lo;
+        var j = hi;
+        var done = false;
+        while (done == false) {
+            while (this.v[i] < pivot) {
+                i += 1;
+            }
+            while (this.v[j] > pivot) {
+                j -= 1;
+            }
+            if (i >= j) {
+                done = true;
+            }
+            if (done == false) {
+                var tmp = this.v[i];
+                this.v[i] = this.v[j];
+                this.v[j] = tmp;
+                i += 1;
+                j -= 1;
+            }
+        }
+        return j;
+    }
+
+    # Quicksort over [lo, hi]: insertion sort below the small-run
+    # threshold, median-of-three partition above it.
+    func quick_sort_range(lo: i64, hi: i64) {
+        if (lo < 0 || hi <= lo) { return; }
+        if (hi - lo < SMALL_RUN) {
+            this.insertion_sort_range(lo, hi);
+            return;
+        }
+        var p = this.partition(lo, hi);
+        this.quick_sort_range(lo, p);
+        this.quick_sort_range(p + 1, hi);
+        return;
+    }
+
+    # The whole vector, ascending, in place.
+    func sort() {
+        var n = this.v.len;
+        if (n > 1) {
+            this.quick_sort_range(0, n - 1);
+        }
+        return;
+    }
+
+    # The whole vector, descending: sort ascending, then reverse in
+    # place by swapping end for end.
+    func sort_desc() {
+        this.sort();
+        var n = this.v.len;
+        var i: i64 = 0;
+        while (i < n / 2) {
+            var j = n - 1 - i;
+            var t = this.v[i];
+            this.v[i] = this.v[j];
+            this.v[j] = t;
+            i += 1;
+        }
+        return;
+    }
+
+    # Binary search on the sorted vector: hit with the index, or a miss
+    # with index -1.
+    func binary_search(target: i64) -> SearchResult {
+        var lo: i64 = 0;
+        var hi = this.v.len - 1;
+        while (lo <= hi) {
+            var mid = lo + (hi - lo) / 2;
+            if (this.v[mid] == target) {
+                return SearchResult.init(true, mid);
+            }
+            if (this.v[mid] < target) {
+                lo = mid + 1;
+            }
+            if (this.v[mid] > target) {
+                hi = mid - 1;
+            }
+        }
+        return SearchResult.init(false, -1);
+    }
+
+    # Lower bound: the first index whose value is >= target; the vector
+    # length when every element is smaller.
+    func lower_bound(target: i64) -> i64 {
+        var lo: i64 = 0;
+        var hi = this.v.len;
+        while (lo < hi) {
+            var mid = lo + (hi - lo) / 2;
+            if (this.v[mid] < target) {
+                lo = mid + 1;
+            }
+            if (this.v[mid] >= target) {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
 }
 
-# Lower bound: first index whose value is >= target (v.len() if none).
-fn lower_bound(v: &Vec<i64>, target: i64) -> i64 {
-    let mut lo: i64 = 0;
-    let mut hi = v.len() as i64;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if v[mid] < target { lo = mid + 1; } else { hi = mid; }
-    }
-    return lo;
+# The free-function face, for callers who hold the sorter as a parameter.
+func sort_vec(s: &Sorter) {
+    return s.sort();
+}
+
+func sort_desc_vec(s: &Sorter) {
+    return s.sort_desc();
+}
+
+func binary_search_vec(s: &Sorter, target: i64) -> SearchResult {
+    return s.binary_search(target);
+}
+
+func lower_bound_vec(s: &Sorter, target: i64) -> i64 {
+    return s.lower_bound(target);
 }
 
 # ---------------------------------------------------------------------------
 # Self-tests
 # ---------------------------------------------------------------------------
 
-fn is_sorted_asc(v: &Vec<i64>) -> bool {
-    let mut i: i64 = 1;
-    while i < (v.len() as i64) {
-        if v[i - 1] > v[i] { return false; }
-        i = i + 1;
-    }
-    return true;
-}
+func test_sort_tiny() -> i64 {
+    var fails: i64 = 0;
 
-# Deterministic xorshift generator so the fuzz test is reproducible.
-fn xs_next(state: &mut i64) -> i64 {
-    let mut x = *state;
-    x = x ^ (x << 13);
-    x = x ^ (x >> 7);
-    x = x ^ (x << 17);
-    *state = x;
-    return x;
-}
+    # the empty vector sorts to the empty vector
+    var a = Sorter.init();
+    a.sort();
+    if (a.length() != 0) { fails += 1; }
 
-fn run_sort_tests() -> i64 {
-    let mut fails: i64 = 0;
+    # one element sorts to itself
+    var b = Sorter.init();
+    var ignored = b.push(5);
+    b.sort();
+    if (b.length() != 1) { fails += 1; }
+    if (b.get(0) != 5) { fails += 1; }
 
-    # tiny inputs
-    let mut a = Vec::new();
-    sort(&mut a);
-    if (a.len() as i64) != 0 { fails = fails + 1; }
-    a.push(5);
-    sort(&mut a);
-    if a[0] != 5 { fails = fails + 1; }
-
-    # duplicates and already-sorted input
-    let mut b = vec_of4(1, 1, 2, 2);
-    sort(&mut b);
-    if !is_sorted_asc(&b) { fails = fails + 1; }
-    let mut c = vec_of4(10, 20, 30, 40);
-    sort(&mut c);
-    if c[3] != 40 { fails = fails + 1; }
-
-    # reverse-sorted worst case
-    let mut d = Vec::new();
-    let mut k: i64 = 100;
-    while k > 0 { d.push(k); k = k - 1; }
-    sort(&mut d);
-    if !is_sorted_asc(&d) { fails = fails + 1; }
-    if d[0] != 1 || d[99] != 100 { fails = fails + 1; }
-
-    # descending variant
-    let mut e = vec_of4(3, 1, 4, 2);
-    sort_desc(&mut e);
-    if e[0] != 4 || e[3] != 1 { fails = fails + 1; }
-
-    # binary search: hit, miss, boundaries
-    let f = vec_of4(2, 4, 6, 8);
-    let hit = binary_search(&f, 6);
-    if !hit.found || hit.index != 2 { fails = fails + 1; }
-    if binary_search(&f, 5).found { fails = fails + 1; }
-    if binary_search(&f, 2).index != 0 { fails = fails + 1; }
-    if binary_search(&f, 8).index != 3 { fails = fails + 1; }
-    if binary_search(&f, 1).found { fails = fails + 1; }
-    if binary_search(&f, 9).found { fails = fails + 1; }
-
-    # lower bound: insertion point semantics
-    if lower_bound(&f, 6) != 2 { fails = fails + 1; }
-    if lower_bound(&f, 5) != 2 { fails = fails + 1; }   # before 6
-    if lower_bound(&f, 1) != 0 { fails = fails + 1; }   # before all
-    if lower_bound(&f, 9) != 4 { fails = fails + 1; }   # after all
-
-    # deterministic fuzz: 50 random vectors of up to 400 elements
-    let mut state: i64 = 0x2545F4914F6CDD1D;
-    let mut round: i64 = 0;
-    while round < 50 {
-        let n = (xs_next(&mut state) & 0x1FF) + 1;       # 1..512
-        let mut g = Vec::new();
-        let mut i: i64 = 0;
-        while i < n {
-            g.push(xs_next(&mut state) & 0xFFFF);
-            i = i + 1;
-        }
-        sort(&mut g);
-        if !is_sorted_asc(&g) { fails = fails + 1; }
-        # every element must still be present: spot-check the first
-        if (g.len() as i64) != n { fails = fails + 1; }
-        round = round + 1;
-    }
-
+    # two elements out of order swap
+    var c = Sorter.init();
+    ignored = c.push(9);
+    ignored = c.push(3);
+    c.sort();
+    if (c.get(0) != 3 || c.get(1) != 9) { fails += 1; }
     return fails;
 }
 
-fn vec_of4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
-    let mut v = Vec::new();
-    v.push(a); v.push(b); v.push(c); v.push(d);
-    return v;
+func test_sort_shapes() -> i64 {
+    var fails: i64 = 0;
+
+    # duplicates stay and sort
+    var b = Sorter.init();
+    var ignored = b.push(1);
+    ignored = b.push(1);
+    ignored = b.push(2);
+    ignored = b.push(2);
+    b.sort();
+    if (b.is_sorted_asc() == false) { fails += 1; }
+    if (b.get(0) != 1 || b.get(3) != 2) { fails += 1; }
+
+    # already-sorted input is unchanged
+    var c = Sorter.init();
+    ignored = c.push(10);
+    ignored = c.push(20);
+    ignored = c.push(30);
+    ignored = c.push(40);
+    c.sort();
+    if (c.get(3) != 40) { fails += 1; }
+    if (c.is_sorted_asc() == false) { fails += 1; }
+
+    # the reverse-sorted worst case, through the quicksort path
+    var d = Sorter.init();
+    var k: i64 = 100;
+    while (k > 0) {
+        ignored = d.push(k);
+        k -= 1;
+    }
+    d.sort();
+    if (d.is_sorted_asc() == false) { fails += 1; }
+    if (d.get(0) != 1 || d.get(99) != 100) { fails += 1; }
+
+    # a fixed 30-element case across the small-run boundary: partition,
+    # recursion and the insertion base case all fire
+    var e = Sorter.init();
+    var vals = Vec[i64].new();
+    var seed: i64 = 12345;
+    var i: i64 = 0;
+    while (i < 30) {
+        seed = (seed * 48271) % 2147483647;
+        var ignored2 = vals.push(seed % 1000);
+        i += 1;
+    }
+    i = 0;
+    var sum_before: i64 = 0;
+    while (i < 30) {
+        ignored = e.push(vals[i]);
+        sum_before = sum_before + vals[i];
+        i += 1;
+    }
+    e.sort();
+    if (e.is_sorted_asc() == false) { fails += 1; }
+    var sum_after: i64 = 0;
+    i = 0;
+    while (i < 30) {
+        sum_after = sum_after + e.get(i);
+        i += 1;
+    }
+    if (sum_before != sum_after) { fails += 1; }
+
+    # the descending variant reverses exactly
+    var f = Sorter.init();
+    ignored = f.push(3);
+    ignored = f.push(1);
+    ignored = f.push(4);
+    ignored = f.push(2);
+    f.sort_desc();
+    if (f.get(0) != 4 || f.get(1) != 3 || f.get(2) != 2 || f.get(3) != 1) { fails += 1; }
+    return fails;
+}
+
+func test_search_hits() -> i64 {
+    var fails: i64 = 0;
+
+    var f = Sorter.init();
+    var ignored = f.push(2);
+    ignored = f.push(4);
+    ignored = f.push(6);
+    ignored = f.push(8);
+
+    # hits and misses through the free-function face
+    var hit = binary_search_vec(&f, 6);
+    if (hit.found == false) { fails += 1; }
+    if (hit.index != 2) { fails += 1; }
+    if (binary_search_vec(&f, 5).found == true) { fails += 1; }
+    if (binary_search_vec(&f, 1).found == true) { fails += 1; }
+    if (binary_search_vec(&f, 9).found == true) { fails += 1; }
+
+    # boundaries land exactly
+    var lo = binary_search_vec(&f, 2);
+    if (lo.index != 0) { fails += 1; }
+    var hi = binary_search_vec(&f, 8);
+    if (hi.index != 3) { fails += 1; }
+
+    # lower bound: insertion-point semantics
+    if (lower_bound_vec(&f, 6) != 2) { fails += 1; }
+    if (lower_bound_vec(&f, 5) != 2) { fails += 1; }   # before 6
+    if (lower_bound_vec(&f, 1) != 0) { fails += 1; }   # before all
+    if (lower_bound_vec(&f, 9) != 4) { fails += 1; }   # after all
+
+    # the method face agrees with the free face
+    var mh = f.binary_search(6);
+    if (mh.found == false || mh.index != 2) { fails += 1; }
+    if (f.lower_bound(5) != 2) { fails += 1; }
+
+    # a miss on the empty vector
+    var e = Sorter.init();
+    if (binary_search_vec(&e, 1).found == true) { fails += 1; }
+    if (lower_bound_vec(&e, 1) != 0) { fails += 1; }
+    return fails;
+}
+
+func test_sort_fuzz() -> i64 {
+    var fails: i64 = 0;
+
+    # 50 rounds of the Lehmer generator at the fixed seed: vectors of
+    # one to 512 elements over values below 65536. Sorted, the same
+    # length, and the same sum - the sum pins that sorting kept every
+    # element, which the old spot-check only guessed at.
+    var state: i64 = 12345;
+    var round: i64 = 0;
+    while (round < 50) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var n = (state % 512) + 1;
+
+        var g = Sorter.init();
+        var sum_before: i64 = 0;
+        var i: i64 = 0;
+        while (i < n) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            var val = state % 65536;
+            var ignored = g.push(val);
+            sum_before = sum_before + val;
+            i += 1;
+        }
+        g.sort();
+        if (g.is_sorted_asc() == false) { fails += 1; }
+        if (g.length() != n) { fails += 1; }
+        var sum_after: i64 = 0;
+        i = 0;
+        while (i < n) {
+            sum_after = sum_after + g.get(i);
+            i += 1;
+        }
+        if (sum_before != sum_after) { fails += 1; }
+        round += 1;
+    }
+    return fails;
+}
+
+func test_sort_faces() -> i64 {
+    var fails: i64 = 0;
+
+    # the free-function face sorts exactly like the method face
+    var a = Sorter.init();
+    var ignored = a.push(7);
+    ignored = a.push(1);
+    ignored = a.push(5);
+    sort_vec(&a);
+    if (a.get(0) != 1 || a.get(1) != 5 || a.get(2) != 7) { fails += 1; }
+
+    var b = Sorter.init();
+    ignored = b.push(7);
+    ignored = b.push(1);
+    ignored = b.push(5);
+    sort_desc_vec(&b);
+    if (b.get(0) != 7 || b.get(1) != 5 || b.get(2) != 1) { fails += 1; }
+
+    # two sorters fed the same values sort to the same vector
+    var c = Sorter.init();
+    var d = Sorter.init();
+    var vals = Vec[i64].new();
+    var seed: i64 = 98765;
+    var i: i64 = 0;
+    while (i < 40) {
+        seed = (seed * 48271) % 2147483647;
+        var ignored2 = vals.push(seed % 500);
+        i += 1;
+    }
+    i = 0;
+    while (i < 40) {
+        ignored = c.push(vals[i]);
+        ignored = d.push(vals[i]);
+        i += 1;
+    }
+    sort_vec(&c);
+    sort_vec(&d);
+    i = 0;
+    while (i < 40) {
+        if (c.get(i) != d.get(i)) { fails += 1; }
+        i += 1;
+    }
+    if (c.is_sorted_asc() == false) { fails += 1; }
+    return fails;
+}
+
+func run_sort_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_sort_tiny();
+    fails += test_sort_shapes();
+    fails += test_search_hits();
+    fails += test_sort_fuzz();
+    fails += test_sort_faces();
+    return fails;
 }
