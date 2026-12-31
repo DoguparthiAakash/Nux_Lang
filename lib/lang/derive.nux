@@ -550,31 +550,31 @@ func test_derive_eq() -> i64 {
     var e = point_row(1, 2, "hi", false);
     var f = point_row(9, 2, "hi", true);
 
-    if (dv_eq(sch, a, b) != true) { fails += 1; }
-    if (dv_eq(sch, a, c) != false) { fails += 1; }
-    if (dv_eq(sch, a, d) != false) { fails += 1; }
-    if (dv_eq(sch, a, e) != false) { fails += 1; }
-    if (dv_eq(sch, a, f) != false) { fails += 1; }
-    if (dv_eq(sch, a, a) != true) { fails += 1; }
+    if (dv_eq(&sch, &a, &b) != true) { fails += 1; }
+    if (dv_eq(&sch, &a, &c) != false) { fails += 1; }
+    if (dv_eq(&sch, &a, &d) != false) { fails += 1; }
+    if (dv_eq(&sch, &a, &e) != false) { fails += 1; }
+    if (dv_eq(&sch, &a, &f) != false) { fails += 1; }
+    if (dv_eq(&sch, &a, &a) != true) { fails += 1; }
 
     # a mismatched row is never equal to a fitting one
     var odd = DeriveRow.init();
     var ignored = odd.set_int(1);
-    if (dv_eq(sch, a, odd) != false) { fails += 1; }
-    if (dv_eq(sch, odd, a) != false) { fails += 1; }
+    if (dv_eq(&sch, &a, &odd) != false) { fails += 1; }
+    if (dv_eq(&sch, &odd, &a) != false) { fails += 1; }
 
     # the check names which side does not fit
-    if (dv_check(sch, a) != 0) { fails += 1; }
-    if (dv_check(sch, odd) != -2) { fails += 1; }    # missing the string
+    if (dv_check(&sch, &a) != 0) { fails += 1; }
+    if (dv_check(&sch, &odd) != -2) { fails += 1; }    # missing the string
     var odd2 = DeriveRow.init();
     var ign2 = odd2.set_str("hi");
-    if (dv_check(sch, odd2) != -1) { fails += 1; }   # missing the ints
+    if (dv_check(&sch, &odd2) != -1) { fails += 1; }   # missing the ints
 
     # an empty schema: two empty rows are equal
     var none = Schema.init("Empty");
     var r1 = DeriveRow.init();
     var r2 = DeriveRow.init();
-    if (dv_eq(none, r1, r2) != true) { fails += 1; }
+    if (dv_eq(&none, &r1, &r2) != true) { fails += 1; }
     if (none.int_field_count() != 0) { fails += 1; }
     if (none.str_field_count() != 0) { fails += 1; }
     return fails;
@@ -585,28 +585,28 @@ func test_derive_show() -> i64 {
     var sch = point_schema();
     var a = point_row(3, 4, "hi", true);
     var want = "Point{x: 3, y: 4, tag: hi, on: true}";
-    if (dv_show(sch, a) != want) { fails += 1; }
+    if (dv_show(&sch, &a) != want) { fails += 1; }
 
     var b = point_row(-7, 0, "", false);
     var want2 = "Point{x: -7, y: 0, tag: , on: false}";
-    if (dv_show(sch, b) != want2) { fails += 1; }
+    if (dv_show(&sch, &b) != want2) { fails += 1; }
 
     # u8 fields print as their value
     var u = Schema.init("Byte");
     var ign = u.add_field("b", DV_U8);
     var r = DeriveRow.init();
     var ign2 = r.set_int(200);
-    if (dv_show(u, r) != "Byte{b: 200}") { fails += 1; }
+    if (dv_show(&u, &r) != "Byte{b: 200}") { fails += 1; }
 
     # an empty schema shows with no fields
     var none = Schema.init("Empty");
     var r2 = DeriveRow.init();
-    if (dv_show(none, r2) != "Empty{}") { fails += 1; }
+    if (dv_show(&none, &r2) != "Empty{}") { fails += 1; }
 
     # a row that does not fit has no show text
     var odd = DeriveRow.init();
     var ign3 = odd.set_int(1);
-    if (dv_show(sch, odd) != "") { fails += 1; }
+    if (dv_show(&sch, &odd) != "") { fails += 1; }
 
     if (dv_itoa(0) != "0") { fails += 1; }
     if (dv_itoa(-42) != "-42") { fails += 1; }
@@ -629,7 +629,7 @@ func test_derive_json() -> i64 {
     var q = dv_slice(DV_ESC_QUOTE, 1, 2);
     var want = "{" + q + "x" + q + ":3," + q + "y" + q + ":4," + q
         + "tag" + q + ":" + q + "hi" + q + "," + q + "on" + q + ":true}";
-    if (dv_json(sch, a) != want) { fails += 1; }
+    if (dv_json(&sch, &a) != want) { fails += 1; }
 
     # escaping: a quote and backslashes in a string field. The input is
     # the verbatim escape-form literal "a\"b\\c": bytes a, backslash,
@@ -640,7 +640,7 @@ func test_derive_json() -> i64 {
         + dv_qs("tag") + ":"
         + dv_qs("a" + DV_TWO_BS + DV_ESC_QUOTE + "b" + DV_TWO_BS + DV_TWO_BS + "c")
         + "," + dv_qs("on") + ":false}";
-    if (dv_json(sch, esc) != want2) { fails += 1; }
+    if (dv_json(&sch, &esc) != want2) { fails += 1; }
 
     # the escape function on its own pieces
     if (dv_escape("plain") != "plain") { fails += 1; }
@@ -659,12 +659,12 @@ func test_derive_json() -> i64 {
     var f = point_row(0, 0, "", false);
     var want3 = "{" + q + "x" + q + ":0," + q + "y" + q + ":0," + q
         + "tag" + q + ":" + q + q + "," + q + "on" + q + ":false}";
-    if (dv_json(sch, f) != want3) { fails += 1; }
+    if (dv_json(&sch, &f) != want3) { fails += 1; }
 
     # a mismatched row has no JSON
     var odd = DeriveRow.init();
     var ign3 = odd.set_int(1);
-    if (dv_json(sch, odd) != "") { fails += 1; }
+    if (dv_json(&sch, &odd) != "") { fails += 1; }
     return fails;
 }
 
@@ -675,11 +675,11 @@ func test_derive_fingerprint() -> i64 {
     var b = point_row(1, 2, "hi", true);
     var c = point_row(1, 3, "hi", true);
 
-    if (dv_fingerprint(sch, a) != dv_fingerprint(sch, b)) { fails += 1; }
-    if (dv_fingerprint(sch, a) == dv_fingerprint(sch, c)) { fails += 1; }
+    if (dv_fingerprint(&sch, &a) != dv_fingerprint(&sch, &b)) { fails += 1; }
+    if (dv_fingerprint(&sch, &a) == dv_fingerprint(&sch, &c)) { fails += 1; }
 
     # the fingerprint is a hash of the JSON: different JSON, different print
-    if (dv_json(sch, a) != dv_json(sch, c)) { fails += 1; }
+    if (dv_json(&sch, &a) != dv_json(&sch, &c)) { fails += 1; }
 
     # the hash function itself separates one-byte differences
     if (dv_fnv("a") == dv_fnv("b")) { fails += 1; }
@@ -690,14 +690,14 @@ func test_derive_fingerprint() -> i64 {
     # of: both mismatches fingerprint the empty string identically
     var odd1 = DeriveRow.init();
     var odd2 = DeriveRow.init();
-    if (dv_fingerprint(sch, odd1) != dv_fingerprint(sch, odd2)) { fails += 1; }
+    if (dv_fingerprint(&sch, &odd1) != dv_fingerprint(&sch, &odd2)) { fails += 1; }
     return fails;
 }
 
 func test_derive_emit() -> i64 {
     var fails: i64 = 0;
     var sch = point_schema();
-    var text = dv_emit(sch, true, true);
+    var text = dv_emit(&sch, true, true);
 
     # the header names the class
     var want_head = "# derived from Point - paste into its module\n";
@@ -753,7 +753,7 @@ func test_derive_emit() -> i64 {
     if (found_show == false) { fails += 1; }
 
     # eq only: no show function in the text
-    var eq_only = dv_emit(sch, true, false);
+    var eq_only = dv_emit(&sch, true, false);
     var found_show2 = false;
     i = 0;
     while (i + want_show_head.len <= eq_only.len) {
@@ -761,12 +761,12 @@ func test_derive_emit() -> i64 {
         i += 1;
     }
     if (found_show2 != false) { fails += 1; }
-    if (dv_emit(sch, false, false) == dv_emit(sch, true, false)) { fails += 1; }
+    if (dv_emit(&sch, false, false) == dv_emit(&sch, true, false)) { fails += 1; }
 
     # an emitted show of a known row, run against the runtime show:
     # the text of Point{3, 4, "hi", true} appears in both, byte for byte
     var a = point_row(3, 4, "hi", true);
-    var runtime = dv_show(sch, a);
+    var runtime = dv_show(&sch, &a);
     if (runtime != "Point{x: 3, y: 4, tag: hi, on: true}") { fails += 1; }
     return fails;
 }
@@ -813,26 +813,26 @@ func test_derive_determinism() -> i64 {
     var sch = point_schema();
     var a = point_row(5, 6, "tag", true);
 
-    var s1 = dv_show(sch, a);
-    var s2 = dv_show(sch, a);
+    var s1 = dv_show(&sch, &a);
+    var s2 = dv_show(&sch, &a);
     if (s1 != s2) { fails += 1; }
 
-    var j1 = dv_json(sch, a);
-    var j2 = dv_json(sch, a);
+    var j1 = dv_json(&sch, &a);
+    var j2 = dv_json(&sch, &a);
     if (j1 != j2) { fails += 1; }
 
-    var e1 = dv_emit(sch, true, true);
-    var e2 = dv_emit(sch, true, true);
+    var e1 = dv_emit(&sch, true, true);
+    var e2 = dv_emit(&sch, true, true);
     if (e1 != e2) { fails += 1; }
 
-    var f1 = dv_fingerprint(sch, a);
-    var f2 = dv_fingerprint(sch, a);
+    var f1 = dv_fingerprint(&sch, &a);
+    var f2 = dv_fingerprint(&sch, &a);
     if (f1 != f2) { fails += 1; }
 
     # a second schema with the same name and fields gives the same texts
     var sch2 = point_schema();
-    if (dv_show(sch2, a) != s1) { fails += 1; }
-    if (dv_json(sch2, a) != j1) { fails += 1; }
+    if (dv_show(&sch2, &a) != s1) { fails += 1; }
+    if (dv_json(&sch2, &a) != j1) { fails += 1; }
     return fails;
 }
 
