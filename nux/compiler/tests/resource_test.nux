@@ -1,0 +1,242 @@
+# resource_test.nux — resource checking: budgets, owners, leaks, capability
+#
+# What this suite checks is that the ledger's three promises hold:
+#
+#   verify::resources  a resource is refused where the platform does not
+#                      grant it, refused past its budget or the global
+#                      ceiling, released only by its owner and only once,
+#                      and a leak at scope exit is named with its owner
+#                      and the line that took it
+#   lang::diag         a refusal maps onto one positioned diagnostic
+#
+#   nux run nux/compiler/tests/resource_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "os.platform";
+import "verify.resources";
+import "lang.diag";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func has(text: &str, needle: &str) -> bool {
+    if (needle.len > text.len) { return false; }
+    if (needle.len == 0) { return true; }
+    var i: i64 = 0;
+    while (i + needle.len <= text.len) {
+        var matched = true;
+        var j: i64 = 0;
+        while (j < needle.len) {
+            if (text.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# ─── the capability gate ────────────────────────────────────────────
+
+func suite_capability_gate() {
+    var w = ResourceLedger.init(PL_WINDOWS, 64);
+    check(w.acquire(RS_REGISTRY, "app.win", 12) == 0, "cap: windows grants registry keys");
+    check(w.acquire(RS_SOCKET, "app.win", 13) == 1, "cap: windows grants sockets");
+    check(w.acquire(RS_UNIT, "app.win", 14) == 2, "cap: windows grants service units");
+    check(w.acquire(RS_PLIST, "app.win", 15) == -2, "cap: windows refuses plists");
+    check(w.acquire(RS_MACH, "app.win", 16) == -2, "cap: windows refuses Mach ports");
+    check(w.acquire(RS_MMIO, "app.win", 17) == -2, "cap: windows refuses MMIO");
+    check(w.refused_capability == 3, "cap: every capability refusal is counted");
+
+    var lin = ResourceLedger.init(PL_LINUX, 64);
+    check(lin.acquire(RS_MMIO, "drv", 1) == 0, "cap: linux grants MMIO");
+    check(lin.acquire(RS_REGISTRY, "drv", 2) == -2, "cap: linux refuses registry keys");
+    check(lin.acquire(RS_UNIT, "drv", 3) == 1, "cap: linux grants service units");
+
+    var mac = ResourceLedger.init(PL_MACOS, 64);
+    check(mac.acquire(RS_PLIST, "app.mac", 1) == 0, "cap: macos grants plists");
+    check(mac.acquire(RS_MACH, "app.mac", 2) == 1, "cap: macos grants Mach ports");
+    check(mac.acquire(RS_UNIT, "app.mac", 3) == -2, "cap: macos refuses launchd units via the ledger");
+    check(mac.acquire(RS_REGISTRY, "app.mac", 4) == -2, "cap: macos refuses registry keys");
+
+    var emb = ResourceLedger.init(PL_EMBEDDED, 64);
+    check(emb.acquire(RS_GPIO, "fw", 1) == 0, "cap: embedded grants GPIO");
+    check(emb.acquire(RS_SOCKET, "fw", 2) == -2, "cap: embedded refuses sockets");
+    check(emb.acquire(RS_MMIO, "fw", 3) == 1, "cap: embedded grants MMIO");
+
+    var wasi = ResourceLedger.init(PL_WASI, 64);
+    check(wasi.acquire(RS_SOCKET, "w", 1) == -2, "cap: the sandbox grants no kernel resources");
+    check(wasi.acquire(RS_FILE, "w", 2) == 0, "cap: plain files need no capability anywhere");
+
+    var u = ResourceLedger.init(99, 4);
+    check(u.platform == PL_UNKNOWN, "cap: an unknown platform id falls back to UNKNOWN");
+    check(u.acquire(RS_SOCKET, "x", 1) == -2, "cap: UNKNOWN grants nothing with a capability");
+}
+
+# ─── budgets and the ceiling ────────────────────────────────────────
+
+func suite_budgets() {
+    var l = ResourceLedger.init(PL_LINUX, 8);
+    check(l.set_budget(RS_FILE, 2) == 0, "budget: a kind's budget is settable");
+    check(l.budget(RS_FILE) == 2, "budget: the budget reads back");
+    var a = l.acquire(RS_FILE, "mod.a", 1);
+    var b = l.acquire(RS_FILE, "mod.b", 2);
+    check(a == 0 && b == 1, "budget: handles come out in order");
+    check(l.used(RS_FILE) == 2, "budget: the live count reads back");
+    check(l.acquire(RS_FILE, "mod.c", 3) == -3, "budget: the third file of two is refused");
+    check(l.refused_budget == 1, "budget: the budget refusal is counted");
+
+    check(l.release(b, "mod.b") == 0, "budget: a release frees the slot");
+    check(l.used(RS_FILE) == 1, "budget: the live count drops");
+    check(l.acquire(RS_FILE, "mod.c", 3) == 2, "budget: the freed slot is reused");
+
+    # the global ceiling stops the whole ledger, not just one kind
+    var i: i64 = 0;
+    while (i < 7) {
+        var ignored = l.acquire(RS_SOCKET, "net", i + 10);
+        i += 1;
+    }
+    check(l.live_total == 8, "budget: the ceiling holds the total at eight");
+    check(l.acquire(RS_SOCKET, "net", 99) == -4, "budget: past the ceiling everything is refused");
+    check(l.release(2, "mod.c") == 0, "budget: releasing makes room");
+    check(l.acquire(RS_SOCKET, "net", 100) == 9, "budget: the freed room is usable");
+
+    check(l.set_budget(RS_SOCKET, 3) == -2, "budget: shrinking under the live count is refused");
+    check(l.set_budget(99, 1) == -1, "budget: an unknown kind is refused");
+
+    var tiny = ResourceLedger.init(PL_LINUX, 0);
+    check(tiny.global_max == 1, "budget: a ceiling below one is raised to one");
+    check(tiny.acquire(RS_FILE, "x", 1) == 0, "budget: one resource fits the raised ceiling");
+    check(tiny.acquire(RS_FILE, "x", 2) == -4, "budget: the second is refused");
+}
+
+# ─── release discipline ────────────────────────────────────────────
+
+func suite_release_rules() {
+    var l = ResourceLedger.init(PL_WINDOWS, 16);
+    var h = l.acquire(RS_REGISTRY, "app.win", 5);
+    check(h == 0, "release: the first handle is zero");
+    check(l.release(h, "other.mod") == -6, "release: only the owner may release");
+    check(l.live_total == 1, "release: a refused release leaves the handle live");
+    check(l.release(-1, "app.win") == -5, "release: an unknown handle is refused");
+    check(l.release(4, "app.win") == -5, "release: a handle past the end is refused");
+    check(l.release(h, "app.win") == 0, "release: the owner releases once");
+    check(l.release(h, "app.win") == -7, "release: a second release is refused");
+    check(l.released_total == 1, "release: the release count is exact");
+    check(l.used(RS_REGISTRY) == 0, "release: the kind count drops to zero");
+
+    var h2 = l.acquire(RS_REGISTRY, "app.win", 6);
+    check(h2 == 1, "release: ids never shift; the next row is next");
+
+    var h3 = l.acquire(RS_FILE, "", 7);
+    check(l.release(h3, "") == 0, "release: an empty owner is still an owner");
+}
+
+# ─── the leak audit ────────────────────────────────────────────────
+
+func suite_leak_audit() {
+    var l = ResourceLedger.init(PL_WINDOWS, 16);
+
+    var s1 = l.enter_scope();
+    check(s1 == 1, "leak: scopes number from one");
+    var a = l.acquire(RS_REGISTRY, "app.win", 12);
+    var b = l.acquire(RS_SOCKET, "app.win", 13);
+    check(l.release(a, "app.win") == 0, "leak: the first handle is released");
+
+    var s2 = l.enter_scope();
+    check(s2 == 2, "leak: a second scope is numbered");
+    var c = l.acquire(RS_FILE, "app.core", 20);
+    check(l.release(c, "app.core") == 0, "leak: the second scope cleans up");
+
+    check(rs_leak_count(&l, s1) == 1, "leak: scope one leaked exactly one handle");
+    var leaks = rs_leak_handles(&l, s1);
+    check(leaks.len == 1 && leaks[0] == b, "leak: the leaked handle is the socket");
+    check(rs_leak_kind(&l, b) == RS_SOCKET, "leak: the audit names the kind");
+    check(rs_leak_owner(&l, b) == "app.win", "leak: the audit names the owner");
+    check(rs_leak_site(&l, b) == 13, "leak: the audit names the line that took it");
+    check(rs_leak_count(&l, s2) == 0, "leak: scope two leaked nothing");
+
+    var text = rs_audit_text(&l, s1);
+    check(text == "leak socket owner=app.win line=13 handle=1\n", "leak: the audit text is byte-exact");
+    check(rs_audit_text(&l, s2) == "", "leak: a clean scope audits to nothing");
+
+    check(rs_leak_kind(&l, 99) == -1, "leak: an unknown handle reads as nothing");
+    check(rs_leak_owner(&l, 99) == "", "leak: no invented facts about unknown handles");
+
+    check(l.release_scope(s1) == 1, "leak: force-closing the scope releases the leak");
+    check(l.release_scope(s1) == 0, "leak: force-closing twice releases nothing");
+    check(l.live_total == 0, "leak: the ledger is empty after the close");
+    check(rs_leak_count(&l, s1) == 0, "leak: nothing leaks after the close");
+    check(rs_audit_text(&l, s1) == "", "leak: the audit text drains too");
+    check(l.released_total == 3, "leak: every release is accounted");
+}
+
+# ─── a refusal becomes one diagnostic ──────────────────────────────
+
+func suite_refusal_diagnostic() {
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ignored = ls.push("func main() {");
+    ignored = ls.push("    var key = registry_open(\"HKCU\\Nux\"");");
+    ignored = ls.push("}");
+    var fid = map.add_lines("app.nux", ls);
+
+    var lin = ResourceLedger.init(PL_LINUX, 16);
+    var refusal = lin.acquire(RS_REGISTRY, "app", 2);
+    check(refusal == -2, "diag: the registry key is refused on linux");
+
+    var d = dm_from_resource_refusal(refusal, fid, 2, 15, "platform does not grant this resource");
+    check(d.code == DM_RESOURCE_CAPABILITY, "diag: refusal -2 maps to the capability code");
+    var text = dm_render_one(&map, &d);
+    check(has(text, "app.nux:2:15: error[E0402]: platform does not grant this resource"), "diag: the refusal renders positioned and labeled");
+    check(has(text, "  |     var key = registry_open"), "diag: the source line quotes the call");
+
+    # a leak maps to a warning diagnostic at the acquisition site
+    var s = lin.enter_scope();
+    var h = lin.acquire(RS_FILE, "app", 3);
+    check(rs_leak_count(&lin, s) == 1, "diag: the file leaks at scope exit");
+    var site = rs_leak_site(&lin, h);
+    var leak = dm_at(dm_from_resource(-11), fid, site, 1, 1, "resource leaked at scope exit");
+    check(leak.sev == SEV_WARN, "diag: leaks warn");
+    check(has(dm_render_one(&map, &leak), "app.nux:3:1: warning[E0403]"), "diag: the leak renders at its site with its label");
+}
+
+func main() -> i32 {
+    print("resource checking suite\n");
+
+    suite_capability_gate();
+    suite_budgets();
+    suite_release_rules();
+    suite_leak_audit();
+    suite_refusal_diagnostic();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
