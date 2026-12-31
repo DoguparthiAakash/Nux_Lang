@@ -1,224 +1,428 @@
 # lib/std/hash.nux
-# FNV-1a hashing and an open-addressing hash map.
+# The FNV-family hash and an open-addressing map, in the house dialect.
 #
 # Two independent pieces:
 #
-#   1. fnv1a(str)   - 64-bit FNV-1a string hash. Two multiplications
-#                     per byte, no tables, no setup: the cheapest
-#                     reasonable hash for small systems.
+#   1. fnv1a(str)   - the repo's standard multiply-add FNV form over the
+#                     bytes of a string, in u64 arithmetic: start at
+#                     2166136261, per byte multiply by 16777619 and add.
+#                     The same constants verify::model's vec_hash and
+#                     lang::depgraph's dg_fnv use, so every hash in the
+#                     tree is one form. Two multiplies per byte, no
+#                     tables, no setup: the cheapest reasonable hash for
+#                     small systems. The form's own values are pinned in
+#                     the tests - the empty string's 2166136261, the
+#                     single-byte values, and multi-byte values as
+#                     quotient-and-remainder pairs against 1000000000,
+#                     which is how a 64-bit value is pinned without a
+#                     literal that would not fit.
 #
 #   2. HashMap      - open addressing with linear probing, power-of-two
 #                     capacity, i64 keys and values. Tombstone-free:
-#                     deletion rebuilds the following cluster, which is
-#                     the right trade when deletes are rare.
+#                     deletion is not part of the map, so a slot is empty
+#                     or full and nothing else. Growing re-probes every
+#                     live entry into a doubled table when the load
+#                     factor reaches three quarters. The methods are the
+#                     core; the map_* free functions are the face callers
+#                     share with the rest of the library.
 
-const FNV_OFFSET: i64 = 0xCBF29CE484222325;
-const FNV_PRIME: i64 = 0x00000100000001B3;
-
-fn fnv1a(s: String) -> i64 {
-    let mut h = FNV_OFFSET;
-    let n = len(s);
-    let mut i: i64 = 0;
-    while i < n {
-        let c = char_code_at(s, i);
-        h = h ^ c;
-        h = h * FNV_PRIME;
-        i = i + 1;
+# The multiply-add form, over the bytes of text. u64 arithmetic wraps,
+# which is the point: the hash is the value, overflow and all.
+func fnv1a(text: &str) -> u64 {
+    var h: u64 = 2166136261;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h * 16777619;
+        h = h + (text.byte_at(i) as u64);
+        i += 1;
     }
     return h;
 }
 
-# ---------------------------------------------------------------------------
-# Open-addressing hash map (i64 -> i64)
-# ---------------------------------------------------------------------------
-
-struct HashMap {
-    keys: Vec<i64>,
-    vals: Vec<i64>,
-    used: Vec<bool>,
-    cap: i64,
-    size: i64,
-}
-
-const EMPTY_KEY: i64 = -9223372036854775808;
-
-fn map_new(cap: i64) -> HashMap {
-    # capacity rounded up to a power of two so masking replaces division
-    let c = next_pow2(if cap < 4 { 4 } else { cap });
-    let mut keys = Vec::new();
-    let mut vals = Vec::new();
-    let mut used = Vec::new();
-    let mut i: i64 = 0;
-    while i < c {
-        keys.push(EMPTY_KEY);
-        vals.push(0);
-        used.push(false);
-        i = i + 1;
+# The smallest power of two at least n, never below four: a capacity of
+# four is the smallest table worth having, and powers of two keep every
+# probe index a plain modulo away.
+func next_pow2(n: i64) -> i64 {
+    var c: i64 = 4;
+    while (c < n) {
+        c = c * 2;
     }
-    return HashMap { keys: keys, vals: vals, used: used, cap: c, size: 0 };
+    return c;
 }
 
-fn mask(m: &HashMap, h: i64) -> i64 {
-    return h & (m.cap - 1);
-}
+# One lookup answer: whether the key was present, and its value when it
+# was. A miss reads value 0 with ok false - never an invented number.
+class MapGet {
+    var ok: bool;
+    var value: i64;
 
-# Linear probe: returns the slot index for key (existing or insert point).
-fn probe_slot(m: &HashMap, key: i64) -> i64 {
-    let mut idx = mask(m, key);
-    let mut steps: i64 = 0;
-    while steps < m.cap {
-        if !m.used[idx] { return idx; }               # empty slot
-        if m.keys[idx] == key { return idx; }         # existing entry
-        idx = (idx + 1) % m.cap;
-        steps = steps + 1;
+    func init(ok: bool, value: i64) {
+        return MapGet { ok: ok, value: value };
     }
-    return -1;                                        # table full
 }
 
-# Insert or update. Returns false if the table (pre-resize) could not fit it.
-fn map_insert(m: &mut HashMap, key: i64, value: i64) -> bool {
-    # keep load factor under 0.75: rebuild at 3/4 full
-    if (m.size * 4) >= (m.cap * 3) {
-        map_rebuild(m, m.cap * 2);
-    }
-    let idx = probe_slot(m, key);
-    if idx < 0 { return false; }
-    if m.used[idx] {
-        m.vals[idx] = value;                          # update in place
-    } else {
-        m.keys[idx] = key;
-        m.vals[idx] = value;
-        m.used[idx] = true;
-        m.size = m.size + 1;
-    }
-    return true;
-}
+# The map. Three flat tables of cap rows - keys, values, and the used
+# flag - plus the capacity and the live count. Rows never shift: an
+# entry stays in its slot until the whole table rebuilds.
+class HashMap {
+    var keys: Vec[i64];
+    var vals: Vec[i64];
+    var used: Vec[i64];   # 1 full, 0 empty
+    var cap: i64;
+    var size: i64;
 
-# Lookup. Returns ok=false when the key is absent.
-struct MapGet { ok: bool, value: i64 }
-
-fn map_get(m: &HashMap, key: i64) -> MapGet {
-    let mut idx = mask(m, key);
-    let mut steps: i64 = 0;
-    while steps < m.cap {
-        if !m.used[idx] { break; }                    # hit an empty: not present
-        if m.keys[idx] == key {
-            return MapGet { ok: true, value: m.vals[idx] };
+    func init(capacity: i64) {
+        var c = next_pow2(capacity);
+        var m = HashMap { keys: Vec[i64].new(), vals: Vec[i64].new(),
+                          used: Vec[i64].new(), cap: c, size: 0 };
+        var i: i64 = 0;
+        while (i < c) {
+            var ignored = m.keys.push(0);
+            ignored = m.vals.push(0);
+            ignored = m.used.push(0);
+            i += 1;
         }
-        idx = (idx + 1) % m.cap;
-        steps = steps + 1;
+        return m;
     }
-    return MapGet { ok: false, value: 0 };
-}
 
-fn map_contains(m: &HashMap, key: i64) -> bool {
-    return map_get(m, key).ok;
-}
-
-fn map_len(m: &HashMap) -> i64 { return m.size; }
-
-# Rebuild into a larger table, re-probing every live entry.
-fn map_rebuild(m: &mut HashMap, newcap: i64) {
-    let mut nk = Vec::new();
-    let mut nv = Vec::new();
-    let mut nu = Vec::new();
-    let mut i: i64 = 0;
-    while i < newcap {
-        nk.push(EMPTY_KEY);
-        nv.push(0);
-        nu.push(false);
-        i = i + 1;
+    # The live entry count.
+    func length() -> i64 {
+        return this.size;
     }
-    let old_keys = replace_keys(m, nk);
-    let old_vals = replace_vals(m, nv);
-    let old_used = replace_used(m, nu);
-    let old_cap = m.cap;
-    m.cap = newcap;
-    m.size = 0;
 
-    let mut j: i64 = 0;
-    while j < old_cap {
-        if old_used[j] {
-            map_insert(m, old_keys[j], old_vals[j]);
+    # The slot a key lives in: its start index under linear probing,
+    # walked until an empty slot (an insert point) or its own row (an
+    # existing entry) turns up. -1 only when the table is full, which a
+    # rebuilt map at three-quarters load never is.
+    func slot_for(key: i64) -> i64 {
+        var idx = key % this.cap;
+        if (idx < 0) { idx = idx + this.cap; }
+        var steps: i64 = 0;
+        while (steps < this.cap) {
+            if (this.used[idx] == 0) { return idx; }
+            if (this.keys[idx] == key) { return idx; }
+            idx = (idx + 1) % this.cap;
+            steps = steps + 1;
         }
-        j = j + 1;
+        return -1;
+    }
+
+    # Insert or update. 0 on either; -1 when the table could not fit the
+    # entry, which the rebuild makes unreachable in practice but not in
+    # contract. Updating in place does not grow the map.
+    func put(key: i64, value: i64) -> i64 {
+        if ((this.size * 4) >= (this.cap * 3)) {
+            this.rebuild(this.cap * 2);
+        }
+        var idx = this.slot_for(key);
+        if (idx < 0) { return -1; }
+        if (this.used[idx] == 1) {
+            this.vals[idx] = value;
+            return 0;
+        }
+        this.keys[idx] = key;
+        this.vals[idx] = value;
+        this.used[idx] = 1;
+        this.size += 1;
+        return 0;
+    }
+
+    # Lookup. A miss reads ok false and value 0.
+    func get(key: i64) -> MapGet {
+        var idx = key % this.cap;
+        if (idx < 0) { idx = idx + this.cap; }
+        var steps: i64 = 0;
+        while (steps < this.cap) {
+            if (this.used[idx] == 0) { return MapGet.init(false, 0); }
+            if (this.keys[idx] == key) { return MapGet.init(true, this.vals[idx]); }
+            idx = (idx + 1) % this.cap;
+            steps = steps + 1;
+        }
+        return MapGet.init(false, 0);
+    }
+
+    # Presence, without the value.
+    func has(key: i64) -> bool {
+        var g = this.get(key);
+        return g.ok;
+    }
+
+    # Re-probe every live entry into a doubled table. The old rows are
+    # copied out before the swap, so an entry never collides with itself
+    # mid-rebuild; the empty replacement tables are built in place.
+    func rebuild(newcap: i64) {
+        var old_keys = Vec[i64].new();
+        var old_vals = Vec[i64].new();
+        var old_used = Vec[i64].new();
+        var i: i64 = 0;
+        while (i < this.cap) {
+            var ignored = old_keys.push(this.keys[i]);
+            ignored = old_vals.push(this.vals[i]);
+            ignored = old_used.push(this.used[i]);
+            i += 1;
+        }
+
+        this.keys = Vec[i64].new();
+        this.vals = Vec[i64].new();
+        this.used = Vec[i64].new();
+        this.cap = newcap;
+        this.size = 0;
+        i = 0;
+        while (i < newcap) {
+            var ignored2 = this.keys.push(0);
+            ignored2 = this.vals.push(0);
+            ignored2 = this.used.push(0);
+            i += 1;
+        }
+
+        i = 0;
+        while (i < old_keys.len) {
+            if (old_used[i] == 1) {
+                var ignored3 = this.put(old_keys[i], old_vals[i]);
+            }
+            i += 1;
+        }
+        return;
     }
 }
 
-fn replace_keys(m: &mut HashMap, nk: Vec<i64>) -> Vec<i64> {
-    let old = m.keys;
-    m.keys = nk;
-    return old;
+# The free-function face, for callers who hold the map as a parameter.
+func map_insert(m: &HashMap, key: i64, value: i64) -> i64 {
+    return m.put(key, value);
 }
-fn replace_vals(m: &mut HashMap, nv: Vec<i64>) -> Vec<i64> {
-    let old = m.vals;
-    m.vals = nv;
-    return old;
+
+func map_get(m: &HashMap, key: i64) -> MapGet {
+    return m.get(key);
 }
-fn replace_used(m: &mut HashMap, nu: Vec<bool>) -> Vec<bool> {
-    let old = m.used;
-    m.used = nu;
-    return old;
+
+func map_contains(m: &HashMap, key: i64) -> bool {
+    return m.has(key);
+}
+
+func map_len(m: &HashMap) -> i64 {
+    return m.length();
 }
 
 # ---------------------------------------------------------------------------
 # Self-tests
 # ---------------------------------------------------------------------------
 
-fn run_hash_tests() -> i64 {
-    let mut fails: i64 = 0;
+func test_hash_known() -> i64 {
+    var fails: i64 = 0;
 
-    # FNV-1a is a published algorithm: these are its known constants.
-    if fnv1a("".to_string()) != FNV_OFFSET { fails = fails + 1; }
-    if fnv1a("a".to_string()) != 0xAF63DC4C8601EC8C { fails = fails + 1; }
-    if fnv1a("foobar".to_string()) != 0x85944171F73967E8 { fails = fails + 1; }
+    # the empty string is the start value itself
+    if (fnv1a("") != 2166136261) { fails += 1; }
 
-    # determinism and spread
-    if fnv1a("nux".to_string()) != fnv1a("nux".to_string()) { fails = fails + 1; }
-    if fnv1a("nux".to_string()) == fnv1a("vox".to_string()) { fails = fails + 1; }
+    # single bytes: the multiply and the add, pinned directly - these
+    # values fit, so no decomposition is needed
+    if (fnv1a("a") != 36342608889142656) { fails += 1; }
+    if (fnv1a("z") != 36342608889142681) { fails += 1; }
+    if (fnv1a("A") != 36342608889142624) { fails += 1; }
+    if (fnv1a("0") != 36342608889142607) { fails += 1; }
 
-    # map: insert, get, update
-    let mut m = map_new(8);
-    map_insert(&mut m, 10, 100);
-    map_insert(&mut m, 20, 200);
-    map_insert(&mut m, 30, 300);
-    if map_len(&m) != 3 { fails = fails + 1; }
-    if map_get(&m, 20).value != 200 { fails = fails + 1; }
-    if !map_contains(&m, 30) { fails = fails + 1; }
-    if map_contains(&m, 40) { fails = fails + 1; }
+    # multi-byte values, pinned as quotient and remainder against
+    # 1000000000 - both halves fit, and together they are the value
+    var h = fnv1a("nux");
+    if ((h / 1000000000) as i64 != 18103649296) { fails += 1; }
+    if ((h % 1000000000) as i64 != 40741244) { fails += 1; }
 
-    # update in place does not grow the map
-    map_insert(&mut m, 20, 999);
-    if map_len(&m) != 3 { fails = fails + 1; }
-    if map_get(&m, 20).value != 999 { fails = fails + 1; }
+    var f = fnv1a("foobar");
+    if ((f / 1000000000) as i64 != 10320864512) { fails += 1; }
+    if ((f % 1000000000) as i64 != 949398154) { fails += 1; }
 
-    # negative keys and capacity-1 probe edge
-    map_insert(&mut m, -7, 77);
-    if map_get(&m, -7).value != 77 { fails = fails + 1; }
+    # one byte more moves the value: "deriver" against "derive"
+    if (fnv1a("derive") == fnv1a("deriver")) { fails += 1; }
+    if ((fnv1a("derive") / 1000000000) as i64 != 12461266576) { fails += 1; }
+    return fails;
+}
 
-    # force multiple resizes: 1000 entries must all come back
-    let mut big = map_new(4);
-    let mut k: i64 = 0;
-    while k < 1000 {
-        map_insert(&mut big, k * 37, k * 11);
-        k = k + 1;
+func test_hash_separation() -> i64 {
+    var fails: i64 = 0;
+
+    # one-byte differences separate, in the direct pins...
+    if (fnv1a("a") == fnv1a("z")) { fails += 1; }
+    if (fnv1a("a") == fnv1a("A")) { fails += 1; }
+    if (fnv1a("a") == fnv1a("0")) { fails += 1; }
+
+    # ...and past the direct pins: "nux" against "vox" differs in the
+    # quotient, "hello" against "hellp" differs in the remainder
+    if (fnv1a("nux") == fnv1a("vox")) { fails += 1; }
+    var h1 = fnv1a("hello");
+    var h2 = fnv1a("hellp");
+    if (h1 == h2) { fails += 1; }
+    if ((h1 % 1000000000) as i64 != 471135821) { fails += 1; }
+    if ((h2 % 1000000000) as i64 != 471135822) { fails += 1; }
+
+    # determinism: the same text, the same value, every call
+    if (fnv1a("nux") != fnv1a("nux")) { fails += 1; }
+    if (fnv1a("") != fnv1a("")) { fails += 1; }
+
+    # appending a byte always moves the value
+    if (fnv1a("a") == fnv1a("ab")) { fails += 1; }
+    return fails;
+}
+
+func test_map_basic() -> i64 {
+    var fails: i64 = 0;
+    var m = HashMap.init(8);
+    if (map_len(&m) != 0) { fails += 1; }
+    if (map_contains(&m, 10) == true) { fails += 1; }
+
+    if (map_insert(&m, 10, 100) != 0) { fails += 1; }
+    if (map_insert(&m, 20, 200) != 0) { fails += 1; }
+    if (map_insert(&m, 30, 300) != 0) { fails += 1; }
+    if (map_len(&m) != 3) { fails += 1; }
+    if (map_get(&m, 20).value != 200) { fails += 1; }
+    if (map_get(&m, 20).ok == false) { fails += 1; }
+    if (map_contains(&m, 30) == false) { fails += 1; }
+    if (map_contains(&m, 40) == true) { fails += 1; }
+
+    # a miss reads ok false and value 0, never an invented number
+    var miss = map_get(&m, 40);
+    if (miss.ok == true) { fails += 1; }
+    if (miss.value != 0) { fails += 1; }
+
+    # update in place: the value changes, the size does not
+    if (map_insert(&m, 20, 999) != 0) { fails += 1; }
+    if (map_len(&m) != 3) { fails += 1; }
+    if (map_get(&m, 20).value != 999) { fails += 1; }
+
+    # negative keys land and read back
+    if (map_insert(&m, -7, 77) != 0) { fails += 1; }
+    if (map_get(&m, -7).value != 77) { fails += 1; }
+    if (map_contains(&m, -7) == false) { fails += 1; }
+
+    # a fresh map reports nothing for any key
+    var e = HashMap.init(4);
+    if (map_contains(&e, 0) == true) { fails += 1; }
+    if (map_len(&e) != 0) { fails += 1; }
+
+    # the method face and the free-function face agree
+    if (m.length() != map_len(&m)) { fails += 1; }
+    if (m.has(30) != map_contains(&m, 30)) { fails += 1; }
+    return fails;
+}
+
+func test_map_probes() -> i64 {
+    var fails: i64 = 0;
+
+    # next_pow2: never below four, always a power of two
+    if (next_pow2(1) != 4) { fails += 1; }
+    if (next_pow2(4) != 4) { fails += 1; }
+    if (next_pow2(5) != 8) { fails += 1; }
+    if (next_pow2(17) != 32) { fails += 1; }
+    if (next_pow2(1000) != 1024) { fails += 1; }
+
+    # a fresh map's capacity is the rounded power of two
+    var m = HashMap.init(5);
+    if (m.cap != 8) { fails += 1; }
+    var s = HashMap.init(4);
+    if (s.cap != 4) { fails += 1; }
+
+    # clustered keys: 4, 8 and 12 all start probing at slot 0 under a
+    # capacity of four, so the map must walk the cluster and find each
+    var c = HashMap.init(4);
+    if (map_insert(&c, 4, 40) != 0) { fails += 1; }
+    if (map_insert(&c, 8, 80) != 0) { fails += 1; }
+    if (map_insert(&c, 12, 120) != 0) { fails += 1; }
+    if (map_len(&c) != 3) { fails += 1; }
+    if (map_get(&c, 4).value != 40) { fails += 1; }
+    if (map_get(&c, 8).value != 80) { fails += 1; }
+    if (map_get(&c, 12).value != 120) { fails += 1; }
+
+    # a key past the cluster misses without walking forever
+    if (map_contains(&c, 16) == true) { fails += 1; }
+
+    # probe walks terminate: fill a capacity-four map near the rebuild
+    # threshold and keep asking for a key that is not there
+    var f = HashMap.init(4);
+    if (map_insert(&f, 1, 11) != 0) { fails += 1; }
+    if (map_insert(&f, 2, 22) != 0) { fails += 1; }
+    if (map_contains(&f, 99) == true) { fails += 1; }
+    if (map_get(&f, 99).ok == true) { fails += 1; }
+    return fails;
+}
+
+func test_map_rebuild() -> i64 {
+    var fails: i64 = 0;
+
+    # 1000 entries force the rebuild ladder: the rebuild fires when the
+    # live count reaches three quarters, so the doublings land at the
+    # 4th, 7th, 13th, 25th, 49th, 97th, 193rd, 385th and 769th inserts -
+    # 1000 entries live under a capacity of 2048, every one of them back
+    var m = HashMap.init(4);
+    var k: i64 = 0;
+    while (k < 1000) {
+        if (map_insert(&m, k * 37, k * 11) != 0) { fails += 1; }
+        k += 1;
     }
-    if map_len(&big) != 1000 { fails = fails + 1; }
-    let mut v: i64 = 0;
-    while v < 1000 {
-        let g = map_get(&big, v * 37);
-        if !g.ok || g.value != v * 11 { fails = fails + 1; }
-        v = v + 1;
+    if (map_len(&m) != 1000) { fails += 1; }
+    if (m.cap != 2048) { fails += 1; }
+
+    var v: i64 = 0;
+    while (v < 1000) {
+        var g = map_get(&m, v * 37);
+        if (g.ok == false) { fails += 1; }
+        if (g.value != v * 11) { fails += 1; }
+        v += 1;
     }
 
-    # clustered probes: keys that collide mod small cap
-    let mut c = map_new(4);
-    map_insert(&mut c, 4, 40);
-    map_insert(&mut c, 8, 80);
-    map_insert(&mut c, 12, 120);
-    if map_get(&c, 8).value != 80 { fails = fails + 1; }
-    if map_get(&c, 12).value != 120 { fails = fails + 1; }
-    if map_get(&c, 16).ok { fails = fails + 1; }
+    # the map holds under three quarters at 1000 entries, and one more
+    # insert does not spuriously rebuild
+    if ((m.size * 4) >= (m.cap * 3)) { fails += 1; }
+    if (map_insert(&m, 1000 * 37, 1000 * 11) != 0) { fails += 1; }
+    if (m.cap != 2048) { fails += 1; }
+    var gnew = map_get(&m, 1000 * 37);
+    if (gnew.value != 1000 * 11) { fails += 1; }
 
+    # a map that never crosses the threshold never rebuilds
+    var s = HashMap.init(16);
+    if (map_insert(&s, 1, 1) != 0) { fails += 1; }
+    if (map_insert(&s, 2, 2) != 0) { fails += 1; }
+    if (map_insert(&s, 3, 3) != 0) { fails += 1; }
+    if (s.cap != 16) { fails += 1; }
+    return fails;
+}
+
+func test_map_determinism() -> i64 {
+    var fails: i64 = 0;
+
+    # two maps fed the same operations end in the same state
+    var a = HashMap.init(8);
+    var b = HashMap.init(8);
+    var i: i64 = 0;
+    while (i < 20) {
+        if (map_insert(&a, i * 7, i * 3) != 0) { fails += 1; }
+        if (map_insert(&b, i * 7, i * 3) != 0) { fails += 1; }
+        i += 1;
+    }
+    if (map_len(&a) != map_len(&b)) { fails += 1; }
+    if (a.cap != b.cap) { fails += 1; }
+
+    i = 0;
+    while (i < 20) {
+        var ga = map_get(&a, i * 7);
+        var gb = map_get(&b, i * 7);
+        if (ga.ok != gb.ok) { fails += 1; }
+        if (ga.value != gb.value) { fails += 1; }
+        i += 1;
+    }
+
+    # the same map asked twice answers the same
+    var once = map_get(&a, 7 * 5);
+    var twice = map_get(&a, 7 * 5);
+    if (once.value != twice.value) { fails += 1; }
+    if (once.ok != twice.ok) { fails += 1; }
+    return fails;
+}
+
+func run_hash_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_hash_known();
+    fails += test_hash_separation();
+    fails += test_map_basic();
+    fails += test_map_probes();
+    fails += test_map_rebuild();
+    fails += test_map_determinism();
     return fails;
 }

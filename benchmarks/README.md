@@ -15,6 +15,7 @@ nux run benchmarks/bench_model.nux
 nux run benchmarks/bench_own.nux
 nux run benchmarks/bench_os.nux
 nux run benchmarks/bench_gfx.nux
+nux run benchmarks/bench_hash.nux
 ```
 
 Each harness prints one line per phase: elapsed ticks, and for the tape
@@ -34,6 +35,7 @@ wrapping subtraction (`-%`), which is how `std::hw` itself does it.
 | `bench_own.nux` | `lang::own` | full ownership check of a 20,000-instruction legal stream, a violating stream, and a 1,000-deep scope nest |
 | `bench_os.nux` | `os::win` `os::linux` `os::mac` `os::other` | registry set/get pairs over rotating names (20,000), poller inject/wait across eight fds (20,000), plist encode/decode round trips (2,000), handle alloc/dup/close/close windows (20,000) |
 | `bench_gfx.nux` | `gfx::canvas` | canvas clears (2,000), random lines (500), random circle strokes (200), text lines (300), random puts with a flush every 500 (5,000) |
+| `bench_hash.nux` | `std::hash` | fresh-key inserts including the rebuild ladder (20,000), lookups over present keys (20,000), colliding half-insert half-lookup mix (20,000), the grow-from-nothing climb (50,000) |
 
 ## Recording results
 
@@ -47,11 +49,11 @@ definition.
 
 ## Scope
 
-These six harnesses cover the modules that are written in Nux syntax and
-therefore actually run. Modules still written in Rust syntax (`std.sort`,
-`std.hash`, `text.regex` and the rest of the quarantine list) get benches
-when they are ported — benching a module the compiler cannot read would be
-a claim, not a measurement. `bench_os.nux` measures the OS resource models
+These seven harnesses cover the modules that are written in Nux syntax and
+therefore actually run. Modules still written in Rust syntax (`std.sort`
+and the rest of the quarantine list) get benches when they are ported —
+benching a module the compiler cannot read would be a claim, not a
+measurement. `bench_os.nux` measures the OS resource models
 from `lib/os/` and the generic handle table; every one of those modules
 runs an unmeasured correctness pass before its measured pass, so a broken
 module reports `bad=` next to its tick count instead of reporting a
