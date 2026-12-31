@@ -1,169 +1,380 @@
 # lib/std/heap.nux
 # Binary min-heap / priority queue on a flat vector.
 #
-# Storage is a single preallocated Vec<i64>: children of slot i live at
+# Storage is a single preallocated Vec[i64]: children of slot i live at
 # 2i+1 and 2i+2, so there are no pointers, no per-node allocation and
 # excellent cache behaviour. push and pop are O(log n); peek is O(1).
-# Also exposes heapify construction (O(n)) for turning a vector into a
-# heap in one pass.
+# heapify construction (O(n)) turns a vector into a heap in one pass,
+# and drain_sorted empties it in ascending order - heapsort without
+# extra storage.
+#
+# The Heap owns its slots; every element write goes through its
+# methods, so the index arithmetic lives in exactly one place. The
+# heap_new / heap_push / heap_pop / heap_peek / heap_len /
+# heap_drain_sorted / heap_from free functions are the face callers
+# share with the rest of the library, matching the map_* face of
+# std.hash and the sort_vec face of std.sort.
+#
+# A push that finds the fixed storage exhausted refuses with false: the
+# capacity chosen at construction is the capacity forever, which is the
+# whole point of a heap that runs on a budget.
 
-struct Heap {
-    slots: Vec<i64>,
-    size: i64,
+# One pop or peek answer: whether anything came out, and what. An
+# empty heap reads ok=false with value 0 - never an invented element.
+class HeapPop {
+    var ok: bool;
+    var value: i64;
+
+    func init(ok: bool, value: i64) {
+        return HeapPop { ok: ok, value: value };
+    }
 }
 
-# A heap that can hold up to cap elements without reallocating.
-fn heap_new(cap: i64) -> Heap {
-    let mut slots = Vec::new();
-    let mut i: i64 = 0;
-    while i < cap {
-        slots.push(0);
-        i = i + 1;
+# The heap. One flat vector, owned; size counts the live slots.
+class Heap {
+    var slots: Vec[i64];
+    var size: i64;
+
+    # A heap that can hold up to cap elements without reallocating.
+    func init(cap: i64) {
+        var slots = Vec[i64].new();
+        var i: i64 = 0;
+        while (i < cap) {
+            var ignored = slots.push(0);
+            i += 1;
+        }
+        return Heap { slots: slots, size: 0 };
     }
-    return Heap { slots: slots, size: 0 };
+
+    func length() -> i64 {
+        return this.size;
+    }
+
+    func capacity() -> i64 {
+        return this.slots.len;
+    }
+
+    func is_empty() -> bool {
+        return this.size == 0;
+    }
+
+    # Bubble slot start up toward the root while it is smaller than its
+    # parent. Each round halves the distance, so this is O(log n).
+    func sift_up(start: i64) {
+        var i = start;
+        while (i > 0) {
+            var parent = (i - 1) / 2;
+            if (this.slots[parent] <= this.slots[i]) { return; }
+            var t = this.slots[parent];
+            this.slots[parent] = this.slots[i];
+            this.slots[i] = t;
+            i = parent;
+        }
+        return;
+    }
+
+    # Sift slot start down toward the leaves, always swapping into the
+    # smaller child. Each round at least doubles the distance, so this
+    # is O(log n).
+    func sift_down(start: i64) {
+        var i = start;
+        var done = false;
+        while (done == false) {
+            var l = 2 * i + 1;
+            var r = 2 * i + 2;
+            var smallest = i;
+            if (l < this.size && this.slots[l] < this.slots[smallest]) { smallest = l; }
+            if (r < this.size && this.slots[r] < this.slots[smallest]) { smallest = r; }
+            if (smallest == i) {
+                done = true;
+            }
+            if (done == false) {
+                var t = this.slots[i];
+                this.slots[i] = this.slots[smallest];
+                this.slots[smallest] = t;
+                i = smallest;
+            }
+        }
+        return;
+    }
+
+    # Insert. Returns false when the fixed storage is exhausted.
+    func push(v: i64) -> bool {
+        if (this.size >= this.slots.len) { return false; }
+        this.slots[this.size] = v;
+        this.sift_up(this.size);
+        this.size += 1;
+        return true;
+    }
+
+    # Remove and return the smallest element.
+    func pop() -> HeapPop {
+        if (this.size == 0) { return HeapPop.init(false, 0); }
+        var top = this.slots[0];
+        this.size -= 1;
+        this.slots[0] = this.slots[this.size];
+        this.sift_down(0);
+        return HeapPop.init(true, top);
+    }
+
+    # Look at the smallest element without consuming it.
+    func peek() -> HeapPop {
+        if (this.size == 0) { return HeapPop.init(false, 0); }
+        return HeapPop.init(true, this.slots[0]);
+    }
+
+    # Drain everything in ascending order - heapsort without extra
+    # storage. The heap is empty afterwards.
+    func drain_sorted() -> Vec[i64] {
+        var out = Vec[i64].new();
+        var keep = true;
+        while (keep == true) {
+            var p = this.pop();
+            if (p.ok == false) {
+                keep = false;
+            }
+            if (keep == true) {
+                var ignored = out.push(p.value);
+            }
+        }
+        return out;
+    }
+
+    # The heapify pass over whatever this heap already holds: sift
+    # every internal node from the middle down, O(n).
+    func heapify() {
+        var i = this.size / 2 - 1;
+        while (i >= 0) {
+            this.sift_down(i);
+            i -= 1;
+        }
+        return;
+    }
 }
 
-# Build a heap from an existing vector in O(n) (sift-down heapify).
-fn heap_from(v: Vec<i64>) -> Heap {
-    let n = v.len() as i64;
-    let mut h = Heap { slots: v, size: n };
-    let mut i = n / 2 - 1;
-    while i >= 0 {
-        sift_down(&mut h, i);
-        i = i - 1;
+# Build a heap from an existing vector in O(n) (sift-down heapify). The
+# vector is copied into fresh storage; the caller's copy is untouched.
+func heap_from(v: Vec[i64]) -> Heap {
+    var h = Heap.init(v.len);
+    var i: i64 = 0;
+    while (i < v.len) {
+        h.slots[i] = v[i];
+        i += 1;
     }
+    h.size = v.len;
+    h.heapify();
     return h;
 }
 
-fn sift_up(h: &mut Heap, start: i64) {
-    let mut i = start;
-    while i > 0 {
-        let parent = (i - 1) / 2;
-        if h.slots[parent] <= h.slots[i] { break; }
-        let t = h.slots[parent];
-        h.slots[parent] = h.slots[i];
-        h.slots[i] = t;
-        i = parent;
-    }
+# The free-function face, for callers who hold the heap as a parameter.
+func heap_new(cap: i64) -> Heap {
+    return Heap.init(cap);
 }
 
-fn sift_down(h: &mut Heap, start: i64) {
-    let mut i = start;
-    loop {
-        let l = 2 * i + 1;
-        let r = 2 * i + 2;
-        let mut smallest = i;
-        if l < h.size && h.slots[l] < h.slots[smallest] { smallest = l; }
-        if r < h.size && h.slots[r] < h.slots[smallest] { smallest = r; }
-        if smallest == i { break; }
-        let t = h.slots[i];
-        h.slots[i] = h.slots[smallest];
-        h.slots[smallest] = t;
-        i = smallest;
-    }
+func heap_push(h: &Heap, v: i64) -> bool {
+    return h.push(v);
 }
 
-# Insert. Returns false if the fixed storage is exhausted.
-fn heap_push(h: &mut Heap, v: i64) -> bool {
-    if h.size >= (h.slots.len() as i64) { return false; }
-    h.slots[h.size] = v;
-    sift_up(h, h.size);
-    h.size = h.size + 1;
-    return true;
+func heap_pop(h: &Heap) -> HeapPop {
+    return h.pop();
 }
 
-struct HeapPop { ok: bool, value: i64 }
-
-# Remove and return the smallest element.
-fn heap_pop(h: &mut Heap) -> HeapPop {
-    if h.size == 0 { return HeapPop { ok: false, value: 0 }; }
-    let top = h.slots[0];
-    h.size = h.size - 1;
-    h.slots[0] = h.slots[h.size];
-    sift_down(h, 0);
-    return HeapPop { ok: true, value: top };
+func heap_peek(h: &Heap) -> HeapPop {
+    return h.peek();
 }
 
-fn heap_peek(h: &Heap) -> HeapPop {
-    if h.size == 0 { return HeapPop { ok: false, value: 0 }; }
-    return HeapPop { ok: true, value: h.slots[0] };
+func heap_len(h: &Heap) -> i64 {
+    return h.length();
 }
 
-fn heap_len(h: &Heap) -> i64 { return h.size; }
-
-# Drain everything in ascending order (heapsort without extra storage).
-fn heap_drain_sorted(h: &mut Heap) -> Vec<i64> {
-    let mut out = Vec::new();
-    loop {
-        let p = heap_pop(h);
-        if !p.ok { break; }
-        out.push(p.value);
-    }
-    return out;
+func heap_drain_sorted(h: &Heap) -> Vec[i64] {
+    return h.drain_sorted();
 }
 
 # ---------------------------------------------------------------------------
 # Self-tests
 # ---------------------------------------------------------------------------
 
-fn run_heap_tests() -> i64 {
-    let mut fails: i64 = 0;
+func run_heap_tests() -> i64 {
+    var fails: i64 = 0;
 
     # basic min ordering
-    let mut h = heap_new(8);
-    heap_push(&mut h, 30);
-    heap_push(&mut h, 10);
-    heap_push(&mut h, 20);
-    let pk = heap_peek(&h);
-    if !pk.ok || pk.value != 10 { fails = fails + 1; }
-    if heap_len(&h) != 3 { fails = fails + 1; }
+    var h = Heap.init(8);
+    if (h.push(30) == false) { fails += 1; }
+    if (h.push(10) == false) { fails += 1; }
+    if (h.push(20) == false) { fails += 1; }
+    var pk = h.peek();
+    if (pk.ok == false || pk.value != 10) { fails += 1; }
+    if (h.length() != 3) { fails += 1; }
 
-    let p1 = heap_pop(&mut h);
-    let p2 = heap_pop(&mut h);
-    let p3 = heap_pop(&mut h);
-    if p1.value != 10 || p2.value != 20 || p3.value != 30 { fails = fails + 1; }
-    if heap_pop(&mut h).ok { fails = fails + 1; }
+    var p1 = h.pop();
+    var p2 = h.pop();
+    var p3 = h.pop();
+    if (p1.value != 10 || p2.value != 20 || p3.value != 30) { fails += 1; }
+    if (h.pop().ok == true) { fails += 1; }
 
     # fixed capacity: overflow rejected, contents intact
-    let mut tiny = heap_new(2);
-    if !heap_push(&mut tiny, 5) { fails = fails + 1; }
-    if !heap_push(&mut tiny, 3) { fails = fails + 1; }
-    if heap_push(&mut tiny, 1) { fails = fails + 1; }
-    let tp = heap_pop(&mut tiny);
-    if !tp.ok || tp.value != 3 { fails = fails + 1; }
+    var tiny = Heap.init(2);
+    if (tiny.push(5) == false) { fails += 1; }
+    if (tiny.push(3) == false) { fails += 1; }
+    if (tiny.push(1) == true) { fails += 1; }
+    if (tiny.length() != 2) { fails += 1; }
+    if (tiny.capacity() != 2) { fails += 1; }
+    var tp = tiny.pop();
+    if (tp.ok == false || tp.value != 3) { fails += 1; }
+
+    # a slot freed by a pop accepts a push again
+    if (tiny.push(9) == false) { fails += 1; }
+    if (tiny.length() != 2) { fails += 1; }
+    var ta = tiny.pop();
+    var tb = tiny.pop();
+    if (ta.value != 5 || tb.value != 9) { fails += 1; }
 
     # duplicates
-    let mut d = heap_new(4);
-    heap_push(&mut d, 7);
-    heap_push(&mut d, 7);
-    heap_push(&mut d, 7);
-    let d1 = heap_pop(&mut d);
-    let d2 = heap_pop(&mut d);
-    let d3 = heap_pop(&mut d);
-    if d1.value != 7 || d2.value != 7 || d3.value != 7 { fails = fails + 1; }
+    var d = Heap.init(4);
+    if (d.push(7) == false) { fails += 1; }
+    if (d.push(7) == false) { fails += 1; }
+    if (d.push(7) == false) { fails += 1; }
+    var d1 = d.pop();
+    var d2 = d.pop();
+    var d3 = d.pop();
+    if (d1.value != 7 || d2.value != 7 || d3.value != 7) { fails += 1; }
 
     # heapify from a reversed vector -> drains sorted
-    let mut v = Vec::new();
-    let mut k: i64 = 100;
-    while k > 0 { v.push(k); k = k - 1; }
-    let mut big = heap_from(v);
-    let sorted = heap_drain_sorted(&mut big);
-    if (sorted.len() as i64) != 100 { fails = fails + 1; }
-    let mut i: i64 = 0;
-    while i < 100 {
-        if sorted[i] != i + 1 { fails = fails + 1; }
-        i = i + 1;
+    var v = Vec[i64].new();
+    var k: i64 = 100;
+    while (k > 0) {
+        var ignored = v.push(k);
+        k -= 1;
     }
+    var big = heap_from(v);
+    if (big.length() != 100) { fails += 1; }
+    var sorted = big.drain_sorted();
+    if (sorted.len != 100) { fails += 1; }
+    var i: i64 = 0;
+    while (i < 100) {
+        if (sorted[i] != i + 1) { fails += 1; }
+        i += 1;
+    }
+    # the caller's vector is untouched by the heapify
+    if (v[0] != 100 || v[99] != 1) { fails += 1; }
 
     # priority-queue usage: push while draining ( interleaved )
-    let mut q = heap_new(16);
-    heap_push(&mut q, 5);
-    let q1 = heap_pop(&mut q);
-    if q1.value != 5 { fails = fails + 1; }
-    heap_push(&mut q, 9);
-    heap_push(&mut q, 2);
-    let q2 = heap_pop(&mut q);
-    if q2.value != 2 { fails = fails + 1; }
+    var q = Heap.init(16);
+    if (q.push(5) == false) { fails += 1; }
+    var q1 = q.pop();
+    if (q1.value != 5) { fails += 1; }
+    if (q.push(9) == false) { fails += 1; }
+    if (q.push(2) == false) { fails += 1; }
+    var q2 = q.pop();
+    if (q2.value != 2) { fails += 1; }
+    if (q.push(1) == false) { fails += 1; }
+    var q3 = q.pop();
+    var q4 = q.pop();
+    if (q3.value != 1 || q4.value != 9) { fails += 1; }
+
+    # the free-function face agrees with the method face
+    var f = Heap.init(8);
+    if (heap_push(&f, 4) == false) { fails += 1; }
+    if (heap_push(&f, 1) == false) { fails += 1; }
+    if (heap_push(&f, 3) == false) { fails += 1; }
+    var fh = heap_peek(&f);
+    if (fh.ok == false || fh.value != 1) { fails += 1; }
+    if (heap_len(&f) != 3) { fails += 1; }
+    var fp = heap_pop(&f);
+    if (fp.value != 1) { fails += 1; }
+    var rest = heap_drain_sorted(&f);
+    if (rest.len != 2) { fails += 1; }
+    if (rest[0] != 3 || rest[1] != 4) { fails += 1; }
+
+    # Lehmer fuzz, part one: 50 rounds of 1 to 512 values into a heap,
+    # then drained. Every drain must come out ascending, the right
+    # length, and with the same sum it went in with - the sum pins that
+    # draining kept every element.
+    var state: i64 = 12345;
+    var round: i64 = 0;
+    while (round < 50) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var n = (state % 512) + 1;
+
+        var g = Heap.init(1024);
+        var sum_before: i64 = 0;
+        var i2: i64 = 0;
+        while (i2 < n) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            var val = state % 65536;
+            if (g.push(val) == false) { fails += 1; }
+            sum_before = sum_before + val;
+            i2 += 1;
+        }
+        var drained = g.drain_sorted();
+        if (drained.len != n) { fails += 1; }
+        var sum_after: i64 = 0;
+        i2 = 1;
+        while (i2 < n) {
+            if (drained[i2 - 1] > drained[i2]) { fails += 1; }
+            i2 += 1;
+        }
+        i2 = 0;
+        while (i2 < n) {
+            sum_after = sum_after + drained[i2];
+            i2 += 1;
+        }
+        if (sum_before != sum_after) { fails += 1; }
+        round += 1;
+    }
+
+    # Lehmer fuzz, part two: 200 interleaved rounds against a shadow.
+    # The shadow is a plain vector plus one alive flag per entry; every
+    # pop must return exactly the shadow's minimum live value, and
+    # every push must land in both.
+    var state2: i64 = 98765;
+    var shadow = Vec[i64].new();
+    var alive = Vec[i64].new();
+    var hg = Heap.init(512);
+    var live_count: i64 = 0;
+    var round2: i64 = 0;
+    while (round2 < 200) {
+        state2 = (state2 * 48271) % 2147483647;
+        if (state2 <= 0) { state2 = state2 + 2147483646; }
+        if (state2 % 5 == 0 || live_count == 0) {
+            state2 = (state2 * 48271) % 2147483647;
+            if (state2 <= 0) { state2 = state2 + 2147483646; }
+            var val2 = state2 % 10000;
+            if (hg.push(val2) == false) { fails += 1; }
+            var ig1 = shadow.push(val2);
+            var ig2 = alive.push(1);
+            live_count += 1;
+        }
+        if (live_count > 0) {
+            var best: i64 = -1;
+            var best_val: i64 = 0;
+            var j: i64 = 0;
+            while (j < shadow.len) {
+                if (alive[j] == 1) {
+                    if (best == -1) {
+                        best = j;
+                        best_val = shadow[j];
+                    }
+                    if (shadow[j] < best_val) {
+                        best = j;
+                        best_val = shadow[j];
+                    }
+                }
+                j += 1;
+            }
+            var p = hg.pop();
+            if (p.ok == false) { fails += 1; }
+            if (p.ok == true && p.value != best_val) { fails += 1; }
+            alive[best] = 0;
+            live_count -= 1;
+        }
+        round2 += 1;
+    }
+    if (live_count != 0) { fails += 1; }
+    if (hg.is_empty() == false) { fails += 1; }
 
     return fails;
 }

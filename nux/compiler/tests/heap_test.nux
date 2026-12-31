@@ -1,0 +1,283 @@
+# heap_test.nux — the min-heap: order, capacity, heapify, fuzz
+#
+# What this suite checks is that std::heap holds:
+#
+#   pops come out in ascending order, a full heap refuses and keeps its
+#   contents, a freed slot accepts again, duplicates ride through,
+#   heapify turns a reversed vector into a heap that drains sorted with
+#   the caller's vector untouched, interleaved use stays ordered, both
+#   faces agree, fifty Lehmer-seeded drains come out ascending with
+#   every element kept, and two hundred Lehmer-seeded interleaved
+#   rounds agree with a shadow minimum on every pop.
+#
+#   nux run nux/compiler/tests/heap_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "std.heap";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func suite_heap_order() {
+    var h = Heap.init(8);
+    check(h.is_empty() == true, "heap: a fresh heap is empty");
+    var ignored = h.push(30);
+    ignored = h.push(10);
+    ignored = h.push(20);
+    check(h.length() == 3, "heap: three pushes count three");
+    var pk = h.peek();
+    check(pk.ok == true && pk.value == 10, "heap: peek reads the minimum without consuming");
+    check(h.length() == 3, "heap: peek changed no length");
+
+    var p1 = h.pop();
+    var p2 = h.pop();
+    var p3 = h.pop();
+    check(p1.ok == true && p2.ok == true && p3.ok == true, "heap: three pops all come out");
+    check(p1.value == 10 && p2.value == 20 && p3.value == 30, "heap: pops come out ascending");
+    check(h.pop().ok == false, "heap: an empty heap refuses to pop");
+    check(h.peek().ok == false, "heap: an empty heap refuses to peek");
+    check(h.length() == 0, "heap: the drained heap counts zero");
+}
+
+func suite_heap_capacity() {
+    var tiny = Heap.init(2);
+    check(tiny.push(5) == true, "heap: the first push lands");
+    check(tiny.push(3) == true, "heap: the second push lands");
+    check(tiny.push(1) == false, "heap: the third push is refused, not stored");
+    check(tiny.length() == 2, "heap: the refusal changed no length");
+    check(tiny.capacity() == 2, "heap: capacity is what was asked for");
+    var tp = tiny.pop();
+    check(tp.ok == true && tp.value == 3, "heap: the minimum still comes out after a refusal");
+    check(tiny.push(9) == true, "heap: a slot freed by a pop accepts a push");
+    var ta = tiny.pop();
+    var tb = tiny.pop();
+    check(ta.value == 5 && tb.value == 9, "heap: the refilled heap pops in order");
+
+    var zero = Heap.init(0);
+    check(zero.capacity() == 0, "heap: a zero capacity is taken literally");
+    check(zero.push(1) == false, "heap: a zero-capacity heap refuses everything");
+    check(zero.pop().ok == false, "heap: a zero-capacity heap pops nothing");
+}
+
+func suite_heap_duplicates() {
+    var d = Heap.init(4);
+    var ignored = d.push(7);
+    ignored = d.push(7);
+    ignored = d.push(7);
+    check(d.length() == 3, "heap: three duplicates count three");
+    var d1 = d.pop();
+    var d2 = d.pop();
+    var d3 = d.pop();
+    check(d1.value == 7 && d2.value == 7 && d3.value == 7, "heap: duplicates all come out");
+
+    var m = Heap.init(5);
+    ignored = m.push(0);
+    ignored = m.push(-3);
+    ignored = m.push(2);
+    var m1 = m.pop();
+    var m2 = m.pop();
+    var m3 = m.pop();
+    check(m1.value == -3 && m2.value == 0 && m3.value == 2, "heap: negatives and zero order correctly");
+}
+
+func suite_heap_heapify() {
+    var v = Vec[i64].new();
+    var k: i64 = 100;
+    while (k > 0) {
+        var ignored = v.push(k);
+        k -= 1;
+    }
+    var big = heap_from(v);
+    check(big.length() == 100, "heapify: the reversed vector becomes a heap of one hundred");
+    var sorted = big.drain_sorted();
+    check(sorted.len == 100, "heapify: the drain gives back one hundred");
+    check(sorted[0] == 1 && sorted[99] == 100, "heapify: the drained extremes are the extremes");
+    var in_order = true;
+    var i: i64 = 1;
+    while (i < 100 && in_order == true) {
+        if (sorted[i - 1] > sorted[i]) { in_order = false; }
+        i += 1;
+    }
+    check(in_order == true, "heapify: the drained sequence is exactly ascending");
+    check(v[0] == 100 && v[99] == 1, "heapify: the caller's vector is untouched");
+}
+
+func suite_heap_interleave() {
+    var q = Heap.init(16);
+    var ignored = q.push(5);
+    var q1 = q.pop();
+    check(q1.value == 5, "interleave: push then pop gives the same value back");
+    ignored = q.push(9);
+    ignored = q.push(2);
+    var q2 = q.pop();
+    check(q2.value == 2, "interleave: the minimum wins after two pushes");
+    ignored = q.push(1);
+    var q3 = q.pop();
+    var q4 = q.pop();
+    check(q3.value == 1 && q4.value == 9, "interleave: push-while-draining stays ordered");
+}
+
+func suite_heap_faces() {
+    var f = Heap.init(8);
+    check(heap_push(&f, 4) == true, "free face: push lands");
+    check(heap_push(&f, 1) == true, "free face: push lands");
+    check(heap_push(&f, 3) == true, "free face: push lands");
+    var fh = heap_peek(&f);
+    check(fh.ok == true && fh.value == 1, "free face: peek reads the minimum");
+    check(heap_len(&f) == 3, "free face: len counts three");
+    var fp = heap_pop(&f);
+    check(fp.value == 1, "free face: pop takes the minimum");
+    var rest = heap_drain_sorted(&f);
+    check(rest.len == 2 && rest[0] == 3 && rest[1] == 4, "free face: the drain is sorted");
+
+    var a = heap_new(32);
+    var b = heap_new(32);
+    var seed: i64 = 4242;
+    var i: i64 = 0;
+    while (i < 24) {
+        seed = (seed * 48271) % 2147483647;
+        if (seed <= 0) { seed = seed + 2147483646; }
+        var ignored3 = a.push(seed % 1000);
+        var ignored4 = b.push(seed % 1000);
+        i += 1;
+    }
+    var da = a.drain_sorted();
+    var db = b.drain_sorted();
+    var same = true;
+    i = 0;
+    while (i < 24 && same == true) {
+        if (da[i] != db[i]) { same = false; }
+        i += 1;
+    }
+    check(same == true, "heap: two heaps fed the same values drain to the same sequence");
+}
+
+func suite_heap_fuzz() {
+    # Fifty Lehmer-seeded drains: ascending, right length, sum
+    # preserved - the sum pins that draining kept every element.
+    var state: i64 = 12345;
+    var all_good = true;
+    var round: i64 = 0;
+    while (round < 50 && all_good == true) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var n = (state % 512) + 1;
+
+        var g = Heap.init(1024);
+        var sum_before: i64 = 0;
+        var i: i64 = 0;
+        while (i < n) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            var val = state % 65536;
+            if (g.push(val) == false) { all_good = false; }
+            sum_before = sum_before + val;
+            i += 1;
+        }
+        var drained = g.drain_sorted();
+        if (drained.len != n) { all_good = false; }
+        var sum_after: i64 = 0;
+        i = 1;
+        while (i < n) {
+            if (drained[i - 1] > drained[i]) { all_good = false; }
+            i += 1;
+        }
+        i = 0;
+        while (i < n) {
+            sum_after = sum_after + drained[i];
+            i += 1;
+        }
+        if (sum_before != sum_after) { all_good = false; }
+        round += 1;
+    }
+    check(all_good == true, "heap: fifty Lehmer-seeded drains come out ascending, right length, every element kept");
+
+    # Two hundred interleaved rounds against a shadow: every pop must
+    # return exactly the shadow's minimum live value.
+    var state2: i64 = 98765;
+    var shadow = Vec[i64].new();
+    var alive = Vec[i64].new();
+    var hg = Heap.init(512);
+    var live_count: i64 = 0;
+    var agreed = true;
+    var round2: i64 = 0;
+    while (round2 < 200 && agreed == true) {
+        state2 = (state2 * 48271) % 2147483647;
+        if (state2 <= 0) { state2 = state2 + 2147483646; }
+        if (state2 % 5 == 0 || live_count == 0) {
+            state2 = (state2 * 48271) % 2147483647;
+            if (state2 <= 0) { state2 = state2 + 2147483646; }
+            var val2 = state2 % 10000;
+            if (hg.push(val2) == false) { agreed = false; }
+            var ig1 = shadow.push(val2);
+            var ig2 = alive.push(1);
+            live_count += 1;
+        }
+        if (live_count > 0) {
+            var best: i64 = -1;
+            var best_val: i64 = 0;
+            var j: i64 = 0;
+            while (j < shadow.len) {
+                if (alive[j] == 1) {
+                    if (best == -1) {
+                        best = j;
+                        best_val = shadow[j];
+                    }
+                    if (shadow[j] < best_val) {
+                        best = j;
+                        best_val = shadow[j];
+                    }
+                }
+                j += 1;
+            }
+            var p = hg.pop();
+            if (p.ok == false) { agreed = false; }
+            if (p.ok == true && p.value != best_val) { agreed = false; }
+            alive[best] = 0;
+            live_count -= 1;
+        }
+        round2 += 1;
+    }
+    check(agreed == true, "heap: 200 Lehmer-seeded interleaved rounds agree with the shadow minimum on every pop");
+    check(live_count == 0, "heap: the shadow is fully drained");
+    check(hg.is_empty() == true, "heap: the heap is fully drained");
+}
+
+func main() -> i32 {
+    print("min-heap suite\n");
+
+    suite_heap_order();
+    suite_heap_capacity();
+    suite_heap_duplicates();
+    suite_heap_heapify();
+    suite_heap_interleave();
+    suite_heap_faces();
+    suite_heap_fuzz();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}

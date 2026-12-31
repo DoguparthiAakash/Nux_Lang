@@ -17,6 +17,8 @@ nux run benchmarks/bench_os.nux
 nux run benchmarks/bench_gfx.nux
 nux run benchmarks/bench_hash.nux
 nux run benchmarks/bench_sort.nux
+nux run benchmarks/bench_ring.nux
+nux run benchmarks/bench_heap.nux
 ```
 
 Each harness prints one line per phase: elapsed ticks, and for the tape
@@ -38,6 +40,8 @@ wrapping subtraction (`-%`), which is how `std::hw` itself does it.
 | `bench_gfx.nux` | `gfx::canvas` | canvas clears (2,000), random lines (500), random circle strokes (200), text lines (300), random puts with a flush every 500 (5,000) |
 | `bench_hash.nux` | `std::hash` | fresh-key inserts including the rebuild ladder (20,000), lookups over present keys (20,000), colliding half-insert half-lookup mix (20,000), the grow-from-nothing climb (50,000) |
 | `bench_sort.nux` | `std::sort` | random 20,000-element sort, already-sorted sort, reverse-sorted sort, binary_search + lower_bound ops over a sorted vector (20,000 each) |
+| `bench_ring.nux` | `std::ring` | one-in-one-out push/pop cycles through the wrap (50,000), fill-to-full/drain-to-empty windows (2,500 windows of 8+8), pushes against a full ring (50,000 refusals) |
+| `bench_heap.nux` | `std::heap` | interleaved push/pop pairs (20,000), heapify build from shuffled values (20,000), the sorted drain over a heapified 20,000 |
 
 ## Recording results
 
@@ -51,7 +55,7 @@ definition.
 
 ## Scope
 
-These eight harnesses cover the modules that are written in Nux syntax and
+These ten harnesses cover the modules that are written in Nux syntax and
 therefore actually run. Modules still written in Rust syntax get benches
 when they are ported — benching a module the compiler cannot read would be
 a claim, not a measurement. `bench_os.nux` measures the OS resource models
