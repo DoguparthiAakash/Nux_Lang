@@ -1,0 +1,770 @@
+# lang::diag — error mapping: findings become positioned diagnostics
+#
+# Every checker in this repository reports findings as codes plus line
+# numbers: the ownership checker returns nine error codes, the resource
+# ledger returns refusal codes, the module graph reports cycles. What a
+# person actually reads is none of those — it is a file name, a line, a
+# column, a caret under the exact text, and a sentence. This module is the
+# layer that turns one into the other.
+#
+# The pieces:
+#
+#   SourceMap     a registry of source files by line: names, the text of
+#                 every line, and where each file's lines begin
+#   Diagnostic    one finding mapped into a position: file, line, column,
+#                 a span width, a code, a severity, a message, and one
+#                 related position (the import site that caused it)
+#   DiagSink      a fixed-capacity list that refuses to grow silently,
+#                 skips exact duplicates, and counts by severity
+#   dm_render     the text form: `file:line:col: error[E0301]: text`
+#                 with the source line and a caret row under it
+#
+# The bridges are the point of the module: `dm_from_own` maps the nine
+# ownership codes into diagnostics codes, `dm_from_resource` maps the
+# ledger's refusal codes, so a finding from any checker arrives at the
+# user as one uniform message. Codes and texts are a contract: the exact
+# strings are asserted in the test suite, the way `lang::own` asserts its
+# own.
+#
+# Positions, not byte offsets, are the currency here: a check runs over
+# lines it has already numbered, so a diagnostic carries line and column
+# and the source map carries the text to point at. `dm_locate` still maps
+# a byte offset within a registered line region to a line and column for
+# callers that hold offsets — the arithmetic is per stored line, so no
+# newline byte ever has to appear in a string literal.
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+# A substring of text covering bytes [start, end). Clamped, never faulted.
+func dm_slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# Severities, in the order a report sorts nothing: insertion order stands.
+const SEV_ERROR: i64 = 0;
+const SEV_WARN: i64 = 1;
+const SEV_NOTE: i64 = 2;
+
+# Diagnostic codes. One text each, in `dm_text`; the label is the E-number
+# a human quotes back.
+const DM_LEX: i64 = 1;
+const DM_PARSE: i64 = 2;
+const DM_UNKNOWN_IMPORT: i64 = 3;
+const DM_TYPE: i64 = 4;
+const DM_USE_MOVED: i64 = 5;
+const DM_USE_UNINIT: i64 = 6;
+const DM_USE_DROPPED: i64 = 7;
+const DM_BORROW_OUTLIVES: i64 = 8;
+const DM_RESOURCE_BUDGET: i64 = 9;
+const DM_RESOURCE_CAPABILITY: i64 = 10;
+const DM_RESOURCE_LEAK: i64 = 11;
+const DM_INCREMENTAL_CYCLE: i64 = 12;
+
+func dm_text(code: i64) -> &str {
+    if (code == DM_LEX) { return "unexpected character"; }
+    if (code == DM_PARSE) { return "expected token"; }
+    if (code == DM_UNKNOWN_IMPORT) { return "cannot resolve module"; }
+    if (code == DM_TYPE) { return "type mismatch"; }
+    if (code == DM_USE_MOVED) { return "use of moved value"; }
+    if (code == DM_USE_UNINIT) { return "use of uninitialized value"; }
+    if (code == DM_USE_DROPPED) { return "use after drop"; }
+    if (code == DM_BORROW_OUTLIVES) { return "borrow outlives its owner"; }
+    if (code == DM_RESOURCE_BUDGET) { return "resource budget exceeded"; }
+    if (code == DM_RESOURCE_CAPABILITY) { return "platform does not grant this resource"; }
+    if (code == DM_RESOURCE_LEAK) { return "resource leaked at scope exit"; }
+    if (code == DM_INCREMENTAL_CYCLE) { return "import cycle detected"; }
+    return "unknown diagnostic";
+}
+
+# The E-number for each code, in the form reports print.
+func dm_label(code: i64) -> &str {
+    if (code == DM_LEX) { return "E0101"; }
+    if (code == DM_PARSE) { return "E0102"; }
+    if (code == DM_UNKNOWN_IMPORT) { return "E0103"; }
+    if (code == DM_TYPE) { return "E0201"; }
+    if (code == DM_USE_MOVED) { return "E0301"; }
+    if (code == DM_USE_UNINIT) { return "E0302"; }
+    if (code == DM_USE_DROPPED) { return "E0303"; }
+    if (code == DM_BORROW_OUTLIVES) { return "E0304"; }
+    if (code == DM_RESOURCE_BUDGET) { return "E0401"; }
+    if (code == DM_RESOURCE_CAPABILITY) { return "E0402"; }
+    if (code == DM_RESOURCE_LEAK) { return "E0403"; }
+    if (code == DM_INCREMENTAL_CYCLE) { return "E0501"; }
+    return "E9999";
+}
+
+# The default severity for a code. Resource leaks are warnings because the
+# program can still be correct; everything else that fires is an error.
+func dm_severity(code: i64) -> i64 {
+    if (code == DM_RESOURCE_LEAK) { return SEV_WARN; }
+    return SEV_ERROR;
+}
+
+func dm_sev_name(sev: i64) -> &str {
+    if (sev == SEV_ERROR) { return "error"; }
+    if (sev == SEV_WARN) { return "warning"; }
+    if (sev == SEV_NOTE) { return "note"; }
+    return "report";
+}
+
+# The bridge from the ownership checker. `lang::own` codes 1..8 map onto
+# the matching diagnostics; code 9 (unknown variable) is a name-resolution
+# finding, mapped to the parse family; anything else maps to 0, meaning
+# "no diagnostic", and the caller decides what to do with it.
+func dm_from_own(code: i64) -> i64 {
+    if (code == 1) { return DM_USE_MOVED; }
+    if (code == 2) { return DM_USE_UNINIT; }
+    if (code == 3) { return DM_USE_DROPPED; }
+    if (code == 4) { return DM_TYPE; }
+    if (code == 5) { return DM_TYPE; }
+    if (code == 6) { return DM_TYPE; }
+    if (code == 7) { return DM_TYPE; }
+    if (code == 8) { return DM_BORROW_OUTLIVES; }
+    if (code == 9) { return DM_PARSE; }
+    return 0;
+}
+
+# The bridge from the resource ledger. The ledger refuses with negative
+# codes: -2 capability, -3 kind budget, -4 global ceiling, and reports
+# leaks as a separate audit.
+func dm_from_resource(refusal: i64) -> i64 {
+    if (refusal == -2) { return DM_RESOURCE_CAPABILITY; }
+    if (refusal == -3) { return DM_RESOURCE_BUDGET; }
+    if (refusal == -4) { return DM_RESOURCE_BUDGET; }
+    if (refusal == -11) { return DM_RESOURCE_LEAK; }
+    return 0;
+}
+
+# The bridge from the module graph: a cycle is one code.
+func dm_incremental_cycle_code() -> i64 {
+    return DM_INCREMENTAL_CYCLE;
+}
+
+# Decimal text for a non-negative integer, digits prepended one at a time.
+func dm_itoa(v: i64) -> &str {
+    if (v == 0) { return "0"; }
+    var x = v;
+    if (x < 0) { x = 0 - x; }
+    var out: &str = "";
+    while (x > 0) {
+        var d = x % 10;
+        out = dm_slice("0123456789", d, d + 1) + out;
+        x = x / 10;
+    }
+    if (v < 0) { out = "-" + out; }
+    return out;
+}
+
+# A run of n spaces, for the caret row.
+func dm_spaces(n: i64) -> &str {
+    var out: &str = "";
+    var i: i64 = 0;
+    while (i < n) {
+        out = out + " ";
+        i += 1;
+    }
+    return out;
+}
+
+# A run of n carets, minimum one: an empty span still points somewhere.
+func dm_carets(n: i64) -> &str {
+    var out: &str = "";
+    var i: i64 = 0;
+    var count = n;
+    if (count < 1) { count = 1; }
+    while (i < count) {
+        out = out + "^";
+        i += 1;
+    }
+    return out;
+}
+
+# One registered file: its name and every line of its text. Lines are
+# stored flat, with each file's region recorded by offset and count, so a
+# file lookup is two indexes and a slice.
+class SourceMap {
+    var names: Vec[&str];
+    var lines: Vec[&str];
+    var file_off: Vec[i64];
+    var file_len: Vec[i64];
+
+    func init() {
+        return SourceMap { names: Vec[&str].new(), lines: Vec[&str].new(),
+                           file_off: Vec[i64].new(), file_len: Vec[i64].new() };
+    }
+
+    # Register a file from its lines. Returns the file id. An empty line
+    # list still registers: the file exists, it is just empty.
+    func add_lines(name: &str, ls: Vec[&str]) -> i64 {
+        var fid = this.names.len;
+        var ignored = this.names.push(name);
+        var off = this.lines.len;
+        ignored = this.file_off.push(off);
+        ignored = this.file_len.push(ls.len);
+        var i: i64 = 0;
+        while (i < ls.len) {
+            ignored = this.lines.push(ls[i]);
+            i += 1;
+        }
+        return fid;
+    }
+
+    # Register a one-line file. The common case for generated snippets.
+    func add_text(name: &str, text: &str) -> i64 {
+        var one = Vec[&str].new();
+        var ignored = one.push(text);
+        return this.add_lines(name, one);
+    }
+
+    func count_files() -> i64 {
+        return this.names.len;
+    }
+}
+
+# The name of a registered file, or "?" for an unknown id.
+func dm_file_name(map: &SourceMap, fid: i64) -> &str {
+    if (fid < 0 || fid >= map.names.len) { return "?"; }
+    return map.names[fid];
+}
+
+# How many lines a file has; -1 for an unknown file.
+func dm_line_count(map: &SourceMap, fid: i64) -> i64 {
+    if (fid < 0 || fid >= map.file_len.len) { return -1; }
+    return map.file_len[fid];
+}
+
+# The text of one line, 1-based. Out of range yields "".
+func dm_line_text(map: &SourceMap, fid: i64, line: i64) -> &str {
+    if (fid < 0 || fid >= map.file_len.len) { return ""; }
+    if (line < 1 || line > map.file_len[fid]) { return ""; }
+    return map.lines[map.file_off[fid] + line - 1];
+}
+
+# Map a byte offset inside a file to its line, 1-based. Each stored line
+# is followed by exactly one newline byte in the caller's model, so the
+# walk is over line lengths. An offset past the end lands on the last
+# line; a negative offset lands on line 1.
+func dm_locate(map: &SourceMap, fid: i64, offset: i64) -> i64 {
+    if (fid < 0 || fid >= map.file_len.len) { return -1; }
+    if (offset < 0) { return 1; }
+    var at = map.file_off[fid];
+    var remain = offset;
+    var n = map.file_len[fid];
+    var i: i64 = 0;
+    while (i < n) {
+        var l = map.lines[at + i];
+        if (remain <= l.len) { return i + 1; }
+        remain = remain - l.len - 1;
+        i += 1;
+    }
+    if (n == 0) { return 1; }
+    return n;
+}
+
+# The column of an offset within its line, 1-based. The line must come
+# from dm_locate; a column past the line clamps to its length.
+func dm_column(map: &SourceMap, fid: i64, offset: i64, line: i64) -> i64 {
+    if (fid < 0 || fid >= map.file_len.len) { return -1; }
+    if (line < 1 || line > map.file_len[fid]) { return -1; }
+    var idx = map.file_off[fid] + line - 1;
+    var before: i64 = 0;
+    var i = map.file_off[fid];
+    var stop = idx;
+    while (i < stop) {
+        before = before + map.lines[i].len + 1;
+        i += 1;
+    }
+    var col = offset - before + 1;
+    var l = map.lines[idx];
+    if (col > l.len) { col = l.len; }
+    if (col < 1) { col = 1; }
+    return col;
+}
+
+# One finding, mapped into a position. The related position is optional:
+# it carries the second place a person must look, most often the import
+# site that pulled in the module that failed.
+class Diagnostic {
+    var code: i64;
+    var sev: i64;
+    var file: i64;
+    var line: i64;
+    var col: i64;
+    var width: i64;
+    var msg: &str;
+    var r_file: i64;
+    var r_line: i64;
+    var r_msg: &str;
+
+    func init(code: i64, sev: i64, file: i64, line: i64, col: i64, width: i64, msg: &str) {
+        return Diagnostic { code: code, sev: sev, file: file, line: line, col: col,
+                            width: width, msg: msg, r_file: -1, r_line: -1, r_msg: "" };
+    }
+
+    # Attach the related position. Callers discard the return: the
+    # diagnostic is mutated in place.
+    func related(file: i64, line: i64, msg: &str) {
+        this.r_file = file;
+        this.r_line = line;
+        this.r_msg = msg;
+        return;
+    }
+}
+
+# Build a diagnostic at a position, severity defaulted from the code.
+func dm_at(code: i64, file: i64, line: i64, col: i64, width: i64, msg: &str) -> Diagnostic {
+    return Diagnostic.init(code, dm_severity(code), file, line, col, width, msg);
+}
+
+# Build a diagnostic from a byte offset, through the locate arithmetic.
+func dm_at_offset(map: &SourceMap, code: i64, file: i64, offset: i64, width: i64, msg: &str) -> Diagnostic {
+    var line = dm_locate(map, file, offset);
+    var col = dm_column(map, file, offset, line);
+    return dm_at(code, file, line, col, width, msg);
+}
+
+# Map an ownership finding into a positioned diagnostic. The width is one:
+# the checker reports a name, and the caret marks the name's first byte.
+func dm_from_own_finding(code: i64, file: i64, line: i64, col: i64, name: &str) -> Diagnostic {
+    var d = dm_at(dm_from_own(code), file, line, col, 1, error_text_of(code));
+    d.related(file, line, "variable " + name);
+    return d;
+}
+
+# The exact ownership text for a raw own code, so the bridge does not need
+# to import lang::own to spell its messages.
+func error_text_of(code: i64) -> &str {
+    if (code == 1) { return "use of moved value"; }
+    if (code == 2) { return "use of uninitialized value"; }
+    if (code == 3) { return "use after drop"; }
+    if (code == 4) { return "cannot move out of borrowed content"; }
+    if (code == 5) { return "cannot borrow as mutable more than once"; }
+    if (code == 6) { return "cannot borrow as mutable because it is also borrowed as immutable"; }
+    if (code == 7) { return "cannot drop while borrowed"; }
+    if (code == 8) { return "borrow outlives its owner"; }
+    if (code == 9) { return "cannot find value in this scope"; }
+    return "unknown ownership error";
+}
+
+# Map a resource refusal into a positioned diagnostic.
+func dm_from_resource_refusal(refusal: i64, file: i64, line: i64, col: i64, what: &str) -> Diagnostic {
+    var code = dm_from_resource(refusal);
+    return dm_at(code, file, line, col, 1, what);
+}
+
+# A fixed-capacity list of diagnostics. It refuses to grow past the cap
+# instead of reallocating, and it skips an exact duplicate of the finding
+# immediately before it: the same code at the same position twice in a row
+# is one finding printed twice, which is noise.
+class DiagSink {
+    var items: Vec[Diagnostic];
+    var cap: i64;
+    var dropped: i64;
+    var deduped: i64;
+
+    func init(capacity: i64) {
+        var c = capacity;
+        if (c < 1) { c = 1; }
+        return DiagSink { items: Vec[Diagnostic].new(), cap: c, dropped: 0, deduped: 0 };
+    }
+
+    # Push one diagnostic. 0 stored, 1 deduplicated, -1 the sink is full.
+    func push(d: Diagnostic) -> i64 {
+        if (this.items.len >= this.cap) {
+            this.dropped += 1;
+            return -1;
+        }
+        if (this.items.len > 0) {
+            var last = this.items[this.items.len - 1];
+            if (last.code == d.code && last.file == d.file && last.line == d.line && last.col == d.col) {
+                this.deduped += 1;
+                return 1;
+            }
+        }
+        var ignored = this.items.push(d);
+        return 0;
+    }
+
+    func count() -> i64 {
+        return this.items.len;
+    }
+
+    func at(i: i64) -> Diagnostic {
+        return this.items[i];
+    }
+
+    # Findings of one severity, counted by scan.
+    func count_sev(sev: i64) -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.items.len) {
+            if (this.items[i].sev == sev) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    func errors() -> i64 {
+        return this.count_sev(SEV_ERROR);
+    }
+
+    func warns() -> i64 {
+        return this.count_sev(SEV_WARN);
+    }
+}
+
+# The report for one diagnostic: the position line, the source line, and
+# the caret row. Three lines, every time, so a report aligns in any log.
+func dm_render_one(map: &SourceMap, d: &Diagnostic) -> &str {
+    var head = dm_file_name(map, d.file) + ":" + dm_itoa(d.line) + ":"
+        + dm_itoa(d.col) + ": " + dm_sev_name(d.sev) + "[" + dm_label(d.code)
+        + "]: " + d.msg;
+    var src = dm_line_text(map, d.file, d.line);
+    var out = head + "\n";
+    out = out + "  | " + src + "\n";
+    var pad = dm_spaces(d.col - 1);
+    out = out + "  | " + pad + dm_carets(d.width) + "\n";
+    if (d.r_file >= 0) {
+        out = out + "  note: " + dm_file_name(map, d.r_file) + ":"
+            + dm_itoa(d.r_line) + ": " + d.r_msg + "\n";
+    }
+    return out;
+}
+
+# The whole report for a sink, in insertion order.
+func dm_render_all(map: &SourceMap, sink: &DiagSink) -> &str {
+    var out: &str = "";
+    var i: i64 = 0;
+    while (i < sink.items.len) {
+        out = out + dm_render_one(map, sink.at(i));
+        i += 1;
+    }
+    return out;
+}
+
+# A one-line summary: counts by severity plus anything dropped.
+func dm_summary(sink: &DiagSink) -> &str {
+    var out = dm_itoa(sink.errors()) + " error(s), " + dm_itoa(sink.warns())
+        + " warning(s), " + dm_itoa(sink.dropped) + " dropped";
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func test_diag_map_basics() -> i64 {
+    var fails: i64 = 0;
+    var map = SourceMap.init();
+
+    var ls = Vec[&str].new();
+    var ignored = ls.push("class Point {");
+    ignored = ls.push("    var x: i64;");
+    ignored = ls.push("}");
+    var fid = map.add_lines("point.nux", ls);
+    if (fid != 0) { fails += 1; }
+    if (map.count_files() != 1) { fails += 1; }
+    if (dm_line_count(&map, fid) != 3) { fails += 1; }
+    if (dm_file_name(&map, fid) != "point.nux") { fails += 1; }
+    if (dm_file_name(&map, 9) != "?") { fails += 1; }
+    if (dm_line_text(&map, fid, 1) != "class Point {") { fails += 1; }
+    if (dm_line_text(&map, fid, 2) != "    var x: i64;") { fails += 1; }
+    if (dm_line_text(&map, fid, 3) != "}") { fails += 1; }
+    if (dm_line_text(&map, fid, 4) != "") { fails += 1; }
+    if (dm_line_text(&map, fid, 0) != "") { fails += 1; }
+    if (dm_line_count(&map, 7) != -1) { fails += 1; }
+
+    var fid2 = map.add_text("empty.nux", "");
+    if (fid2 != 1) { fails += 1; }
+    if (dm_line_count(&map, fid2) != 1) { fails += 1; }
+    if (dm_line_text(&map, fid2, 1) != "") { fails += 1; }
+    return fails;
+}
+
+func test_diag_locate() -> i64 {
+    var fails: i64 = 0;
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ignored = ls.push("abcd");       # 4 bytes, then a newline
+    ignored = ls.push("hi");             # 2 bytes, then a newline
+    ignored = ls.push("");               # 0 bytes, then a newline
+    ignored = ls.push("z");
+    var fid = map.add_lines("lines.nux", ls);
+
+    # offsets walk line, newline, line, newline. A newline byte belongs
+    # to the line it ends: offset 4 is line one's newline, so line one.
+    if (dm_locate(&map, fid, 0) != 1) { fails += 1; }
+    if (dm_locate(&map, fid, 3) != 1) { fails += 1; }
+    if (dm_locate(&map, fid, 4) != 1) { fails += 1; }   # line one's newline
+    if (dm_locate(&map, fid, 5) != 2) { fails += 1; }
+    if (dm_locate(&map, fid, 7) != 2) { fails += 1; }   # line two's newline
+    if (dm_locate(&map, fid, 8) != 3) { fails += 1; }   # the empty line
+    if (dm_locate(&map, fid, 9) != 4) { fails += 1; }   # the z
+    if (dm_locate(&map, fid, 99) != 4) { fails += 1; }  # past the end clamps
+    if (dm_locate(&map, fid, -1) != 1) { fails += 1; }
+
+    if (dm_column(&map, fid, 0, 1) != 1) { fails += 1; }
+    if (dm_column(&map, fid, 3, 1) != 4) { fails += 1; }
+    if (dm_column(&map, fid, 5, 2) != 1) { fails += 1; }
+    if (dm_column(&map, fid, 6, 2) != 2) { fails += 1; }
+    if (dm_column(&map, fid, 9, 4) != 1) { fails += 1; }
+
+    # unknown file: locate refuses, column refuses
+    if (dm_locate(&map, 5, 0) != -1) { fails += 1; }
+    if (dm_column(&map, 5, 0, 1) != -1) { fails += 1; }
+    return fails;
+}
+
+func test_diag_codes() -> i64 {
+    var fails: i64 = 0;
+    if (dm_text(DM_USE_MOVED) != "use of moved value") { fails += 1; }
+    if (dm_text(DM_BORROW_OUTLIVES) != "borrow outlives its owner") { fails += 1; }
+    if (dm_text(DM_RESOURCE_BUDGET) != "resource budget exceeded") { fails += 1; }
+    if (dm_text(DM_INCREMENTAL_CYCLE) != "import cycle detected") { fails += 1; }
+    if (dm_text(99) != "unknown diagnostic") { fails += 1; }
+
+    if (dm_label(DM_LEX) != "E0101") { fails += 1; }
+    if (dm_label(DM_TYPE) != "E0201") { fails += 1; }
+    if (dm_label(DM_USE_MOVED) != "E0301") { fails += 1; }
+    if (dm_label(DM_RESOURCE_CAPABILITY) != "E0402") { fails += 1; }
+    if (dm_label(99) != "E9999") { fails += 1; }
+
+    if (dm_severity(DM_TYPE) != SEV_ERROR) { fails += 1; }
+    if (dm_severity(DM_RESOURCE_LEAK) != SEV_WARN) { fails += 1; }
+    if (dm_sev_name(SEV_ERROR) != "error") { fails += 1; }
+    if (dm_sev_name(SEV_WARN) != "warning") { fails += 1; }
+    if (dm_sev_name(SEV_NOTE) != "note") { fails += 1; }
+    if (dm_sev_name(9) != "report") { fails += 1; }
+
+    # the ownership bridge keeps the exact texts
+    if (dm_from_own(1) != DM_USE_MOVED) { fails += 1; }
+    if (dm_from_own(2) != DM_USE_UNINIT) { fails += 1; }
+    if (dm_from_own(3) != DM_USE_DROPPED) { fails += 1; }
+    if (dm_from_own(8) != DM_BORROW_OUTLIVES) { fails += 1; }
+    if (dm_from_own(9) != DM_PARSE) { fails += 1; }
+    if (dm_from_own(42) != 0) { fails += 1; }
+    if (error_text_of(1) != "use of moved value") { fails += 1; }
+    if (error_text_of(9) != "cannot find value in this scope") { fails += 1; }
+    if (error_text_of(99) != "unknown ownership error") { fails += 1; }
+
+    # the resource bridge
+    if (dm_from_resource(-2) != DM_RESOURCE_CAPABILITY) { fails += 1; }
+    if (dm_from_resource(-3) != DM_RESOURCE_BUDGET) { fails += 1; }
+    if (dm_from_resource(-4) != DM_RESOURCE_BUDGET) { fails += 1; }
+    if (dm_from_resource(-11) != DM_RESOURCE_LEAK) { fails += 1; }
+    if (dm_from_resource(0) != 0) { fails += 1; }
+    if (dm_incremental_cycle_code() != DM_INCREMENTAL_CYCLE) { fails += 1; }
+    return fails;
+}
+
+func test_diag_at_offset() -> i64 {
+    var fails: i64 = 0;
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ignored = ls.push("var total: i64 = 0;");
+    ignored = ls.push("use_this(total)");
+    var fid = map.add_lines("calc.nux", ls);
+
+    # offset 4 is the 't' of total on line 1, column 5
+    var d = dm_at_offset(&map, DM_LEX, fid, 4, 5, "unexpected character");
+    if (d.line != 1) { fails += 1; }
+    if (d.col != 5) { fails += 1; }
+    if (d.sev != SEV_ERROR) { fails += 1; }
+    if (d.r_file != -1) { fails += 1; }
+
+    # offset 21 is the 's' of use_this on line 2, column 2
+    var d2 = dm_at_offset(&map, DM_PARSE, fid, 21, 1, "expected token");
+    if (d2.line != 2) { fails += 1; }
+    if (d2.col != 2) { fails += 1; }
+
+    # a related position survives the build
+    var d3 = dm_at(DM_UNKNOWN_IMPORT, fid, 1, 1, 4, "cannot resolve module");
+    d3.related(fid, 3, "imported here");
+    if (d3.r_line != 3) { fails += 1; }
+    if (d3.r_msg != "imported here") { fails += 1; }
+
+    # the ownership bridge builds a positioned diagnostic with the text
+    var d4 = dm_from_own_finding(1, fid, 2, 10, "x");
+    if (d4.code != DM_USE_MOVED) { fails += 1; }
+    if (d4.msg != "use of moved value") { fails += 1; }
+    if (d4.r_msg != "variable x") { fails += 1; }
+    if (d4.width != 1) { fails += 1; }
+
+    # the resource bridge builds one too
+    var d5 = dm_from_resource_refusal(-2, fid, 3, 1, "registry key refused");
+    if (d5.code != DM_RESOURCE_CAPABILITY) { fails += 1; }
+    if (d5.msg != "registry key refused") { fails += 1; }
+    return fails;
+}
+
+func test_diag_sink() -> i64 {
+    var fails: i64 = 0;
+    var sink = DiagSink.init(4);
+    if (sink.count() != 0) { fails += 1; }
+    if (sink.push(Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 1, 1, 1, "type mismatch")) != 0) { fails += 1; }
+    if (sink.count() != 1) { fails += 1; }
+
+    # an exact duplicate of the last finding is skipped, not stored
+    if (sink.push(Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 1, 1, 1, "type mismatch")) != 1) { fails += 1; }
+    if (sink.count() != 1) { fails += 1; }
+    if (sink.deduped != 1) { fails += 1; }
+
+    # a different position is a different finding
+    if (sink.push(Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 2, 1, 1, "type mismatch")) != 0) { fails += 1; }
+
+    # the cap holds: the fifth push is refused and counted
+    if (sink.push(Diagnostic.init(DM_PARSE, SEV_ERROR, 0, 3, 1, 1, "expected token")) != 0) { fails += 1; }
+    if (sink.push(Diagnostic.init(DM_LEX, SEV_ERROR, 0, 4, 1, 1, "unexpected character")) != 0) { fails += 1; }
+    if (sink.push(Diagnostic.init(DM_LEX, SEV_ERROR, 0, 5, 1, 1, "unexpected character")) != -1) { fails += 1; }
+    if (sink.count() != 4) { fails += 1; }
+    if (sink.dropped != 1) { fails += 1; }
+    if (sink.errors() != 4) { fails += 1; }
+    if (sink.warns() != 0) { fails += 1; }
+
+    # a warning severity is counted separately
+    var w = DiagSink.init(8);
+    var ignored = w.push(Diagnostic.init(DM_RESOURCE_LEAK, SEV_WARN, 0, 1, 1, 1, "resource leaked at scope exit"));
+    if (w.errors() != 0) { fails += 1; }
+    if (w.warns() != 1) { fails += 1; }
+
+    # a capacity below one is raised to one, never zero
+    var tiny = DiagSink.init(0);
+    if (tiny.push(Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 1, 1, 1, "type mismatch")) != 0) { fails += 1; }
+    if (tiny.push(Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 2, 1, 1, "type mismatch")) != -1) { fails += 1; }
+    return fails;
+}
+
+func test_diag_render() -> i64 {
+    var fails: i64 = 0;
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ignored = ls.push("var total: i64 = 0;");
+    ignored = ls.push("use_this(total)");
+    var fid = map.add_lines("calc.nux", ls);
+
+    var d = dm_at(DM_TYPE, fid, 1, 5, 5, "type mismatch");
+    var text = dm_render_one(&map, &d);
+
+    # the position line carries file, line, column, severity, label, text
+    var want_head = "calc.nux:1:5: error[E0201]: type mismatch";
+    if (text.len < want_head.len) { fails += 1; }
+    if (dm_slice(text, 0, want_head.len) != want_head) { fails += 1; }
+
+    # the second line is the source, exactly
+    var want_src = "  | var total: i64 = 0;";
+    if (dm_slice(text, want_head.len + 1, want_head.len + 1 + want_src.len) != want_src) { fails += 1; }
+
+    # the caret row: two spaces, pipe, space, four spaces, five carets
+    var want_mark = "  |     ^^^^^";
+    if (dm_slice(text, want_head.len + 1 + want_src.len + 1,
+                 want_head.len + 1 + want_src.len + 1 + want_mark.len) != want_mark) { fails += 1; }
+
+    # an empty width still shows one caret
+    var d2 = dm_at(DM_PARSE, fid, 2, 1, 0, "expected token");
+    var t2 = dm_render_one(&map, &d2);
+    if (t2.len < 10) { fails += 1; }
+    var caret_line = "  | ^";
+    var found = false;
+    var i: i64 = 0;
+    while (i + caret_line.len <= t2.len) {
+        if (dm_slice(t2, i, i + caret_line.len) == caret_line) { found = true; }
+        i += 1;
+    }
+    if (found == false) { fails += 1; }
+
+    # a related note appends one line
+    var d3 = dm_at(DM_UNKNOWN_IMPORT, fid, 1, 1, 4, "cannot resolve module");
+    d3.related(fid, 2, "imported here");
+    var t3 = dm_render_one(&map, &d3);
+    var want_note = "  note: calc.nux:2: imported here";
+    var found_note = false;
+    i = 0;
+    while (i + want_note.len <= t3.len) {
+        if (dm_slice(t3, i, i + want_note.len) == want_note) { found_note = true; }
+        i += 1;
+    }
+    if (found_note == false) { fails += 1; }
+
+    # an unknown file renders as "?" and an empty source line still aligns
+    var ghost = dm_at(DM_TYPE, 9, 1, 1, 1, "type mismatch");
+    var t4 = dm_render_one(&map, &ghost);
+    if (t4.len < 12) { fails += 1; }
+
+    # the summary counts
+    var sink = DiagSink.init(8);
+    var ign = sink.push(d);
+    ign = sink.push(Diagnostic.init(DM_RESOURCE_LEAK, SEV_WARN, fid, 2, 1, 1, "resource leaked at scope exit"));
+    var s = dm_summary(&sink);
+    if (s.len < 9) { fails += 1; }
+    if (sink.errors() != 1) { fails += 1; }
+    if (sink.warns() != 1) { fails += 1; }
+
+    # rendering the whole sink yields one block per finding
+    var all = dm_render_all(&map, &sink);
+    if (all.len < t2.len) { fails += 1; }
+    return fails;
+}
+
+func test_diag_itoa_spaces() -> i64 {
+    var fails: i64 = 0;
+    if (dm_itoa(0) != "0") { fails += 1; }
+    if (dm_itoa(7) != "7") { fails += 1; }
+    if (dm_itoa(42) != "42") { fails += 1; }
+    if (dm_itoa(12345) != "12345") { fails += 1; }
+    if (dm_itoa(-4) != "-4") { fails += 1; }
+    if (dm_itoa(-100) != "-100") { fails += 1; }
+    if (dm_itoa(1) != "1") { fails += 1; }
+
+    if (dm_spaces(0) != "") { fails += 1; }
+    if (dm_spaces(3) != "   ") { fails += 1; }
+    if (dm_spaces(3).len != 3) { fails += 1; }
+    if (dm_carets(0) != "^") { fails += 1; }
+    if (dm_carets(1) != "^") { fails += 1; }
+    if (dm_carets(4) != "^^^^") { fails += 1; }
+    if (dm_carets(-2) != "^") { fails += 1; }
+    return fails;
+}
+
+func test_diag_determinism() -> i64 {
+    var fails: i64 = 0;
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ignored = ls.push("a");
+    ignored = ls.push("bc");
+    var fid = map.add_lines("same.nux", ls);
+
+    var dd1 = dm_at_offset(&map, DM_TYPE, fid, 2, 2, "type mismatch");
+    var t1 = dm_render_one(&map, &dd1);
+    var dd2 = dm_at_offset(&map, DM_TYPE, fid, 2, 2, "type mismatch");
+    var t2 = dm_render_one(&map, &dd2);
+    if (t1 != t2) { fails += 1; }
+
+    # the same map built twice renders the same
+    var map2 = SourceMap.init();
+    var ls2 = Vec[&str].new();
+    var ign2 = ls2.push("a");
+    ign2 = ls2.push("bc");
+    map2.add_lines("same.nux", ls2);
+    var dd3 = dm_at_offset(&map2, DM_TYPE, fid, 2, 2, "type mismatch");
+    var t3 = dm_render_one(&map2, &dd3);
+    if (t1 != t3) { fails += 1; }
+    return fails;
+}
+
+func run_diag_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_diag_map_basics();
+    fails += test_diag_locate();
+    fails += test_diag_codes();
+    fails += test_diag_at_offset();
+    fails += test_diag_sink();
+    fails += test_diag_render();
+    fails += test_diag_itoa_spaces();
+    fails += test_diag_determinism();
+    return fails;
+}

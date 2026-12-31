@@ -40,8 +40,11 @@ Every importable module in `lib/`, grouped by category. Import paths map to file
 | `lang.eval` | tree-walking evaluator for the expression core: checked arithmetic, short-circuit logic, user functions with bounded recursion |
 | `lang.optimize` | O2 passes: algebraic identities, strength reduction, copy propagation, branch threading |
 | `lang.own` | the ownership and borrow checker as a library: init/copy/move/use/borrow/drop over scoped variables, counted shared borrows, exclusive mutable borrows, nine exact error strings |
+| `lang.diag` | error mapping: source maps, positioned diagnostics with codes and severities, a fixed-capacity deduplicating sink, caret reports, and bridges that turn `lang.own` findings and resource refusals into uniform messages |
 | `lang.engine` | IR virtual machine with checked arithmetic and step budgets |
 | `lang.wasm`, `lang.target`, `lang.disasm`, `lang.compact` | backends: wasm32 encoder, multi-target tables, disassembler, 5-byte bytecode |
+| `lang.depgraph` | the module dependency graph as a library: content hashes, import edges, topological order, cycle detection, and a recheck plan whose change set touches only the connected modules |
+| `lang.derive` | deriving from a schema: field-wise equality, show text, JSON with verbatim-escape quoting, FNV-1a fingerprints, and an emitter that writes paste-ready source |
 | `lang.driver`, `lang.runtime`, `lang.measure` | nuxc pipeline, runtime profiles, resource accounting |
 | `lang.fmt`, `lang.lint`, `lang.repl` | formatter, linter, REPL driver |
 
@@ -92,6 +95,12 @@ machine without a kernel or FFI in the loop.
 | `os.other` | kqueue queues, rc.d services, WASI preopens with ENOTCAPABLE refusals, interrupt vector tables with deterministic fire order, MMIO block maps, the generic OS handle table |
 | `std.scaffold` | the front door: blueprints that validate resources against targets, compose the per-kind library stack, and emit the manifest and file tree |
 
+## gfx — graphics
+
+| Module | Contents |
+| --- | --- |
+| `gfx.canvas` | a fixed-size framebuffer over a 16-color palette: Bresenham lines, midpoint circles, rectangle fill and stroke, a 3x5 font over printable ASCII, sprite blits clipped at both edges, and three printable renders — ASCII art, P1 bitmap, P3 decimal RGB — plus a change ring that records only the cells that moved |
+
 ## Other categories
 
 | Category | Modules |
@@ -106,14 +115,14 @@ machine without a kernel or FFI in the loop.
 | `synapse` | nn, tensor, autograd, optim, gpu |
 | `nova` | realtime |
 | `nuxstd` | bare-metal stdlib variants (bare, core, tiny) |
-| `verify` | properties, model (bounded explicit-state model checking with shortest counterexample paths) |
+| `verify` | properties, model (bounded explicit-state model checking with shortest counterexample paths), resources (ledger with per-kind budgets, a global ceiling, owner-only release, leak audits with site lines, and the platform capability gate) |
 | `tools` | docs |
 
 ## Benchmarks
 
 Micro-benchmarks for the capability modules live in `benchmarks/`:
 `bench_tape.nux`, `bench_tasks.nux`, `bench_model.nux`, `bench_own.nux`,
-`bench_os.nux`.
+`bench_os.nux`, `bench_gfx.nux`.
 Each is deterministic (Lehmer RNG workload, fixed seed) and reports ticks
 from the CPU timestamp counter; `benchmarks/README.md` is the ledger where
 recorded runs are committed with their machine. How the language's

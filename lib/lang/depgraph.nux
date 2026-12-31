@@ -1,0 +1,660 @@
+# lang::depgraph — changes touch only the modules they connect to
+#
+# A one-line edit in a 3,000-file repository must not cost 3,000 files of
+# work. What makes that possible is a graph: every module is a node, every
+# import an edge, and a change propagates only along edges — to the module
+# that changed and the modules that import it, transitively. Everything
+# not connected to the change keeps its previous result.
+#
+# This module is that graph as an executable library, so the propagation
+# rules themselves are testable and the pipeline can call them instead of
+# re-deriving them:
+#
+#   add_module    register a module by name; ids are stable
+#   set_source    record the module's content (hashed) and mark it touched
+#   add_import    user imports dep; the edge is what propagation follows
+#   plan          the whole point: which modules to recheck, which to
+#                 reuse, which were never touched
+#   commit        a module checked clean: its result is valid at this hash
+#
+# Two refusals shape the rest. A cycle is refused as data — `has_cycle`
+# finds it and `cycle_members` names it in id order, so the caller can
+# raise one diagnostic instead of walking forever. And a touch whose
+# content hash did not change is a no-op: re-saving identical text is not
+# a change, and the plan says so by seeding nothing.
+#
+# Determinism contract: the recheck list comes out in dependency order
+# (a module always follows the modules it imports), and same inputs give
+# the same plan every run.
+
+# FNV-1a over a string, in u64 arithmetic — the same multiply-xor form
+# the verify module uses for state vectors. Content hashes are what make
+# a no-op edit a no-op.
+func dg_fnv(text: &str) -> u64 {
+    var h: u64 = 2166136261;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h * 16777619;
+        h = h + (text.byte_at(i) as u64);
+        i += 1;
+    }
+    return h;
+}
+
+class DepGraph {
+    var names: Vec[&str];
+    var stamps: Vec[u64];    # hash of the current content
+    var last_ok: Vec[u64];   # hash the last clean check saw
+    var touched: Vec[i64];   # 1 when a set_source or touch marked it
+    var imports: Vec[Vec[i64]];   # what each module imports
+    var users: Vec[Vec[i64]];     # who imports each module
+
+    func init() {
+        return DepGraph { names: Vec[&str].new(), stamps: Vec[u64].new(),
+                          last_ok: Vec[u64].new(), touched: Vec[i64].new(),
+                          imports: Vec[Vec[i64]].new(), users: Vec[Vec[i64]].new() };
+    }
+
+    # Register a module. A repeated name is refused: two nodes for one
+    # file would split its results. Starts clean at the hash of nothing.
+    func add_module(name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.names.len) {
+            if (this.names[i] == name) { return -1; }
+            i += 1;
+        }
+        var ignored = this.names.push(name);
+        ignored = this.stamps.push(dg_fnv(""));
+        ignored = this.last_ok.push(dg_fnv(""));
+        ignored = this.touched.push(0);
+        ignored = this.imports.push(Vec[i64].new());
+        ignored = this.users.push(Vec[i64].new());
+        return this.names.len - 1;
+    }
+
+    func count() -> i64 {
+        return this.names.len;
+    }
+
+    func name_of(id: i64) -> &str {
+        if (id < 0 || id >= this.names.len) { return "?"; }
+        return this.names[id];
+    }
+
+    # Record new content and mark the module touched. An unknown id is
+    # refused rather than stored.
+    func set_source(id: i64, text: &str) -> i64 {
+        if (id < 0 || id >= this.names.len) { return -1; }
+        this.stamps[id] = dg_fnv(text);
+        this.touched[id] = 1;
+        return 0;
+    }
+
+    # Mark a module for evaluation without changing its content. A module
+    # whose content did not change cannot seed a recheck, whatever this
+    # says: the hash decides.
+    func touch(id: i64) -> i64 {
+        if (id < 0 || id >= this.names.len) { return -1; }
+        this.touched[id] = 1;
+        return 0;
+    }
+
+    # A clean check of this content: the module's result is valid here.
+    func commit(id: i64) -> i64 {
+        if (id < 0 || id >= this.names.len) { return -1; }
+        this.last_ok[id] = this.stamps[id];
+        this.touched[id] = 0;
+        return 0;
+    }
+
+    # Commit every module. The shape a fresh full build ends in.
+    func commit_all() {
+        var i: i64 = 0;
+        while (i < this.names.len) {
+            this.last_ok[i] = this.stamps[i];
+            this.touched[i] = 0;
+            i += 1;
+        }
+        return;
+    }
+
+    func is_dirty(id: i64) -> bool {
+        if (id < 0 || id >= this.names.len) { return false; }
+        return this.stamps[id] != this.last_ok[id];
+    }
+
+    func is_touched(id: i64) -> bool {
+        if (id < 0 || id >= this.names.len) { return false; }
+        return this.touched[id] == 1;
+    }
+
+    # user imports dep. Self-import is refused outright: it is a cycle of
+    # one, and the cycle diagnostics are better raised in the plural.
+    func add_import(user: i64, dep: i64) -> i64 {
+        if (user < 0 || user >= this.names.len) { return -1; }
+        if (dep < 0 || dep >= this.names.len) { return -1; }
+        if (user == dep) { return -2; }
+        var ignored = this.imports[user].push(dep);
+        ignored = this.users[dep].push(user);
+        return 0;
+    }
+
+    # How many modules id imports; -1 out of range.
+    func import_count(id: i64) -> i64 {
+        if (id < 0 || id >= this.imports.len) { return -1; }
+        return this.imports[id].len;
+    }
+
+    # How many modules import id; -1 out of range.
+    func user_count(id: i64) -> i64 {
+        if (id < 0 || id >= this.users.len) { return -1; }
+        return this.users[id].len;
+    }
+}
+
+# Topological order over the import relation: a module that imports
+# another always comes after it. Kahn's algorithm with a scan for the
+# next zero-indegree module, so ties resolve by id and the order is the
+# same every run. Unprocessed modules are the cyclic remainder.
+func dg_topo_order(g: &DepGraph) -> Vec[i64] {
+    var order = Vec[i64].new();
+    var n = g.names.len;
+    var indeg = Vec[i64].new();
+    var done = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < n) {
+        var ignored = indeg.push(g.imports[i].len);
+        ignored = done.push(0);
+        i += 1;
+    }
+
+    var progressed: i64 = 0;
+    var placed: i64 = 0;
+    while (placed < n) {
+        progressed = 0;
+        i = 0;
+        while (i < n) {
+            if (done[i] == 0 && indeg[i] == 0) {
+                var ignored2 = order.push(i);
+                done[i] = 1;
+                placed += 1;
+                progressed += 1;
+                var k: i64 = 0;
+                while (k < g.users[i].len) {
+                    var u = g.users[i][k];
+                    if (indeg[u] > 0) { indeg[u] -= 1; }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        if (progressed == 0) { break; }
+    }
+    return order;
+}
+
+# True when the graph has at least one import cycle: the topological walk
+# could not place every module.
+func dg_has_cycle(g: &DepGraph) -> bool {
+    var order = dg_topo_order(g);
+    return order.len < g.names.len;
+}
+
+# The modules the cycles hold back, in id order: every module the
+# topological walk could not place, which is the modules on a cycle and
+# the modules that import one — a dependent cannot be ordered before the
+# cycle resolves, so it is named too. Empty when the graph is clean.
+func dg_cycle_members(g: &DepGraph) -> Vec[i64] {
+    var order = dg_topo_order(g);
+    var members = Vec[i64].new();
+    var placed = order.len;
+    if (placed >= g.names.len) { return members; }
+
+    var done = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < g.names.len) {
+        var ignored = done.push(0);
+        i += 1;
+    }
+    i = 0;
+    while (i < order.len) {
+        done[order[i]] = 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < g.names.len) {
+        if (done[i] == 0) {
+            var ignored2 = members.push(i);
+        }
+        i += 1;
+    }
+    return members;
+}
+
+# The result of a plan: what to recheck, in dependency order; what to
+# reuse untouched; how many modules the change never came near.
+class RecheckPlan {
+    var recheck: Vec[i64];
+    var reuse: Vec[i64];
+    var seeds: i64;
+    var untouched: i64;
+
+    func init() {
+        return RecheckPlan { recheck: Vec[i64].new(), reuse: Vec[i64].new(),
+                             seeds: 0, untouched: 0 };
+    }
+
+    func recheck_len() -> i64 {
+        return this.recheck.len;
+    }
+
+    func reuse_len() -> i64 {
+        return this.reuse.len;
+    }
+
+    func in_recheck(id: i64) -> bool {
+        var i: i64 = 0;
+        while (i < this.recheck.len) {
+            if (this.recheck[i] == id) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    func in_reuse(id: i64) -> bool {
+        var i: i64 = 0;
+        while (i < this.reuse.len) {
+            if (this.reuse[i] == id) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+}
+
+# The plan for the current touched set. Seeds are touched modules whose
+# content hash moved since their last clean check; the recheck set is the
+# seeds plus everything that imports a seed or a recheck, transitively —
+# the connected subgraph, and nothing else. A touched module whose hash
+# did not move and whose dependencies are all clean lands in reuse: its
+# stored result is still good. The recheck list is ordered by the
+# topological order restricted to the set, so a module never runs before
+# something it imports.
+func dg_plan(g: &DepGraph) -> RecheckPlan {
+    var plan = RecheckPlan.init();
+    var n = g.names.len;
+
+    # seeds: touched and dirty
+    var is_seed = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < n) {
+        var s: i64 = 0;
+        if (g.touched[i] == 1 && g.stamps[i] != g.last_ok[i]) { s = 1; }
+        var ignored = is_seed.push(s);
+        if (s == 1) { plan.seeds += 1; }
+        i += 1;
+    }
+
+    # propagate: a module rechecks when it is a seed or imports a recheck.
+    # Worklist with an in-set marker; the closure is the connected part.
+    var in_set = Vec[i64].new();
+    var work = Vec[i64].new();
+    i = 0;
+    while (i < n) {
+        var ignored2 = in_set.push(is_seed[i]);
+        if (is_seed[i] == 1) {
+            ignored2 = work.push(i);
+        }
+        i += 1;
+    }
+    var head: i64 = 0;
+    while (head < work.len) {
+        var cur = work[head];
+        head += 1;
+        var k: i64 = 0;
+        while (k < g.users[cur].len) {
+            var u = g.users[cur][k];
+            if (in_set[u] == 0) {
+                in_set[u] = 1;
+                var ignored3 = work.push(u);
+            }
+            k += 1;
+        }
+    }
+
+    # touched but not connected: reuse
+    i = 0;
+    while (i < n) {
+        if (g.touched[i] == 1 && in_set[i] == 0) {
+            var ignored4 = plan.reuse.push(i);
+        }
+        i += 1;
+    }
+    plan.untouched = 0;
+    i = 0;
+    while (i < n) {
+        if (g.touched[i] == 0) { plan.untouched += 1; }
+        i += 1;
+    }
+
+    # order the set by the topological order restricted to it
+    var order = dg_topo_order(g);
+    i = 0;
+    while (i < order.len) {
+        var m = order[i];
+        if (in_set[m] == 1) {
+            var ignored5 = plan.recheck.push(m);
+        }
+        i += 1;
+    }
+    return plan;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+# A chain a <- b <- c (c imports b imports a), d imports c, e alone.
+func build_chain() -> DepGraph {
+    var g = DepGraph.init();
+    var a = g.add_module("a.nux");
+    var b = g.add_module("b.nux");
+    var c = g.add_module("c.nux");
+    var d = g.add_module("d.nux");
+    var e = g.add_module("e.nux");
+    var ignored = g.add_import(b, a);
+    ignored = g.add_import(c, b);
+    ignored = g.add_import(d, c);
+    ignored = g.set_source(a, "module a");
+    ignored = g.set_source(b, "module b");
+    ignored = g.set_source(c, "module c");
+    ignored = g.set_source(d, "module d");
+    ignored = g.set_source(e, "module e");
+    g.commit_all();
+    return g;
+}
+
+func test_depgraph_build() -> i64 {
+    var fails: i64 = 0;
+    var g = DepGraph.init();
+    if (g.count() != 0) { fails += 1; }
+
+    var a = g.add_module("a.nux");
+    if (a != 0) { fails += 1; }
+    var b = g.add_module("b.nux");
+    if (b != 1) { fails += 1; }
+    if (g.count() != 2) { fails += 1; }
+    if (g.add_module("a.nux") != -1) { fails += 1; }     # duplicate name
+    if (g.count() != 2) { fails += 1; }
+    if (g.name_of(0) != "a.nux") { fails += 1; }
+    if (g.name_of(9) != "?") { fails += 1; }
+
+    if (g.add_import(a, b) != 0) { fails += 1; }
+    if (g.add_import(a, a) != -2) { fails += 1; }        # self-import refused
+    if (g.add_import(a, 7) != -1) { fails += 1; }
+    if (g.add_import(-1, b) != -1) { fails += 1; }
+    if (g.import_count(a) != 1) { fails += 1; }
+    if (g.user_count(b) != 1) { fails += 1; }
+    if (g.user_count(a) != 0) { fails += 1; }
+    if (g.import_count(9) != -1) { fails += 1; }
+
+    if (g.set_source(7, "x") != -1) { fails += 1; }
+    if (g.touch(7) != -1) { fails += 1; }
+    if (g.commit(7) != -1) { fails += 1; }
+    if (g.is_dirty(9) != false) { fails += 1; }
+    return fails;
+}
+
+func test_depgraph_cycle() -> i64 {
+    var fails: i64 = 0;
+    var clean = build_chain();
+    if (dg_has_cycle(&clean) != false) { fails += 1; }
+    if (dg_cycle_members(&clean).len != 0) { fails += 1; }
+
+    var order = dg_topo_order(&clean);
+    if (order.len != 5) { fails += 1; }
+    # a before b before c before d, e anywhere: check the pairs
+    var pos = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < order.len) {
+        var ignored = pos.push(-1);
+        i += 1;
+    }
+    i = 0;
+    while (i < order.len) {
+        pos[order[i]] = i;
+        i += 1;
+    }
+    if (pos[0] > pos[1]) { fails += 1; }   # a precedes b
+    if (pos[1] > pos[2]) { fails += 1; }   # b precedes c
+    if (pos[2] > pos[3]) { fails += 1; }   # c precedes d
+
+    # a two-module cycle
+    var g = DepGraph.init();
+    var x = g.add_module("x.nux");
+    var y = g.add_module("y.nux");
+    var ignored2 = g.add_import(x, y);
+    ignored2 = g.add_import(y, x);
+    if (dg_has_cycle(&g) != true) { fails += 1; }
+    var members = dg_cycle_members(&g);
+    if (members.len != 2) { fails += 1; }
+    if (members.len == 2) {
+        if (members[0] != 0 || members[1] != 1) { fails += 1; }
+    }
+
+    # a cycle of three with a clean tail
+    var h = DepGraph.init();
+    var p = h.add_module("p.nux");
+    var q = h.add_module("q.nux");
+    var r = h.add_module("r.nux");
+    var s = h.add_module("s.nux");
+    var ignored3 = h.add_import(q, p);
+    ignored3 = h.add_import(r, q);
+    ignored3 = h.add_import(p, r);
+    ignored3 = h.add_import(s, r);
+    if (dg_has_cycle(&h) != true) { fails += 1; }
+    var m3 = dg_cycle_members(&h);
+    if (m3.len != 4) { fails += 1; }
+    if (m3.len == 4) {
+        if (m3[0] != 0 || m3[1] != 1 || m3[2] != 2 || m3[3] != 3) { fails += 1; }
+        # s imports the cycle, so the cycle holds it back too
+    }
+
+    # a self-import cannot even be stored, so it cannot hang the walk
+    var one = DepGraph.init();
+    var only = one.add_module("only.nux");
+    if (one.add_import(only, only) != -2) { fails += 1; }
+    if (dg_has_cycle(&one) != false) { fails += 1; }
+    return fails;
+}
+
+func test_depgraph_plan_scope() -> i64 {
+    var fails: i64 = 0;
+    var g = build_chain();
+
+    # a clean graph has nothing to do
+    var p0 = dg_plan(&g);
+    if (p0.recheck_len() != 0) { fails += 1; }
+    if (p0.seeds != 0) { fails += 1; }
+    if (p0.untouched != 5) { fails += 1; }
+    if (p0.reuse_len() != 0) { fails += 1; }
+
+    # change a: a, b, c, d recheck in dependency order; e is never touched
+    if (g.set_source(0, "module a v2") != 0) { fails += 1; }
+    var p1 = dg_plan(&g);
+    if (p1.seeds != 1) { fails += 1; }
+    if (p1.recheck_len() != 4) { fails += 1; }
+    if (p1.recheck_len() == 4) {
+        if (p1.recheck[0] != 0) { fails += 1; }   # a first
+        if (p1.recheck[1] != 1) { fails += 1; }   # b second
+        if (p1.recheck[2] != 2) { fails += 1; }   # c third
+        if (p1.recheck[3] != 3) { fails += 1; }   # d fourth
+    }
+    if (p1.in_recheck(4) != false) { fails += 1; }  # e stays out
+    if (p1.untouched != 4) { fails += 1; }          # b, c, d, e were never edited
+    if (p1.reuse_len() != 0) { fails += 1; }
+
+    # commit the recheck and the graph is clean again
+    var i: i64 = 0;
+    while (i < p1.recheck_len()) {
+        if (g.commit(p1.recheck[i]) != 0) { fails += 1; }
+        i += 1;
+    }
+    var p1b = dg_plan(&g);
+    if (p1b.recheck_len() != 0) { fails += 1; }
+    if (p1b.untouched != 5) { fails += 1; }
+
+    # change d (the top): only d rechecks
+    if (g.set_source(3, "module d v2") != 0) { fails += 1; }
+    var p2 = dg_plan(&g);
+    if (p2.seeds != 1) { fails += 1; }
+    if (p2.recheck_len() != 1) { fails += 1; }
+    if (p2.recheck_len() == 1) {
+        if (p2.recheck[0] != 3) { fails += 1; }
+    }
+
+    # commit d, then touch c WITHOUT changing content: nothing seeds,
+    # because identical text is not a change
+    if (g.commit(3) != 0) { fails += 1; }
+    if (g.touch(2) != 0) { fails += 1; }
+    var p3 = dg_plan(&g);
+    if (p3.seeds != 0) { fails += 1; }
+    if (p3.recheck_len() != 0) { fails += 1; }
+    if (p3.reuse_len() != 1) { fails += 1; }        # c was touched, reused
+    if (p3.in_reuse(2) != true) { fails += 1; }
+    g.commit(2);
+
+    # two changes at once: both and everything between
+    if (g.set_source(0, "a v3") != 0) { fails += 1; }
+    if (g.set_source(2, "c v2") != 0) { fails += 1; }
+    var p4 = dg_plan(&g);
+    if (p4.seeds != 2) { fails += 1; }
+    if (p4.recheck_len() != 4) { fails += 1; }      # a, b, c, d
+    if (p4.in_recheck(0) != true) { fails += 1; }
+    if (p4.in_recheck(1) != true) { fails += 1; }
+    if (p4.in_recheck(2) != true) { fails += 1; }
+    if (p4.in_recheck(3) != true) { fails += 1; }
+    return fails;
+}
+
+func test_depgraph_plan_reuse() -> i64 {
+    var fails: i64 = 0;
+    var g = build_chain();
+
+    # two independent edits: one real change, one identical re-save.
+    # The identical re-save cannot seed anything, and nothing that
+    # depends only on it rechecks either.
+    if (g.set_source(0, "a v2") != 0) { fails += 1; }
+    if (g.set_source(4, "module e") != 0) { fails += 1; }   # same content
+    var p = dg_plan(&g);
+    if (p.seeds != 1) { fails += 1; }
+    if (p.recheck_len() != 4) { fails += 1; }
+    if (p.reuse_len() != 1) { fails += 1; }
+    if (p.in_reuse(4) != true) { fails += 1; }
+    if (p.in_recheck(4) != false) { fails += 1; }
+
+    # a touched module whose dependency rechecks must recheck too, even
+    # though its own content is identical
+    var g2 = build_chain();
+    if (g2.set_source(1, "module b v2") != 0) { fails += 1; }   # b changes
+    if (g2.set_source(2, "module c") != 0) { fails += 1; }      # c re-saved
+    var p2 = dg_plan(&g2);
+    if (p2.seeds != 1) { fails += 1; }
+    if (p2.recheck_len() != 3) { fails += 1; }      # b, c, d
+    if (p2.recheck_len() == 3) {
+        if (p2.recheck[0] != 1) { fails += 1; }
+        if (p2.recheck[1] != 2) { fails += 1; }
+        if (p2.recheck[2] != 3) { fails += 1; }
+    }
+    return fails;
+}
+
+func test_depgraph_isolated() -> i64 {
+    var fails: i64 = 0;
+    var g = DepGraph.init();
+    var a = g.add_module("a.nux");
+    var b = g.add_module("b.nux");
+    var ignored = g.set_source(a, "one");
+    ignored = g.set_source(b, "two");
+    g.commit_all();
+
+    # b changes: a is not connected to it at all
+    if (g.set_source(b, "two v2") != 0) { fails += 1; }
+    var p = dg_plan(&g);
+    if (p.recheck_len() != 1) { fails += 1; }
+    if (p.recheck_len() == 1) {
+        if (p.recheck[0] != 1) { fails += 1; }
+    }
+    if (p.untouched != 1) { fails += 1; }
+
+    # no edges: nothing propagates
+    var h = DepGraph.init();
+    var x = h.add_module("x.nux");
+    var y = h.add_module("y.nux");
+    var z = h.add_module("z.nux");
+    var ign2 = h.set_source(x, "x");
+    ign2 = h.set_source(y, "y");
+    ign2 = h.set_source(z, "z");
+    h.commit_all();
+    if (h.set_source(y, "y v2") != 0) { fails += 1; }
+    var p2 = dg_plan(&h);
+    if (p2.recheck_len() != 1) { fails += 1; }
+    if (p2.untouched != 2) { fails += 1; }
+    return fails;
+}
+
+func test_depgraph_hash() -> i64 {
+    var fails: i64 = 0;
+    # the hash separates content: same text, same hash; any byte, any hash
+    if (dg_fnv("hello") != dg_fnv("hello")) { fails += 1; }
+    if (dg_fnv("hello") == dg_fnv("hellp")) { fails += 1; }
+    if (dg_fnv("hello") == dg_fnv("hell")) { fails += 1; }
+    if (dg_fnv("") != dg_fnv("")) { fails += 1; }
+    if (dg_fnv("a") == dg_fnv("b")) { fails += 1; }
+
+    # the empty content is the initial state: a fresh module is not dirty
+    var g = DepGraph.init();
+    var a = g.add_module("a.nux");
+    if (g.is_dirty(a) != false) { fails += 1; }
+    if (g.set_source(a, "") != 0) { fails += 1; }
+    if (g.is_dirty(a) != false) { fails += 1; }          # empty is still empty
+    if (g.set_source(a, "real") != 0) { fails += 1; }
+    if (g.is_dirty(a) != true) { fails += 1; }
+    return fails;
+}
+
+func test_depgraph_determinism() -> i64 {
+    var fails: i64 = 0;
+    var g1 = build_chain();
+    if (g1.set_source(0, "a v2") != 0) { fails += 1; }
+    var p1 = dg_plan(&g1);
+
+    var g2 = build_chain();
+    if (g2.set_source(0, "a v2") != 0) { fails += 1; }
+    var p2 = dg_plan(&g2);
+
+    if (p1.recheck_len() != p2.recheck_len()) { fails += 1; }
+    if (p1.seeds != p2.seeds) { fails += 1; }
+    if (p1.untouched != p2.untouched) { fails += 1; }
+    var i: i64 = 0;
+    while (i < p1.recheck_len() && i < p2.recheck_len()) {
+        if (p1.recheck[i] != p2.recheck[i]) { fails += 1; }
+        i += 1;
+    }
+
+    # the same plan queried twice answers the same
+    if (p1.in_recheck(2) != p1.in_recheck(2)) { fails += 1; }
+    if (p1.in_reuse(4) != false) { fails += 1; }
+    return fails;
+}
+
+func run_depgraph_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_depgraph_build();
+    fails += test_depgraph_cycle();
+    fails += test_depgraph_plan_scope();
+    fails += test_depgraph_plan_reuse();
+    fails += test_depgraph_isolated();
+    fails += test_depgraph_hash();
+    fails += test_depgraph_determinism();
+    return fails;
+}

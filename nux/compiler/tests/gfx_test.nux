@@ -1,0 +1,321 @@
+# gfx_test.nux — the canvas: shapes, text, renders, and the change ring
+#
+# What this suite checks is that a drawn picture is what it says it is:
+#
+#   gfx::canvas  cells refuse what is outside them, shapes land on the
+#                cells their algorithms name, text renders from the font
+#                table glyph by glyph, the three renders are printable and
+#                byte-exact, blits clip at both edges, and the change ring
+#                reports the cells that moved, deduplicated per window
+#
+#   nux run nux/compiler/tests/gfx_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "gfx.canvas";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func has(text: &str, needle: &str) -> bool {
+    if (needle.len > text.len) { return false; }
+    if (needle.len == 0) { return true; }
+    var i: i64 = 0;
+    while (i + needle.len <= text.len) {
+        var matched = true;
+        var j: i64 = 0;
+        while (j < needle.len) {
+            if (text.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# ─── cells ────────────────────────────────────────────────────────
+
+func suite_cells() {
+    var cv = Canvas.init(8, 6);
+    check(cv.width() == 8 && cv.height() == 6, "cell: the canvas is its size");
+    check(cv.get(0, 0) == 0, "cell: a fresh cell is palette zero");
+    check(cv.put(2, 3, 9) == 0, "cell: a put inside bounds succeeds");
+    check(cv.get(2, 3) == 9, "cell: the put reads back");
+    check(cv.put(9, 3, 1) == -1, "cell: x past the width is refused");
+    check(cv.put(2, 7, 1) == -1, "cell: y past the height is refused");
+    check(cv.put(-1, 0, 1) == -1, "cell: a negative x is refused");
+    check(cv.put(2, 3, 16) == -2, "cell: a color past the palette is refused");
+    check(cv.put(2, 3, -1) == -2, "cell: a negative color is refused");
+    check(cv.get(9, 9) == -1, "cell: a get outside reads as -1, never a fault");
+
+    var big = Canvas.init(600, 600);
+    check(big.width() == 0, "cell: an oversized canvas is refused with an empty one");
+    var huge = Canvas.init(300, 300);
+    check(huge.width() == 0, "cell: over 65536 cells is refused");
+    var ok = Canvas.init(256, 256);
+    check(ok.width() == 256, "cell: exactly 65536 cells is allowed");
+    var zero = Canvas.init(0, 10);
+    check(zero.width() == 0, "cell: a zero width is refused");
+}
+
+# ─── shapes ────────────────────────────────────────────────────────
+
+func suite_shapes() {
+    var cv = Canvas.init(12, 12);
+    if (cv.hline(2, 6, 1, 4) != 0) { FAILED = FAILED + 1; }
+    check(cv.get(2, 1) == 4 && cv.get(6, 1) == 4, "shape: the hline lands on its endpoints");
+    check(cv.get(4, 1) == 4, "shape: the hline fills its middle");
+    check(cv.get(1, 1) == 0 && cv.get(7, 1) == 0, "shape: the hline stops at its ends");
+
+    var rev = Canvas.init(12, 12);
+    if (rev.hline(6, 2, 1, 4) != 0) { FAILED = FAILED + 1; }
+    check(cx_diff(&cv, &rev) == 0, "shape: reversed endpoints draw the same cells");
+
+    var v = Canvas.init(12, 12);
+    if (v.vline(3, 2, 5, 9) != 0) { FAILED = FAILED + 1; }
+    check(v.get(3, 2) == 9 && v.get(3, 5) == 9 && v.get(3, 4) == 9, "shape: the vline lands on its endpoints and middle");
+    check(v.get(3, 6) == 0, "shape: the vline stops at its end");
+
+    var r = Canvas.init(10, 10);
+    if (r.rect_stroke(1, 1, 5, 4, 7) != 0) { FAILED = FAILED + 1; }
+    check(r.get(1, 1) == 7 && r.get(5, 4) == 7, "shape: the rectangle outline lands on its corners");
+    check(r.get(3, 1) == 7 && r.get(1, 2) == 7, "shape: the outline covers its edges");
+    check(r.get(3, 2) == 0, "shape: the rectangle is hollow in the middle");
+    check(r.rect_stroke(0, 0, 0, 4, 1) == -1, "shape: a zero-width rectangle is refused");
+
+    var f = Canvas.init(10, 10);
+    if (f.rect_fill(2, 2, 4, 3, 5) != 0) { FAILED = FAILED + 1; }
+    check(f.get(2, 2) == 5 && f.get(5, 4) == 5 && f.get(3, 3) == 5, "shape: the fill covers its interior");
+    check(f.get(6, 2) == 0 && f.get(2, 5) == 0, "shape: the fill stops at its edges");
+    check(f.rect_fill(0, 0, -1, 3, 1) == -1, "shape: a negative fill is refused");
+
+    var d = Canvas.init(10, 10);
+    if (d.line(0, 0, 4, 4, 3) != 0) { FAILED = FAILED + 1; }
+    check(d.get(0, 0) == 3 && d.get(2, 2) == 3 && d.get(4, 4) == 3, "shape: the diagonal covers its endpoints and middle");
+    check(d.get(3, 1) == 0, "shape: the diagonal stays on the diagonal");
+
+    var clip = Canvas.init(5, 5);
+    if (clip.line(-3, -3, 8, 8, 2) != 0) { FAILED = FAILED + 1; }
+    check(clip.get(0, 0) == 2 && clip.get(4, 4) == 2, "shape: an off-canvas line clips cleanly");
+}
+
+# ─── circles ──────────────────────────────────────────────────────
+
+func suite_circles() {
+    var cv = Canvas.init(15, 15);
+    if (cv.circle_stroke(7, 7, 3, 6) != 0) { FAILED = FAILED + 1; }
+    check(cv.get(7, 4) == 6 && cv.get(7, 10) == 6, "circle: the ring lands on the vertical axis");
+    check(cv.get(4, 7) == 6 && cv.get(10, 7) == 6, "circle: the ring lands on the horizontal axis");
+    check(cv.get(7, 7) == 0, "circle: the center is not on the ring");
+
+    var count: i64 = 0;
+    var y: i64 = 0;
+    while (y < 15) {
+        var x: i64 = 0;
+        while (x < 15) {
+            if (cv.get(x, y) == 6) { count += 1; }
+            x += 1;
+        }
+        y += 1;
+    }
+    check(count == 20, "circle: a radius-3 ring draws exactly its 20 pixels");
+
+    var cv2 = Canvas.init(15, 15);
+    if (cv2.circle_fill(7, 7, 3, 5) != 0) { FAILED = FAILED + 1; }
+    check(cv2.get(7, 7) == 5, "circle: the fill covers the center");
+    check(cv2.get(7, 4) == 5 && cv2.get(10, 7) == 5, "circle: the fill covers the axis points");
+    check(cv2.get(7, 3) == 0, "circle: the fill stops at the radius");
+
+    var z = Canvas.init(5, 5);
+    if (z.circle_stroke(2, 2, 0, 1) != 0) { FAILED = FAILED + 1; }
+    check(z.get(2, 2) == 1, "circle: radius zero draws the center");
+    var n = Canvas.init(5, 5);
+    check(n.circle_stroke(2, 2, -1, 1) == -1, "circle: a negative stroke radius is refused");
+    check(n.circle_fill(2, 2, -1, 1) == -1, "circle: a negative fill radius is refused");
+    check(n.get(2, 2) == 0, "circle: the refused radius drew nothing");
+}
+
+# ─── text ──────────────────────────────────────────────────────────
+
+func suite_text() {
+    var cv = Canvas.init(20, 8);
+    check(cv.draw_text(0, 0, "A", 12) == 1, "text: one glyph draws as one");
+    check(cv.get(1, 0) == 12 && cv.get(0, 1) == 12 && cv.get(2, 1) == 12, "text: the A's peak and shoulders");
+    check(cv.get(0, 2) == 12 && cv.get(1, 2) == 12 && cv.get(2, 2) == 12, "text: the A's crossbar");
+    check(cv.get(0, 4) == 12 && cv.get(2, 4) == 12, "text: the A's legs");
+    check(cv.get(1, 1) == 0 && cv.get(1, 3) == 0, "text: the A's counter stays open");
+
+    var lower = Canvas.init(20, 8);
+    if (lower.draw_text(0, 0, "a", 12) != 1) { FAILED = FAILED + 1; }
+    check(cx_diff(&cv, &lower) == 0, "text: lowercase renders small-caps");
+
+    var one = Canvas.init(20, 8);
+    if (one.draw_text(0, 0, "1", 8) != 1) { FAILED = FAILED + 1; }
+    check(one.get(2, 0) == 8 && one.get(1, 1) == 8, "text: the 1's flag and slope");
+    check(one.get(0, 4) == 8 && one.get(2, 4) == 8, "text: the 1's serif base");
+
+    var word = Canvas.init(40, 8);
+    check(word.draw_text(0, 0, "NUX", 9) == 3, "text: three glyphs draw as three");
+    check(word.get(0, 0) == 9 && word.get(4, 0) == 9 && word.get(8, 0) == 9, "text: glyphs advance four columns");
+    check(word.get(3, 0) == 0, "text: the air between glyphs stays open");
+
+    var probe = Canvas.init(40, 8);
+    check(probe.draw_text(0, 0, "a", 1) == 1, "text: printable bytes draw");
+    var edge = Canvas.init(6, 8);
+    if (edge.draw_text(0, 0, "AB", 1) != 2) { FAILED = FAILED + 1; }
+    check(edge.get(5, 0) == 1, "text: a glyph clips at the right edge, not a fault");
+}
+
+# ─── the change ring ────────────────────────────────────────────
+
+func suite_changes() {
+    var cv = Canvas.init(8, 8);
+    check(cv.pending() == 0, "ring: a fresh canvas has nothing pending");
+    if (cv.put(1, 1, 3) != 0) { FAILED = FAILED + 1; }
+    if (cv.put(2, 2, 4) != 0) { FAILED = FAILED + 1; }
+    if (cv.put(1, 1, 5) != 0) { FAILED = FAILED + 1; }
+    check(cv.pending() == 2, "ring: two cells moved, whatever the put count");
+
+    if (cv.put(2, 2, 4) != 0) { FAILED = FAILED + 1; }
+    check(cv.pending() == 2, "ring: a same-color put records nothing");
+    check(cv.put(9, 9, 1) == -1, "ring: an out-of-bounds put is refused");
+    check(cv.pending() == 2, "ring: the refused put recorded nothing");
+
+    check(cv.flush() == 2, "ring: the flush sends exactly the pending set");
+    check(cv.pending() == 0, "ring: after the flush nothing is pending");
+    if (cv.put(1, 1, 6) != 0) { FAILED = FAILED + 1; }
+    check(cv.pending() == 1, "ring: a new window records anew");
+    check(cv.flush() == 1, "ring: the second window sends its one change");
+
+    var cv2 = Canvas.init(4, 4);
+    if (cv2.put(0, 0, 7) != 0) { FAILED = FAILED + 1; }
+    if (cv2.clear(7) != 0) { FAILED = FAILED + 1; }
+    check(cv2.pending() == 16, "ring: a clear records the cells it actually changed");
+    cv2.flush();
+    cv2.compact();
+    check(cv2.pending() == 0, "ring: compaction drops the history");
+    check(cv2.get(3, 3) == 7, "ring: compaction keeps the picture");
+}
+
+# ─── blits and diffs ──────────────────────────────────────────────
+
+func suite_blit_diff() {
+    var src = Canvas.init(4, 4);
+    if (src.rect_fill(0, 0, 2, 2, 5) != 0) { FAILED = FAILED + 1; }
+
+    var dst = Canvas.init(8, 8);
+    check(cx_blit(&dst, &src, 0, 0, 4, 4, 2, 2) == 16, "blit: a clean window copies all sixteen cells");
+    check(dst.get(2, 2) == 5 && dst.get(3, 3) == 5, "blit: the ink lands where it is aimed");
+    check(dst.get(4, 4) == 0, "blit: nothing outside the window lands");
+
+    var dst2 = Canvas.init(3, 3);
+    check(cx_blit(&dst2, &src, 0, 0, 4, 4, 2, 2) == 1, "blit: the destination edge clips the copy");
+    check(dst2.get(2, 2) == 5, "blit: the surviving cell lands");
+
+    var dst3 = Canvas.init(8, 8);
+    check(cx_blit(&dst3, &src, 5, 5, 2, 2, 0, 0) == 0, "blit: an out-of-range window copies nothing");
+
+    var dst4 = Canvas.init(8, 8);
+    check(cx_blit(&dst4, &src, -1, -1, 3, 3, 0, 0) == 4, "blit: the clipped window still lands its ink");
+
+    var a = Canvas.init(4, 4);
+    var b = Canvas.init(4, 4);
+    check(cx_diff(&a, &b) == 0, "diff: identical canvases differ by nothing");
+    var c = Canvas.init(5, 4);
+    check(cx_diff(&a, &c) == -1, "diff: different shapes refuse to compare");
+    if (a.put(1, 1, 9) != 0) { FAILED = FAILED + 1; }
+    check(cx_diff(&a, &b) == 1, "diff: one moved cell is a diff of one");
+}
+
+# ─── the renders ──────────────────────────────────────────────────
+
+func suite_renders() {
+    var cv = Canvas.init(3, 2);
+    if (cv.put(0, 0, 15) != 0) { FAILED = FAILED + 1; }
+    if (cv.put(2, 0, 8) != 0) { FAILED = FAILED + 1; }
+    if (cv.put(0, 1, 1) != 0) { FAILED = FAILED + 1; }
+
+    var a = cx_render_ascii(&cv);
+    check(a == "W %\n.  \n", "render: the ascii form is one char per cell");
+
+    var p = cx_render_pbm(&cv);
+    check(p == "P1\n3 2\n1 0 1\n1 0 0\n", "render: the pbm form is byte-exact");
+
+    var m = cx_render_ppm(&cv);
+    check(has(m, "P3\n3 2\n255\n"), "render: the ppm header is exact");
+    check(has(m, "255 255 255 0 0 0 85 85 85\n"), "render: the ppm triplets are decimal");
+
+    check(cx_render_ascii(&cv) == a, "render: the same canvas renders the same, again");
+    check(cx_render_pbm(&cv) == p, "render: pbm too");
+    check(cx_render_ppm(&cv) == m, "render: ppm too");
+
+    var none = Canvas.init(0, 0);
+    check(cx_render_ascii(&none) == "", "render: an empty canvas renders empty");
+    check(cx_pal_char(15) == "W" && cx_pal_char(0) == " ", "render: the ramp ends are pinned");
+    check(cx_pal_char(16) == "?" && cx_pal_char(-1) == "?", "render: out-of-range palette reads as ?");
+    check(CX_RAMP.len == 16, "render: the ramp carries all sixteen steps");
+    check(cx_pal_r(11) == 255 && cx_pal_g(11) == 255 && cx_pal_b(11) == 85, "render: palette values are pinned");
+}
+
+# ─── determinism ──────────────────────────────────────────────
+
+func suite_determinism() {
+    var a = Canvas.init(16, 16);
+    var b = Canvas.init(16, 16);
+    var ign = a.rect_stroke(0, 0, 15, 15, 9);
+    ign = a.line(0, 0, 14, 14, 3);
+    ign = a.circle_stroke(8, 8, 4, 5);
+    ign = a.draw_text(1, 1, "NUX", 12);
+    ign = b.rect_stroke(0, 0, 15, 15, 9);
+    ign = b.line(0, 0, 14, 14, 3);
+    ign = b.circle_stroke(8, 8, 4, 5);
+    ign = b.draw_text(1, 1, "NUX", 12);
+
+    check(cx_diff(&a, &b) == 0, "det: same calls, same picture");
+    check(cx_render_ascii(&a) == cx_render_ascii(&b), "det: same calls, same ascii render");
+    check(cx_render_pbm(&a) == cx_render_pbm(&b), "det: same calls, same pbm render");
+    check(a.pending() == b.pending(), "det: same calls, same change count");
+}
+
+func main() -> i32 {
+    print("graphics suite\n");
+
+    suite_cells();
+    suite_shapes();
+    suite_circles();
+    suite_text();
+    suite_changes();
+    suite_blit_diff();
+    suite_renders();
+    suite_determinism();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
