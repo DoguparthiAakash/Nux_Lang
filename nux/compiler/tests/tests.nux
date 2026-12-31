@@ -173,6 +173,18 @@ func suites() {
     ignored = list.push(Suite.init("os-capabilities", "nux/compiler/tests/os_capability_test.nux",
         "platform matrix, windows registry and services, linux procfs and poller, mac plists and ports, kqueue and wasi and handles, blueprints validate"));
 
+    ignored = list.push(Suite.init("diagnostics", "nux/compiler/tests/diag_test.nux",
+        "error mapping: positions resolve to lines and columns, codes carry their texts, the sink deduplicates, the report renders with a caret, the ownership and resource bridges map foreign findings, derive emits equality, show and JSON"));
+
+    ignored = list.push(Suite.init("incremental", "nux/compiler/tests/incremental_test.nux",
+        "scoped checking: a change rechecks only the modules connected to it, in dependency order, identical re-saves are skipped by content hash, cycles are refused as data and map to one diagnostic"));
+
+    ignored = list.push(Suite.init("resources", "nux/compiler/tests/resource_test.nux",
+        "resource checking: the capability gate holds per platform, budgets and the global ceiling refuse over-acquire, only the owner releases and only once, the leak audit names the site, refusals map to diagnostics"));
+
+    ignored = list.push(Suite.init("graphics", "nux/compiler/tests/gfx_test.nux",
+        "the canvas: cells refuse what is outside them, shapes and circles land on their cells, text renders glyph by glyph, ascii and pbm and ppm renders are byte-exact, blits clip, the change ring deduplicates"));
+
     return list;
 }
 

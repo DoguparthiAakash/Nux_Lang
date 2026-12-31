@@ -1,0 +1,45 @@
+# examples/graphics_demo.nux — a picture, drawn and printed
+#
+# Runs the gfx::canvas end to end: a frame, a diagonal, a circle, and a
+# line of text, rendered first as characters and then as a P1 bitmap.
+# The output is the same on every machine, because nothing here reads a
+# clock or a terminal — the render is the data.
+#
+#   nux run examples/graphics_demo.nux
+
+@[profile(P0)]
+
+import "gfx.canvas";
+
+func main() -> i32 {
+    var cv = Canvas.init(48, 20);
+
+    # the frame
+    var ignored = cv.rect_stroke(0, 0, 48, 20, 15);
+
+    # a diagonal through the middle
+    ignored = cv.line(1, 1, 46, 18, 9);
+
+    # a ring, center right of the text
+    ignored = cv.circle_stroke(38, 10, 5, 11);
+    ignored = cv.circle_fill(38, 10, 2, 13);
+
+    # the title, in the densest mark
+    ignored = cv.draw_text(2, 2, "NUX GFX", 15);
+
+    # the primitives, labeled by name
+    ignored = cv.draw_text(2, 9, "LINE", 6);
+    ignored = cv.draw_text(2, 15, "RECT", 6);
+    ignored = cv.draw_text(30, 2, "CIRCLE", 6);
+
+    print("graphics demo: 48x20 canvas, palette 16, font 3x5\n\n");
+    print(cx_render_ascii(&cv));
+
+    print("\nbitmap (P1):\n");
+    print(cx_render_pbm(&cv));
+
+    print("\nsame picture, same run, every machine.\n");
+    return 0;
+}
+
+main();
