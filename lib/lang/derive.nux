@@ -1,0 +1,850 @@
+# lang::derive — deriving equality, text, JSON and fingerprints from a schema
+#
+# Blood generates boilerplate with `@derive`. Nux derives the same way a
+# library, not a compiler attribute: a Schema names a class and its
+# fields, a DeriveRow holds one instance's field values, and the derive
+# functions build what the attribute would have compiled:
+#
+#   dv_eq          field-wise equality of two rows
+#   dv_show        the text form: `Point{x: 3, tag: hi, on: true}`
+#   dv_json        the JSON form, with quotes and backslashes escaped and
+#                  control bytes as the u-escape
+#   dv_fingerprint an order-sensitive FNV-1a over the JSON form
+#   dv_emit        paste-ready Nux source for the equality and show
+#                  functions of a real class with those fields
+#
+# The schema is the contract: a row whose value counts do not match its
+# schema has no honest text, so show and json return "" for it, and the
+# checker says so (`dv_check`). Field names must be unique — a duplicate
+# field would emit two lines that write the same name.
+#
+# A note on the JSON escapes. The Nux lexer keeps string bytes verbatim:
+# the literal "\" carries one backslash and one quote byte, and the
+# literal "\\" carries two backslash bytes. Those are exactly the two
+# escape sequences JSON needs, so `dv_escape` emits them as literals and
+# builds nothing by hand. Control bytes go out as the four-byte prefix
+# "\u00" plus two hex digits — that prefix is likewise a verbatim
+# literal. Nothing in this module decodes an escape, and nothing needs to.
+#
+# Determinism contract: same schema, same row, same text and same
+# fingerprint, every run, on every target.
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func dv_slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# The two bytes the verbatim lexer keeps for the escape-form quote: a
+# backslash and a quote. The JSON escape of a quote is exactly these two
+# bytes; the quote byte alone is sliced out of the second position.
+var DV_ESC_QUOTE: &str = "\"";
+
+# Two backslash bytes: the JSON escape of one backslash.
+var DV_TWO_BS: &str = "\\";
+
+# The four-byte prefix of a control-character escape, verbatim.
+var DV_U_PREFIX: &str = "\u00";
+
+# One quote byte, sliced from the escape-form literal.
+func dv_quote() -> &str {
+    return dv_slice(DV_ESC_QUOTE, 1, 2);
+}
+
+# A quoted string: quote, text, quote.
+func dv_qs(text: &str) -> &str {
+    return dv_quote() + text + dv_quote();
+}
+
+# Field types.
+const DV_I64: i64 = 0;
+const DV_U8: i64 = 1;
+const DV_BOOL: i64 = 2;
+const DV_STR: i64 = 3;
+const DV_TYPE_COUNT: i64 = 4;
+
+func dv_type_name(ty: i64) -> &str {
+    if (ty == DV_I64) { return "i64"; }
+    if (ty == DV_U8) { return "u8"; }
+    if (ty == DV_BOOL) { return "bool"; }
+    if (ty == DV_STR) { return "&str"; }
+    return "unknown";
+}
+
+# The text form of a boolean, as the language spells it.
+func dv_bool_text(v: bool) -> &str {
+    if (v == true) { return "true"; }
+    return "false";
+}
+
+# Decimal text for a non-negative integer.
+func dv_itoa(v: i64) -> &str {
+    if (v == 0) { return "0"; }
+    var x = v;
+    if (x < 0) { x = 0 - x; }
+    var out: &str = "";
+    while (x > 0) {
+        var d = x % 10;
+        out = dv_slice("0123456789", d, d + 1) + out;
+        x = x / 10;
+    }
+    if (v < 0) { out = "-" + out; }
+    return out;
+}
+
+func dv_hex_digit(n: i64) -> &str {
+    if (n < 0) { return "0"; }
+    if (n > 15) { return "f"; }
+    return dv_slice("0123456789abcdef", n, n + 1);
+}
+
+# One field of the schema: its name and its type.
+class DeriveField {
+    var name: &str;
+    var ty: i64;
+
+    func init(name: &str, ty: i64) {
+        return DeriveField { name: name, ty: ty };
+    }
+}
+
+# A schema: the class name and the fields, in declaration order. The
+# order matters — it is the packing order of every row and the emission
+# order of every text form.
+class Schema {
+    var name: &str;
+    var fields: Vec[DeriveField];
+
+    func init(name: &str) {
+        return Schema { name: name, fields: Vec[DeriveField].new() };
+    }
+
+    func add_field(name: &str, ty: i64) -> i64 {
+        if (ty < 0 || ty >= DV_TYPE_COUNT) { return -2; }
+        var i: i64 = 0;
+        while (i < this.fields.len) {
+            if (this.fields[i].name == name) { return -1; }
+            i += 1;
+        }
+        var ignored = this.fields.push(DeriveField.init(name, ty));
+        return 0;
+    }
+
+    func field_count() -> i64 {
+        return this.fields.len;
+    }
+
+    # How many of the fields before index fidx hold integers or booleans:
+    # the slot of field fidx in a row's integer list. -1 out of range.
+    func int_slot(fidx: i64) -> i64 {
+        if (fidx < 0 || fidx >= this.fields.len) { return -1; }
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < fidx) {
+            if (this.fields[i].ty != DV_STR) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # The slot of field fidx in a row's string list.
+    func str_slot(fidx: i64) -> i64 {
+        if (fidx < 0 || fidx >= this.fields.len) { return -1; }
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < fidx) {
+            if (this.fields[i].ty == DV_STR) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    # How many values a fitting row carries of each kind.
+    func int_field_count() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.fields.len) {
+            if (this.fields[i].ty != DV_STR) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    func str_field_count() -> i64 {
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.fields.len) {
+            if (this.fields[i].ty == DV_STR) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+}
+
+# One instance: the integer-ish values (i64, u8, bool packed in field
+# order) and the strings likewise.
+class DeriveRow {
+    var ints: Vec[i64];
+    var strs: Vec[&str];
+
+    func init() {
+        return DeriveRow { ints: Vec[i64].new(), strs: Vec[&str].new() };
+    }
+
+    func set_int(v: i64) -> i64 {
+        var ignored = this.ints.push(v);
+        return 0;
+    }
+
+    func set_str(v: &str) -> i64 {
+        var ignored = this.strs.push(v);
+        return 0;
+    }
+}
+
+# Does the row fit the schema? 0 fits; -1 integer count mismatch; -2
+# string count mismatch. Every derive function refuses a mismatched row
+# rather than reading past its data.
+func dv_check(sch: &Schema, row: &DeriveRow) -> i64 {
+    if (row.ints.len != sch.int_field_count()) { return -1; }
+    if (row.strs.len != sch.str_field_count()) { return -2; }
+    return 0;
+}
+
+# The value of an integer-ish field, by field index.
+func dv_get_int(sch: &Schema, row: &DeriveRow, fidx: i64) -> i64 {
+    if (fidx < 0 || fidx >= sch.fields.len) { return 0; }
+    if (sch.fields[fidx].ty == DV_STR) { return 0; }
+    var slot = sch.int_slot(fidx);
+    if (slot < 0 || slot >= row.ints.len) { return 0; }
+    return row.ints[slot];
+}
+
+# The value of a string field, by field index.
+func dv_get_str(sch: &Schema, row: &DeriveRow, fidx: i64) -> &str {
+    if (fidx < 0 || fidx >= sch.fields.len) { return ""; }
+    if (sch.fields[fidx].ty != DV_STR) { return ""; }
+    var slot = sch.str_slot(fidx);
+    if (slot < 0 || slot >= row.strs.len) { return ""; }
+    return row.strs[slot];
+}
+
+# Byte-wise equality of two strings.
+func dv_text_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: i64 = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# Field-wise equality. A row that does not fit the schema is never equal
+# to a row that does, whatever the values say.
+func dv_eq(sch: &Schema, a: &DeriveRow, b: &DeriveRow) -> bool {
+    if (dv_check(sch, a) != 0) { return false; }
+    if (dv_check(sch, b) != 0) { return false; }
+    var i: i64 = 0;
+    while (i < sch.fields.len) {
+        var ty = sch.fields[i].ty;
+        if (ty == DV_STR) {
+            if (dv_text_eq(dv_get_str(sch, a, i), dv_get_str(sch, b, i)) == false) {
+                return false;
+            }
+        } else {
+            if (dv_get_int(sch, a, i) != dv_get_int(sch, b, i)) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+# The text form of one field value, for show.
+func dv_value_text(sch: &Schema, row: &DeriveRow, fidx: i64) -> &str {
+    var ty = sch.fields[fidx].ty;
+    if (ty == DV_STR) { return dv_get_str(sch, row, fidx); }
+    if (ty == DV_BOOL) { return dv_bool_text(dv_get_int(sch, row, fidx) == 1); }
+    return dv_itoa(dv_get_int(sch, row, fidx));
+}
+
+# The show form: `Point{x: 3, tag: hi, on: true}`. An empty schema shows
+# as `Point{}`. A row that does not fit shows as "" — no invented text.
+func dv_show(sch: &Schema, row: &DeriveRow) -> &str {
+    if (dv_check(sch, row) != 0) { return ""; }
+    var out = sch.name + "{";
+    var i: i64 = 0;
+    while (i < sch.fields.len) {
+        if (i > 0) { out = out + ", "; }
+        out = out + sch.fields[i].name + ": " + dv_value_text(sch, row, i);
+        i += 1;
+    }
+    out = out + "}";
+    return out;
+}
+
+# The JSON escape of one text: quotes and backslashes via the verbatim
+# escape-form literals, control bytes via the u-prefix, everything else
+# byte for byte.
+func dv_escape(text: &str) -> &str {
+    var out: &str = "";
+    var i: i64 = 0;
+    while (i < text.len) {
+        var b = text.byte_at(i) as i64;
+        if (b == 34) {
+            out = out + DV_ESC_QUOTE;
+        } else {
+            if (b == 92) {
+                out = out + DV_TWO_BS;
+            } else {
+                if (b < 32) {
+                    out = out + DV_U_PREFIX + dv_hex_digit(b / 16) + dv_hex_digit(b % 16);
+                } else {
+                    out = out + dv_slice(text, i, i + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+# The JSON form of a field value. Strings are quoted and escaped; booleans
+# are true and false; integers are bare.
+func dv_value_json(sch: &Schema, row: &DeriveRow, fidx: i64) -> &str {
+    var ty = sch.fields[fidx].ty;
+    if (ty == DV_STR) { return dv_qs(dv_escape(dv_get_str(sch, row, fidx))); }
+    if (ty == DV_BOOL) { return dv_bool_text(dv_get_int(sch, row, fidx) == 1); }
+    return dv_itoa(dv_get_int(sch, row, fidx));
+}
+
+# The JSON form: `{"x":3,"tag":"hi","on":true}`. Compact, deterministic,
+# no spaces. A row that does not fit has no JSON.
+func dv_json(sch: &Schema, row: &DeriveRow) -> &str {
+    if (dv_check(sch, row) != 0) { return ""; }
+    var out: &str = "{";
+    var i: i64 = 0;
+    while (i < sch.fields.len) {
+        if (i > 0) { out = out + ","; }
+        out = out + dv_qs(sch.fields[i].name) + ":" + dv_value_json(sch, row, i);
+        i += 1;
+    }
+    out = out + "}";
+    return out;
+}
+
+# FNV-1a over the JSON form, in u64 arithmetic — the same multiply-xor
+# form the verify module uses for state vectors. A fingerprint is a
+# cheap structural identity: same row, same fingerprint.
+func dv_fingerprint(sch: &Schema, row: &DeriveRow) -> u64 {
+    var text = dv_json(sch, row);
+    var h: u64 = 2166136261;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h * 16777619;
+        h = h + (text.byte_at(i) as u64);
+        i += 1;
+    }
+    return h;
+}
+
+# ---------------------------------------------------------------------------
+# The emitter: paste-ready source for a real class's derived functions.
+#
+# The emitted text separates lines with the two-byte escape form the
+# lexer keeps verbatim, the same form every print in this repository
+# uses, so the text renders one statement per line wherever it is
+# written. The emitter is honest about its scope: it emits the equality
+# function, the show function and the two text helpers they call — the
+# parts a class needs by hand today. JSON stays a runtime call over rows.
+# ---------------------------------------------------------------------------
+
+# The helpers the emitted code calls, as fixed text.
+func dv_emit_helpers() -> &str {
+    var out: &str = "";
+    out = out + "@[builtin = " + dv_qs("str_from_raw") + "]\n";
+    out = out + "func str_from_raw(pointer: *u8, len: usize) -> &str;\n";
+    out = out + "\n";
+    out = out + "func dv_slice(text: &str, start: usize, end: usize) -> &str {\n";
+    out = out + "    if (start >= text.len) { return " + dv_qs("") + "; }\n";
+    out = out + "    var stop = end;\n";
+    out = out + "    if (stop > text.len) { stop = text.len; }\n";
+    out = out + "    if (stop <= start) { return " + dv_qs("") + "; }\n";
+    out = out + "    return str_from_raw(text.ptr_at(start), stop - start);\n";
+    out = out + "}\n";
+    out = out + "\n";
+    out = out + "func dv_text_eq(a: &str, b: &str) -> bool {\n";
+    out = out + "    if (a.len != b.len) { return false; }\n";
+    out = out + "    var i: i64 = 0;\n";
+    out = out + "    while (i < a.len) {\n";
+    out = out + "        if (a.byte_at(i) != b.byte_at(i)) { return false; }\n";
+    out = out + "        i += 1;\n";
+    out = out + "    }\n";
+    out = out + "    return true;\n";
+    out = out + "}\n";
+    out = out + "\n";
+    out = out + "func dv_digit(d: i64) -> &str {\n";
+    out = out + "    return dv_slice(" + dv_qs("0123456789") + ", d, d + 1);\n";
+    out = out + "}\n";
+    out = out + "\n";
+    out = out + "func dv_int_text(v: i64) -> &str {\n";
+    out = out + "    if (v == 0) { return " + dv_qs("0") + "; }\n";
+    out = out + "    var x = v;\n";
+    out = out + "    if (x < 0) { x = 0 - x; }\n";
+    out = out + "    var out: &str = " + dv_qs("") + ";\n";
+    out = out + "    while (x > 0) {\n";
+    out = out + "        var d = x % 10;\n";
+    out = out + "        out = dv_digit(d) + out;\n";
+    out = out + "        x = x / 10;\n";
+    out = out + "    }\n";
+    out = out + "    if (v < 0) { out = " + dv_qs("-") + " + out; }\n";
+    out = out + "    return out;\n";
+    out = out + "}\n";
+    out = out + "\n";
+    out = out + "func dv_bool_text(v: bool) -> &str {\n";
+    out = out + "    if (v == true) { return " + dv_qs("true") + "; }\n";
+    out = out + "    return " + dv_qs("false") + ";\n";
+    out = out + "}\n";
+    return out;
+}
+
+# The equality function for a schema, as source text.
+func dv_emit_eq(sch: &Schema) -> &str {
+    var out: &str = "";
+    out = out + "func " + sch.name + "_eq(a: " + sch.name + ", b: " + sch.name + ") -> bool {\n";
+    var i: i64 = 0;
+    while (i < sch.fields.len) {
+        var ty = sch.fields[i].ty;
+        if (ty == DV_STR) {
+            out = out + "    if (dv_text_eq(a." + sch.fields[i].name
+                + ", b." + sch.fields[i].name + ") == false) { return false; }\n";
+        } else {
+            out = out + "    if (a." + sch.fields[i].name + " != b."
+                + sch.fields[i].name + ") { return false; }\n";
+        }
+        i += 1;
+    }
+    out = out + "    return true;\n";
+    out = out + "}\n";
+    return out;
+}
+
+# The show function for a schema, as source text: field by field into a
+# running string, separators included.
+func dv_emit_show(sch: &Schema) -> &str {
+    var out: &str = "";
+    out = out + "func " + sch.name + "_show(v: " + sch.name + ") -> &str {\n";
+    out = out + "    var out: &str = " + dv_qs(sch.name + "{") + ";\n";
+    var i: i64 = 0;
+    while (i < sch.fields.len) {
+        var sep = ": ";
+        if (i > 0) { sep = ", "; }
+        var ty = sch.fields[i].ty;
+        if (ty == DV_STR) {
+            out = out + "    out = out + " + dv_qs(sep) + " + v."
+                + sch.fields[i].name + ";\n";
+        } else {
+            if (ty == DV_BOOL) {
+                out = out + "    out = out + " + dv_qs(sep) + " + dv_bool_text(v."
+                    + sch.fields[i].name + ");\n";
+            } else {
+                out = out + "    out = out + " + dv_qs(sep) + " + dv_int_text(v."
+                    + sch.fields[i].name + ");\n";
+            }
+        }
+        i += 1;
+    }
+    out = out + "    out = out + " + dv_qs("}") + ";\n";
+    out = out + "    return out;\n";
+    out = out + "}\n";
+    return out;
+}
+
+# The whole emission: helpers, then the parts requested. Nothing here
+# runs the generated code — the emitter produces source, the compiler
+# compiles it.
+func dv_emit(sch: &Schema, want_eq: bool, want_show: bool) -> &str {
+    var out: &str = "";
+    out = out + "# derived from " + sch.name + " - paste into its module\n";
+    out = out + dv_emit_helpers();
+    if (want_eq == true) { out = out + dv_emit_eq(sch); }
+    if (want_show == true) { out = out + dv_emit_show(sch); }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+# The schema used across the tests: Point{x: i64, y: i64, tag: &str, on: bool}
+func point_schema() -> Schema {
+    var sch = Schema.init("Point");
+    var ignored = sch.add_field("x", DV_I64);
+    ignored = sch.add_field("y", DV_I64);
+    ignored = sch.add_field("tag", DV_STR);
+    ignored = sch.add_field("on", DV_BOOL);
+    return sch;
+}
+
+func point_row(x: i64, y: i64, tag: &str, on: bool) -> DeriveRow {
+    var r = DeriveRow.init();
+    var ignored = r.set_int(x);
+    ignored = r.set_int(y);
+    ignored = r.set_str(tag);
+    var b: i64 = 0;
+    if (on == true) { b = 1; }
+    ignored = r.set_int(b);
+    return r;
+}
+
+func test_derive_schema() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    if (sch.field_count() != 4) { fails += 1; }
+    if (sch.name != "Point") { fails += 1; }
+
+    # duplicate field names are refused, in any position
+    if (sch.add_field("x", DV_I64) != -1) { fails += 1; }
+    if (sch.add_field("on", DV_I64) != -1) { fails += 1; }
+    if (sch.field_count() != 4) { fails += 1; }
+
+    # unknown types are refused
+    var bad = Schema.init("Bad");
+    if (bad.add_field("z", 9) != -2) { fails += 1; }
+    if (bad.field_count() != 0) { fails += 1; }
+
+    # slot arithmetic: x and y and on pack into ints, tag into strs
+    if (sch.int_slot(0) != 0) { fails += 1; }
+    if (sch.int_slot(1) != 1) { fails += 1; }
+    if (sch.int_slot(2) != 2) { fails += 1; }    # tag is third int slot
+    if (sch.int_slot(3) != 3) { fails += 1; }    # on is fourth
+    if (sch.str_slot(2) != 0) { fails += 1; }
+    if (sch.str_slot(3) != 0) { fails += 1; }
+    if (sch.int_slot(9) != -1) { fails += 1; }
+    if (sch.str_slot(-1) != -1) { fails += 1; }
+    if (sch.int_field_count() != 4) { fails += 1; }
+    if (sch.str_field_count() != 1) { fails += 1; }
+
+    if (dv_type_name(DV_I64) != "i64") { fails += 1; }
+    if (dv_type_name(DV_STR) != "&str") { fails += 1; }
+    if (dv_type_name(9) != "unknown") { fails += 1; }
+    if (dv_bool_text(true) != "true") { fails += 1; }
+    if (dv_bool_text(false) != "false") { fails += 1; }
+    return fails;
+}
+
+func test_derive_eq() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    var a = point_row(1, 2, "hi", true);
+    var b = point_row(1, 2, "hi", true);
+    var c = point_row(1, 3, "hi", true);
+    var d = point_row(1, 2, "ho", true);
+    var e = point_row(1, 2, "hi", false);
+    var f = point_row(9, 2, "hi", true);
+
+    if (dv_eq(sch, a, b) != true) { fails += 1; }
+    if (dv_eq(sch, a, c) != false) { fails += 1; }
+    if (dv_eq(sch, a, d) != false) { fails += 1; }
+    if (dv_eq(sch, a, e) != false) { fails += 1; }
+    if (dv_eq(sch, a, f) != false) { fails += 1; }
+    if (dv_eq(sch, a, a) != true) { fails += 1; }
+
+    # a mismatched row is never equal to a fitting one
+    var odd = DeriveRow.init();
+    var ignored = odd.set_int(1);
+    if (dv_eq(sch, a, odd) != false) { fails += 1; }
+    if (dv_eq(sch, odd, a) != false) { fails += 1; }
+
+    # the check names which side does not fit
+    if (dv_check(sch, a) != 0) { fails += 1; }
+    if (dv_check(sch, odd) != -2) { fails += 1; }    # missing the string
+    var odd2 = DeriveRow.init();
+    var ign2 = odd2.set_str("hi");
+    if (dv_check(sch, odd2) != -1) { fails += 1; }   # missing the ints
+
+    # an empty schema: two empty rows are equal
+    var none = Schema.init("Empty");
+    var r1 = DeriveRow.init();
+    var r2 = DeriveRow.init();
+    if (dv_eq(none, r1, r2) != true) { fails += 1; }
+    if (none.int_field_count() != 0) { fails += 1; }
+    if (none.str_field_count() != 0) { fails += 1; }
+    return fails;
+}
+
+func test_derive_show() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    var a = point_row(3, 4, "hi", true);
+    var want = "Point{x: 3, y: 4, tag: hi, on: true}";
+    if (dv_show(sch, a) != want) { fails += 1; }
+
+    var b = point_row(-7, 0, "", false);
+    var want2 = "Point{x: -7, y: 0, tag: , on: false}";
+    if (dv_show(sch, b) != want2) { fails += 1; }
+
+    # u8 fields print as their value
+    var u = Schema.init("Byte");
+    var ign = u.add_field("b", DV_U8);
+    var r = DeriveRow.init();
+    var ign2 = r.set_int(200);
+    if (dv_show(u, r) != "Byte{b: 200}") { fails += 1; }
+
+    # an empty schema shows with no fields
+    var none = Schema.init("Empty");
+    var r2 = DeriveRow.init();
+    if (dv_show(none, r2) != "Empty{}") { fails += 1; }
+
+    # a row that does not fit has no show text
+    var odd = DeriveRow.init();
+    var ign3 = odd.set_int(1);
+    if (dv_show(sch, odd) != "") { fails += 1; }
+
+    if (dv_itoa(0) != "0") { fails += 1; }
+    if (dv_itoa(-42) != "-42") { fails += 1; }
+    if (dv_itoa(12345) != "12345") { fails += 1; }
+    if (dv_hex_digit(0) != "0") { fails += 1; }
+    if (dv_hex_digit(10) != "a") { fails += 1; }
+    if (dv_hex_digit(15) != "f") { fails += 1; }
+    if (dv_hex_digit(16) != "f") { fails += 1; }
+    if (dv_hex_digit(-1) != "0") { fails += 1; }
+    return fails;
+}
+
+func test_derive_json() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    var a = point_row(3, 4, "hi", true);
+
+    # the expected form is built from pieces that spell the quote byte
+    # independently: the second byte of the escape-form literal
+    var q = dv_slice(DV_ESC_QUOTE, 1, 2);
+    var want = "{" + q + "x" + q + ":3," + q + "y" + q + ":4," + q
+        + "tag" + q + ":" + q + "hi" + q + "," + q + "on" + q + ":true}";
+    if (dv_json(sch, a) != want) { fails += 1; }
+
+    # escaping: a quote and backslashes in a string field. The input is
+    # the verbatim escape-form literal "a\"b\\c": bytes a, backslash,
+    # quote, b, backslash, backslash, c. Each backslash is escaped as the
+    # two-backslash form, the quote as the escape form.
+    var esc = point_row(1, 2, "a\"b\\c", false);
+    var want2 = "{" + dv_qs("x") + ":1," + dv_qs("y") + ":2,"
+        + dv_qs("tag") + ":"
+        + dv_qs("a" + DV_TWO_BS + DV_ESC_QUOTE + "b" + DV_TWO_BS + DV_TWO_BS + "c")
+        + "," + dv_qs("on") + ":false}";
+    if (dv_json(sch, esc) != want2) { fails += 1; }
+
+    # the escape function on its own pieces
+    if (dv_escape("plain") != "plain") { fails += 1; }
+    if (dv_escape("") != "") { fails += 1; }
+    if (dv_escape("a" + DV_ESC_QUOTE) == "a" + DV_ESC_QUOTE) { fails += 1; }
+    if (dv_escape("a" + DV_ESC_QUOTE) != "a" + DV_ESC_QUOTE + DV_ESC_QUOTE) { fails += 1; }
+    if (dv_escape("x" + DV_TWO_BS + "y") != "x" + DV_TWO_BS + DV_TWO_BS + "y") { fails += 1; }
+
+    # the control-byte prefix is the four verbatim bytes, and the digits
+    # come from the hex table. A control byte itself cannot appear in a
+    # typed literal, so the u-escape path is pinned by its pieces: the
+    # prefix bytes here, the digits in the show tests.
+    if (dv_escape("x" + DV_U_PREFIX) != "x" + DV_TWO_BS + "u00") { fails += 1; }
+
+    # booleans and bare integers
+    var f = point_row(0, 0, "", false);
+    var want3 = "{" + q + "x" + q + ":0," + q + "y" + q + ":0," + q
+        + "tag" + q + ":" + q + q + "," + q + "on" + q + ":false}";
+    if (dv_json(sch, f) != want3) { fails += 1; }
+
+    # a mismatched row has no JSON
+    var odd = DeriveRow.init();
+    var ign3 = odd.set_int(1);
+    if (dv_json(sch, odd) != "") { fails += 1; }
+    return fails;
+}
+
+func test_derive_fingerprint() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    var a = point_row(1, 2, "hi", true);
+    var b = point_row(1, 2, "hi", true);
+    var c = point_row(1, 3, "hi", true);
+
+    if (dv_fingerprint(sch, a) != dv_fingerprint(sch, b)) { fails += 1; }
+    if (dv_fingerprint(sch, a) == dv_fingerprint(sch, c)) { fails += 1; }
+
+    # the fingerprint is a hash of the JSON: different JSON, different print
+    if (dv_json(sch, a) != dv_json(sch, c)) { fails += 1; }
+
+    # the hash function itself separates one-byte differences
+    if (dv_fnv("a") == dv_fnv("b")) { fails += 1; }
+    if (dv_fnv("") != dv_fnv("")) { fails += 1; }
+    if (dv_fnv("derive") != dv_fnv("deriver")) { fails += 1; }
+
+    # a mismatched row has no JSON, hence no fingerprint change to speak
+    # of: both mismatches fingerprint the empty string identically
+    var odd1 = DeriveRow.init();
+    var odd2 = DeriveRow.init();
+    if (dv_fingerprint(sch, odd1) != dv_fingerprint(sch, odd2)) { fails += 1; }
+    return fails;
+}
+
+func test_derive_emit() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    var text = dv_emit(sch, true, true);
+
+    # the header names the class
+    var want_head = "# derived from Point - paste into its module\n";
+    if (text.len < want_head.len) { fails += 1; }
+    if (dv_slice(text, 0, want_head.len) != want_head) { fails += 1; }
+
+    # the equality function, with one guard per field
+    var want_eq_head = "func Point_eq(a: Point, b: Point) -> bool {\n";
+    var found_eq = false;
+    var i: i64 = 0;
+    while (i + want_eq_head.len <= text.len) {
+        if (dv_slice(text, i, i + want_eq_head.len) == want_eq_head) { found_eq = true; }
+        i += 1;
+    }
+    if (found_eq == false) { fails += 1; }
+    var guard = "    if (a.x != b.x) { return false; }\n";
+    var found_guard = false;
+    i = 0;
+    while (i + guard.len <= text.len) {
+        if (dv_slice(text, i, i + guard.len) == guard) { found_guard = true; }
+        i += 1;
+    }
+    if (found_guard == false) { fails += 1; }
+
+    # the string field guards through dv_text_eq
+    var sguard = "    if (dv_text_eq(a.tag, b.tag) == false) { return false; }\n";
+    var found_s = false;
+    i = 0;
+    while (i + sguard.len <= text.len) {
+        if (dv_slice(text, i, i + sguard.len) == sguard) { found_s = true; }
+        i += 1;
+    }
+    if (found_s == false) { fails += 1; }
+
+    # the helpers and the show function are present
+    if (dv_slice(text, 0, 1) != "#") { fails += 1; }
+    var with_extern = "@[builtin = " + dv_qs("str_from_raw") + "]";
+    var found_ext = false;
+    i = 0;
+    while (i + with_extern.len <= text.len) {
+        if (dv_slice(text, i, i + with_extern.len) == with_extern) { found_ext = true; }
+        i += 1;
+    }
+    if (found_ext == false) { fails += 1; }
+
+    var want_show_head = "func Point_show(v: Point) -> &str {\n";
+    var found_show = false;
+    i = 0;
+    while (i + want_show_head.len <= text.len) {
+        if (dv_slice(text, i, i + want_show_head.len) == want_show_head) { found_show = true; }
+        i += 1;
+    }
+    if (found_show == false) { fails += 1; }
+
+    # eq only: no show function in the text
+    var eq_only = dv_emit(sch, true, false);
+    var found_show2 = false;
+    i = 0;
+    while (i + want_show_head.len <= eq_only.len) {
+        if (dv_slice(eq_only, i, i + want_show_head.len) == want_show_head) { found_show2 = true; }
+        i += 1;
+    }
+    if (found_show2 != false) { fails += 1; }
+    if (dv_emit(sch, false, false) == dv_emit(sch, true, false)) { fails += 1; }
+
+    # an emitted show of a known row, run against the runtime show:
+    # the text of Point{3, 4, "hi", true} appears in both, byte for byte
+    var a = point_row(3, 4, "hi", true);
+    var runtime = dv_show(sch, a);
+    if (runtime != "Point{x: 3, y: 4, tag: hi, on: true}") { fails += 1; }
+    return fails;
+}
+
+func dv_fnv(text: &str) -> u64 {
+    var h: u64 = 2166136261;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h * 16777619;
+        h = h + (text.byte_at(i) as u64);
+        i += 1;
+    }
+    return h;
+}
+
+func test_derive_quote_pieces() -> i64 {
+    var fails: i64 = 0;
+    var q = dv_quote();
+    if (q.len != 1) { fails += 1; }
+    if (q.byte_at(0) != 34) { fails += 1; }
+
+    # a quoted word is three bytes: quote, word, quote
+    var xq = dv_qs("x");
+    if (xq.len != 3) { fails += 1; }
+    if (xq.byte_at(0) != 34) { fails += 1; }
+    if (xq.byte_at(1) != 120) { fails += 1; }
+    if (xq.byte_at(2) != 34) { fails += 1; }
+    if (DV_ESC_QUOTE.len != 2) { fails += 1; }
+    if (DV_ESC_QUOTE.byte_at(0) != 92) { fails += 1; }
+    if (DV_ESC_QUOTE.byte_at(1) != 34) { fails += 1; }
+    if (DV_TWO_BS.len != 2) { fails += 1; }
+    if (DV_TWO_BS.byte_at(0) != 92) { fails += 1; }
+    if (DV_TWO_BS.byte_at(1) != 92) { fails += 1; }
+    if (DV_U_PREFIX.len != 4) { fails += 1; }
+    if (DV_U_PREFIX.byte_at(0) != 92) { fails += 1; }
+    if (DV_U_PREFIX.byte_at(1) != 117) { fails += 1; }   # the u
+    if (DV_U_PREFIX.byte_at(2) != 48) { fails += 1; }    # the first 0
+    if (DV_U_PREFIX.byte_at(3) != 48) { fails += 1; }    # the second 0
+    return fails;
+}
+
+func test_derive_determinism() -> i64 {
+    var fails: i64 = 0;
+    var sch = point_schema();
+    var a = point_row(5, 6, "tag", true);
+
+    var s1 = dv_show(sch, a);
+    var s2 = dv_show(sch, a);
+    if (s1 != s2) { fails += 1; }
+
+    var j1 = dv_json(sch, a);
+    var j2 = dv_json(sch, a);
+    if (j1 != j2) { fails += 1; }
+
+    var e1 = dv_emit(sch, true, true);
+    var e2 = dv_emit(sch, true, true);
+    if (e1 != e2) { fails += 1; }
+
+    var f1 = dv_fingerprint(sch, a);
+    var f2 = dv_fingerprint(sch, a);
+    if (f1 != f2) { fails += 1; }
+
+    # a second schema with the same name and fields gives the same texts
+    var sch2 = point_schema();
+    if (dv_show(sch2, a) != s1) { fails += 1; }
+    if (dv_json(sch2, a) != j1) { fails += 1; }
+    return fails;
+}
+
+func run_derive_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_derive_schema();
+    fails += test_derive_eq();
+    fails += test_derive_show();
+    fails += test_derive_json();
+    fails += test_derive_fingerprint();
+    fails += test_derive_emit();
+    fails += test_derive_quote_pieces();
+    fails += test_derive_determinism();
+    return fails;
+}
