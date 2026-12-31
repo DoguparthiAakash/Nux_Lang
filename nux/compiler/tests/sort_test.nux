@@ -1,0 +1,234 @@
+# sort_test.nux — sorting and searching: shapes, searches, fuzz
+#
+# What this suite checks is that the three algorithms of std::sort hold:
+#
+#   std::sort  tiny vectors sort to themselves, duplicates and
+#              already-sorted and reverse-sorted shapes all come out
+#              ascending with every element kept (sum-preserved), the
+#              descending variant reverses exactly, binary search hits
+#              and misses at the boundaries, the lower bound names the
+#              insertion point, and fifty Lehmer-seeded fuzz rounds of
+#              one to 512 elements come out sorted
+#
+#   nux run nux/compiler/tests/sort_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "std.sort";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func suite_sort_tiny() {
+    var a = Sorter.init();
+    a.sort();
+    check(a.length() == 0, "sort: the empty vector sorts to the empty vector");
+
+    var b = Sorter.init();
+    var ignored = b.push(5);
+    b.sort();
+    check(b.length() == 1, "sort: one element stays one");
+    check(b.get(0) == 5, "sort: the single element is the single element");
+
+    var c = Sorter.init();
+    ignored = c.push(9);
+    ignored = c.push(3);
+    c.sort();
+    check(c.get(0) == 3 && c.get(1) == 9, "sort: two out of order swap");
+}
+
+func suite_sort_shapes() {
+    var b = Sorter.init();
+    var ignored = b.push(1);
+    ignored = b.push(1);
+    ignored = b.push(2);
+    ignored = b.push(2);
+    b.sort();
+    check(b.is_sorted_asc() == true, "sort: duplicates come out ascending");
+    check(b.get(0) == 1 && b.get(3) == 2, "sort: duplicates keep their values");
+
+    var c = Sorter.init();
+    ignored = c.push(10);
+    ignored = c.push(20);
+    ignored = c.push(30);
+    ignored = c.push(40);
+    c.sort();
+    check(c.get(3) == 40 && c.is_sorted_asc() == true, "sort: already-sorted stays sorted");
+
+    var d = Sorter.init();
+    var k: i64 = 100;
+    while (k > 0) {
+        var ignored2 = d.push(k);
+        k -= 1;
+    }
+    d.sort();
+    check(d.is_sorted_asc() == true, "sort: the reverse-sorted worst case comes out ascending");
+    check(d.get(0) == 1 && d.get(99) == 100, "sort: the reverse-sorted ends are exact");
+
+    # a fixed 30-element case across the small-run boundary
+    var e = Sorter.init();
+    var seed: i64 = 12345;
+    var sum_before: i64 = 0;
+    var i: i64 = 0;
+    while (i < 30) {
+        seed = (seed * 48271) % 2147483647;
+        var ignored3 = e.push(seed % 1000);
+        sum_before = sum_before + (seed % 1000);
+        i += 1;
+    }
+    e.sort();
+    var sum_after: i64 = 0;
+    i = 0;
+    while (i < 30) {
+        sum_after = sum_after + e.get(i);
+        i += 1;
+    }
+    check(e.is_sorted_asc() == true, "sort: the 30-element Lehmer case comes out ascending");
+    check(sum_before == sum_after, "sort: sorting keeps every element (sum preserved)");
+
+    var f = Sorter.init();
+    ignored = f.push(3);
+    ignored = f.push(1);
+    ignored = f.push(4);
+    ignored = f.push(2);
+    f.sort_desc();
+    check(f.get(0) == 4 && f.get(1) == 3 && f.get(2) == 2 && f.get(3) == 1, "sort: the descending variant reverses exactly");
+}
+
+func suite_search() {
+    var f = Sorter.init();
+    var ignored = f.push(2);
+    ignored = f.push(4);
+    ignored = f.push(6);
+    ignored = f.push(8);
+
+    var hit = binary_search_vec(&f, 6);
+    check(hit.found == true, "search: the hit says so");
+    check(hit.index == 2, "search: the hit lands at 2");
+    check(binary_search_vec(&f, 5).found == false, "search: a between-value misses");
+    check(binary_search_vec(&f, 1).found == false, "search: below all misses");
+    check(binary_search_vec(&f, 9).found == false, "search: above all misses");
+    check(binary_search_vec(&f, 2).index == 0, "search: the first element is index 0");
+    check(binary_search_vec(&f, 8).index == 3, "search: the last element is index 3");
+
+    check(lower_bound_vec(&f, 6) == 2, "search: the lower bound of 6 is 2");
+    check(lower_bound_vec(&f, 5) == 2, "search: the lower bound of 5 points before 6");
+    check(lower_bound_vec(&f, 1) == 0, "search: the lower bound of 1 points before all");
+    check(lower_bound_vec(&f, 9) == 4, "search: the lower bound of 9 points past all");
+
+    var mh = f.binary_search(6);
+    check(mh.found == true && mh.index == 2, "search: the method face agrees with the free face");
+    check(f.lower_bound(5) == 2, "search: the lower bound agrees across the faces");
+
+    var e = Sorter.init();
+    check(binary_search_vec(&e, 1).found == false, "search: an empty vector contains nothing");
+    check(lower_bound_vec(&e, 1) == 0, "search: an empty vector's insertion point is 0");
+}
+
+func suite_sort_fuzz() {
+    var all_good = true;
+    var state: i64 = 12345;
+    var round: i64 = 0;
+    while (round < 50) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var n = (state % 512) + 1;
+
+        var g = Sorter.init();
+        var sum_before: i64 = 0;
+        var i: i64 = 0;
+        while (i < n) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            var val = state % 65536;
+            var ignored = g.push(val);
+            sum_before = sum_before + val;
+            i += 1;
+        }
+        g.sort();
+        if (g.is_sorted_asc() == false) { all_good = false; }
+        if (g.length() != n) { all_good = false; }
+        var sum_after: i64 = 0;
+        i = 0;
+        while (i < n) {
+            sum_after = sum_after + g.get(i);
+            i += 1;
+        }
+        if (sum_before != sum_after) { all_good = false; }
+        round += 1;
+    }
+    check(all_good == true, "sort: fifty Lehmer-seeded rounds all sort, keep length and keep every element");
+}
+
+func suite_sort_faces() {
+    var a = Sorter.init();
+    var ignored = a.push(7);
+    ignored = a.push(1);
+    ignored = a.push(5);
+    sort_vec(&a);
+    check(a.get(0) == 1 && a.get(1) == 5 && a.get(2) == 7, "sort: the free face sorts ascending");
+
+    var b = Sorter.init();
+    ignored = b.push(7);
+    ignored = b.push(1);
+    ignored = b.push(5);
+    sort_desc_vec(&b);
+    check(b.get(0) == 7 && b.get(1) == 5 && b.get(2) == 1, "sort: the free face sorts descending");
+
+    var c = Sorter.init();
+    var d = Sorter.init();
+    var seed: i64 = 98765;
+    var i: i64 = 0;
+    while (i < 40) {
+        seed = (seed * 48271) % 2147483647;
+        var ignored2 = c.push(seed % 500);
+        ignored2 = d.push(seed % 500);
+        i += 1;
+    }
+    sort_vec(&c);
+    sort_vec(&d);
+    var same = true;
+    i = 0;
+    while (i < 40) {
+        if (c.get(i) != d.get(i)) { same = false; }
+        i += 1;
+    }
+    check(same == true, "sort: the same values sort to the same vector, every run");
+    check(c.is_sorted_asc() == true, "sort: the paired run comes out ascending");
+}
+
+func main() -> i32 {
+    print("sorting and searching suite\n");
+
+    suite_sort_tiny();
+    suite_sort_shapes();
+    suite_search();
+    suite_sort_fuzz();
+    suite_sort_faces();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
