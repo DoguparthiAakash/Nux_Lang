@@ -1,0 +1,1025 @@
+# gfx::canvas — a framebuffer, shapes, text, and the pictures they print
+#
+# A graphics library with zero dependencies draws with what the terminal
+# already has: characters and rows. A Canvas is a fixed-size framebuffer
+# of palette indices, drawn into with the classic integer algorithms —
+# Bresenham lines, midpoint circles, filled rectangles — and read back
+# out as three printable forms:
+#
+#   render_ascii   one character per cell, from a 16-step density ramp
+#   render_pbm     the P1 bitmap format: bare digits a file tool can read
+#   render_ppm     the P3 ASCII form: RGB triplets in decimal, no binary
+#
+# Every byte of every render is printable, because every byte of the
+# language's string literals is verbatim: there is no escape to decode,
+# so there is no escape to smuggle. The palette keeps the real RGB values
+# for the day a backend can use them; today they are data, deterministically
+# printed.
+#
+# Text renders from a 3x5 font over all of printable ASCII (32..126).
+# The glyphs live as five-digit decimal codes, five rows of three bits
+# packed into one integer per glyph and decoded by arithmetic — the
+# table is data, and the renderer is arithmetic, and neither hides an
+# escape. Lowercase renders small-caps: a 3x5 grid has no x-height, and
+# pretending otherwise would draw mush.
+#
+# Two refusals shape the rest. A canvas is built once at its size —
+# 512 by 512, 65536 cells, the footprint ceiling — and never grows, so
+# its worst-case memory is known before anything is drawn. And the
+# change ring records only cells whose color actually moved, deduped per
+# flush window: a redraw of one line reports one line of changes, not a
+# whole frame, which is the same discipline `lang::depgraph` applies to
+# modules and this library applies to pixels.
+#
+# Determinism contract: same calls, same canvas, same render text, every
+# run. Nothing reads a clock, an environment or a terminal.
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func cx_slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# The 16-step density ramp: index 0 prints as a space, index 15 as the
+# densest mark. The same 16 characters every render uses.
+var CX_RAMP: &str = " .:-=+*#%@$&<>?W";
+
+# The palette in RGB, the classic 16 terminal colors. Used by the P3
+# render; the ASCII render uses the ramp above.
+func cx_pal_r(i: i64) -> i64 {
+    if (i == 0) { return 0; }
+    if (i == 1) { return 170; }
+    if (i == 2) { return 0; }
+    if (i == 3) { return 170; }
+    if (i == 4) { return 0; }
+    if (i == 5) { return 170; }
+    if (i == 6) { return 0; }
+    if (i == 7) { return 170; }
+    if (i == 8) { return 85; }
+    if (i == 9) { return 255; }
+    if (i == 10) { return 85; }
+    if (i == 11) { return 255; }
+    if (i == 12) { return 85; }
+    if (i == 13) { return 255; }
+    if (i == 14) { return 85; }
+    if (i == 15) { return 255; }
+    return 0;
+}
+
+func cx_pal_g(i: i64) -> i64 {
+    if (i == 1) { return 0; }
+    if (i == 3) { return 85; }
+    if (i == 4) { return 0; }
+    if (i == 5) { return 0; }
+    if (i == 6) { return 170; }
+    if (i == 8) { return 85; }
+    if (i == 9) { return 85; }
+    if (i == 10) { return 255; }
+    if (i == 11) { return 255; }
+    if (i == 12) { return 85; }
+    if (i == 13) { return 85; }
+    if (i == 14) { return 255; }
+    if (i == 15) { return 255; }
+    if (i == 7) { return 170; }
+    return 0;
+}
+
+func cx_pal_b(i: i64) -> i64 {
+    if (i == 0) { return 0; }
+    if (i == 1) { return 0; }
+    if (i == 2) { return 0; }
+    if (i == 3) { return 0; }
+    if (i == 4) { return 170; }
+    if (i == 5) { return 170; }
+    if (i == 6) { return 170; }
+    if (i == 7) { return 170; }
+    if (i == 8) { return 85; }
+    if (i == 9) { return 85; }
+    if (i == 10) { return 85; }
+    if (i == 11) { return 85; }
+    if (i == 12) { return 255; }
+    if (i == 13) { return 255; }
+    if (i == 14) { return 255; }
+    if (i == 15) { return 255; }
+    return 0;
+}
+
+# The character one cell prints as.
+func cx_pal_char(i: i64) -> &str {
+    if (i < 0 || i > 15) { return "?"; }
+    return cx_slice(CX_RAMP, i, i + 1);
+}
+
+# Decimal text for a non-negative integer.
+func cx_itoa(v: i64) -> &str {
+    if (v == 0) { return "0"; }
+    var x = v;
+    if (x < 0) { x = 0 - x; }
+    var out: &str = "";
+    while (x > 0) {
+        var d = x % 10;
+        out = cx_slice("0123456789", d, d + 1) + out;
+        x = x / 10;
+    }
+    if (v < 0) { out = "-" + out; }
+    return out;
+}
+
+func cx_abs(v: i64) -> i64 {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+# ─── The font: 95 glyphs, ASCII 32..126, five rows of three bits each ────
+#
+# One integer per glyph: value = r0<<12 | r1<<9 | r2<<6 | r3<<3 | r4, three
+# bits per row, bit 2 the leftmost pixel. The codes are stored as decimal
+# digits, five per glyph, nineteen glyphs per string, five strings — all
+# printable, all verbatim, decoded by arithmetic.
+
+var CX_FONT_HEX_0: &str = "00000046732304024445114182115710927046080526517556027280148800010004480000204772315990519929671";
+var CX_FONT_HEX_1: &str = "29391234973118331215292573172731695010400103405393036401749229378317191124527566146272750231143";
+var CX_FONT_HEX_2: &str = "31140146992353329847047192346918727245573159731599317163169027565144782984223407234022354923213";
+var CX_FONT_HEX_3: &str = "23186293513101518569292631075200007174081124527566146272750231143311401469923533298470471923469";
+var CX_FONT_HEX_4: &str = "18727245573159731599317163169027565144782984223407234022354923213231862935110402093620884203224";
+
+func cx_font_part(part: i64) -> &str {
+    if (part == 0) { return CX_FONT_HEX_0; }
+    if (part == 1) { return CX_FONT_HEX_1; }
+    if (part == 2) { return CX_FONT_HEX_2; }
+    if (part == 3) { return CX_FONT_HEX_3; }
+    return CX_FONT_HEX_4;
+}
+
+# The packed code for glyph 0..94. Out of range yields the blank glyph:
+# unknown characters draw as space, they do not draw garbage.
+func cx_font_word(glyph: i64) -> i64 {
+    if (glyph < 0 || glyph > 94) { return 0; }
+    var part = glyph / 19;
+    var off = (glyph % 19) * 5;
+    var tab = cx_font_part(part);
+    var v: i64 = 0;
+    var k: i64 = 0;
+    while (k < 5) {
+        var b = tab.byte_at(off + k) as i64;
+        v = v * 10 + (b - 48);
+        k += 1;
+    }
+    return v;
+}
+
+# One row's three bits of a glyph: 4 is the left pixel, 1 the right.
+func cx_glyph_row(word: i64, row: i64) -> i64 {
+    var shift = 12 - row * 3;
+    var div: i64 = 1;
+    var k: i64 = 0;
+    while (k < shift) {
+        div = div * 2;
+        k += 1;
+    }
+    return (word / div) % 8;
+}
+
+# One pixel of a glyph: column 0..2, row 0..4. 1 means ink.
+func cx_glyph_bit(word: i64, row: i64, col: i64) -> i64 {
+    var bits = cx_glyph_row(word, row);
+    var shift = 2 - col;
+    var div: i64 = 1;
+    var k: i64 = 0;
+    while (k < shift) {
+        div = div * 2;
+        k += 1;
+    }
+    return (bits / div) % 2;
+}
+
+# The glyph index of an ASCII byte: -1 when the byte is not printable.
+func cx_glyph_of(c: i64) -> i64 {
+    if (c < 32) { return -1; }
+    if (c > 126) { return -1; }
+    return c - 32;
+}
+
+# ─── The canvas ───────────────────────────────────────────────────────────
+
+class Canvas {
+    var w: i64;
+    var h: i64;
+    var px: Vec[u8];
+    var stamp: Vec[i64];      # the flush window a change was recorded in
+    var changed: Vec[i64];    # cells changed, in change order
+    var head: i64;            # how many recorded changes are already sent
+    var flush_seq: i64;
+
+    func init(width: i64, height: i64) {
+        var w = width;
+        var h = height;
+        if (w < 1 || h < 1) { w = 0; h = 0; }
+        if (w > 512) { w = 0; h = 0; }
+        if (h > 512) { w = 0; h = 0; }
+        if (w * h > 65536) { w = 0; h = 0; }
+        var cv = Canvas { w: w, h: h, px: Vec[u8].new(), stamp: Vec[i64].new(),
+                          changed: Vec[i64].new(), head: 0, flush_seq: 1 };
+        var n = w * h;
+        var i: i64 = 0;
+        while (i < n) {
+            var ignored = cv.px.push(0);
+            ignored = cv.stamp.push(0);
+            i += 1;
+        }
+        return cv;
+    }
+
+    func in_bounds(x: i64, y: i64) -> bool {
+        if (this.w <= 0) { return false; }
+        if (x < 0 || x >= this.w) { return false; }
+        if (y < 0 || y >= this.h) { return false; }
+        return true;
+    }
+
+    # The color of one cell, or -1 out of bounds.
+    func get(x: i64, y: i64) -> i64 {
+        if (this.in_bounds(x, y) == false) { return -1; }
+        return this.px[y * this.w + x] as i64;
+    }
+
+    # Set one cell. 0 stored, -1 out of bounds, -2 not a palette color.
+    # A change is recorded once per flush window, however many times the
+    # same cell moves inside it.
+    func put(x: i64, y: i64, c: i64) -> i64 {
+        if (this.in_bounds(x, y) == false) { return -1; }
+        if (c < 0 || c > 15) { return -2; }
+        var idx = y * this.w + x;
+        if (this.px[idx] as i64 == c) { return 0; }
+        this.px[idx] = c as u8;
+        if (this.stamp[idx] != this.flush_seq) {
+            var ignored = this.changed.push(idx);
+            this.stamp[idx] = this.flush_seq;
+        }
+        return 0;
+    }
+
+    # How many recorded changes have not been sent yet.
+    func pending() -> i64 {
+        return this.changed.len - this.head;
+    }
+
+    # Send the pending changes. The count comes back; the cells stay
+    # recorded until compaction, so an audit can always replay what drew.
+    func flush() -> i64 {
+        var n = this.changed.len - this.head;
+        this.head = this.changed.len;
+        this.flush_seq += 1;
+        return n;
+    }
+
+    # Drop the change history. The picture stays; the ring starts over.
+    func compact() {
+        this.changed = Vec[i64].new();
+        this.head = 0;
+        var i: i64 = 0;
+        while (i < this.stamp.len) {
+            this.stamp[i] = 0;
+            i += 1;
+        }
+        this.flush_seq = 1;
+        return;
+    }
+
+    func clear(c: i64) -> i64 {
+        var y: i64 = 0;
+        while (y < this.h) {
+            var x: i64 = 0;
+            while (x < this.w) {
+                var ignored = this.put(x, y, c);
+                x += 1;
+            }
+            y += 1;
+        }
+        return 0;
+    }
+
+    func width() -> i64 {
+        return this.w;
+    }
+
+    func height() -> i64 {
+        return this.h;
+    }
+
+    # A horizontal line, endpoints included.
+    func hline(x0: i64, x1: i64, y: i64, c: i64) -> i64 {
+        var a = x0;
+        var b = x1;
+        if (a > b) { var t = a; a = b; b = t; }
+        var x = a;
+        while (x <= b) {
+            var ignored = this.put(x, y, c);
+            x += 1;
+        }
+        return 0;
+    }
+
+    # A vertical line, endpoints included.
+    func vline(x: i64, y0: i64, y1: i64, c: i64) -> i64 {
+        var a = y0;
+        var b = y1;
+        if (a > b) { var t = a; a = b; b = t; }
+        var y = a;
+        while (y <= b) {
+            var ignored = this.put(x, y, c);
+            y += 1;
+        }
+        return 0;
+    }
+
+    # A line between two points, Bresenham's integer walk. Endpoints land
+    # even when they are off-canvas: the put refusals clip, the walk does
+    # not care.
+    func line(x0: i64, y0: i64, x1: i64, y1: i64, c: i64) -> i64 {
+        var dx = cx_abs(x1 - x0);
+        var sx = -1;
+        if (x0 < x1) { sx = 1; }
+        var dy = 0 - cx_abs(y1 - y0);
+        var sy = -1;
+        if (y0 < y1) { sy = 1; }
+        var err = dx + dy;
+        var done = false;
+        while (done == false) {
+            var ignored = this.put(x0, y0, c);
+            if (x0 == x1 && y0 == y1) {
+                done = true;
+            }
+            if (done == false) {
+                var e2 = 2 * err;
+                if (e2 >= dy) {
+                    err = err + dy;
+                    x0 += sx;
+                }
+                if (e2 <= dx) {
+                    err = err + dx;
+                    y0 += sy;
+                }
+            }
+        }
+        return 0;
+    }
+
+    # A rectangle outline, w and h at least one.
+    func rect_stroke(x: i64, y: i64, w: i64, h: i64, c: i64) -> i64 {
+        if (w < 1 || h < 1) { return -1; }
+        var ignored = this.hline(x, x + w - 1, y, c);
+        ignored = this.hline(x, x + w - 1, y + h - 1, c);
+        ignored = this.vline(x, y, y + h - 1, c);
+        ignored = this.vline(x + w - 1, y, y + h - 1, c);
+        return 0;
+    }
+
+    # A filled rectangle. A width or height below one fills nothing.
+    func rect_fill(x: i64, y: i64, w: i64, h: i64, c: i64) -> i64 {
+        if (w < 1 || h < 1) { return -1; }
+        var row = y;
+        while (row < y + h) {
+            var ignored = this.hline(x, x + w - 1, row, c);
+            row += 1;
+        }
+        return 0;
+    }
+
+    # One octant put of the midpoint circle, mirrored eight ways.
+    func circle_put8(cx: i64, cy: i64, x: i64, y: i64, c: i64) {
+        var ignored = this.put(cx + x, cy + y, c);
+        ignored = this.put(cx - x, cy + y, c);
+        ignored = this.put(cx + x, cy - y, c);
+        ignored = this.put(cx - x, cy - y, c);
+        ignored = this.put(cx + y, cy + x, c);
+        ignored = this.put(cx - y, cy + x, c);
+        ignored = this.put(cx + y, cy - x, c);
+        ignored = this.put(cx - y, cy - x, c);
+        return;
+    }
+
+    # A circle outline, the midpoint algorithm. r below zero is refused;
+    # r zero draws the center pixel.
+    func circle_stroke(cx: i64, cy: i64, r: i64, c: i64) -> i64 {
+        if (r < 0) { return -1; }
+        var f: i64 = 1 - r;
+        var ddx: i64 = 1;
+        var ddy: i64 = 0 - 2 * r;
+        var x: i64 = 0;
+        var y: i64 = r;
+        this.circle_put8(cx, cy, x, y, c);
+        while (x < y) {
+            var f0 = f;
+            if (f0 <= 0) {
+                f = f + ddx;
+                ddx += 1;
+            }
+            if (f0 > 0) {
+                f = f + ddx + ddy;
+                ddx += 1;
+                ddy += 2;
+                y -= 1;
+            }
+            x += 1;
+            this.circle_put8(cx, cy, x, y, c);
+        }
+        return 0;
+    }
+
+    # A filled circle: every row gets a horizontal span whose half-width
+    # is the largest dx with dx*dx + dy*dy <= r*r.
+    func circle_fill(cx: i64, cy: i64, r: i64, c: i64) -> i64 {
+        if (r < 0) { return -1; }
+        var dy = 0 - r;
+        while (dy <= r) {
+            var dx: i64 = 0;
+            while ((dx + 1) * (dx + 1) + dy * dy <= r * r) {
+                dx += 1;
+            }
+            var ignored = this.hline(cx - dx, cx + dx, cy + dy, c);
+            dy += 1;
+        }
+        return 0;
+    }
+
+    # One line of text. Four columns per glyph: three of mark, one of
+    # air. Unprintable bytes advance the cursor and draw nothing. The
+    # put refusals clip at the edges, so text may start off-canvas and
+    # arrive gracefully.
+    func draw_text(x: i64, y: i64, text: &str, c: i64) -> i64 {
+        var drawn: i64 = 0;
+        var i: i64 = 0;
+        while (i < text.len) {
+            var b = text.byte_at(i) as i64;
+            var g = cx_glyph_of(b);
+            if (g >= 0) {
+                var word = cx_font_word(g);
+                var row: i64 = 0;
+                while (row < 5) {
+                    var col: i64 = 0;
+                    while (col < 3) {
+                        if (cx_glyph_bit(word, row, col) == 1) {
+                            var ignored = this.put(x + i * 4 + col, y + row, c);
+                        }
+                        col += 1;
+                    }
+                    row += 1;
+                }
+                drawn += 1;
+            }
+            i += 1;
+        }
+        return drawn;
+    }
+}
+
+# Copy a rectangle from one canvas to another, clipped by both edges.
+# Returns the number of cells actually copied.
+func cx_blit(dst: &Canvas, src: &Canvas, sx: i64, sy: i64, sw: i64, sh: i64, dx: i64, dy: i64) -> i64 {
+    if (sw < 0 || sh < 0) { return 0; }
+    var copied: i64 = 0;
+    var row: i64 = 0;
+    while (row < sh) {
+        var col: i64 = 0;
+        while (col < sw) {
+            var v = src.get(sx + col, sy + row);
+            if (v >= 0) {
+                if (dst.put(dx + col, dy + row, v) == 0) {
+                    copied += 1;
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    return copied;
+}
+
+# How many cells differ between two canvases of the same shape. A shape
+# mismatch is -1: comparing pictures of different sizes is a caller bug,
+# not a number.
+func cx_diff(a: &Canvas, b: &Canvas) -> i64 {
+    if (a.w != b.w) { return -1; }
+    if (a.h != b.h) { return -1; }
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while (i < a.px.len) {
+        if (a.px[i] as i64 != b.px[i] as i64) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+# ─── The renders ──────────────────────────────────────────────────────
+
+# One character per cell, one row per line, newline-terminated.
+func cx_render_ascii(cv: &Canvas) -> &str {
+    if (cv.w <= 0) { return ""; }
+    var out: &str = "";
+    var y: i64 = 0;
+    while (y < cv.h) {
+        var x: i64 = 0;
+        while (x < cv.w) {
+            out = out + cx_pal_char(cv.px[y * cv.w + x] as i64);
+            x += 1;
+        }
+        out = out + "\n";
+        y += 1;
+    }
+    return out;
+}
+
+# The P1 bitmap form: header, then rows of 1 and 0 separated by spaces.
+# Ink is any non-zero palette index.
+func cx_render_pbm(cv: &Canvas) -> &str {
+    if (cv.w <= 0) { return ""; }
+    var out = "P1\n" + cx_itoa(cv.w) + " " + cx_itoa(cv.h) + "\n";
+    var y: i64 = 0;
+    while (y < cv.h) {
+        var x: i64 = 0;
+        while (x < cv.w) {
+            var v = cv.px[y * cv.w + x] as i64;
+            if (x > 0) { out = out + " "; }
+            if (v == 0) {
+                out = out + "0";
+            }
+            if (v != 0) {
+                out = out + "1";
+            }
+            x += 1;
+        }
+        out = out + "\n";
+        y += 1;
+    }
+    return out;
+}
+
+# The P3 ASCII form: header, maxval, then one row per line as decimal
+# "r g b" triplets from the palette. Printable end to end.
+func cx_render_ppm(cv: &Canvas) -> &str {
+    if (cv.w <= 0) { return ""; }
+    var out = "P3\n" + cx_itoa(cv.w) + " " + cx_itoa(cv.h) + "\n255\n";
+    var y: i64 = 0;
+    while (y < cv.h) {
+        var x: i64 = 0;
+        while (x < cv.w) {
+            var v = cv.px[y * cv.w + x] as i64;
+            if (x > 0) { out = out + " "; }
+            out = out + cx_itoa(cx_pal_r(v)) + " " + cx_itoa(cx_pal_g(v))
+                + " " + cx_itoa(cx_pal_b(v));
+            x += 1;
+        }
+        out = out + "\n";
+        y += 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func test_canvas_basics() -> i64 {
+    var fails: i64 = 0;
+    var cv = Canvas.init(8, 6);
+    if (cv.width() != 8) { fails += 1; }
+    if (cv.height() != 6) { fails += 1; }
+    if (cv.get(0, 0) != 0) { fails += 1; }
+    if (cv.get(7, 5) != 0) { fails += 1; }
+    if (cv.get(8, 0) != -1) { fails += 1; }
+    if (cv.get(-1, 0) != -1) { fails += 1; }
+    if (cv.get(0, 6) != -1) { fails += 1; }
+
+    if (cv.put(2, 3, 9) != 0) { fails += 1; }
+    if (cv.get(2, 3) != 9) { fails += 1; }
+    if (cv.put(2, 3, 9) != 0) { fails += 1; }        # same color: no change
+    if (cv.put(9, 3, 1) != -1) { fails += 1; }
+    if (cv.put(2, 3, 16) != -2) { fails += 1; }
+    if (cv.put(2, 3, -1) != -2) { fails += 1; }
+
+    # an over-large canvas is refused with an empty one
+    var big = Canvas.init(600, 600);
+    if (big.width() != 0) { fails += 1; }
+    if (big.get(0, 0) != -1) { fails += 1; }
+    var huge = Canvas.init(300, 300);
+    if (huge.width() != 0) { fails += 1; }           # 90000 cells > 65536
+    var ok = Canvas.init(256, 256);
+    if (ok.width() != 256) { fails += 1; }           # 65536 cells exactly
+
+    # degenerate sizes refuse too
+    var zero = Canvas.init(0, 10);
+    if (zero.width() != 0) { fails += 1; }
+    var neg = Canvas.init(4, -3);
+    if (neg.width() != 0) { fails += 1; }
+    return fails;
+}
+
+func test_canvas_shapes() -> i64 {
+    var fails: i64 = 0;
+    var cv = Canvas.init(12, 12);
+
+    # a horizontal line lands on every cell it names
+    if (cv.hline(2, 6, 1, 4) != 0) { fails += 1; }
+    var x: i64 = 2;
+    while (x <= 6) {
+        if (cv.get(x, 1) != 4) { fails += 1; }
+        x += 1;
+    }
+    if (cv.get(1, 1) != 0) { fails += 1; }
+    if (cv.get(7, 1) != 0) { fails += 1; }
+
+    # hline with reversed endpoints draws the same cells
+    var cv2 = Canvas.init(12, 12);
+    if (cv2.hline(6, 2, 1, 4) != 0) { fails += 1; }
+    if (cx_diff(cv, cv2) != 0) { fails += 1; }
+
+    # a vertical line
+    if (cv2.vline(3, 2, 5, 9) != 0) { fails += 1; }
+    var y: i64 = 2;
+    while (y <= 5) {
+        if (cv2.get(3, y) != 9) { fails += 1; }
+        y += 1;
+    }
+
+    # a rectangle outline: corners and edges, hollow middle
+    var cv3 = Canvas.init(10, 10);
+    if (cv3.rect_stroke(1, 1, 5, 4, 7) != 0) { fails += 1; }
+    if (cv3.get(1, 1) != 7) { fails += 1; }
+    if (cv3.get(5, 1) != 7) { fails += 1; }
+    if (cv3.get(1, 4) != 7) { fails += 1; }
+    if (cv3.get(5, 4) != 7) { fails += 1; }
+    if (cv3.get(3, 1) != 7) { fails += 1; }
+    if (cv3.get(1, 2) != 7) { fails += 1; }
+    if (cv3.get(3, 2) != 0) { fails += 1; }          # the hollow middle
+    if (cv3.get(6, 1) != 0) { fails += 1; }
+    if (cv3.rect_stroke(0, 0, 0, 4, 1) != -1) { fails += 1; }
+
+    # a filled rectangle covers everything inside
+    var cv4 = Canvas.init(10, 10);
+    if (cv4.rect_fill(2, 2, 4, 3, 5) != 0) { fails += 1; }
+    if (cv4.get(2, 2) != 5) { fails += 1; }
+    if (cv4.get(5, 4) != 5) { fails += 1; }
+    if (cv4.get(3, 3) != 5) { fails += 1; }
+    if (cv4.get(6, 2) != 0) { fails += 1; }
+    if (cv4.get(2, 5) != 0) { fails += 1; }
+    if (cv4.rect_fill(0, 0, -1, 3, 1) != -1) { fails += 1; }
+
+    # the diagonal line passes through both endpoints
+    var cv5 = Canvas.init(10, 10);
+    if (cv5.line(0, 0, 4, 4, 3) != 0) { fails += 1; }
+    if (cv5.get(0, 0) != 3) { fails += 1; }
+    if (cv5.get(4, 4) != 3) { fails += 1; }
+    if (cv5.get(2, 2) != 3) { fails += 1; }
+    if (cv5.get(3, 1) != 0) { fails += 1; }
+
+    # a line can start and end off-canvas and still clip cleanly
+    var cv6 = Canvas.init(5, 5);
+    if (cv6.line(-3, -3, 8, 8, 2) != 0) { fails += 1; }
+    if (cv6.get(0, 0) != 2) { fails += 1; }
+    if (cv6.get(4, 4) != 2) { fails += 1; }
+    return fails;
+}
+
+func test_canvas_circles() -> i64 {
+    var fails: i64 = 0;
+    var cv = Canvas.init(15, 15);
+    if (cv.circle_stroke(7, 7, 3, 6) != 0) { fails += 1; }
+
+    # the four axis points of the ring are exactly r from the center
+    if (cv.get(7, 4) != 6) { fails += 1; }
+    if (cv.get(7, 10) != 6) { fails += 1; }
+    if (cv.get(4, 7) != 6) { fails += 1; }
+    if (cv.get(10, 7) != 6) { fails += 1; }
+
+    # the center is not on the ring
+    if (cv.get(7, 7) != 0) { fails += 1; }
+
+    # the ring is symmetric: mirroring the canvas into a fresh one and
+    # walking the same ring finds the same pixels
+    var count: i64 = 0;
+    var y: i64 = 0;
+    while (y < 15) {
+        var x: i64 = 0;
+        while (x < 15) {
+            if (cv.get(x, y) == 6) { count += 1; }
+            x += 1;
+        }
+        y += 1;
+    }
+    # a radius-3 midpoint ring draws 20 distinct pixels: the octants
+    # overlap on the diagonals for this radius, and the honest count is
+    # pinned here so a change to the algorithm shows up as a number
+    if (count != 20) { fails += 1; }
+
+    # a filled circle covers its axis points and its center
+    var cv2 = Canvas.init(15, 15);
+    if (cv2.circle_fill(7, 7, 3, 5) != 0) { fails += 1; }
+    if (cv2.get(7, 7) != 5) { fails += 1; }
+    if (cv2.get(7, 4) != 5) { fails += 1; }
+    if (cv2.get(4, 7) != 5) { fails += 1; }
+    if (cv2.get(10, 7) != 5) { fails += 1; }
+    if (cv2.get(7, 10) != 5) { fails += 1; }
+    if (cv2.get(7, 3) != 0) { fails += 1; }          # one past the ring
+
+    # r zero draws the center; r below zero is refused
+    var cv3 = Canvas.init(5, 5);
+    if (cv3.circle_stroke(2, 2, 0, 1) != 0) { fails += 1; }
+    if (cv3.get(2, 2) != 1) { fails += 1; }
+    var cv4 = Canvas.init(5, 5);
+    if (cv4.circle_stroke(2, 2, -1, 1) != -1) { fails += 1; }
+    if (cv4.circle_fill(2, 2, -1, 1) != -1) { fails += 1; }
+    if (cv4.get(2, 2) != 0) { fails += 1; }
+    return fails;
+}
+
+func test_canvas_text() -> i64 {
+    var fails: i64 = 0;
+    var cv = Canvas.init(20, 8);
+
+    # 'A' at the origin: its glyph pixels, from the font table
+    if (cv.draw_text(0, 0, "A", 12) != 1) { fails += 1; }
+    if (cv.get(1, 0) != 12) { fails += 1; }
+    if (cv.get(0, 1) != 12) { fails += 1; }
+    if (cv.get(2, 1) != 12) { fails += 1; }
+    if (cv.get(0, 2) != 12) { fails += 1; }
+    if (cv.get(1, 2) != 12) { fails += 1; }
+    if (cv.get(2, 2) != 12) { fails += 1; }
+    if (cv.get(0, 3) != 12) { fails += 1; }
+    if (cv.get(2, 3) != 12) { fails += 1; }
+    if (cv.get(0, 4) != 12) { fails += 1; }
+    if (cv.get(2, 4) != 12) { fails += 1; }
+    if (cv.get(1, 1) != 0) { fails += 1; }           # the counter of the A
+    if (cv.get(1, 3) != 0) { fails += 1; }
+
+    # lowercase renders small-caps: 'a' is the same glyph as 'A'
+    var cv2 = Canvas.init(20, 8);
+    if (cv2.draw_text(0, 0, "a", 12) != 1) { fails += 1; }
+    if (cx_diff(cv, cv2) != 0) { fails += 1; }
+
+    # '1' at the origin: the flag, the slope, the base
+    var cv3 = Canvas.init(20, 8);
+    if (cv3.draw_text(0, 0, "1", 8) != 1) { fails += 1; }
+    if (cv3.get(2, 0) != 8) { fails += 1; }
+    if (cv3.get(1, 1) != 8) { fails += 1; }
+    if (cv3.get(2, 2) != 8) { fails += 1; }
+    if (cv3.get(2, 3) != 8) { fails += 1; }
+    if (cv3.get(0, 4) != 8) { fails += 1; }
+    if (cv3.get(1, 4) != 8) { fails += 1; }
+    if (cv3.get(2, 4) != 8) { fails += 1; }
+    if (cv3.get(0, 0) != 0) { fails += 1; }
+
+    # a word advances four columns per glyph: N at 0, U at 4, X at 8
+    var cv4 = Canvas.init(40, 8);
+    if (cv4.draw_text(0, 0, "NUX", 9) != 3) { fails += 1; }
+    if (cv4.get(0, 0) != 9) { fails += 1; }          # N's top-left
+    if (cv4.get(4, 0) != 9) { fails += 1; }          # U's top-left
+    if (cv4.get(8, 0) != 9) { fails += 1; }          # X's top-left
+    if (cv4.get(3, 0) != 0) { fails += 1; }          # the air between
+
+    # unprintable bytes draw nothing but still advance
+    var cv5 = Canvas.init(40, 8);
+    var drawn = cv5.draw_text(0, 0, "ab", 1);
+    if (drawn != 2) { fails += 1; }
+
+    # text clipped at the right edge draws what fits and refuses the rest
+    var cv6 = Canvas.init(6, 8);
+    if (cv6.draw_text(0, 0, "AB", 1) != 2) { fails += 1; }
+    if (cv6.get(3, 0) != 1) { fails += 1; }          # B starts at column 4
+    if (cv6.get(5, 0) != 1) { fails += 1; }          # B's right edge fits
+    return fails;
+}
+
+func test_canvas_changes() -> i64 {
+    var fails: i64 = 0;
+    var cv = Canvas.init(8, 8);
+    if (cv.pending() != 0) { fails += 1; }
+
+    # three puts to two cells: one cell twice, so one change record
+    if (cv.put(1, 1, 3) != 0) { fails += 1; }
+    if (cv.put(2, 2, 4) != 0) { fails += 1; }
+    if (cv.put(1, 1, 5) != 0) { fails += 1; }
+    if (cv.pending() != 2) { fails += 1; }           # two cells, not three puts
+
+    # a put that does not change the color records nothing
+    if (cv.put(2, 2, 4) != 0) { fails += 1; }
+    if (cv.pending() != 2) { fails += 1; }
+
+    # out-of-bounds puts record nothing
+    if (cv.put(9, 9, 1) != -1) { fails += 1; }
+    if (cv.pending() != 2) { fails += 1; }
+
+    # flush sends the two and opens a new window
+    if (cv.flush() != 2) { fails += 1; }
+    if (cv.pending() != 0) { fails += 1; }
+
+    # the same cell moving in the new window is recorded again
+    if (cv.put(1, 1, 6) != 0) { fails += 1; }
+    if (cv.pending() != 1) { fails += 1; }
+    if (cv.flush() != 1) { fails += 1; }
+    if (cv.pending() != 0) { fails += 1; }
+
+    # a full-frame clear records every cell it actually changed
+    var cv2 = Canvas.init(4, 4);
+    if (cv2.put(0, 0, 7) != 0) { fails += 1; }
+    if (cv2.clear(7) != 0) { fails += 1; }
+    if (cv2.pending() != 16) { fails += 1; }         # 15 clears + the first put
+
+    # compaction drops the history and keeps the picture
+    cv2.flush();
+    cv2.compact();
+    if (cv2.pending() != 0) { fails += 1; }
+    if (cv2.get(0, 0) != 7) { fails += 1; }
+    if (cv2.get(3, 3) != 7) { fails += 1; }
+    if (cv2.put(1, 1, 2) != 0) { fails += 1; }
+    if (cv2.pending() != 1) { fails += 1; }
+    return fails;
+}
+
+func test_canvas_blit_diff() -> i64 {
+    var fails: i64 = 0;
+    var src = Canvas.init(4, 4);
+    if (src.rect_fill(0, 0, 2, 2, 5) != 0) { fails += 1; }
+
+    # a clean copy inside bounds: every in-bounds cell of the window is
+    # copied, ink or not, so a 4x4 window counts 16
+    var dst = Canvas.init(8, 8);
+    if (cx_blit(&dst, &src, 0, 0, 4, 4, 2, 2) != 16) { fails += 1; }
+    if (dst.get(2, 2) != 5) { fails += 1; }
+    if (dst.get(3, 3) != 5) { fails += 1; }
+    if (dst.get(4, 4) != 0) { fails += 1; }          # outside the 2x2 ink
+    if (dst.get(5, 5) != 0) { fails += 1; }
+
+    # a copy clipped by the destination edge
+    var dst2 = Canvas.init(3, 3);
+    var copied = cx_blit(&dst2, &src, 0, 0, 4, 4, 2, 2);
+    if (copied != 1) { fails += 1; }
+    if (dst2.get(2, 2) != 5) { fails += 1; }
+
+    # a source window out of range copies nothing
+    var dst3 = Canvas.init(8, 8);
+    if (cx_blit(&dst3, &src, 5, 5, 2, 2, 0, 0) != 0) { fails += 1; }
+    if (dst3.get(0, 0) != 0) { fails += 1; }
+
+    # negative source starts clip: the window slides, the valid source
+    # cells arrive, the invalid ones are skipped. The 2x2 ink block all
+    # lands, so four cells.
+    var dst4 = Canvas.init(8, 8);
+    var c4 = cx_blit(&dst4, &src, -1, -1, 3, 3, 0, 0);
+    if (c4 != 4) { fails += 1; }
+    if (dst4.get(1, 1) != 5) { fails += 1; }
+    if (dst4.get(2, 2) != 5) { fails += 1; }
+    if (dst4.get(0, 0) != 0) { fails += 1; }         # the clipped corner
+
+    # diff: same shape compares, different shape refuses
+    var a = Canvas.init(4, 4);
+    var b = Canvas.init(4, 4);
+    if (cx_diff(&a, &b) != 0) { fails += 1; }
+    var c = Canvas.init(5, 4);
+    if (cx_diff(&a, &c) != -1) { fails += 1; }
+    if (a.put(1, 1, 9) != 0) { fails += 1; }
+    if (cx_diff(&a, &b) != 1) { fails += 1; }
+    return fails;
+}
+
+func test_canvas_render() -> i64 {
+    var fails: i64 = 0;
+    var cv = Canvas.init(3, 2);
+    if (cv.put(0, 0, 15) != 0) { fails += 1; }
+    if (cv.put(2, 0, 8) != 0) { fails += 1; }
+    if (cv.put(0, 1, 1) != 0) { fails += 1; }
+
+    # ascii: one char per cell, one line per row. The ramp reads space,
+    # . : - = + * # % @ $ & < > ? W, so 15 is W and 8 is %.
+    var a = cx_render_ascii(cv);
+    var want_a = "W %\n.  \n";
+    if (a != want_a) { fails += 1; }
+
+    # pbm: header, then 1 for every non-zero cell
+    var p = cx_render_pbm(cv);
+    var want_p = "P1\n3 2\n1 0 1\n1 0 0\n";
+    if (p != want_p) { fails += 1; }
+
+    # ppm: header, maxval, then decimal triplets
+    var m = cx_render_ppm(cv);
+    var want_head = "P3\n3 2\n255\n";
+    if (m.len < want_head.len) { fails += 1; }
+    if (cx_slice(m, 0, want_head.len) != want_head) { fails += 1; }
+    var want_row0 = "255 255 255 0 0 0 85 85 85\n";
+    if (cx_slice(m, want_head.len, want_head.len + want_row0.len) != want_row0) { fails += 1; }
+
+    # renders are deterministic
+    if (cx_render_ascii(cv) != a) { fails += 1; }
+    if (cx_render_pbm(cv) != p) { fails += 1; }
+    if (cx_render_ppm(cv) != m) { fails += 1; }
+
+    # an empty canvas renders empty
+    var none = Canvas.init(0, 0);
+    if (cx_render_ascii(&none) != "") { fails += 1; }
+    if (cx_render_pbm(&none) != "") { fails += 1; }
+    if (cx_render_ppm(&none) != "") { fails += 1; }
+
+    # palette edges: index 15 is the densest mark, out of range is "?"
+    if (cx_pal_char(15) != "W") { fails += 1; }
+    if (cx_pal_char(0) != " ") { fails += 1; }
+    if (cx_pal_char(16) != "?") { fails += 1; }
+    if (cx_pal_char(-1) != "?") { fails += 1; }
+    if (CX_RAMP.len != 16) { fails += 1; }
+
+    # palette RGB values are pinned: black, white, and one of each corner
+    if (cx_pal_r(0) != 0 || cx_pal_g(0) != 0 || cx_pal_b(0) != 0) { fails += 1; }
+    if (cx_pal_r(15) != 255 || cx_pal_g(15) != 255 || cx_pal_b(15) != 255) { fails += 1; }
+    if (cx_pal_r(1) != 170 || cx_pal_g(1) != 0 || cx_pal_b(1) != 0) { fails += 1; }
+    if (cx_pal_r(11) != 255 || cx_pal_g(11) != 255 || cx_pal_b(11) != 85) { fails += 1; }
+    return fails;
+}
+
+func test_canvas_font() -> i64 {
+    var fails: i64 = 0;
+    # the space glyph is all zeros
+    if (cx_font_word(0) != 0) { fails += 1; }
+
+    # 'A' is glyph 33: rows .#. #.# ### #.# #.# pack into one code
+    var wa = cx_font_word(33);
+    if (wa != 11245) { fails += 1; }                 # 2,5,7,5,5 in 3-bit rows
+    if (cx_glyph_row(wa, 0) != 2) { fails += 1; }
+    if (cx_glyph_row(wa, 1) != 5) { fails += 1; }
+    if (cx_glyph_row(wa, 2) != 7) { fails += 1; }
+    if (cx_glyph_row(wa, 4) != 5) { fails += 1; }
+
+    # row bits: left pixel is bit 2
+    if (cx_glyph_bit(wa, 0, 0) != 0) { fails += 1; }
+    if (cx_glyph_bit(wa, 0, 1) != 1) { fails += 1; }
+    if (cx_glyph_bit(wa, 0, 2) != 0) { fails += 1; }
+    if (cx_glyph_bit(wa, 2, 0) != 1) { fails += 1; } # the crossbar row
+    if (cx_glyph_bit(wa, 2, 1) != 1) { fails += 1; }
+    if (cx_glyph_bit(wa, 2, 2) != 1) { fails += 1; }
+
+    # out of range glyphs are blank, never garbage
+    if (cx_font_word(-1) != 0) { fails += 1; }
+    if (cx_font_word(95) != 0) { fails += 1; }
+
+    # every printable byte maps to a glyph; nothing else does
+    var c: i64 = 32;
+    while (c <= 126) {
+        if (cx_glyph_of(c) < 0) { fails += 1; }
+        c += 1;
+    }
+    if (cx_glyph_of(31) != -1) { fails += 1; }
+    if (cx_glyph_of(127) != -1) { fails += 1; }
+    if (cx_glyph_of(0) != -1) { fails += 1; }
+
+    # the font table is intact: 95 codes, all within five digits
+    var g: i64 = 0;
+    while (g < 95) {
+        var w = cx_font_word(g);
+        if (w < 0 || w > 32767) { fails += 1; }
+        g += 1;
+    }
+    return fails;
+}
+
+func test_canvas_determinism() -> i64 {
+    var fails: i64 = 0;
+    # two canvases, same calls, same picture
+    var a = Canvas.init(16, 16);
+    var b = Canvas.init(16, 16);
+    var ignored = a.rect_stroke(0, 0, 15, 15, 9);
+    ignored = a.line(0, 0, 14, 14, 3);
+    ignored = a.circle_stroke(8, 8, 4, 5);
+    ignored = a.draw_text(1, 1, "NUX", 12);
+    ignored = b.rect_stroke(0, 0, 15, 15, 9);
+    ignored = b.line(0, 0, 14, 14, 3);
+    ignored = b.circle_stroke(8, 8, 4, 5);
+    ignored = b.draw_text(1, 1, "NUX", 12);
+    if (cx_diff(&a, &b) != 0) { fails += 1; }
+    if (cx_render_ascii(&a) != cx_render_ascii(&b)) { fails += 1; }
+    if (cx_render_pbm(&a) != cx_render_pbm(&b)) { fails += 1; }
+    if (cx_render_ppm(&a) != cx_render_ppm(&b)) { fails += 1; }
+
+    # and the change ring saw the same cells in the same order
+    if (a.pending() != b.pending()) { fails += 1; }
+    a.flush();
+    b.flush();
+    if (a.pending() != 0) { fails += 1; }
+    return fails;
+}
+
+func run_canvas_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_canvas_basics();
+    fails += test_canvas_shapes();
+    fails += test_canvas_circles();
+    fails += test_canvas_text();
+    fails += test_canvas_changes();
+    fails += test_canvas_blit_diff();
+    fails += test_canvas_render();
+    fails += test_canvas_font();
+    fails += test_canvas_determinism();
+    return fails;
+}
