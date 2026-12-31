@@ -110,7 +110,6 @@ jobs:
   seed:
     name: Seed (bootstrap compiler)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -159,8 +158,7 @@ jobs:
   suites:
     name: Suite / ${{ matrix.suite }}
     runs-on: ubuntu-latest
-    needs: [structure]
-    continue-on-error: true
+    needs: [structure, seed]
     strategy:
       fail-fast: false
       matrix:
@@ -196,18 +194,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Report why the suite could not run
+      - name: Download bootstrap compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: stage0-seed
+          path: bootstrap/stage0
+
+      - name: Verify bootstrap compiler exists
         run: |
-          # The suites need a working compiler, and the seed is not pinned yet — `bootstrap/stage0.lock` says PENDING and
-          # `nux self verify` refuses by design. So this job states the situation rather than pretending to pass.
-          if [ ! -x bootstrap/stage0/nuxc ]; then
-            echo "::warning::suite ${{ matrix.suite }} did not run: no seed compiler in this checkout"
-            echo "SUITE_STATUS=skipped" >> "$GITHUB_ENV"
-            exit 0
-          fi
+          set -eu
+          test -x bootstrap/stage0/nuxc || {
+            echo "::error::seed artifact did not contain executable bootstrap/stage0/nuxc"
+            exit 1
+          }
 
       - name: Run the suite
-        if: env.SUITE_STATUS != 'skipped'
         run: |
           set -eu
           ./bootstrap/stage0/nuxc run nux/compiler/tests/${{ matrix.suite }}.nux
@@ -243,6 +244,10 @@ jobs:
           set -eu
           chmod +x installers/*.sh installers/*/*.sh installers/launcher/*.sh
           installers/build.sh ${{ matrix.platform }} --version "${GITHUB_REF_NAME:-0.6.0}"
+          test -n "$(find dist -maxdepth 1 -type f \\( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' \\) -print -quit)" || {
+            echo "::error::${{ matrix.platform }} builder produced no distributable archive"
+            exit 1
+          }
 
       - name: Show what was produced
         shell: bash
