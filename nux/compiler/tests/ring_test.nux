@@ -1,0 +1,251 @@
+# ring_test.nux — the ring buffer: FIFO across the wrap, refusals, fuzz
+#
+# What this suite checks is that std::ring holds:
+#
+#   FIFO order across the wrap boundary, a full ring refuses and an
+#   empty ring refuses, peek keeps, a thousand wrap rounds hold order,
+#   reset keeps capacity and clears contents, the one-slot edge and the
+#   clamped capacity behave, both faces agree, and Lehmer-seeded
+#   shadow-model rounds agree with a plain FIFO on every decision.
+#
+#   nux run nux/compiler/tests/ring_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "std.ring";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func suite_ring_fifo() {
+    var r = Ring.init(4);
+    check(r.is_empty() == true, "ring: a fresh ring is empty");
+    check(r.length() == 0, "ring: a fresh ring counts zero");
+    check(r.capacity() == 4, "ring: capacity is what was asked for");
+
+    var ignored = r.push(10);
+    ignored = r.push(20);
+    ignored = r.push(30);
+    ignored = r.push(40);
+    check(r.is_full() == true, "ring: four pushes fill a four-slot ring");
+    check(r.push(99) == false, "ring: a full ring refuses the fifth push");
+    check(r.length() == 4, "ring: the refusal changed no length");
+
+    var pk = r.peek();
+    check(pk.ok == true && pk.value == 10, "ring: peek reads the oldest without consuming");
+    check(r.length() == 4, "ring: peek changed no length");
+
+    var p10 = r.pop();
+    var p20 = r.pop();
+    var p30 = r.pop();
+    var p40 = r.pop();
+    check(p10.ok == true && p20.ok == true && p30.ok == true && p40.ok == true, "ring: four pops all come out");
+    check(p10.value == 10 && p20.value == 20 && p30.value == 30 && p40.value == 40, "ring: FIFO order across the wrap boundary");
+    check(r.pop().ok == false, "ring: an empty ring refuses to pop");
+    check(r.is_empty() == true, "ring: the drained ring is empty");
+
+    check(r.push(77) == true, "ring: a freed slot accepts a push again");
+    var p77 = r.pop();
+    check(p77.ok == true && p77.value == 77, "ring: order still holds after the refill");
+}
+
+func suite_ring_wrap() {
+    var s = Ring.init(3);
+    var n: i64 = 0;
+    var clean = true;
+    while (n < 1000 && clean == true) {
+        if (s.push(n) == false) { clean = false; }
+        var q = s.pop();
+        if (q.ok == false || q.value != n) { clean = false; }
+        n += 1;
+    }
+    check(clean == true, "ring: one thousand push/pop cycles hold exact order through every wrap");
+
+    var t = Ring.init(5);
+    var i: i64 = 0;
+    while (i < 5) {
+        var ignored = t.push(i);
+        i += 1;
+    }
+    i = 0;
+    while (i < 3) {
+        var p = t.pop();
+        check(p.value == i, "ring: the first drain reads the oldest third in order");
+        i += 1;
+    }
+    i = 5;
+    while (i < 8) {
+        var ignored = t.push(i);
+        i += 1;
+    }
+    check(t.is_full() == true, "ring: the refill through the wrap point fills the ring again");
+    var expect: i64 = 3;
+    var ordered = true;
+    while (expect <= 7 && ordered == true) {
+        var p2 = t.pop();
+        if (p2.ok == false || p2.value != expect) { ordered = false; }
+        expect += 1;
+    }
+    check(ordered == true, "ring: fill to full, drain three, refill to full, drain all in order");
+    check(t.is_empty() == true, "ring: the drained ring is empty again");
+}
+
+func suite_ring_edges() {
+    var s = Ring.init(3);
+    var ignored = s.push(7);
+    s.reset();
+    check(s.is_empty() == true, "ring: reset clears the contents");
+    check(s.capacity() == 3, "ring: reset keeps the capacity");
+    check(s.pop().ok == false, "ring: nothing pops after a reset");
+    check(s.push(8) == true, "ring: the reset ring accepts pushes");
+    var p = s.pop();
+    check(p.value == 8, "ring: the reset ring reads what was pushed");
+
+    var one = Ring.init(1);
+    check(one.push(5) == true, "ring: the one-slot ring accepts one push");
+    check(one.push(6) == false, "ring: the one-slot ring refuses a second");
+    var po = one.pop();
+    check(po.ok == true && po.value == 5, "ring: the one-slot ring reads the first");
+    check(one.push(6) == true, "ring: the one-slot ring accepts again after the pop");
+    var po2 = one.pop();
+    check(po2.value == 6, "ring: the one-slot ring reads the second");
+
+    var z = Ring.init(0);
+    check(z.capacity() == 0, "ring: a zero capacity is taken literally");
+    check(z.push(9) == false, "ring: a zero-capacity ring refuses everything");
+    check(z.pop().ok == false, "ring: a zero-capacity ring pops nothing");
+
+    var m = Ring.init(2);
+    ignored = m.push(-5);
+    ignored = m.push(0);
+    var m1 = m.pop();
+    var m2 = m.pop();
+    check(m1.value == -5 && m2.value == 0, "ring: negatives and zero ride through like any element");
+}
+
+func suite_ring_faces() {
+    var f = Ring.init(2);
+    check(ring_push(&f, 1) == true, "free face: push lands");
+    check(ring_push(&f, 2) == true, "free face: push lands");
+    check(ring_push(&f, 3) == false, "free face: the full ring refuses");
+    check(ring_is_full(&f) == true, "free face: is_full agrees");
+    check(ring_len(&f) == 2, "free face: len counts two");
+    check(ring_capacity(&f) == 2, "free face: capacity reads two");
+    var fp = ring_peek(&f);
+    check(fp.ok == true && fp.value == 1, "free face: peek reads the oldest");
+    var fp2 = ring_pop(&f);
+    check(fp2.value == 1, "free face: pop takes the oldest");
+    var fp3 = ring_pop(&f);
+    check(fp3.value == 2, "free face: pop takes the next");
+    check(ring_is_empty(&f) == true, "free face: is_empty agrees");
+    ring_reset(&f);
+    check(ring_is_empty(&f) == true, "free face: reset clears the ring");
+    check(ring_len(&f) == 0, "free face: reset zeroes the length");
+
+    var a = Ring.init(4);
+    var b = Ring.init(4);
+    var seed: i64 = 777;
+    var i: i64 = 0;
+    var same = true;
+    while (i < 50 && same == true) {
+        seed = (seed * 48271) % 2147483647;
+        if (seed <= 0) { seed = seed + 2147483646; }
+        var v = seed % 100;
+        var ignored3 = a.push(v);
+        var ignored4 = b.push(v);
+        var pa = a.pop();
+        var pb = b.pop();
+        if (pa.value != pb.value || pa.ok != pb.ok) { same = false; }
+        i += 1;
+    }
+    check(same == true, "ring: two rings fed the same stream read out the same stream");
+}
+
+func suite_ring_fuzz() {
+    # The in-module fuzz of std::ring, re-run here as assertions: one
+    # ring against a shadow FIFO, every push, pop and reset mirrored.
+    var state: i64 = 24680;
+    var shadow = Vec[i64].new();
+    var shadow_head: i64 = 0;
+    state = (state * 48271) % 2147483647;
+    if (state <= 0) { state = state + 2147483646; }
+    var ring = Ring.init((state % 8) + 1);
+    var agreed = true;
+    var round: i64 = 0;
+    while (round < 400 && agreed == true) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var op = state % 3;
+        if (op == 2) {
+            var shadow_len = shadow.len - shadow_head;
+            var p = ring.pop();
+            if (shadow_len == 0) {
+                if (p.ok == true) { agreed = false; }
+            }
+            if (shadow_len > 0) {
+                if (p.ok == false) { agreed = false; }
+                if (p.ok == true && p.value != shadow[shadow_head]) { agreed = false; }
+                shadow_head += 1;
+            }
+        }
+        if (op == 0 || op == 1) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            var val = state % 1000;
+            var shadow_len = shadow.len - shadow_head;
+            var pushed = ring.push(val);
+            if (shadow_len == ring.capacity()) {
+                if (pushed == true) { agreed = false; }
+            }
+            if (shadow_len < ring.capacity()) {
+                if (pushed == false) { agreed = false; }
+                var ignored = shadow.push(val);
+            }
+        }
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        if (state % 17 == 0) {
+            ring.reset();
+            shadow_head = shadow.len;
+        }
+        round += 1;
+    }
+    check(agreed == true, "ring: 400 Lehmer-seeded rounds agree with the shadow FIFO on every decision");
+    check(ring.length() == shadow.len - shadow_head, "ring: the ring and the shadow end at the same length");
+}
+
+func main() -> i32 {
+    print("ring buffer suite\n");
+
+    suite_ring_fifo();
+    suite_ring_wrap();
+    suite_ring_edges();
+    suite_ring_faces();
+    suite_ring_fuzz();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
