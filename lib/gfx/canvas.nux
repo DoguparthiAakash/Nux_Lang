@@ -205,7 +205,7 @@ func cx_glyph_of(c: i64) -> i64 {
     return c - 32;
 }
 
-# ─── The canvas ───────────────────────────────────────────────────────────
+# ─── The canvas ──────────────────────────────────────────────────────
 
 class Canvas {
     var w: i64;
@@ -637,7 +637,7 @@ func test_canvas_shapes() -> i64 {
     # hline with reversed endpoints draws the same cells
     var cv2 = Canvas.init(12, 12);
     if (cv2.hline(6, 2, 1, 4) != 0) { fails += 1; }
-    if (cx_diff(cv, cv2) != 0) { fails += 1; }
+    if (cx_diff(&cv, &cv2) != 0) { fails += 1; }
 
     # a vertical line
     if (cv2.vline(3, 2, 5, 9) != 0) { fails += 1; }
@@ -760,7 +760,7 @@ func test_canvas_text() -> i64 {
     # lowercase renders small-caps: 'a' is the same glyph as 'A'
     var cv2 = Canvas.init(20, 8);
     if (cv2.draw_text(0, 0, "a", 12) != 1) { fails += 1; }
-    if (cx_diff(cv, cv2) != 0) { fails += 1; }
+    if (cx_diff(&cv, &cv2) != 0) { fails += 1; }
 
     # '1' at the origin: the flag, the slope, the base
     var cv3 = Canvas.init(20, 8);
@@ -896,17 +896,17 @@ func test_canvas_render() -> i64 {
 
     # ascii: one char per cell, one line per row. The ramp reads space,
     # . : - = + * # % @ $ & < > ? W, so 15 is W and 8 is %.
-    var a = cx_render_ascii(cv);
+    var a = cx_render_ascii(&cv);
     var want_a = "W %\n.  \n";
     if (a != want_a) { fails += 1; }
 
     # pbm: header, then 1 for every non-zero cell
-    var p = cx_render_pbm(cv);
+    var p = cx_render_pbm(&cv);
     var want_p = "P1\n3 2\n1 0 1\n1 0 0\n";
     if (p != want_p) { fails += 1; }
 
     # ppm: header, maxval, then decimal triplets
-    var m = cx_render_ppm(cv);
+    var m = cx_render_ppm(&cv);
     var want_head = "P3\n3 2\n255\n";
     if (m.len < want_head.len) { fails += 1; }
     if (cx_slice(m, 0, want_head.len) != want_head) { fails += 1; }
@@ -914,9 +914,9 @@ func test_canvas_render() -> i64 {
     if (cx_slice(m, want_head.len, want_head.len + want_row0.len) != want_row0) { fails += 1; }
 
     # renders are deterministic
-    if (cx_render_ascii(cv) != a) { fails += 1; }
-    if (cx_render_pbm(cv) != p) { fails += 1; }
-    if (cx_render_ppm(cv) != m) { fails += 1; }
+    if (cx_render_ascii(&cv) != a) { fails += 1; }
+    if (cx_render_pbm(&cv) != p) { fails += 1; }
+    if (cx_render_ppm(&cv) != m) { fails += 1; }
 
     # an empty canvas renders empty
     var none = Canvas.init(0, 0);
