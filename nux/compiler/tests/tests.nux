@@ -33,7 +33,7 @@ func check(condition: bool, name: &str) {
     return;
 }
 
-# ─── The suite ─────────────────────────────────────────────────────────────
+# ─── The suite ─────────────────────────────────────────────────────────────────────
 
 class Suite {
     var name: &str;
@@ -191,6 +191,11 @@ func suites() {
     ignored = list.push(Suite.init("sorting", "nux/compiler/tests/sort_test.nux",
         "sorting and searching: tiny vectors, duplicates, the reverse-sorted worst case, the sum-preserving 30-element Lehmer case, the descending variant, binary search hits and misses at the boundaries, lower-bound insertion points, fifty Lehmer-seeded fuzz rounds of one to 512 elements, and the free-function face"));
 
+    ignored = list.push(Suite.init("ring-buffer", "nux/compiler/tests/ring_test.nux",
+        "FIFO across the wrap boundary, full and empty refusals, peek keeps, a thousand wrap rounds, reset keeps capacity, the one-slot and zero-capacity edges, both faces agreeing, and 400 Lehmer-seeded rounds agreeing with a shadow FIFO on every decision"));
+
+    ignored = list.push(Suite.init("priority-queue", "nux/compiler/tests/heap_test.nux",
+        "pops come out ascending, a full heap refuses and keeps its contents, a freed slot accepts again, duplicates ride through, heapify drains a reversed vector sorted with the caller's vector untouched, interleaved use stays ordered, both faces agreeing, fifty Lehmer-seeded drains with every element kept, and 200 interleaved rounds agreeing with a shadow minimum"));
     return list;
 }
 
