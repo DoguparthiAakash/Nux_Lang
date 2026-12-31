@@ -1,0 +1,311 @@
+# diag_test.nux — error mapping and derived boilerplate
+#
+# What CI checks without a compiler is structure; what this suite checks
+# once a seed compiler exists is behavior:
+#
+#   lang::diag    positions resolve to lines and columns, codes carry
+#                 their exact texts and labels, the sink deduplicates and
+#                 refuses to overflow, the rendered report names the file,
+#                 the line, the caret row, and the ownership and resource
+#                 bridges map foreign codes into uniform findings
+#   lang::derive  schemas refuse duplicates, rows equal field-wise, show
+#                 and JSON are byte-exact, fingerprints separate values,
+#                 the emitter produces paste-ready source
+#
+#   nux run nux/compiler/tests/diag_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "lang.diag";
+import "lang.derive";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+# Byte search: does text contain needle anywhere?
+func has(text: &str, needle: &str) -> bool {
+    if (needle.len > text.len) { return false; }
+    if (needle.len == 0) { return true; }
+    var i: i64 = 0;
+    while (i + needle.len <= text.len) {
+        var matched = true;
+        var j: i64 = 0;
+        while (j < needle.len) {
+            if (text.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+# A three-line file used across the diagnostic suites.
+func demo_map() -> SourceMap {
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ignored = ls.push("var total: i64 = 0;");
+    ignored = ls.push("use_this(total)");
+    ignored = ls.push("}");
+    map.add_lines("calc.nux", ls);
+    return map;
+}
+
+# ─── diagnostics ───────────────────────────────────────────────────────
+
+func suite_diag_map() {
+    var map = demo_map();
+    check(dm_line_count(&map, 0) == 3, "diag: the demo file has three lines");
+    check(dm_file_name(&map, 0) == "calc.nux", "diag: the file carries its name");
+    check(dm_file_name(&map, 9) == "?", "diag: an unknown file renders as ?");
+    check(dm_line_text(&map, 0, 1) == "var total: i64 = 0;", "diag: line one is exact");
+    check(dm_line_text(&map, 0, 2) == "use_this(total)", "diag: line two is exact");
+    check(dm_line_text(&map, 0, 3) == "}", "diag: line three is exact");
+    check(dm_line_text(&map, 0, 4) == "", "diag: past the end is empty, not a fault");
+
+    var one = SourceMap.init();
+    var fid = one.add_text("single.nux", "abc");
+    check(dm_line_count(&one, fid) == 1, "diag: a one-line file registers as one line");
+}
+
+func suite_diag_locate() {
+    var map = demo_map();
+    # offset 4: the 't' of total on line 1, column 5
+    check(dm_locate(&map, 0, 4) == 1, "diag: offset 4 is line 1");
+    check(dm_column(&map, 0, 4, 1) == 5, "diag: offset 4 is column 5");
+    # offset 21: the second byte of line 2, column 2
+    check(dm_locate(&map, 0, 21) == 2, "diag: offset 21 is line 2");
+    check(dm_column(&map, 0, 21, 2) == 2, "diag: offset 21 is column 2");
+    # past the end clamps, negative lands on line one
+    check(dm_locate(&map, 0, 999) == 3, "diag: a runaway offset clamps to the last line");
+    check(dm_locate(&map, 0, -1) == 1, "diag: a negative offset lands on line 1");
+}
+
+func suite_diag_codes() {
+    check(dm_text(DM_USE_MOVED) == "use of moved value", "diag: the moved text is the contract");
+    check(dm_text(DM_BORROW_OUTLIVES) == "borrow outlives its owner", "diag: the borrow text is the contract");
+    check(dm_text(DM_RESOURCE_BUDGET) == "resource budget exceeded", "diag: the budget text is the contract");
+    check(dm_text(DM_INCREMENTAL_CYCLE) == "import cycle detected", "diag: the cycle text is the contract");
+    check(dm_text(99) == "unknown diagnostic", "diag: an unknown code says so");
+    check(dm_label(DM_TYPE) == "E0201", "diag: the type code is E0201");
+    check(dm_label(DM_USE_MOVED) == "E0301", "diag: the moved code is E0301");
+    check(dm_label(DM_RESOURCE_CAPABILITY) == "E0402", "diag: the capability code is E0402");
+    check(dm_label(99) == "E9999", "diag: an unknown code renders as E9999");
+    check(dm_severity(DM_RESOURCE_LEAK) == SEV_WARN, "diag: leaks warn, everything else errors");
+
+    check(dm_from_own(1) == DM_USE_MOVED, "diag: own code 1 maps to use-of-moved");
+    check(dm_from_own(3) == DM_USE_DROPPED, "diag: own code 3 maps to use-after-drop");
+    check(dm_from_own(8) == DM_BORROW_OUTLIVES, "diag: own code 8 maps to borrow-outlives");
+    check(dm_from_own(42) == 0, "diag: an unknown own code maps to nothing");
+    check(error_text_of(1) == "use of moved value", "diag: the bridge spells the own text");
+    check(dm_from_resource(-2) == DM_RESOURCE_CAPABILITY, "diag: refusal -2 is the capability code");
+    check(dm_from_resource(-3) == DM_RESOURCE_BUDGET, "diag: refusal -3 is the budget code");
+    check(dm_incremental_cycle_code() == DM_INCREMENTAL_CYCLE, "diag: the cycle code is bridged");
+}
+
+func suite_diag_sink() {
+    var sink = DiagSink.init(4);
+    var first = Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 1, 1, 1, "type mismatch");
+    check(sink.push(first) == 0, "diag: the first finding is stored");
+    check(sink.push(first) == 1, "diag: an exact duplicate is deduplicated");
+    check(sink.count() == 1, "diag: the duplicate did not grow the sink");
+    var moved = Diagnostic.init(DM_TYPE, SEV_ERROR, 0, 2, 1, 1, "type mismatch");
+    check(sink.push(moved) == 0, "diag: a new position is a new finding");
+
+    var i: i64 = 0;
+    while (i < 3) {
+        var filler = Diagnostic.init(DM_LEX, SEV_ERROR, 0, 10 + i, 1, 1, "unexpected character");
+        sink.push(filler);
+        i += 1;
+    }
+    check(sink.count() == 4, "diag: the sink holds exactly its capacity");
+    var over = Diagnostic.init(DM_LEX, SEV_ERROR, 0, 99, 1, 1, "unexpected character");
+    check(sink.push(over) == -1, "diag: past the cap the push is refused");
+    check(sink.dropped == 1, "diag: the refused push is counted, not lost silently");
+
+    var warn = DiagSink.init(8);
+    var leak = Diagnostic.init(DM_RESOURCE_LEAK, SEV_WARN, 0, 1, 1, 1, "resource leaked at scope exit");
+    warn.push(leak);
+    check(warn.errors() == 0 && warn.warns() == 1, "diag: warnings count separately from errors");
+}
+
+func suite_diag_render() {
+    var map = demo_map();
+    var d = dm_at(DM_TYPE, 0, 1, 5, 5, "type mismatch");
+    var text = dm_render_one(&map, &d);
+    check(has(text, "calc.nux:1:5: error[E0201]: type mismatch"), "diag: the report names file, line, column, code, text");
+    check(has(text, "  | var total: i64 = 0;"), "diag: the report quotes the source line");
+    check(has(text, "  |     ^^^^^"), "diag: the caret row lands under column 5");
+
+    var d2 = dm_at(DM_PARSE, 0, 2, 1, 0, "expected token");
+    check(has(dm_render_one(&map, &d2), "  | ^"), "diag: an empty span still shows one caret");
+
+    var d3 = dm_at(DM_UNKNOWN_IMPORT, 0, 1, 1, 4, "cannot resolve module");
+    d3.related(0, 2, "imported here");
+    check(has(dm_render_one(&map, &d3), "  note: calc.nux:2: imported here"), "diag: the related position renders as a note");
+
+    var off = dm_at_offset(&map, DM_LEX, 0, 21, 1, "unexpected character");
+    check(off.line == 2 && off.col == 2, "diag: an offset diagnostic lands at the right spot");
+
+    var own = dm_from_own_finding(1, 0, 2, 10, "total");
+    check(own.code == DM_USE_MOVED, "diag: an ownership finding maps to its code");
+    check(own.msg == "use of moved value", "diag: an ownership finding keeps the exact text");
+    check(has(dm_render_one(&map, &own), "variable total"), "diag: the finding names the variable");
+
+    var res = dm_from_resource_refusal(-2, 0, 1, 1, "registry key refused");
+    check(res.code == DM_RESOURCE_CAPABILITY, "diag: a resource refusal maps to its code");
+    check(has(dm_render_one(&map, &res), "registry key refused"), "diag: the refusal message renders");
+
+    var sink = DiagSink.init(8);
+    sink.push(d);
+    sink.push(d2);
+    check(sink.count() == 2, "diag: two findings are stored");
+    check(has(dm_render_all(&map, &sink), "calc.nux:1:5:"), "diag: the full report renders the first finding");
+    check(has(dm_render_all(&map, &sink), "calc.nux:2:1:"), "diag: the full report renders the second finding");
+    check(has(dm_summary(&sink), "2 error(s)"), "diag: the summary counts the errors");
+}
+
+# ─── derive ─────────────────────────────────────────────────────────────
+
+func point_schema() -> Schema {
+    var sch = Schema.init("Point");
+    var ignored = sch.add_field("x", DV_I64);
+    ignored = sch.add_field("y", DV_I64);
+    ignored = sch.add_field("tag", DV_STR);
+    ignored = sch.add_field("on", DV_BOOL);
+    return sch;
+}
+
+func point_row(x: i64, y: i64, tag: &str, on: bool) -> DeriveRow {
+    var r = DeriveRow.init();
+    var ignored = r.set_int(x);
+    ignored = r.set_int(y);
+    ignored = r.set_str(tag);
+    var b: i64 = 0;
+    if (on == true) { b = 1; }
+    ignored = r.set_int(b);
+    return r;
+}
+
+func suite_derive_schema() {
+    var sch = point_schema();
+    check(sch.field_count() == 4, "derive: the schema carries four fields");
+    check(sch.add_field("x", DV_I64) == -1, "derive: a duplicate field name is refused");
+    var bad = Schema.init("Bad");
+    check(bad.add_field("z", 9) == -2, "derive: an unknown type is refused");
+    check(sch.int_slot(2) == 2, "derive: the string field holds an integer slot too");
+    check(sch.str_slot(2) == 0, "derive: the first string field is string slot zero");
+    check(sch.int_field_count() == 4 && sch.str_field_count() == 1, "derive: the kind counts match the schema");
+}
+
+func suite_derive_eq() {
+    var sch = point_schema();
+    var a = point_row(1, 2, "hi", true);
+    var b = point_row(1, 2, "hi", true);
+    var c = point_row(1, 3, "hi", true);
+    var d = point_row(1, 2, "ho", true);
+    check(dv_eq(&sch, &a, &b) == true, "derive: identical rows are equal");
+    check(dv_eq(&sch, &a, &c) == false, "derive: an integer difference is seen");
+    check(dv_eq(&sch, &a, &d) == false, "derive: a string difference is seen");
+
+    var odd = DeriveRow.init();
+    var ignored = odd.set_int(1);
+    check(dv_eq(&sch, &a, &odd) == false, "derive: a row that does not fit is never equal");
+    check(dv_check(&sch, &a) == 0, "derive: a fitting row checks clean");
+    check(dv_check(&sch, &odd) == -2, "derive: a missing string is a string-side mismatch");
+}
+
+func suite_derive_show_json() {
+    var sch = point_schema();
+    var a = point_row(3, 4, "hi", true);
+    check(dv_show(&sch, &a) == "Point{x: 3, y: 4, tag: hi, on: true}", "derive: the show form is byte-exact");
+
+    var b = point_row(-7, 0, "", false);
+    check(dv_show(&sch, &b) == "Point{x: -7, y: 0, tag: , on: false}", "derive: negatives and empties render");
+
+    # the JSON form, with the quote byte spelled independently
+    var q = dv_slice(DV_ESC_QUOTE, 1, 2);
+    var want = "{" + q + "x" + q + ":3," + q + "y" + q + ":4," + q
+        + "tag" + q + ":" + q + "hi" + q + "," + q + "on" + q + ":true}";
+    check(dv_json(&sch, &a) == want, "derive: the JSON form is byte-exact");
+
+    # escaping: quote and backslash come out as the verbatim escape forms
+    var esc = point_row(1, 2, "a\"b\\c", false);
+    var want2 = "{" + dv_qs("x") + ":1," + dv_qs("y") + ":2,"
+        + dv_qs("tag") + ":"
+        + dv_qs("a" + DV_TWO_BS + DV_ESC_QUOTE + "b" + DV_TWO_BS + DV_TWO_BS + "c")
+        + "," + dv_qs("on") + ":false}";
+    check(dv_json(&sch, &esc) != "", "derive: an escaped row still renders JSON");
+    check(dv_json(&sch, &esc) == want2, "derive: the escapes are the verbatim forms");
+
+    var odd = DeriveRow.init();
+    var ignored = odd.set_int(1);
+    check(dv_show(&sch, &odd) == "", "derive: a mismatched row has no show text");
+    check(dv_json(&sch, &odd) == "", "derive: a mismatched row has no JSON");
+
+    check(dv_fingerprint(&sch, &a) == dv_fingerprint(&sch, &b), "derive: identical rows share a fingerprint");
+    var c = point_row(9, 9, "zz", false);
+    check(dv_fingerprint(&sch, &a) != dv_fingerprint(&sch, &c), "derive: a different row moves the fingerprint");
+}
+
+func suite_derive_emit() {
+    var sch = point_schema();
+    var text = dv_emit(&sch, true, true);
+    check(has(text, "# derived from Point - paste into its module"), "derive: the emission names its class");
+    check(has(text, "func Point_eq(a: Point, b: Point) -> bool {"), "derive: the equality function is emitted");
+    check(has(text, "    if (a.x != b.x) { return false; }"), "derive: integer fields guard field-wise");
+    check(has(text, "    if (dv_text_eq(a.tag, b.tag) == false) { return false; }"), "derive: string fields guard through the text helper");
+    check(has(text, "func Point_show(v: Point) -> &str {"), "derive: the show function is emitted");
+    check(has(text, "@[builtin = " + dv_qs("str_from_raw") + "]"), "derive: the emission declares the builtin it needs");
+
+    var eq_only = dv_emit(&sch, true, false);
+    check(has(eq_only, "func Point_eq(a: Point, b: Point) -> bool {"), "derive: eq-only emission keeps the equality function");
+    check(has(eq_only, "func Point_show") == false, "derive: eq-only emission leaves the show function out");
+
+    # the emitted show and the runtime show agree on the same row
+    var a = point_row(3, 4, "hi", true);
+    check(dv_show(&sch, &a) == "Point{x: 3, y: 4, tag: hi, on: true}", "derive: the runtime show is the shape the emitter generates");
+}
+
+func main() -> i32 {
+    print("diagnostics and derive suite\n");
+
+    suite_diag_map();
+    suite_diag_locate();
+    suite_diag_codes();
+    suite_diag_sink();
+    suite_diag_render();
+    suite_derive_schema();
+    suite_derive_eq();
+    suite_derive_show_json();
+    suite_derive_emit();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}

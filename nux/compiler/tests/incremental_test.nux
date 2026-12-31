@@ -1,0 +1,300 @@
+# incremental_test.nux — a change touches only what it connects to
+#
+# What this suite checks is the promise the module makes: an edit in one
+# module rechecks that module and the modules that import it, in
+# dependency order, and nothing else.
+#
+#   lang::depgraph  the plan seeds on content hashes, propagates along
+#                   import edges only, orders the recheck list so a module
+#                   never runs before something it imports, skips
+#                   identical re-saves, and refuses cycles as data
+#   lang::diag      a cycle becomes one diagnostic, not a walk
+#
+#   nux run nux/compiler/tests/incremental_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "lang.depgraph";
+import "lang.diag";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+# The shape under test: c imports b imports a, d imports c, e is alone.
+func chain() -> DepGraph {
+    var g = DepGraph.init();
+    var a = g.add_module("a.nux");
+    var b = g.add_module("b.nux");
+    var c = g.add_module("c.nux");
+    var d = g.add_module("d.nux");
+    var e = g.add_module("e.nux");
+    var ignored = g.add_import(b, a);
+    ignored = g.add_import(c, b);
+    ignored = g.add_import(d, c);
+    ignored = g.set_source(a, "module a");
+    ignored = g.set_source(b, "module b");
+    ignored = g.set_source(c, "module c");
+    ignored = g.set_source(d, "module d");
+    ignored = g.set_source(e, "module e");
+    g.commit_all();
+    return g;
+}
+
+# ─── the graph itself ──────────────────────────────────────────────────
+
+func suite_graph_basics() {
+    var g = chain();
+    check(g.count() == 5, "graph: five modules registered");
+    check(g.add_module("a.nux") == -1, "graph: a duplicate name is refused");
+    check(g.import_count(2) == 1 && g.user_count(2) == 1, "graph: c imports one and is imported by one");
+    check(g.user_count(4) == 0, "graph: e imports nothing and is imported by nothing");
+    check(g.add_import(0, 0) == -2, "graph: a self-import is refused outright");
+    check(g.name_of(0) == "a.nux", "graph: ids are stable and named");
+    check(g.is_dirty(0) == false, "graph: a committed module is clean");
+}
+
+func suite_graph_topo() {
+    var g = chain();
+    var order = dg_topo_order(&g);
+    check(order.len == 5, "graph: the whole chain orders");
+    # positions of a, b, c, d in the order
+    var pos = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < 5) {
+        var ignored = pos.push(-1);
+        i += 1;
+    }
+    i = 0;
+    while (i < order.len) {
+        pos[order[i]] = i;
+        i += 1;
+    }
+    check(pos[0] < pos[1], "graph: a is checked before b");
+    check(pos[1] < pos[2], "graph: b is checked before c");
+    check(pos[2] < pos[3], "graph: c is checked before d");
+    check(dg_has_cycle(&g) == false, "graph: the chain has no cycle");
+    check(dg_cycle_members(&g).len == 0, "graph: no members are stuck on cycles");
+}
+
+func suite_graph_cycles() {
+    var g = DepGraph.init();
+    var x = g.add_module("x.nux");
+    var y = g.add_module("y.nux");
+    var ignored = g.add_import(x, y);
+    ignored = g.add_import(y, x);
+    check(dg_has_cycle(&g) == true, "graph: a two-module cycle is found");
+    var members = dg_cycle_members(&g);
+    check(members.len == 2, "graph: both cycle members are named");
+    check(members.len == 2 && members[0] == 0 && members[1] == 1, "graph: the members come in id order");
+
+    # a three-cycle with a clean tail: the tail is not accused
+    var h = DepGraph.init();
+    var p = h.add_module("p.nux");
+    var q = h.add_module("q.nux");
+    var r = h.add_module("r.nux");
+    var s = h.add_module("s.nux");
+    var ign2 = h.add_import(q, p);
+    ign2 = h.add_import(r, q);
+    ign2 = h.add_import(p, r);
+    ign2 = h.add_import(s, r);
+    check(dg_has_cycle(&h) == true, "graph: a three-module cycle is found");
+    var m3 = dg_cycle_members(&h);
+    check(m3.len == 4, "graph: the cycle names its three members plus the dependent");
+    check(m3.len == 4 && m3[0] == 0 && m3[1] == 1 && m3[2] == 2 && m3[3] == 3, "graph: the dependent s is held back last, in id order");
+}
+
+# ─── the plan: the whole point ───────────────────────────────────────
+
+func suite_plan_scope() {
+    var g = chain();
+
+    # a clean graph has nothing to do
+    var p0 = dg_plan(&g);
+    check(p0.recheck_len() == 0, "plan: a clean graph rechecks nothing");
+    check(p0.seeds == 0, "plan: a clean graph has no seeds");
+
+    # change a: a, b, c, d recheck, in dependency order; e stays out
+    var ignored = g.set_source(0, "module a v2");
+    var p1 = dg_plan(&g);
+    check(p1.seeds == 1, "plan: one edit is one seed");
+    check(p1.recheck_len() == 4, "plan: the change reaches a, b, c, d");
+    check(p1.in_recheck(0) == true, "plan: the changed module rechecks");
+    check(p1.in_recheck(1) == true, "plan: the direct importer rechecks");
+    check(p1.in_recheck(2) == true, "plan: the transitive importer rechecks");
+    check(p1.in_recheck(3) == true, "plan: the importer's importer rechecks");
+    check(p1.in_recheck(4) == false, "plan: the unconnected module is never touched");
+    check(p1.recheck_len() == 4 && p1.recheck[0] == 0 && p1.recheck[1] == 1 && p1.recheck[2] == 2 && p1.recheck[3] == 3, "plan: the recheck list is in dependency order");
+    check(p1.untouched == 4, "plan: four modules were never edited");
+
+    # commit the plan and the graph is clean again
+    var i: i64 = 0;
+    while (i < p1.recheck_len()) {
+        if (g.commit(p1.recheck[i]) != 0) { FAILED = FAILED + 1; }
+        i += 1;
+    }
+    var after = dg_plan(&g);
+    check(after.recheck_len() == 0, "plan: a committed plan leaves nothing to do");
+
+    # change the top: only the top rechecks
+    if (g.set_source(3, "module d v2") != 0) { FAILED = FAILED + 1; }
+    var p2 = dg_plan(&g);
+    check(p2.recheck_len() == 1, "plan: a leaf change rechecks exactly itself");
+    check(p2.recheck_len() == 1 && p2.recheck[0] == 3, "plan: the leaf itself is the one");
+    if (g.commit(3) != 0) { FAILED = FAILED + 1; }
+}
+
+func suite_plan_hash_skip() {
+    var g = chain();
+
+    # re-saving identical text is not a change: no seed, no recheck
+    var ignored = g.set_source(2, "module c");
+    var p = dg_plan(&g);
+    check(p.seeds == 0, "plan: identical content seeds nothing");
+    check(p.recheck_len() == 0, "plan: identical content rechecks nothing");
+    check(p.reuse_len() == 1, "plan: the touched module lands in reuse");
+    check(p.in_reuse(2) == true, "plan: the re-saved module is the reused one");
+    if (g.commit(2) != 0) { FAILED = FAILED + 1; }
+
+    # a module whose own content is identical still rechecks when a
+    # dependency moved: the re-saved c above, after b changes
+    if (g.set_source(1, "module b v2") != 0) { FAILED = FAILED + 1; }
+    if (g.set_source(2, "module c") != 0) { FAILED = FAILED + 1; }
+    var p2 = dg_plan(&g);
+    check(p2.seeds == 1, "plan: only b's edit is a seed");
+    check(p2.recheck_len() == 3, "plan: b, c, d recheck");
+    check(p2.recheck_len() == 3 && p2.recheck[0] == 1 && p2.recheck[1] == 2 && p2.recheck[2] == 3, "plan: the recheck list stays in dependency order");
+}
+
+func suite_plan_isolated() {
+    var g = DepGraph.init();
+    var a = g.add_module("a.nux");
+    var b = g.add_module("b.nux");
+    var ignored = g.set_source(a, "one");
+    ignored = g.set_source(b, "two");
+    g.commit_all();
+
+    if (g.set_source(b, "two v2") != 0) { FAILED = FAILED + 1; }
+    var p = dg_plan(&g);
+    check(p.recheck_len() == 1, "plan: an edit with no importers touches only itself");
+    check(p.untouched == 1, "plan: the other module was never involved");
+
+    # three modules, no edges at all: nothing propagates
+    var h = DepGraph.init();
+    var x = h.add_module("x.nux");
+    var y = h.add_module("y.nux");
+    var z = h.add_module("z.nux");
+    var ign2 = h.set_source(x, "x");
+    ign2 = h.set_source(y, "y");
+    ign2 = h.set_source(z, "z");
+    h.commit_all();
+    if (h.set_source(y, "y v2") != 0) { FAILED = FAILED + 1; }
+    var p2 = dg_plan(&h);
+    check(p2.recheck_len() == 1 && p2.untouched == 2, "plan: without edges nothing propagates");
+}
+
+func suite_plan_determinism() {
+    var g1 = chain();
+    var ign = g1.set_source(0, "module a v2");
+    var p1 = dg_plan(&g1);
+
+    var g2 = chain();
+    var ign2 = g2.set_source(0, "module a v2");
+    var p2 = dg_plan(&g2);
+
+    check(p1.recheck_len() == p2.recheck_len(), "plan: same edits, same recheck count");
+    check(p1.seeds == p2.seeds, "plan: same edits, same seed count");
+    var same = true;
+    var i: i64 = 0;
+    while (i < p1.recheck_len() && i < p2.recheck_len()) {
+        if (p1.recheck[i] != p2.recheck[i]) { same = false; }
+        i += 1;
+    }
+    check(same == true, "plan: same edits, same order, every run");
+}
+
+# ─── the cycle becomes one diagnostic ────────────────────────────────
+
+func suite_cycle_diagnostic() {
+    var g = DepGraph.init();
+    var x = g.add_module("x.nux");
+    var y = g.add_module("y.nux");
+    var ignored = g.add_import(x, y);
+    ignored = g.add_import(y, x);
+
+    check(dg_has_cycle(&g) == true, "diag: the cycle is found as data");
+
+    # the cycle maps to one diagnostic, positioned at the module's file
+    var map = SourceMap.init();
+    var ls = Vec[&str].new();
+    var ign2 = ls.push("import \"y.nux\";");
+    map.add_lines("x.nux", ls);
+    var ls2 = Vec[&str].new();
+    var ign3 = ls2.push("import \"x.nux\";");
+    map.add_lines("y.nux", ls2);
+
+    var d = dm_at(dm_incremental_cycle_code(), 0, 1, 1, 1, "import cycle detected");
+    d.related(1, 1, "the other side of the cycle");
+    var text = dm_render_one(&map, &d);
+    check(has(text, "x.nux:1:1: error[E0501]: import cycle detected"), "diag: the cycle diagnostic is positioned and labeled");
+    check(has(text, "  note: y.nux:1: the other side of the cycle"), "diag: the other side renders as a note");
+    check(has(text, "  | import \"y.nux\";"), "diag: the source line is quoted");
+}
+
+func has(text: &str, needle: &str) -> bool {
+    if (needle.len > text.len) { return false; }
+    if (needle.len == 0) { return true; }
+    var i: i64 = 0;
+    while (i + needle.len <= text.len) {
+        var matched = true;
+        var j: i64 = 0;
+        while (j < needle.len) {
+            if (text.byte_at(i + j) != needle.byte_at(j)) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if (matched == true) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func main() -> i32 {
+    print("incremental scope suite\n");
+
+    suite_graph_basics();
+    suite_graph_topo();
+    suite_graph_cycles();
+    suite_plan_scope();
+    suite_plan_hash_skip();
+    suite_plan_isolated();
+    suite_plan_determinism();
+    suite_cycle_diagnostic();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
