@@ -1,130 +1,314 @@
 # lib/std/ring.nux
-# Fixed-capacity ring buffer: zero allocation after construction.
+# Fixed-capacity ring buffer, in the house dialect.
 #
 # A ring buffer is the workhorse data structure of resource-constrained
 # systems: one fixed block of storage, two moving indices, and every
-# operation is O(1) with no allocation, no relocation, and no waste.
+# operation is O(1) with no allocation, no relocation and no waste.
 #
-# Layout: slots is preallocated to `cap` entries. head is the next
-# read position, tail is the next write position, size counts live
-# entries. Wrapping is by modulo, so the buffer never compacts and
-# never grows.
+# Layout: slots is preallocated to cap entries. head is the next read
+# position, tail is the next write position, size counts live entries.
+# Wrapping is by modulo, so the buffer never compacts and never grows.
+# A push that finds the ring full refuses with -1 - the caller decides
+# whether to drop, overwrite or signal backpressure, and the ring never
+# invents memory to hide the decision.
+#
+# The Ring owns its slots; every element write goes through its methods.
+# The ring_push / ring_pop / ring_peek / ring_len free functions are the
+# face callers share with the rest of the library, matching the map_*
+# face of std.hash and the heap_* face of std.heap.
+#
+# Capacity must be positive. A non-positive request is clamped to one
+# slot: a ring of zero slots is not a thing, and a defined one-slot ring
+# beats an undefined modulo by zero.
 
-struct Ring {
-    slots: Vec<i64>,
-    cap: i64,
-    head: i64,
-    tail: i64,
-    size: i64,
-}
+# One pop or peek answer: whether anything came out, and what. An empty
+# ring reads ok=false with value 0 - never an invented element.
+class RingPop {
+    var ok: bool;
+    var value: i64;
 
-struct RingPop {
-    ok: bool,
-    value: i64,
-}
-
-# Construct a ring of the given capacity. Capacity must be positive.
-fn ring_new(cap: i64) -> Ring {
-    let mut slots = Vec::new();
-    let mut i: i64 = 0;
-    while i < cap {
-        slots.push(0);
-        i = i + 1;
+    func init(ok: bool, value: i64) {
+        return RingPop { ok: ok, value: value };
     }
-    return Ring { slots: slots, cap: cap, head: 0, tail: 0, size: 0 };
 }
 
-# Push a value. Returns false when the ring is full (caller decides
-# whether to drop, overwrite, or signal backpressure).
-fn ring_push(r: &mut Ring, v: i64) -> bool {
-    if r.size == r.cap { return false; }
-    r.slots[r.tail] = v;
-    r.tail = (r.tail + 1) % r.cap;
-    r.size = r.size + 1;
-    return true;
+# The ring. One fixed vector, owned; head reads, tail writes.
+class Ring {
+    var slots: Vec[i64];
+    var cap: i64;
+    var head: i64;
+    var tail: i64;
+    var size: i64;
+
+    func init(cap: i64) {
+        var slots = Vec[i64].new();
+        var n = cap;
+        if (n < 1) { n = 1; }
+        var i: i64 = 0;
+        while (i < n) {
+            var ignored = slots.push(0);
+            i += 1;
+        }
+        return Ring { slots: slots, cap: n, head: 0, tail: 0, size: 0 };
+    }
+
+    func length() -> i64 {
+        return this.size;
+    }
+
+    func capacity() -> i64 {
+        return this.cap;
+    }
+
+    func is_full() -> bool {
+        return this.size == this.cap;
+    }
+
+    func is_empty() -> bool {
+        return this.size == 0;
+    }
+
+    # Push a value at the tail. Returns 0 on success, -1 when the ring
+    # is full: the refusal is the backpressure signal.
+    func push(v: i64) -> i64 {
+        if (this.size == this.cap) { return -1; }
+        this.slots[this.tail] = v;
+        this.tail = (this.tail + 1) % this.cap;
+        this.size += 1;
+        return 0;
+    }
+
+    # Pop the oldest value. An empty ring reads ok=false and changes
+    # nothing: head, tail and size are exactly as they were.
+    func pop() -> RingPop {
+        if (this.size == 0) { return RingPop.init(false, 0); }
+        var v = this.slots[this.head];
+        this.head = (this.head + 1) % this.cap;
+        this.size -= 1;
+        return RingPop.init(true, v);
+    }
+
+    # Peek at the oldest value without consuming it.
+    func peek() -> RingPop {
+        if (this.size == 0) { return RingPop.init(false, 0); }
+        return RingPop.init(true, this.slots[this.head]);
+    }
+
+    # Reset to empty without touching the storage block: head, tail and
+    # size return to zero, capacity and slots stay as they were.
+    func reset() {
+        this.head = 0;
+        this.tail = 0;
+        this.size = 0;
+        return;
+    }
 }
 
-# Pop the oldest value. Returns ok=false when the ring is empty.
-fn ring_pop(r: &mut Ring) -> RingPop {
-    if r.size == 0 { return RingPop { ok: false, value: 0 }; }
-    let v = r.slots[r.head];
-    r.head = (r.head + 1) % r.cap;
-    r.size = r.size - 1;
-    return RingPop { ok: true, value: v };
+# The free-function face, for callers who hold the ring as a parameter.
+func ring_new(cap: i64) -> Ring {
+    return Ring.init(cap);
 }
 
-# Peek without consuming.
-fn ring_peek(r: &Ring) -> RingPop {
-    if r.size == 0 { return RingPop { ok: false, value: 0 }; }
-    return RingPop { ok: true, value: r.slots[r.head] };
+func ring_push(r: &Ring, v: i64) -> i64 {
+    return r.push(v);
 }
 
-fn ring_len(r: &Ring) -> i64 { return r.size; }
-fn ring_capacity(r: &Ring) -> i64 { return r.cap; }
-fn ring_is_full(r: &Ring) -> bool { return r.size == r.cap; }
-fn ring_is_empty(r: &Ring) -> bool { return r.size == 0; }
+func ring_pop(r: &Ring) -> RingPop {
+    return r.pop();
+}
 
-# Reset to empty without touching the storage block.
-fn ring_reset(r: &mut Ring) {
-    r.head = 0;
-    r.tail = 0;
-    r.size = 0;
+func ring_peek(r: &Ring) -> RingPop {
+    return r.peek();
+}
+
+func ring_len(r: &Ring) -> i64 {
+    return r.length();
+}
+
+func ring_capacity(r: &Ring) -> i64 {
+    return r.capacity();
+}
+
+func ring_is_full(r: &Ring) -> bool {
+    return r.is_full();
+}
+
+func ring_is_empty(r: &Ring) -> bool {
+    return r.is_empty();
+}
+
+func ring_reset(r: &Ring) {
+    return r.reset();
 }
 
 # ---------------------------------------------------------------------------
 # Self-tests
 # ---------------------------------------------------------------------------
 
-fn run_ring_tests() -> i64 {
-    let mut fails: i64 = 0;
+func test_ring_fifo() -> i64 {
+    var fails: i64 = 0;
 
     # FIFO order across the wrap boundary
-    let mut r = ring_new(4);
-    if !ring_is_empty(&r) { fails = fails + 1; }
-    let mut k: i64 = 1;
-    while k <= 4 {
-        if !ring_push(&mut r, k * 10) { fails = fails + 1; }
-        k = k + 1;
+    var r = Ring.init(4);
+    if (r.is_empty() == false) { fails += 1; }
+    var k: i64 = 1;
+    while (k <= 4) {
+        if (r.push(k * 10) != 0) { fails += 1; }
+        k += 1;
     }
-    if !ring_is_full(&r) { fails = fails + 1; }
-    if ring_push(&mut r, 99) { fails = fails + 1; }        # full -> reject
+    if (r.is_full() == false) { fails += 1; }
+    if (r.push(99) != -1) { fails += 1; }          # full -> refuse
 
-    if ring_len(&r) != 4 { fails = fails + 1; }
-    let pk = ring_peek(&r);
-    if !pk.ok || pk.value != 10 { fails = fails + 1; }     # peek keeps it
-    if ring_len(&r) != 4 { fails = fails + 1; }
+    if (r.length() != 4) { fails += 1; }
+    var pk = r.peek();
+    if (pk.ok == false || pk.value != 10) { fails += 1; }   # peek keeps it
+    if (r.length() != 4) { fails += 1; }
 
-    let mut expect: i64 = 10;
-    while expect <= 40 {
-        let p = ring_pop(&mut r);
-        if !p.ok || p.value != expect { fails = fails + 1; }
-        expect = expect + 10;
+    var expect: i64 = 10;
+    while (expect <= 40) {
+        var p = r.pop();
+        if (p.ok == false || p.value != expect) { fails += 1; }
+        expect += 10;
     }
-    let p2 = ring_pop(&mut r);
-    if p2.ok { fails = fails + 1; }                        # empty -> reject
+    var p2 = r.pop();
+    if (p2.ok == true) { fails += 1; }             # empty -> refuse
+    if (r.is_empty() == false) { fails += 1; }
 
-    # wrap: push/pop interleaved far beyond capacity, order must hold
-    let mut s = ring_new(3);
-    let mut n: i64 = 0;
-    while n < 1000 {
-        if !ring_push(&mut s, n) { fails = fails + 1; }
-        let q = ring_pop(&mut s);
-        if !q.ok || q.value != n { fails = fails + 1; }
-        n = n + 1;
+    # a freed slot accepts a push again, and order still holds
+    if (r.push(77) != 0) { fails += 1; }
+    var p3 = r.pop();
+    if (p3.ok == false || p3.value != 77) { fails += 1; }
+    return fails;
+}
+
+func test_ring_wrap() -> i64 {
+    var fails: i64 = 0;
+
+    # push/pop interleaved far beyond capacity: order must hold through
+    # every wrap
+    var s = Ring.init(3);
+    var n: i64 = 0;
+    while (n < 1000) {
+        if (s.push(n) != 0) { fails += 1; }
+        var q = s.pop();
+        if (q.ok == false || q.value != n) { fails += 1; }
+        n += 1;
     }
+
+    # fill to full, drain three, refill to full again through the wrap
+    # point, drain everything in order
+    var t = Ring.init(5);
+    var i: i64 = 0;
+    while (i < 5) {
+        if (t.push(i) != 0) { fails += 1; }
+        i += 1;
+    }
+    i = 0;
+    while (i < 3) {
+        var p = t.pop();
+        if (p.value != i) { fails += 1; }
+        i += 1;
+    }
+    i = 5;
+    while (i < 8) {
+        if (t.push(i) != 0) { fails += 1; }
+        i += 1;
+    }
+    if (t.is_full() == false) { fails += 1; }
+    var expect: i64 = 3;
+    while (expect <= 7) {
+        var p2 = t.pop();
+        if (p2.ok == false || p2.value != expect) { fails += 1; }
+        expect += 1;
+    }
+    if (t.is_empty() == false) { fails += 1; }
+    return fails;
+}
+
+func test_ring_edges() -> i64 {
+    var fails: i64 = 0;
 
     # reset keeps capacity and clears contents
-    ring_push(&mut s, 7);
-    ring_reset(&mut s);
-    if !ring_is_empty(&s) { fails = fails + 1; }
-    if ring_capacity(&s) != 3 { fails = fails + 1; }
+    var s = Ring.init(3);
+    if (s.push(7) != 0) { fails += 1; }
+    s.reset();
+    if (s.is_empty() == false) { fails += 1; }
+    if (s.capacity() != 3) { fails += 1; }
+    if (s.pop().ok == true) { fails += 1; }
+    if (s.push(8) != 0) { fails += 1; }
+    var p = s.pop();
+    if (p.value != 8) { fails += 1; }
 
-    # capacity 1 edge case
-    let mut one = ring_new(1);
-    if !ring_push(&mut one, 5) { fails = fails + 1; }
-    if ring_push(&mut one, 6) { fails = fails + 1; }
-    let po = ring_pop(&mut one);
-    if !po.ok || po.value != 5 { fails = fails + 1; }
+    # capacity 1 edge case: one slot, strict alternation
+    var one = Ring.init(1);
+    if (one.push(5) != 0) { fails += 1; }
+    if (one.push(6) != -1) { fails += 1; }
+    var po = one.pop();
+    if (po.ok == false || po.value != 5) { fails += 1; }
+    if (one.push(6) != 0) { fails += 1; }
+    var po2 = one.pop();
+    if (po2.value != 6) { fails += 1; }
 
+    # the clamped capacity: zero and negative requests become one slot
+    var z = Ring.init(0);
+    if (z.capacity() != 1) { fails += 1; }
+    if (z.push(9) != 0) { fails += 1; }
+    if (z.push(9) != -1) { fails += 1; }
+    var pz = z.pop();
+    if (pz.value != 9) { fails += 1; }
+    var neg = Ring.init(-4);
+    if (neg.capacity() != 1) { fails += 1; }
+
+    # negatives and zero values ride through like any other element
+    var m = Ring.init(2);
+    if (m.push(-5) != 0) { fails += 1; }
+    if (m.push(0) != 0) { fails += 1; }
+    var m1 = m.pop();
+    var m2 = m.pop();
+    if (m1.value != -5 || m2.value != 0) { fails += 1; }
+
+    # the free-function face agrees with the method face
+    var f = Ring.init(2);
+    if (ring_push(&f, 1) != 0) { fails += 1; }
+    if (ring_push(&f, 2) != 0) { fails += 1; }
+    if (ring_push(&f, 3) != -1) { fails += 1; }
+    if (ring_is_full(&f) == false) { fails += 1; }
+    if (ring_len(&f) != 2) { fails += 1; }
+    if (ring_capacity(&f) != 2) { fails += 1; }
+    var fp = ring_peek(&f);
+    if (fp.value != 1) { fails += 1; }
+    var fp2 = ring_pop(&f);
+    if (fp2.value != 1) { fails += 1; }
+    var fp3 = ring_pop(&f);
+    if (fp3.value != 2) { fails += 1; }
+    if (ring_is_empty(&f) == false) { fails += 1; }
+    ring_reset(&f);
+    if (ring_is_empty(&f) == false) { fails += 1; }
+    if (ring_len(&f) != 0) { fails += 1; }
+
+    # two rings fed the same stream read out the same stream
+    var a = Ring.init(4);
+    var b = Ring.init(4);
+    var seed: i64 = 777;
+    var i: i64 = 0;
+    while (i < 50) {
+        seed = (seed * 48271) % 2147483647;
+        if (seed <= 0) { seed = seed + 2147483646; }
+        var v = seed % 100;
+        var ignored3 = a.push(v);
+        var ignored4 = b.push(v);
+        var pa = a.pop();
+        var pb = b.pop();
+        if (pa.value != pb.value || pa.ok != pb.ok) { fails += 1; }
+        i += 1;
+    }
+    return fails;
+}
+
+func run_ring_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_ring_fifo();
+    fails += test_ring_wrap();
+    fails += test_ring_edges();
     return fails;
 }
