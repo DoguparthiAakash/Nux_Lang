@@ -1,5 +1,5 @@
 # lib/std/utf8.nux
-# Strict UTF-8 decode and encode over byte vectors.
+# Strict UTF-8 decode and encode over byte buffers, in the house dialect.
 #
 # Nux strings are byte strings; this module is the boundary where bytes
 # become codepoints. Decoding is strict, not lenient: overlong encodings,
@@ -9,319 +9,449 @@
 #
 #   decode_at      one codepoint at a byte offset (fails with len = 1 so
 #                  the caller can resynchronize by advancing a single byte)
-#   encode_cp      codepoint -> bytes appended to a vector
+#   encode_cp      codepoint -> bytes appended to a byte buffer
 #   utf8_len       codepoint count, -1 if the input is not valid UTF-8
 #   utf8_validate  strict check, no allocation beyond the scan
 #   decode_all     every codepoint of a valid buffer
-#   str_bytes      byte view of a Nux string
+#   bytes_of       the byte buffer of a Nux string
 #
-# Everything is deterministic: same bytes -> same result, always.
+# The Bytes class owns the storage: decode reads it through get, encode
+# writes through push_byte, so the 0..255 range guard lives in exactly
+# one place. Everything is deterministic: same bytes -> same result,
+# always. The tests build every non-ASCII byte as a number, because the
+# lexer keeps literal bytes verbatim - no test depends on escape
+# decoding, and no literal here carries a bare quote or backslash.
 
-# ---------------------------------------------------------------------------
-# Decode
-# ---------------------------------------------------------------------------
+# One decode answer: the codepoint, the bytes consumed, and whether the
+# sequence was valid at all. A failure reads cp = -1 with len = 1, so a
+# scan can always make progress by advancing a single byte.
+class Decoded {
+    var cp: i64;      # codepoint, -1 on failure
+    var len: i64;     # bytes consumed: 1..4 on success, 1 on failure
+    var ok: bool;
 
-struct Decoded {
-    cp: i64,      # codepoint, -1 on failure
-    len: i64,     # bytes consumed: 1..4 on success, 1 on failure (resync)
-    ok: bool,
+    func init(cp: i64, len: i64, ok: bool) {
+        return Decoded { cp: cp, len: len, ok: ok };
+    }
 }
 
-fn is_cont(b: i64) -> bool {
-    return b >= 0x80 && b <= 0xBF;
+# The byte buffer. A Vec[i64] of values 0..255 behind a guard: pushes
+# outside that range are refused, reads past the end read 0.
+class Bytes {
+    var v: Vec[i64];
+
+    func init() {
+        return Bytes { v: Vec[i64].new() };
+    }
+
+    # Append one byte. Returns 0 on success, -1 when the value is not a
+    # byte: the caller learns it was refused, not silently stored.
+    func push_byte(b: i64) -> i64 {
+        if (b < 0 || b > 255) { return -1; }
+        var ignored = this.v.push(b);
+        return 0;
+    }
+
+    func get(i: i64) -> i64 {
+        if (i < 0 || i >= this.v.len) { return 0; }
+        return this.v[i];
+    }
+
+    func length() -> i64 {
+        return this.v.len;
+    }
+}
+
+# A byte is a continuation byte when it is 128..191.
+func is_cont(b: i64) -> bool {
+    return b >= 128 && b <= 191;
 }
 
 # Decode one codepoint starting at byte offset i. The caller guarantees
-# 0 <= i < len; out-of-range or malformed input yields ok = false with
-# len = 1 so a scan can always make progress.
-fn decode_at(bytes: &Vec<i64>, i: i64) -> Decoded {
-    let n = bytes.len() as i64;
-    if i < 0 || i >= n {
-        return Decoded { cp: -1, len: 1, ok: false };
-    }
-    let b0 = bytes[i];
+# 0 <= i < length; out-of-range or malformed input yields ok=false with
+# len=1 so a scan can always make progress.
+func decode_at(b: &Bytes, i: i64) -> Decoded {
+    var n = b.length();
+    if (i < 0 || i >= n) { return Decoded.init(-1, 1, false); }
+    var b0 = b.get(i);
 
     # 1-byte: U+0000..U+007F
-    if b0 < 0x80 {
-        return Decoded { cp: b0, len: 1, ok: true };
+    if (b0 < 128) {
+        return Decoded.init(b0, 1, true);
     }
 
-    # 0x80..0xBF here is a stray continuation byte; 0xC0/0xC1 are the
+    # 128..191 here is a stray continuation byte; 192 and 193 are the
     # overlong two-byte forms of ASCII. All rejected.
-    if b0 < 0xC2 {
-        return Decoded { cp: -1, len: 1, ok: false };
+    if (b0 < 194) {
+        return Decoded.init(-1, 1, false);
     }
 
     # 2-byte: U+0080..U+07FF
-    if b0 <= 0xDF {
-        if i + 1 >= n || !is_cont(bytes[i + 1]) {
-            return Decoded { cp: -1, len: 1, ok: false };
+    if (b0 <= 223) {
+        if (i + 1 >= n || is_cont(b.get(i + 1)) == false) {
+            return Decoded.init(-1, 1, false);
         }
-        let cp = (b0 - 0xC0) * 64 + (bytes[i + 1] - 0x80);
-        return Decoded { cp: cp, len: 2, ok: true };
+        var cp = (b0 - 192) * 64 + (b.get(i + 1) - 128);
+        return Decoded.init(cp, 2, true);
     }
 
     # 3-byte: U+0800..U+FFFF, minus overlongs and surrogates
-    if b0 <= 0xEF {
-        if i + 2 >= n || !is_cont(bytes[i + 1]) || !is_cont(bytes[i + 2]) {
-            return Decoded { cp: -1, len: 1, ok: false };
+    if (b0 <= 239) {
+        if (i + 2 >= n || is_cont(b.get(i + 1)) == false || is_cont(b.get(i + 2)) == false) {
+            return Decoded.init(-1, 1, false);
         }
-        let c1 = bytes[i + 1];
-        if b0 == 0xE0 && c1 < 0xA0 {
-            return Decoded { cp: -1, len: 1, ok: false };   # overlong
+        var c1 = b.get(i + 1);
+        if (b0 == 224 && c1 < 160) {
+            return Decoded.init(-1, 1, false);   # overlong
         }
-        if b0 == 0xED && c1 >= 0xA0 {
-            return Decoded { cp: -1, len: 1, ok: false };   # surrogate
+        if (b0 == 237 && c1 >= 160) {
+            return Decoded.init(-1, 1, false);   # surrogate
         }
-        let cp = (b0 - 0xE0) * 4096 + (c1 - 0x80) * 64 + (bytes[i + 2] - 0x80);
-        return Decoded { cp: cp, len: 3, ok: true };
+        var cp2 = (b0 - 224) * 4096 + (c1 - 128) * 64 + (b.get(i + 2) - 128);
+        return Decoded.init(cp2, 3, true);
     }
 
     # 4-byte: U+10000..U+10FFFF, minus overlongs and beyond-plane
-    if b0 <= 0xF4 {
-        if i + 3 >= n || !is_cont(bytes[i + 1]) || !is_cont(bytes[i + 2]) || !is_cont(bytes[i + 3]) {
-            return Decoded { cp: -1, len: 1, ok: false };
+    if (b0 <= 244) {
+        if (i + 3 >= n || is_cont(b.get(i + 1)) == false || is_cont(b.get(i + 2)) == false || is_cont(b.get(i + 3)) == false) {
+            return Decoded.init(-1, 1, false);
         }
-        let c1 = bytes[i + 1];
-        if b0 == 0xF0 && c1 < 0x90 {
-            return Decoded { cp: -1, len: 1, ok: false };   # overlong
+        var c1b = b.get(i + 1);
+        if (b0 == 240 && c1b < 144) {
+            return Decoded.init(-1, 1, false);   # overlong
         }
-        if b0 == 0xF4 && c1 >= 0x90 {
-            return Decoded { cp: -1, len: 1, ok: false };   # beyond U+10FFFF
+        if (b0 == 244 && c1b >= 144) {
+            return Decoded.init(-1, 1, false);   # beyond U+10FFFF
         }
-        let cp = (b0 - 0xF0) * 262144 + (c1 - 0x80) * 4096
-               + (bytes[i + 2] - 0x80) * 64 + (bytes[i + 3] - 0x80);
-        return Decoded { cp: cp, len: 4, ok: true };
+        var cp3 = (b0 - 240) * 262144 + (c1b - 128) * 4096 + (b.get(i + 2) - 128) * 64 + (b.get(i + 3) - 128);
+        return Decoded.init(cp3, 4, true);
     }
 
-    # 0xF5..0xFF: never valid in UTF-8
-    return Decoded { cp: -1, len: 1, ok: false };
+    # 245..255: never valid in UTF-8
+    return Decoded.init(-1, 1, false);
 }
 
-# ---------------------------------------------------------------------------
-# Encode
-# ---------------------------------------------------------------------------
-
 # Encoded length of a codepoint: 1..4, or 0 if the codepoint cannot be
-# encoded (negative, surrogate, above U+10FFFF).
-fn utf8_byte_len(cp: i64) -> i64 {
-    if cp < 0 || cp > 0x10FFFF { return 0; }
-    if cp < 0x80 { return 1; }
-    if cp < 0x800 { return 2; }
-    if cp < 0x10000 { return 3; }
+# encoded (negative, surrogate, above U+10FFFF). The surrogate range
+# refuses here so encode_cp cannot append a thing it just rejected.
+func utf8_byte_len(cp: i64) -> i64 {
+    if (cp < 0 || cp > 1114111) { return 0; }
+    if (cp >= 55296 && cp <= 57343) { return 0; }
+    if (cp < 128) { return 1; }
+    if (cp < 2048) { return 2; }
+    if (cp < 65536) { return 3; }
     return 4;
 }
 
-# Append the UTF-8 encoding of cp to out. Returns false and appends
-# nothing for a codepoint that has no UTF-8 encoding.
-fn encode_cp(cp: i64, out: &mut Vec<i64>) -> bool {
-    let n = utf8_byte_len(cp);
-    if n == 0 { return false; }
-    if n == 1 {
-        out.push(cp);
-        return true;
+# Append the UTF-8 encoding of cp to out. Returns -1 and appends nothing
+# for a codepoint that has no UTF-8 encoding, 0 on success. The dividing
+# is arithmetic, not shifting: cp / 64, cp / 4096, cp / 262144 for the
+# lead byte, cp % 64 for each continuation tail.
+func encode_cp(cp: i64, out: &Bytes) -> i64 {
+    var n = utf8_byte_len(cp);
+    if (n == 0) { return -1; }
+    if (n == 1) {
+        var i0 = out.push_byte(cp);
+        return 0;
     }
-    if n == 2 {
-        out.push(0xC0 + (cp >> 6));
-        out.push(0x80 + (cp & 0x3F));
-        return true;
+    if (n == 2) {
+        var i1 = out.push_byte(192 + cp / 64);
+        var i2 = out.push_byte(128 + cp % 64);
+        return 0;
     }
-    if n == 3 {
-        out.push(0xE0 + (cp >> 12));
-        out.push(0x80 + ((cp >> 6) & 0x3F));
-        out.push(0x80 + (cp & 0x3F));
-        return true;
+    if (n == 3) {
+        var i3 = out.push_byte(224 + cp / 4096);
+        var i4 = out.push_byte(128 + (cp / 64) % 64);
+        var i5 = out.push_byte(128 + cp % 64);
+        return 0;
     }
-    out.push(0xF0 + (cp >> 18));
-    out.push(0x80 + ((cp >> 12) & 0x3F));
-    out.push(0x80 + ((cp >> 6) & 0x3F));
-    out.push(0x80 + (cp & 0x3F));
-    return true;
+    var i6 = out.push_byte(240 + cp / 262144);
+    var i7 = out.push_byte(128 + (cp / 4096) % 64);
+    var i8 = out.push_byte(128 + (cp / 64) % 64);
+    var i9 = out.push_byte(128 + cp % 64);
+    return 0;
 }
 
-# ---------------------------------------------------------------------------
-# Whole-buffer scans
-# ---------------------------------------------------------------------------
-
 # Number of codepoints, or -1 if the bytes are not valid UTF-8.
-fn utf8_len(bytes: &Vec<i64>) -> i64 {
-    let n = bytes.len() as i64;
-    let mut i: i64 = 0;
-    let mut count: i64 = 0;
-    while i < n {
-        let d = decode_at(bytes, i);
-        if !d.ok { return -1; }
-        count = count + 1;
-        i = i + d.len;
+func utf8_len(b: &Bytes) -> i64 {
+    var n = b.length();
+    var i: i64 = 0;
+    var count: i64 = 0;
+    while (i < n) {
+        var d = decode_at(b, i);
+        if (d.ok == false) { return -1; }
+        count += 1;
+        i += d.len;
     }
     return count;
 }
 
-fn utf8_validate(bytes: &Vec<i64>) -> bool {
-    return utf8_len(bytes) >= 0;
+# Strict check: true exactly when a full scan finds no invalid sequence.
+func utf8_validate(b: &Bytes) -> bool {
+    return utf8_len(b) >= 0;
 }
 
-# Decode every codepoint of a valid buffer. Invalid input yields an empty
-# vector: callers validate first when they care.
-fn decode_all(bytes: &Vec<i64>) -> Vec<i64> {
-    let mut out = Vec::new();
-    let n = bytes.len() as i64;
-    let mut i: i64 = 0;
-    while i < n {
-        let d = decode_at(bytes, i);
-        if !d.ok { return Vec::new(); }
-        out.push(d.cp);
-        i = i + d.len;
+# Decode every codepoint of a valid buffer. Invalid input yields an
+# empty vector: callers validate first when they care.
+func decode_all(b: &Bytes) -> Vec[i64] {
+    var out = Vec[i64].new();
+    var n = b.length();
+    var i: i64 = 0;
+    var keep = true;
+    while (i < n && keep == true) {
+        var d = decode_at(b, i);
+        if (d.ok == false) {
+            keep = false;
+        }
+        if (keep == true) {
+            var ignored = out.push(d.cp);
+            i += d.len;
+        }
     }
+    if (keep == false) { return Vec[i64].new(); }
     return out;
 }
 
-# Byte view of a Nux string (strings are byte strings; this makes the
-# view explicit so the decode/encode API can be driven from source text).
-fn str_bytes(s: String) -> Vec<i64> {
-    let mut out = Vec::new();
-    let n = s.len() as i64;
-    let mut i: i64 = 0;
-    while i < n {
-        out.push(char_code_at(s, i));
-        i = i + 1;
+# The byte buffer of a Nux string (strings are byte strings; this makes
+# the view explicit so the decode/encode API can be driven from source
+# text). ASCII text round trips exactly; non-ASCII bytes are whatever
+# the source bytes are, never an escaped interpretation of them.
+func bytes_of(s: &str) -> Bytes {
+    var b = Bytes.init();
+    var i: usize = 0;
+    while (i < s.len) {
+        var ignored = b.push_byte(s.byte_at(i) as i64);
+        i += 1;
     }
-    return out;
+    return b;
 }
 
 # ---------------------------------------------------------------------------
 # Self-tests
 # ---------------------------------------------------------------------------
 
-fn vec4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
-    let mut v = Vec::new();
-    v.push(a);
-    v.push(b);
-    v.push(c);
-    v.push(d);
+# A two-byte buffer.
+func b2(a: i64, b: i64) -> Bytes {
+    var v = Bytes.init();
+    var i1 = v.push_byte(a);
+    var i2 = v.push_byte(b);
     return v;
 }
 
-fn push_two(v: &mut Vec<i64>, a: i64, b: i64) {
-    v.push(a);
-    v.push(b);
+# A three-byte buffer.
+func b3(a: i64, b: i64, c: i64) -> Bytes {
+    var v = Bytes.init();
+    var i1 = v.push_byte(a);
+    var i2 = v.push_byte(b);
+    var i3 = v.push_byte(c);
+    return v;
 }
 
-fn run_utf8_tests() -> i64 {
-    let mut fails: i64 = 0;
+# A four-byte buffer.
+func b4(a: i64, b: i64, c: i64, d: i64) -> Bytes {
+    var v = Bytes.init();
+    var i1 = v.push_byte(a);
+    var i2 = v.push_byte(b);
+    var i3 = v.push_byte(c);
+    var i4 = v.push_byte(d);
+    return v;
+}
+
+func test_utf8_ascii() -> i64 {
+    var fails: i64 = 0;
 
     # ASCII: identity, one byte per codepoint
-    let a = str_bytes("A".to_string());
-    if (a.len() as i64) != 1 || a[0] != 0x41 { fails = fails + 1; }
-    let da = decode_at(&a, 0);
-    if !da.ok || da.cp != 0x41 || da.len != 1 { fails = fails + 1; }
+    var a = bytes_of("AB");
+    if (a.length() != 2) { fails += 1; }
+    if (a.get(0) != 65 || a.get(1) != 66) { fails += 1; }
+    var da = decode_at(&a, 0);
+    if (da.ok == false || da.cp != 65 || da.len != 1) { fails += 1; }
+    if (utf8_len(&a) != 2) { fails += 1; }
+    if (utf8_validate(&a) == false) { fails += 1; }
+    var cps_a = decode_all(&a);
+    if (cps_a.len != 2 || cps_a[0] != 65 || cps_a[1] != 66) { fails += 1; }
 
-    # two-byte: U+00E9 = C3 A9
-    let e = str_bytes("\u{00e9}".to_string());
-    if (e.len() as i64) != 2 || e[0] != 0xC3 || e[1] != 0xA9 { fails = fails + 1; }
-    let de = decode_at(&e, 0);
-    if !de.ok || de.cp != 0xE9 || de.len != 2 { fails = fails + 1; }
+    # the empty buffer is valid and counts zero
+    var e = Bytes.init();
+    if (utf8_len(&e) != 0) { fails += 1; }
+    if (utf8_validate(&e) == false) { fails += 1; }
+    if (decode_all(&e).len != 0) { fails += 1; }
 
-    # three-byte: U+4E2D = E4 B8 AD
-    let cjk = str_bytes("\u{4e2d}".to_string());
-    if (cjk.len() as i64) != 3 || cjk[0] != 0xE4 || cjk[1] != 0xB8 || cjk[2] != 0xAD {
-        fails = fails + 1;
+    # encode/decode round trip of printable ASCII
+    var s = Bytes.init();
+    var cp: i64 = 32;
+    while (cp <= 126) {
+        if (encode_cp(cp, &s) != 0) { fails += 1; }
+        cp += 1;
     }
-    let dc = decode_at(&cjk, 0);
-    if !dc.ok || dc.cp != 0x4E2D || dc.len != 3 { fails = fails + 1; }
-
-    # four-byte: U+1F600 = F0 9F 98 80
-    let emoji = vec4(0xF0, 0x9F, 0x98, 0x80);
-    let dmoji = decode_at(&emoji, 0);
-    if !dmoji.ok || dmoji.cp != 0x1F600 || dmoji.len != 4 { fails = fails + 1; }
-
-    # mixed text: 0x61 + U+00E9 + U+4E2D -> 3 codepoints, 6 bytes
-    let mut mixed: Vec<i64> = Vec::new();
-    mixed.push(0x61);
-    push_two(&mut mixed, 0xC3, 0xA9);
-    push_two(&mut mixed, 0xE4, 0xB8);
-    mixed.push(0xAD);
-    if utf8_len(&mixed) != 3 { fails = fails + 1; }
-    if !utf8_validate(&mixed) { fails = fails + 1; }
-    let cps = decode_all(&mixed);
-    if (cps.len() as i64) != 3 || cps[0] != 0x61 || cps[1] != 0xE9 || cps[2] != 0x4E2D {
-        fails = fails + 1;
+    if (utf8_len(&s) != 95) { fails += 1; }
+    var back_s = decode_all(&s);
+    if (back_s.len != 95) { fails += 1; }
+    var i: i64 = 0;
+    var ok_s = true;
+    while (i < 95 && ok_s == true) {
+        if (back_s[i] != 32 + i) { ok_s = false; }
+        i += 1;
     }
+    if (ok_s == false) { fails += 1; }
+    return fails;
+}
 
-    # overlong encodings must be rejected
-    if decode_at(&vec4(0xC0, 0xAF, 0, 0), 0).ok { fails = fails + 1; }       # 2-byte overlong
-    if decode_at(&vec4(0xC1, 0xBF, 0, 0), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xE0, 0x80, 0xAF, 0), 0).ok { fails = fails + 1; }    # 3-byte overlong
-    if decode_at(&vec4(0xE0, 0x9F, 0xBF, 0), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xF0, 0x80, 0x80, 0xAF), 0).ok { fails = fails + 1; } # 4-byte overlong
+func test_utf8_sequences() -> i64 {
+    var fails: i64 = 0;
 
-    # surrogates (D800..DFFF) must be rejected: ED A0 80 would be U+D800
-    if decode_at(&vec4(0xED, 0xA0, 0x80, 0), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xED, 0xBF, 0xBF, 0), 0).ok { fails = fails + 1; }
-    let mut sink: Vec<i64> = Vec::new();
-    if encode_cp(0xD800, &mut sink) { fails = fails + 1; }
-    if encode_cp(0xDFFF, &mut sink) { fails = fails + 1; }
-    if (sink.len() as i64) != 0 { fails = fails + 1; }   # rejected: nothing appended
+    # two-byte: U+00E9 is 195 169
+    var e = b2(195, 169);
+    if (e.length() != 2 || e.get(0) != 195 || e.get(1) != 169) { fails += 1; }
+    var de = decode_at(&e, 0);
+    if (de.ok == false || de.cp != 233 || de.len != 2) { fails += 1; }
 
-    # beyond U+10FFFF must be rejected: F4 90 80 80 would be U+110000
-    if decode_at(&vec4(0xF4, 0x90, 0x80, 0x80), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xF7, 0xBF, 0xBF, 0xBF), 0).ok { fails = fails + 1; }
-    if encode_cp(0x110000, &mut sink) { fails = fails + 1; }
-    if encode_cp(-1, &mut sink) { fails = fails + 1; }
+    # three-byte: U+4E2D is 228 184 173
+    var cjk = b3(228, 184, 173);
+    if (cjk.length() != 3 || cjk.get(0) != 228 || cjk.get(1) != 184 || cjk.get(2) != 173) { fails += 1; }
+    var dc = decode_at(&cjk, 0);
+    if (dc.ok == false || dc.cp != 20013 || dc.len != 3) { fails += 1; }
 
-    # stray continuation bytes and impossible leads
-    if decode_at(&vec4(0x80, 0, 0, 0), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xBF, 0, 0, 0), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xC2, 0, 0, 0), 0).ok { fails = fails + 1; }        # missing continuation
-    if decode_at(&vec4(0xE2, 0x82, 0, 0), 0).ok { fails = fails + 1; }     # truncated 3-byte
-    if decode_at(&vec4(0xF0, 0x9F, 0x98, 0), 0).ok { fails = fails + 1; }  # truncated 4-byte
-    if decode_at(&vec4(0xFF, 0, 0, 0), 0).ok { fails = fails + 1; }
-    if decode_at(&vec4(0xFE, 0, 0, 0), 0).ok { fails = fails + 1; }
+    # four-byte: U+1F600 is 240 159 152 128
+    var emoji = b4(240, 159, 152, 128);
+    var dmoji = decode_at(&emoji, 0);
+    if (dmoji.ok == false || dmoji.cp != 128512 || dmoji.len != 4) { fails += 1; }
 
-    # failure consumes exactly one byte so scans resynchronize
-    let bad = vec4(0xE2, 0x82, 0x61, 0x62);
-    let dbad = decode_at(&bad, 0);
-    if dbad.ok || dbad.len != 1 { fails = fails + 1; }
-    if utf8_len(&bad) != -1 { fails = fails + 1; }
+    # mixed text: 97 + U+00E9 + U+4E2D -> 3 codepoints, 6 bytes
+    var mixed = Bytes.init();
+    var i1 = mixed.push_byte(97);
+    var i2 = mixed.push_byte(195);
+    var i3 = mixed.push_byte(169);
+    var i4 = mixed.push_byte(228);
+    var i5 = mixed.push_byte(184);
+    var i6 = mixed.push_byte(173);
+    if (utf8_len(&mixed) != 3) { fails += 1; }
+    if (utf8_validate(&mixed) == false) { fails += 1; }
+    var cps = decode_all(&mixed);
+    if (cps.len != 3 || cps[0] != 97 || cps[1] != 233 || cps[2] != 20013) { fails += 1; }
 
-    # encode/decode round-trip on a deterministic sample across all planes.
-    # Grid: multiples of 4096 up to U+10FFFF -> 272 points (k = 0..271);
-    # none land in the surrogate range, so every point encodes.
-    let mut round: Vec<i64> = Vec::new();
-    let mut cp: i64 = 0;
-    while cp <= 0x10FFFF {
-        if !encode_cp(cp, &mut round) { fails = fails + 1; }
-        cp = cp + 4096;
-    }
-    if utf8_len(&round) != 272 { fails = fails + 1; }
-    let back = decode_all(&round);
-    if (back.len() as i64) != 272 { fails = fails + 1; }
-    let mut k: i64 = 0;
-    let mut expect: i64 = 0;
-    while expect <= 0x10FFFF {
-        if back[k] != expect { fails = fails + 1; break; }
-        k = k + 1;
-        expect = expect + 4096;
-    }
-
-    # exact boundary values
-    let mut bmax: Vec<i64> = Vec::new();
-    if !encode_cp(0x10FFFF, &mut bmax) { fails = fails + 1; }
-    if (bmax.len() as i64) != 4 || bmax[0] != 0xF4 || bmax[1] != 0x8F || bmax[2] != 0xBF || bmax[3] != 0xBF {
-        fails = fails + 1;
-    }
-    let dbmax = decode_at(&bmax, 0);
-    if !dbmax.ok || dbmax.cp != 0x10FFFF { fails = fails + 1; }
-    if utf8_byte_len(0x7F) != 1 || utf8_byte_len(0x80) != 2
-        || utf8_byte_len(0x7FF) != 2 || utf8_byte_len(0x800) != 3
-        || utf8_byte_len(0xFFFF) != 3 || utf8_byte_len(0x10000) != 4 {
-        fails = fails + 1;
-    }
+    # the boundary values decode exactly
+    var dbmax = decode_at(&b4(244, 143, 191, 191), 0);
+    if (dbmax.ok == false || dbmax.cp != 1114111 || dbmax.len != 4) { fails += 1; }
+    var dmin3 = decode_at(&b3(224, 160, 128), 0);
+    if (dmin3.ok == false || dmin3.cp != 2048 || dmin3.len != 3) { fails += 1; }
+    var dmin4 = decode_at(&b4(240, 144, 128, 128), 0);
+    if (dmin4.ok == false || dmin4.cp != 65536 || dmin4.len != 4) { fails += 1; }
 
     # deterministic: same input, same result
-    let d1 = decode_at(&cjk, 0);
-    let d2 = decode_at(&cjk, 0);
-    if d1.cp != d2.cp || d1.len != d2.len || d1.ok != d2.ok { fails = fails + 1; }
+    var d1 = decode_at(&cjk, 0);
+    var d2 = decode_at(&cjk, 0);
+    if (d1.cp != d2.cp || d1.len != d2.len || d1.ok != d2.ok) { fails += 1; }
+    return fails;
+}
 
+func test_utf8_rejections() -> i64 {
+    var fails: i64 = 0;
+
+    # overlong encodings must be rejected
+    if (decode_at(&b4(192, 175, 0, 0), 0).ok == true) { fails += 1; }       # 2-byte overlong
+    if (decode_at(&b4(193, 191, 0, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(224, 128, 175, 0), 0).ok == true) { fails += 1; }     # 3-byte overlong
+    if (decode_at(&b4(224, 159, 191, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(240, 128, 128, 175), 0).ok == true) { fails += 1; }   # 4-byte overlong
+
+    # surrogates (55296..57343) must be rejected: 237 160 128 would be U+D800
+    if (decode_at(&b4(237, 160, 128, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(237, 191, 191, 0), 0).ok == true) { fails += 1; }
+    var sink = Bytes.init();
+    if (encode_cp(55296, &sink) != -1) { fails += 1; }
+    if (encode_cp(57343, &sink) != -1) { fails += 1; }
+    if (sink.length() != 0) { fails += 1; }   # rejected: nothing appended
+
+    # beyond U+10FFFF must be rejected: 244 144 128 128 would be U+110000
+    if (decode_at(&b4(244, 144, 128, 128), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(247, 191, 191, 191), 0).ok == true) { fails += 1; }
+    if (encode_cp(1114112, &sink) != -1) { fails += 1; }
+    if (encode_cp(-1, &sink) != -1) { fails += 1; }
+    if (sink.length() != 0) { fails += 1; }
+
+    # stray continuation bytes and impossible leads
+    if (decode_at(&b4(128, 0, 0, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(191, 0, 0, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(194, 0, 0, 0), 0).ok == true) { fails += 1; }         # missing continuation
+    if (decode_at(&b4(226, 130, 0, 0), 0).ok == true) { fails += 1; }       # truncated 3-byte
+    if (decode_at(&b3(240, 159, 152), 0).ok == true) { fails += 1; }        # truncated 4-byte
+    if (decode_at(&b4(255, 0, 0, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(254, 0, 0, 0), 0).ok == true) { fails += 1; }
+    if (decode_at(&b4(245, 0, 0, 0), 0).ok == true) { fails += 1; }
+
+    # out-of-range offset reads as a one-byte failure, not a crash
+    var three = b3(228, 184, 173);
+    if (decode_at(&three, -1).ok == true) { fails += 1; }
+    if (decode_at(&three, 3).ok == true) { fails += 1; }
+    if (decode_at(&three, 3).len != 1) { fails += 1; }
+
+    # failure consumes exactly one byte so scans resynchronize
+    var bad = b4(226, 130, 97, 98);
+    var dbad = decode_at(&bad, 0);
+    if (dbad.ok == true || dbad.len != 1) { fails += 1; }
+    if (utf8_len(&bad) != -1) { fails += 1; }
+    if (utf8_validate(&bad) == true) { fails += 1; }
+    if (decode_all(&bad).len != 0) { fails += 1; }
+    return fails;
+}
+
+func test_utf8_roundtrip() -> i64 {
+    var fails: i64 = 0;
+
+    # encode/decode round trip on a deterministic sample across all
+    # planes. Grid: multiples of 4096 up to U+10FFFF -> 272 points
+    # (k = 0..271); none land in the surrogate range, so every point
+    # encodes.
+    var round = Bytes.init();
+    var cp: i64 = 0;
+    while (cp <= 1114111) {
+        if (encode_cp(cp, &round) != 0) { fails += 1; }
+        cp += 4096;
+    }
+    if (utf8_len(&round) != 272) { fails += 1; }
+    var back = decode_all(&round);
+    if (back.len != 272) { fails += 1; }
+    var k: i64 = 0;
+    var expect: i64 = 0;
+    var all_ok = true;
+    while (expect <= 1114111 && all_ok == true) {
+        if (back[k] != expect) { all_ok = false; }
+        k += 1;
+        expect += 4096;
+    }
+    if (all_ok == false) { fails += 1; }
+
+    # the encoded grid is exactly 1 one-byte + 15 three-byte + 256
+    # four-byte sequences = 1070 bytes: cp 0 is one byte, the fifteen
+    # multiples from 4096 to 61440 are three bytes, the two hundred
+    # fifty-six multiples from 65536 to 1110016 are four bytes
+    if (round.length() != 1070) { fails += 1; }
+
+    # exact boundary values
+    var bmax = Bytes.init();
+    if (encode_cp(1114111, &bmax) != 0) { fails += 1; }
+    if (bmax.length() != 4 || bmax.get(0) != 244 || bmax.get(1) != 143 || bmax.get(2) != 191 || bmax.get(3) != 191) { fails += 1; }
+    if (utf8_byte_len(127) != 1 || utf8_byte_len(128) != 2
+        || utf8_byte_len(2047) != 2 || utf8_byte_len(2048) != 3
+        || utf8_byte_len(65535) != 3 || utf8_byte_len(65536) != 4) { fails += 1; }
+    if (utf8_byte_len(-1) != 0 || utf8_byte_len(1114112) != 0) { fails += 1; }
+    if (utf8_byte_len(55296) != 0 || utf8_byte_len(57343) != 0) { fails += 1; }
+    if (utf8_byte_len(1114111) != 4) { fails += 1; }
+
+    # a refused push_byte leaves the buffer unchanged
+    var guard = b2(1, 2);
+    if (guard.push_byte(256) != -1) { fails += 1; }
+    if (guard.push_byte(-1) != -1) { fails += 1; }
+    if (guard.length() != 2 || guard.get(0) != 1 || guard.get(1) != 2) { fails += 1; }
+    return fails;
+}
+
+func run_utf8_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_utf8_ascii();
+    fails += test_utf8_sequences();
+    fails += test_utf8_rejections();
+    fails += test_utf8_roundtrip();
     return fails;
 }
