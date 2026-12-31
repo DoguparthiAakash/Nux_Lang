@@ -1,0 +1,202 @@
+# hash_test.nux — the hash and the map: pins, probes, rebuilds
+#
+# What this suite checks is that the two halves of std::hash hold:
+#
+#   std::hash  fnv1a pins the repo-standard multiply-add form's values
+#              (the empty string, four single bytes, and multi-byte
+#              values as quotient-and-remainder pairs), separates
+#              one-byte differences in both halves of the value, and is
+#              deterministic; the map inserts and updates in place,
+#              walks clustered probes, rounds capacities up to powers of
+#              two, rebuilds on the documented ladder, and answers the
+#              same question the same way every time
+#
+#   nux run nux/compiler/tests/hash_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "std.hash";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func suite_hash_known() {
+    check(fnv1a("") == 2166136261, "hash: the empty string is the start value");
+    check(fnv1a("a") == 36342608889142656, "hash: 'a' pins the multiply and the add");
+    check(fnv1a("z") == 36342608889142681, "hash: 'z' pins the multiply and the add");
+    check(fnv1a("A") == 36342608889142624, "hash: 'A' pins the multiply and the add");
+    check(fnv1a("0") == 36342608889142607, "hash: '0' pins the multiply and the add");
+
+    var h = fnv1a("nux");
+    check((h / 1000000000) as i64 == 18103649296, "hash: 'nux' pins its quotient");
+    check((h % 1000000000) as i64 == 40741244, "hash: 'nux' pins its remainder");
+
+    var f = fnv1a("foobar");
+    check((f / 1000000000) as i64 == 10320864512, "hash: 'foobar' pins its quotient");
+    check((f % 1000000000) as i64 == 949398154, "hash: 'foobar' pins its remainder");
+
+    check((fnv1a("derive") / 1000000000) as i64 == 12461266576, "hash: 'derive' pins its quotient");
+}
+
+func suite_hash_separation() {
+    check(fnv1a("a") != fnv1a("z"), "hash: 'a' and 'z' separate");
+    check(fnv1a("a") != fnv1a("A"), "hash: case separates");
+    check(fnv1a("a") != fnv1a("0"), "hash: letter and digit separate");
+    check(fnv1a("nux") != fnv1a("vox"), "hash: 'nux' and 'vox' separate");
+    check(fnv1a("hello") != fnv1a("hellp"), "hash: a one-byte tail difference separates");
+    check(fnv1a("derive") != fnv1a("deriver"), "hash: one byte more separates");
+    check(fnv1a("a") != fnv1a("ab"), "hash: appending a byte moves the value");
+    check(fnv1a("nux") == fnv1a("nux"), "hash: the same text hashes the same");
+    check(fnv1a("") == fnv1a(""), "hash: the empty string hashes the same");
+}
+
+func suite_map_basic() {
+    var m = HashMap.init(8);
+    check(map_len(&m) == 0, "map: a fresh map is empty");
+    check(map_contains(&m, 10) == false, "map: a fresh map contains nothing");
+
+    check(map_insert(&m, 10, 100) == 0, "map: the first insert lands");
+    check(map_insert(&m, 20, 200) == 0, "map: the second insert lands");
+    check(map_insert(&m, 30, 300) == 0, "map: the third insert lands");
+    check(map_len(&m) == 3, "map: three inserts are three entries");
+    check(map_get(&m, 20).value == 200, "map: the value reads back");
+    check(map_get(&m, 20).ok == true, "map: the hit says so");
+    check(map_contains(&m, 30) == true, "map: presence reads back");
+    check(map_contains(&m, 40) == false, "map: an absent key is absent");
+
+    var miss = map_get(&m, 40);
+    check(miss.ok == false && miss.value == 0, "map: a miss reads ok false and value 0");
+
+    check(map_insert(&m, 20, 999) == 0, "map: the update lands");
+    check(map_len(&m) == 3, "map: an update does not grow the map");
+    check(map_get(&m, 20).value == 999, "map: the update reads back");
+
+    check(map_insert(&m, -7, 77) == 0, "map: a negative key lands");
+    check(map_get(&m, -7).value == 77, "map: the negative key reads back");
+
+    check(m.length() == map_len(&m), "map: the method face and the free face agree");
+    check(m.has(30) == map_contains(&m, 30), "map: presence agrees across the faces");
+}
+
+func suite_map_probes() {
+    check(next_pow2(1) == 4, "map: next_pow2 never goes below four");
+    check(next_pow2(4) == 4, "map: four rounds to four");
+    check(next_pow2(5) == 8, "map: five rounds to eight");
+    check(next_pow2(17) == 32, "map: seventeen rounds to thirty-two");
+    check(next_pow2(1000) == 1024, "map: a thousand rounds to 1024");
+
+    var m = HashMap.init(5);
+    check(m.cap == 8, "map: a capacity of five lands on eight");
+    var s = HashMap.init(4);
+    check(s.cap == 4, "map: a capacity of four stays four");
+
+    var c = HashMap.init(4);
+    check(map_insert(&c, 4, 40) == 0, "map: the first cluster key lands");
+    check(map_insert(&c, 8, 80) == 0, "map: the second cluster key lands");
+    check(map_insert(&c, 12, 120) == 0, "map: the third cluster key lands");
+    check(map_len(&c) == 3, "map: the cluster holds all three");
+    check(map_get(&c, 4).value == 40, "map: the cluster's first reads back");
+    check(map_get(&c, 8).value == 80, "map: the cluster's second reads back");
+    check(map_get(&c, 12).value == 120, "map: the cluster's third reads back");
+    check(map_contains(&c, 16) == false, "map: a key past the cluster misses");
+
+    var f = HashMap.init(4);
+    check(map_insert(&f, 1, 11) == 0, "map: the near-full map takes one");
+    check(map_insert(&f, 2, 22) == 0, "map: the near-full map takes two");
+    check(map_get(&f, 99).ok == false, "map: a walk over a near-full map terminates");
+}
+
+func suite_map_rebuild() {
+    var m = HashMap.init(4);
+    var k: i64 = 0;
+    while (k < 1000) {
+        if (map_insert(&m, k * 37, k * 11) != 0) { FAILED = FAILED + 1; }
+        k += 1;
+    }
+    check(map_len(&m) == 1000, "map: a thousand inserts are a thousand entries");
+    check(m.cap == 2048, "map: the rebuild ladder lands at 2048");
+
+    var all_back = true;
+    var v: i64 = 0;
+    while (v < 1000) {
+        var g = map_get(&m, v * 37);
+        if (g.ok == false || g.value != v * 11) { all_back = false; }
+        v += 1;
+    }
+    check(all_back == true, "map: every entry survives the rebuilds");
+
+    check((m.size * 4) < (m.cap * 3), "map: a thousand entries hold under three quarters");
+    check(map_insert(&m, 1000 * 37, 1000 * 11) == 0, "map: one more insert lands");
+    check(m.cap == 2048, "map: the insert past the batch does not spuriously rebuild");
+    check(map_get(&m, 1000 * 37).value == 1000 * 11, "map: the late insert reads back");
+
+    var s = HashMap.init(16);
+    check(map_insert(&s, 1, 1) == 0, "map: the small map takes one");
+    check(map_insert(&s, 2, 2) == 0, "map: the small map takes two");
+    check(map_insert(&s, 3, 3) == 0, "map: the small map takes three");
+    check(s.cap == 16, "map: a map under the threshold never rebuilds");
+}
+
+func suite_map_determinism() {
+    var a = HashMap.init(8);
+    var b = HashMap.init(8);
+    var i: i64 = 0;
+    while (i < 20) {
+        if (map_insert(&a, i * 7, i * 3) != 0) { FAILED = FAILED + 1; }
+        if (map_insert(&b, i * 7, i * 3) != 0) { FAILED = FAILED + 1; }
+        i += 1;
+    }
+    check(map_len(&a) == map_len(&b), "map: same inserts, same size");
+    check(a.cap == b.cap, "map: same inserts, same capacity");
+
+    var same = true;
+    i = 0;
+    while (i < 20) {
+        var ga = map_get(&a, i * 7);
+        var gb = map_get(&b, i * 7);
+        if (ga.ok != gb.ok || ga.value != gb.value) { same = false; }
+        i += 1;
+    }
+    check(same == true, "map: same inserts, same answers");
+
+    var once = map_get(&a, 7 * 5);
+    var twice = map_get(&a, 7 * 5);
+    check(once.ok == twice.ok && once.value == twice.value, "map: the same map asked twice answers the same");
+}
+
+func main() -> i32 {
+    print("hash and map suite\n");
+
+    suite_hash_known();
+    suite_hash_separation();
+    suite_map_basic();
+    suite_map_probes();
+    suite_map_rebuild();
+    suite_map_determinism();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
