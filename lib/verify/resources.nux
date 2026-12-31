@@ -441,31 +441,31 @@ func test_resources_leak_audit() -> i64 {
     if (l.release(c, "app.core") != 0) { fails += 1; }
 
     # the audit of scope 1 names exactly the leaked handle, with the site
-    if (rs_leak_count(l, s1) != 1) { fails += 1; }
-    var leaks = rs_leak_handles(l, s1);
+    if (rs_leak_count(&l, s1) != 1) { fails += 1; }
+    var leaks = rs_leak_handles(&l, s1);
     if (leaks.len == 1) {
         if (leaks[0] != b) { fails += 1; }
-        if (rs_leak_kind(l, b) != RS_SOCKET) { fails += 1; }
-        if (rs_leak_owner(l, b) != "app.win") { fails += 1; }
-        if (rs_leak_site(l, b) != 13) { fails += 1; }
+        if (rs_leak_kind(&l, b) != RS_SOCKET) { fails += 1; }
+        if (rs_leak_owner(&l, b) != "app.win") { fails += 1; }
+        if (rs_leak_site(&l, b) != 13) { fails += 1; }
     }
-    if (rs_leak_count(l, s2) != 0) { fails += 1; }
+    if (rs_leak_count(&l, s2) != 0) { fails += 1; }
 
-    var text = rs_audit_text(l, s1);
+    var text = rs_audit_text(&l, s1);
     var want = "leak socket owner=app.win line=13 handle=1\n";
     if (text != want) { fails += 1; }
 
     # unknown handles read as nothing, not as invented facts
-    if (rs_leak_kind(l, 99) != -1) { fails += 1; }
-    if (rs_leak_owner(l, 99) != "") { fails += 1; }
-    if (rs_leak_site(l, 99) != -1) { fails += 1; }
+    if (rs_leak_kind(&l, 99) != -1) { fails += 1; }
+    if (rs_leak_owner(&l, 99) != "") { fails += 1; }
+    if (rs_leak_site(&l, 99) != -1) { fails += 1; }
 
     # release_scope force-closes what the audit found, exactly once
     if (l.release_scope(s1) != 1) { fails += 1; }
     if (l.release_scope(s1) != 0) { fails += 1; }
     if (l.live_total != 0) { fails += 1; }
-    if (rs_leak_count(l, s1) != 0) { fails += 1; }
-    if (rs_audit_text(l, s1) != "") { fails += 1; }
+    if (rs_leak_count(&l, s1) != 0) { fails += 1; }
+    if (rs_audit_text(&l, s1) != "") { fails += 1; }
     if (l.released_total != 3) { fails += 1; }
     return fails;
 }
@@ -514,7 +514,7 @@ func test_resources_determinism() -> i64 {
 
     if (a1 != a2) { fails += 1; }
     if (s1 != s2) { fails += 1; }
-    if (rs_audit_text(l1, s1) != rs_audit_text(l2, s2)) { fails += 1; }
+    if (rs_audit_text(&l1, s1) != rs_audit_text(&l2, s2)) { fails += 1; }
     if (l1.live_total != l2.live_total) { fails += 1; }
     if (l1.released_total != l2.released_total) { fails += 1; }
     return fails;
