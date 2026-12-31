@@ -196,6 +196,9 @@ func suites() {
 
     ignored = list.push(Suite.init("priority-queue", "nux/compiler/tests/heap_test.nux",
         "pops come out ascending, a full heap refuses and keeps its contents, a freed slot accepts again, duplicates ride through, heapify drains a reversed vector sorted with the caller's vector untouched, interleaved use stays ordered, both faces agreeing, fifty Lehmer-seeded drains with every element kept, and 200 interleaved rounds agreeing with a shadow minimum"));
+
+    ignored = list.push(Suite.init("utf-8", "nux/compiler/tests/utf8_test.nux",
+        "strict utf-8: ascii identity, two-byte and three-byte and four-byte sequences decode to their exact codepoints, overlongs and surrogates and beyond-plane leads are refused, a failure consumes exactly one byte so scans resynchronize, the 272-point plane grid round trips in 1070 bytes, the byte guard refuses non-bytes"));
     return list;
 }
 
