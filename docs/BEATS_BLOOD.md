@@ -15,9 +15,9 @@ numbers: claims are cited, mechanisms are named, and measurements live in `bench
 | Property tests with generated inputs and shrinking | **Matched** | `std::test` — the repo-standard xorshift64* generator, N cases per property, and shrinking on the first failure (binary search toward the bound). |
 | Model checking: every reachable state | **Matched, bounded** | `verify::model` — explicit-state breadth-first reachability with visited sets, shortest counterexample paths by parent reconstruction, and an honest `bounded` flag when the cap stops the search. |
 | Small WebAssembly output (25–27% under Rust, gzip'd) | **Comparable direction** | `lang::wasm` is a wasm32 encoder; `lang::compact` is a 5-byte-opcode program form that shrinks storage against source text. A like-for-like size table has not been measured — that is a benchmark task, not a claim. |
-| Incremental checks: 0.2 s on a one-line change in 3.6M lines | **Not yet comparable** | Nux has no incremental checker yet; its pipeline (parse, check, O2 in `lang::optimize`, codegen) is documented in `docs/LANG_FEATURES.md`. Matching this number is future work, not a claim. |
-| `@derive` compile-time codegen (JSON, CLI, HTTP) | **Not yet** | Deriving Eq/Show for field-list structs is on the roadmap; the class model and the JSON value model it would derive against exist (`std::json`). |
-| Batteries-included std (sql, grpc, UI, compression, ...) | **Partially** | Nux's `lib/` spans data structures, text, net, game, physics, ML (`nuxml`, `synapse`), quantum, CRDT, bare-metal (`nuxstd`) — see `docs/LIBRARIES.md`. No sql/grpc/native-UI stacks. |
+| Incremental checks: 0.2 s on a one-line change in 3.6M lines | **Matched, scoped** | `lang::depgraph` — the module graph as a library: content hashes make a re-save a no-op, a change propagates along import edges only, and the recheck list comes out in dependency order. The 0.2 s measurement is still Blood's; the mechanism is now Nux's too. |
+| `@derive` compile-time codegen (JSON, CLI, HTTP) | **Matched, at the library level** | `lang::derive` — a schema with typed fields derives field-wise equality, show text, compact JSON with quote and backslash escaping, FNV-1a fingerprints, and emits paste-ready source for the equality and show functions. CLI and HTTP derivation are not started. |
+| Batteries-included std (sql, grpc, UI, compression, ...) | **Partially** | Nux's `lib/` spans data structures, text, net, game, physics, graphics (`gfx::canvas`), ML (`nuxml`, `synapse`), quantum, CRDT, bare-metal (`nuxstd`) — see `docs/LIBRARIES.md`. No sql/grpc/native-UI stacks. |
 
 ## Where Nux is ahead
 
@@ -40,9 +40,11 @@ numbers: claims are cited, mechanisms are named, and measurements live in `bench
 
 ## Where Blood is ahead, honestly
 
-1. **Incremental checking at millions of lines.** That 0.2 s number is a real engineering
-   result. Nux needs an incremental front end before this table row can be contested.
-2. **Derive-style codegen.** `@derive(std.Json, Eq, Show)` removes boilerplate Nux still writes.
+1. **Incremental checking at millions of lines.** The mechanism now exists as a library
+   (`lang::depgraph`); the 0.2 s number over 3.6M lines is a measurement, and Nux has not
+   made it. The row above is matched on mechanism, not on the measurement.
+2. **Derive as a compiler feature.** `lang::derive` emits the source a compiler attribute
+   would have generated; Blood's `@derive` compiles that step into the build.
 3. **Service stacks.** sql, grpc, jsonrpc and a native GPU UI are beyond Nux's current std.
 4. **Ecosystem maturity.** Blood has editor plugins, a package manager and a running
    ecosystem; Nux's tooling story is earlier.
@@ -51,8 +53,12 @@ numbers: claims are cited, mechanisms are named, and measurements live in `bench
 
 - Behavior: `nux run nux/compiler/tests/capability_test.nux` once a seed compiler is pinned,
   or read the self-tests at the bottom of each module (`lib/lang/own.nux`, `lib/std/tasks.nux`,
-  `lib/std/tape.nux`, `lib/std/time.nux`, `lib/verify/model.nux`).
-- Speed: `nux run benchmarks/bench_own.nux` (and `bench_tasks`, `bench_model`, `bench_tape`),
+  `lib/std/tape.nux`, `lib/std/time.nux`, `lib/verify/model.nux`, `lib/lang/diag.nux`,
+  `lib/lang/depgraph.nux`, `lib/lang/derive.nux`, `lib/verify/resources.nux`, `lib/gfx/canvas.nux`).
+  The scoped-checking and derive claims have their own suites: `incremental_test.nux`,
+  `diag_test.nux`, `resource_test.nux`, `gfx_test.nux`.
+- Speed: `nux run benchmarks/bench_own.nux` (and `bench_tasks`, `bench_model`, `bench_tape`,
+  `bench_os`, `bench_gfx`),
   then record the machine and the numbers in `benchmarks/README.md`. Unrecorded numbers do
   not exist.
 - Footprint: `docs/FOOTPRINT.md` and the footprint suite.
