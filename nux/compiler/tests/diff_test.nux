@@ -1,0 +1,265 @@
+# diff_test.nux — edit distance and the line diff: shapes, fuzz
+#
+# What this suite checks is that text::diff holds:
+#
+#   the published Levenshtein cases come out exact, the distance is
+#   symmetric, zero exactly at equality, and never below the length
+#   gap; identical inputs produce no +/- lines, one changed line
+#   produces one of each, pure addition and pure removal produce the
+#   exact shapes, the render is byte-exact and carries all three
+#   markers, a final newline adds no phantom line, and Lehmer-seeded
+#   fuzz holds symmetry and the length bound on random strings and
+#   rebuilds both inputs from the diff markers on random line
+#   sequences.
+#
+#   nux run nux/compiler/tests/diff_test.nux
+#
+# Listed in tests.nux alongside the other suites.
+
+@[profile(P0)]
+
+import "text.diff";
+
+var PASSED: u32 = 0;
+var FAILED: u32 = 0;
+
+func check(condition: bool, name: &str) {
+    if (condition == true) {
+        PASSED = PASSED + 1;
+        print("  ok    ");
+        print(name);
+        print("\n");
+        return;
+    }
+    FAILED = FAILED + 1;
+    print("  FAIL  ");
+    print(name);
+    print("\n");
+    return;
+}
+
+func suite_diff_distance() {
+    check(edit_distance("kitten", "sitting") == 3, "distance: kitten to sitting is three");
+    check(edit_distance("flaw", "lawn") == 2, "distance: flaw to lawn is two");
+    check(edit_distance("", "abc") == 3, "distance: empty to abc is three insertions");
+    check(edit_distance("abc", "") == 3, "distance: abc to empty is three deletions");
+    check(edit_distance("same", "same") == 0, "distance: identical strings cost nothing");
+    check(edit_distance("nux", "unix") == edit_distance("unix", "nux"), "distance: the measure is symmetric");
+    check(edit_distance("abc", "abd") >= 1, "distance: a one-byte change costs at least one");
+    check(edit_distance("abcd", "ab") >= 2, "distance: the length gap is a lower bound");
+}
+
+func suite_diff_shapes() {
+    var same = diff_lines("one\ntwo\n", "one\ntwo\n");
+    var adds: i64 = 0;
+    var dels: i64 = 0;
+    var i: i64 = 0;
+    while (i < same.len) {
+        if (same[i].marker == 1) { adds += 1; }
+        if (same[i].marker == -1) { dels += 1; }
+        i += 1;
+    }
+    check(adds == 0 && dels == 0, "diff: identical inputs produce no +/- lines");
+    check(same.len == 2, "diff: identical two-line inputs mark both lines common");
+
+    var ch = diff_lines("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+    var ca: i64 = 0;
+    var cd: i64 = 0;
+    i = 0;
+    while (i < ch.len) {
+        if (ch[i].marker == 1) { ca += 1; }
+        if (ch[i].marker == -1) { cd += 1; }
+        i += 1;
+    }
+    check(ca == 1 && cd == 1, "diff: one changed line is one - and one +");
+
+    var add = diff_lines("a\n", "a\nb\n");
+    check(add.len == 2, "diff: pure addition is the common line plus the added line");
+    check(add[0].marker == 0, "diff: the common line comes first");
+    check(add[1].marker == 1, "diff: the added line carries the + marker");
+    check(df_str_eq(add[1].text, "b") == true, "diff: the added line is the added text");
+
+    var rem = diff_lines("a\nb\n", "a\n");
+    check(rem.len == 2, "diff: pure removal is the common line plus the removed line");
+    check(rem[0].marker == 0, "diff: the common line comes first in removal too");
+    check(rem[1].marker == -1, "diff: the removed line carries the - marker");
+}
+
+func suite_diff_render() {
+    var ch = diff_lines("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+    var txt = diff_render(ch);
+    check(df_find_sub(txt, "- two") >= 0, "render: the removed line carries - ");
+    check(df_find_sub(txt, "+ TWO") >= 0, "render: the added line carries + ");
+    check(df_find_sub(txt, "  one") >= 0, "render: the common line carries two spaces");
+
+    var add = diff_lines("a\n", "a\nb\n");
+    check(df_str_eq(diff_render(add), "  a\n+ b\n") == true, "render: the pure addition renders byte-exact");
+}
+
+func suite_diff_split() {
+    var l1 = df_split_nl("a\n");
+    check(l1.len == 1, "split: a final newline adds no phantom line");
+    var l2 = df_split_nl("a");
+    check(l2.len == 1, "split: a final segment without a newline is a line");
+    var l3 = df_split_nl("");
+    check(l3.len == 0, "split: the empty string has no lines");
+    var l4 = df_split_nl("a\nb\n");
+    check(l4.len == 2, "split: two final newlines give two lines");
+    check(df_str_eq(l4[0], "a") == true, "split: the first line is the first segment");
+    check(df_str_eq(l4[1], "b") == true, "split: the second line is the second segment");
+    var l5 = df_split_nl("a\nb");
+    check(l5.len == 2, "split: a trailing segment without a newline still counts");
+}
+
+func suite_diff_fuzz_distance() {
+    # Lehmer-seeded random byte strings: symmetry, zero exactly at
+    # equality, and the length lower bound, every round.
+    var state: i64 = 424242;
+    var all_good = true;
+    var round: i64 = 0;
+    while (round < 30 && all_good == true) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var n = state % 11;
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var m = state % 11;
+
+        var s1: &str = "";
+        var k1: i64 = 0;
+        while (k1 < n) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            s1 = s1 + df_slice("abcde", state % 5, (state % 5) + 1);
+            k1 += 1;
+        }
+        var s2: &str = "";
+        var k2: i64 = 0;
+        while (k2 < m) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            s2 = s2 + df_slice("abcde", state % 5, (state % 5) + 1);
+            k2 += 1;
+        }
+
+        var d12 = edit_distance(s1, s2);
+        var d21 = edit_distance(s2, s1);
+        if (d12 != d21) { all_good = false; }
+        if (df_str_eq(s1, s2) == true) {
+            if (d12 != 0) { all_good = false; }
+        }
+        if (df_str_eq(s1, s2) == false) {
+            if (d12 < 1) { all_good = false; }
+        }
+        var gap = n - m;
+        if (gap < 0) { gap = 0 - gap; }
+        if (d12 < gap) { all_good = false; }
+        round += 1;
+    }
+    check(all_good == true, "distance: thirty Lehmer-seeded rounds hold symmetry, zero-at-equality and the length bound");
+}
+
+func suite_diff_fuzz_rebuild() {
+    # Lehmer-seeded random line sequences: the diff must rebuild both
+    # inputs - common and removed give back a, common and added give
+    # back b - every round.
+    var state2: i64 = 777777;
+    var all_good = true;
+    var round2: i64 = 0;
+    while (round2 < 30 && all_good == true) {
+        var la = Vec[&str].new();
+        var lb = Vec[&str].new();
+        var na: i64 = 0;
+        var nb: i64 = 0;
+        state2 = (state2 * 48271) % 2147483647;
+        if (state2 <= 0) { state2 = state2 + 2147483646; }
+        na = (state2 % 12) + 1;
+        state2 = (state2 * 48271) % 2147483647;
+        if (state2 <= 0) { state2 = state2 + 2147483646; }
+        nb = (state2 % 12) + 1;
+        var k: i64 = 0;
+        while (k < na) {
+            state2 = (state2 * 48271) % 2147483647;
+            if (state2 <= 0) { state2 = state2 + 2147483646; }
+            var ig1 = la.push(df_slice("one two three four five six", state2 % 22, (state2 % 22) + 3));
+            k += 1;
+        }
+        k = 0;
+        while (k < nb) {
+            state2 = (state2 * 48271) % 2147483647;
+            if (state2 <= 0) { state2 = state2 + 2147483646; }
+            var ig2 = lb.push(df_slice("one two three four five six", state2 % 22, (state2 % 22) + 3));
+            k += 1;
+        }
+
+        var ta: &str = "";
+        k = 0;
+        while (k < la.len) {
+            ta = ta + la[k];
+            ta = ta + "\n";
+            k += 1;
+        }
+        var tb: &str = "";
+        k = 0;
+        while (k < lb.len) {
+            tb = tb + lb[k];
+            tb = tb + "\n";
+            k += 1;
+        }
+
+        var d = diff_lines(ta, tb);
+        var ra = Vec[&str].new();
+        var rb = Vec[&str].new();
+        var t: i64 = 0;
+        while (t < d.len) {
+            if (d[t].marker == 0) {
+                var ig3 = ra.push(d[t].text);
+                var ig4 = rb.push(d[t].text);
+            }
+            if (d[t].marker == 1) {
+                var ig5 = rb.push(d[t].text);
+            }
+            if (d[t].marker == -1) {
+                var ig6 = ra.push(d[t].text);
+            }
+            t += 1;
+        }
+        if (ra.len != la.len || rb.len != lb.len) { all_good = false; }
+        if (ra.len == la.len) {
+            k = 0;
+            while (k < la.len) {
+                if (df_str_eq(ra[k], la[k]) == false) { all_good = false; }
+                k += 1;
+            }
+        }
+        if (rb.len == lb.len) {
+            k = 0;
+            while (k < lb.len) {
+                if (df_str_eq(rb[k], lb[k]) == false) { all_good = false; }
+                k += 1;
+            }
+        }
+        round2 += 1;
+    }
+    check(all_good == true, "diff: thirty Lehmer-seeded rounds rebuild both inputs from the markers");
+}
+
+func main() -> i32 {
+    print("edit distance and line diff suite\n");
+
+    suite_diff_distance();
+    suite_diff_shapes();
+    suite_diff_render();
+    suite_diff_split();
+    suite_diff_fuzz_distance();
+    suite_diff_fuzz_rebuild();
+
+    print("\npassed ");
+    print_int(PASSED as i64);
+    print(", failed ");
+    print_int(FAILED as i64);
+    print("\n");
+
+    if (FAILED > 0) { return 1; }
+    return 0;
+}
