@@ -469,20 +469,20 @@ func test_diag_map_basics() -> i64 {
     var fid = map.add_lines("point.nux", ls);
     if (fid != 0) { fails += 1; }
     if (map.count_files() != 1) { fails += 1; }
-    if (dm_line_count(map, fid) != 3) { fails += 1; }
-    if (dm_file_name(map, fid) != "point.nux") { fails += 1; }
-    if (dm_file_name(map, 9) != "?") { fails += 1; }
-    if (dm_line_text(map, fid, 1) != "class Point {") { fails += 1; }
-    if (dm_line_text(map, fid, 2) != "    var x: i64;") { fails += 1; }
-    if (dm_line_text(map, fid, 3) != "}") { fails += 1; }
-    if (dm_line_text(map, fid, 4) != "") { fails += 1; }
-    if (dm_line_text(map, fid, 0) != "") { fails += 1; }
-    if (dm_line_count(map, 7) != -1) { fails += 1; }
+    if (dm_line_count(&map, fid) != 3) { fails += 1; }
+    if (dm_file_name(&map, fid) != "point.nux") { fails += 1; }
+    if (dm_file_name(&map, 9) != "?") { fails += 1; }
+    if (dm_line_text(&map, fid, 1) != "class Point {") { fails += 1; }
+    if (dm_line_text(&map, fid, 2) != "    var x: i64;") { fails += 1; }
+    if (dm_line_text(&map, fid, 3) != "}") { fails += 1; }
+    if (dm_line_text(&map, fid, 4) != "") { fails += 1; }
+    if (dm_line_text(&map, fid, 0) != "") { fails += 1; }
+    if (dm_line_count(&map, 7) != -1) { fails += 1; }
 
     var fid2 = map.add_text("empty.nux", "");
     if (fid2 != 1) { fails += 1; }
-    if (dm_line_count(map, fid2) != 1) { fails += 1; }
-    if (dm_line_text(map, fid2, 1) != "") { fails += 1; }
+    if (dm_line_count(&map, fid2) != 1) { fails += 1; }
+    if (dm_line_text(&map, fid2, 1) != "") { fails += 1; }
     return fails;
 }
 
@@ -498,25 +498,25 @@ func test_diag_locate() -> i64 {
 
     # offsets walk line, newline, line, newline. A newline byte belongs
     # to the line it ends: offset 4 is line one's newline, so line one.
-    if (dm_locate(map, fid, 0) != 1) { fails += 1; }
-    if (dm_locate(map, fid, 3) != 1) { fails += 1; }
-    if (dm_locate(map, fid, 4) != 1) { fails += 1; }   # line one's newline
-    if (dm_locate(map, fid, 5) != 2) { fails += 1; }
-    if (dm_locate(map, fid, 7) != 2) { fails += 1; }   # line two's newline
-    if (dm_locate(map, fid, 8) != 3) { fails += 1; }   # the empty line
-    if (dm_locate(map, fid, 9) != 4) { fails += 1; }   # the z
-    if (dm_locate(map, fid, 99) != 4) { fails += 1; }  # past the end clamps
-    if (dm_locate(map, fid, -1) != 1) { fails += 1; }
+    if (dm_locate(&map, fid, 0) != 1) { fails += 1; }
+    if (dm_locate(&map, fid, 3) != 1) { fails += 1; }
+    if (dm_locate(&map, fid, 4) != 1) { fails += 1; }   # line one's newline
+    if (dm_locate(&map, fid, 5) != 2) { fails += 1; }
+    if (dm_locate(&map, fid, 7) != 2) { fails += 1; }   # line two's newline
+    if (dm_locate(&map, fid, 8) != 3) { fails += 1; }   # the empty line
+    if (dm_locate(&map, fid, 9) != 4) { fails += 1; }   # the z
+    if (dm_locate(&map, fid, 99) != 4) { fails += 1; }  # past the end clamps
+    if (dm_locate(&map, fid, -1) != 1) { fails += 1; }
 
-    if (dm_column(map, fid, 0, 1) != 1) { fails += 1; }
-    if (dm_column(map, fid, 3, 1) != 4) { fails += 1; }
-    if (dm_column(map, fid, 5, 2) != 1) { fails += 1; }
-    if (dm_column(map, fid, 6, 2) != 2) { fails += 1; }
-    if (dm_column(map, fid, 9, 4) != 1) { fails += 1; }
+    if (dm_column(&map, fid, 0, 1) != 1) { fails += 1; }
+    if (dm_column(&map, fid, 3, 1) != 4) { fails += 1; }
+    if (dm_column(&map, fid, 5, 2) != 1) { fails += 1; }
+    if (dm_column(&map, fid, 6, 2) != 2) { fails += 1; }
+    if (dm_column(&map, fid, 9, 4) != 1) { fails += 1; }
 
     # unknown file: locate refuses, column refuses
-    if (dm_locate(map, 5, 0) != -1) { fails += 1; }
-    if (dm_column(map, 5, 0, 1) != -1) { fails += 1; }
+    if (dm_locate(&map, 5, 0) != -1) { fails += 1; }
+    if (dm_column(&map, 5, 0, 1) != -1) { fails += 1; }
     return fails;
 }
 
@@ -571,14 +571,14 @@ func test_diag_at_offset() -> i64 {
     var fid = map.add_lines("calc.nux", ls);
 
     # offset 4 is the 't' of total on line 1, column 5
-    var d = dm_at_offset(map, DM_LEX, fid, 4, 5, "unexpected character");
+    var d = dm_at_offset(&map, DM_LEX, fid, 4, 5, "unexpected character");
     if (d.line != 1) { fails += 1; }
     if (d.col != 5) { fails += 1; }
     if (d.sev != SEV_ERROR) { fails += 1; }
     if (d.r_file != -1) { fails += 1; }
 
     # offset 21 is the 's' of use_this on line 2, column 2
-    var d2 = dm_at_offset(map, DM_PARSE, fid, 21, 1, "expected token");
+    var d2 = dm_at_offset(&map, DM_PARSE, fid, 21, 1, "expected token");
     if (d2.line != 2) { fails += 1; }
     if (d2.col != 2) { fails += 1; }
 
@@ -648,7 +648,7 @@ func test_diag_render() -> i64 {
     var fid = map.add_lines("calc.nux", ls);
 
     var d = dm_at(DM_TYPE, fid, 1, 5, 5, "type mismatch");
-    var text = dm_render_one(map, d);
+    var text = dm_render_one(&map, &d);
 
     # the position line carries file, line, column, severity, label, text
     var want_head = "calc.nux:1:5: error[E0201]: type mismatch";
@@ -666,7 +666,7 @@ func test_diag_render() -> i64 {
 
     # an empty width still shows one caret
     var d2 = dm_at(DM_PARSE, fid, 2, 1, 0, "expected token");
-    var t2 = dm_render_one(map, d2);
+    var t2 = dm_render_one(&map, &d2);
     if (t2.len < 10) { fails += 1; }
     var caret_line = "  | ^";
     var found = false;
@@ -680,7 +680,7 @@ func test_diag_render() -> i64 {
     # a related note appends one line
     var d3 = dm_at(DM_UNKNOWN_IMPORT, fid, 1, 1, 4, "cannot resolve module");
     d3.related(fid, 2, "imported here");
-    var t3 = dm_render_one(map, d3);
+    var t3 = dm_render_one(&map, &d3);
     var want_note = "  note: calc.nux:2: imported here";
     var found_note = false;
     i = 0;
@@ -692,20 +692,20 @@ func test_diag_render() -> i64 {
 
     # an unknown file renders as "?" and an empty source line still aligns
     var ghost = dm_at(DM_TYPE, 9, 1, 1, 1, "type mismatch");
-    var t4 = dm_render_one(map, ghost);
+    var t4 = dm_render_one(&map, &ghost);
     if (t4.len < 12) { fails += 1; }
 
     # the summary counts
     var sink = DiagSink.init(8);
     var ign = sink.push(d);
     ign = sink.push(Diagnostic.init(DM_RESOURCE_LEAK, SEV_WARN, fid, 2, 1, 1, "resource leaked at scope exit"));
-    var s = dm_summary(sink);
+    var s = dm_summary(&sink);
     if (s.len < 9) { fails += 1; }
     if (sink.errors() != 1) { fails += 1; }
     if (sink.warns() != 1) { fails += 1; }
 
     # rendering the whole sink yields one block per finding
-    var all = dm_render_all(map, sink);
+    var all = dm_render_all(&map, &sink);
     if (all.len < t2.len) { fails += 1; }
     return fails;
 }
@@ -738,8 +738,10 @@ func test_diag_determinism() -> i64 {
     ignored = ls.push("bc");
     var fid = map.add_lines("same.nux", ls);
 
-    var t1 = dm_render_one(map, dm_at_offset(map, DM_TYPE, fid, 2, 2, "type mismatch"));
-    var t2 = dm_render_one(map, dm_at_offset(map, DM_TYPE, fid, 2, 2, "type mismatch"));
+    var dd1 = dm_at_offset(&map, DM_TYPE, fid, 2, 2, "type mismatch");
+    var t1 = dm_render_one(&map, &dd1);
+    var dd2 = dm_at_offset(&map, DM_TYPE, fid, 2, 2, "type mismatch");
+    var t2 = dm_render_one(&map, &dd2);
     if (t1 != t2) { fails += 1; }
 
     # the same map built twice renders the same
@@ -748,7 +750,8 @@ func test_diag_determinism() -> i64 {
     var ign2 = ls2.push("a");
     ign2 = ls2.push("bc");
     map2.add_lines("same.nux", ls2);
-    var t3 = dm_render_one(map2, dm_at_offset(map2, DM_TYPE, fid, 2, 2, "type mismatch"));
+    var dd3 = dm_at_offset(&map2, DM_TYPE, fid, 2, 2, "type mismatch");
+    var t3 = dm_render_one(&map2, &dd3);
     if (t1 != t3) { fails += 1; }
     return fails;
 }
