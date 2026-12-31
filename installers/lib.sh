@@ -151,13 +151,30 @@ make_zip() {
 
     if command -v zip >/dev/null 2>&1; then
         ( cd "$stage" && zip -qr "$output" . )
-        say "  $output"
-        return
+    else
+        # GitHub's Windows runners provide PowerShell even when the optional zip utility is absent.
+        # Use it as a real ZIP writer instead of silently uploading only an empty checksum file.
+        powershell_cmd=""
+        if command -v powershell.exe >/dev/null 2>&1; then
+            powershell_cmd="powershell.exe"
+        elif command -v pwsh >/dev/null 2>&1; then
+            powershell_cmd="pwsh"
+        fi
+        if [ -z "$powershell_cmd" ] || ! command -v cygpath >/dev/null 2>&1; then
+            warn "neither zip nor PowerShell with cygpath is available; cannot build $name.zip"
+            return 1
+        fi
+
+        stage_win=$(cygpath -w "$stage")
+        output_win=$(cygpath -w "$output")
+        "$powershell_cmd" -NoProfile -NonInteractive -Command "Compress-Archive -Path '$stage_win\\*' -DestinationPath '$output_win' -Force"
     fi
 
-    # No zip on the build machine. A tar.gz is not a substitute for a Windows user, so the build says what is missing
-    # rather than producing a package with the wrong extension.
-    warn "zip is not installed; cannot build $name.zip"
+    [ -s "$output" ] || {
+        warn "ZIP builder did not create $output"
+        return 1
+    }
+    say "  $output"
 }
 
 # ─── Checksums ─────────────────────────────────────────────────────────────
