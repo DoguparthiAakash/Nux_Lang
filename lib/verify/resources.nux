@@ -1,0 +1,532 @@
+# verify::resources — resource checking: budgets, owners, leaks, capability
+#
+# A program that takes an operating-system resource owes three things
+# back: it takes no more than its budget, it gives the resource back, and
+# it never asks a platform for a resource the platform does not have.
+# This module is those three checks as a ledger, so a pipeline or a
+# blueprint layer can call them instead of re-deriving them, and so the
+# rules are testable like every other rule in this repository.
+#
+#   acquire   take a resource: capability gate, kind budget, global
+#             ceiling — refused with a named negative code, never guessed
+#   release   give one back: only the owner may, twice is refused, an
+#             unknown handle is refused
+#   scope     resources are acquired inside a scope; the audit at scope
+#             exit names every handle still live, with the owner and the
+#             line that took it — the site a diagnostic points at
+#
+# The capability gate is the matrix in `os.platform`, the same one
+# `std::scaffold` validates blueprints against, so the platform truth
+# stays in one place: a registry key is refused everywhere but windows, a
+# Mach port everywhere but macos, a GPIO line everywhere but embedded and
+# the MMIO platforms. Plain files need no capability at all.
+#
+# Refusals are negative codes, one per reason, in the order the checks
+# run: -1 bad kind, -2 capability, -3 kind budget, -4 global ceiling.
+# `lang::diag` maps those onto diagnostics; the leak audit maps onto
+# DM_RESOURCE_LEAK with the site line attached.
+#
+# Determinism contract: no clock, no environment. Same ledger, same
+# calls, same handles and same audit text, every run.
+
+import "os.platform";
+
+# Resource kinds, the same set a blueprint declares in std::scaffold.
+const RS_FILE: i64 = 0;
+const RS_SOCKET: i64 = 1;
+const RS_REGISTRY: i64 = 2;
+const RS_PLIST: i64 = 3;
+const RS_MACH: i64 = 4;
+const RS_UNIT: i64 = 5;
+const RS_GPIO: i64 = 6;
+const RS_IRQ: i64 = 7;
+const RS_MMIO: i64 = 8;
+const RS_COUNT: i64 = 9;
+
+# Refusal codes, positive here; acquire and release return the negative.
+const E_RS_KIND: i64 = 1;        # the kind is not one of the nine
+const E_RS_CAPABILITY: i64 = 2;  # the platform does not grant it
+const E_RS_BUDGET: i64 = 3;      # the kind's budget is spent
+const E_RS_CEILING: i64 = 4;     # the global ceiling is reached
+const E_RS_HANDLE: i64 = 5;      # the handle does not exist
+const E_RS_OWNER: i64 = 6;       # someone else's handle
+const E_RS_DOUBLE: i64 = 7;      # already released
+
+func rs_kind_name(kind: i64) -> &str {
+    if (kind == RS_FILE) { return "file"; }
+    if (kind == RS_SOCKET) { return "socket"; }
+    if (kind == RS_REGISTRY) { return "registry"; }
+    if (kind == RS_PLIST) { return "plist"; }
+    if (kind == RS_MACH) { return "mach-port"; }
+    if (kind == RS_UNIT) { return "unit"; }
+    if (kind == RS_GPIO) { return "gpio"; }
+    if (kind == RS_IRQ) { return "irq"; }
+    if (kind == RS_MMIO) { return "mmio"; }
+    return "unknown";
+}
+
+# The capability a kind needs, or -1 when the kind needs none. The
+# answers come straight from the os.platform matrix names.
+func rs_kind_cap(kind: i64) -> i64 {
+    if (kind == RS_SOCKET) { return CAP_SOCKETS; }
+    if (kind == RS_REGISTRY) { return CAP_REGISTRY; }
+    if (kind == RS_PLIST) { return CAP_PLIST; }
+    if (kind == RS_MACH) { return CAP_MACH; }
+    if (kind == RS_UNIT) { return CAP_SERVICES; }
+    if (kind == RS_GPIO) { return CAP_MMIO; }
+    if (kind == RS_IRQ) { return CAP_MMIO; }
+    if (kind == RS_MMIO) { return CAP_MMIO; }
+    return -1;
+}
+
+# Decimal text for a non-negative integer.
+func rs_itoa(v: i64) -> &str {
+    if (v == 0) { return "0"; }
+    var x = v;
+    if (x < 0) { x = 0 - x; }
+    var out: &str = "";
+    while (x > 0) {
+        var d = x % 10;
+        out = rs_slice("0123456789", d, d + 1) + out;
+        x = x / 10;
+    }
+    if (v < 0) { out = "-" + out; }
+    return out;
+}
+
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+func rs_slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# The ledger. Flat tables, one row per handle: kind, owner, site line,
+# state, scope. Tombstone-free — a released handle stays in its row with
+# state 0, so handle ids never shift and an audit can always say what a
+# handle was.
+class ResourceLedger {
+    var platform: i64;
+    var global_max: i64;
+    var budgets: Vec[i64];       # per kind
+    var live_per_kind: Vec[i64];
+    var h_kind: Vec[i64];
+    var h_owner: Vec[&str];
+    var h_site: Vec[i64];
+    var h_state: Vec[i64];       # 1 live, 0 released
+    var h_scope: Vec[i64];
+    var next_handle: i64;
+    var cur_scope: i64;
+    var scope_seq: i64;
+    var live_total: i64;
+    var released_total: i64;
+    var refused_capability: i64;
+    var refused_budget: i64;
+
+    func init(platform_id: i64, global_max: i64) {
+        var plat = platform_id;
+        if (plat < 0 || plat >= PL_COUNT || plat == PL_UNKNOWN) { plat = PL_UNKNOWN; }
+        var cap = global_max;
+        if (cap < 1) { cap = 1; }
+        var l = ResourceLedger { platform: plat, global_max: cap,
+                                 budgets: Vec[i64].new(), live_per_kind: Vec[i64].new(),
+                                 h_kind: Vec[i64].new(), h_owner: Vec[&str].new(),
+                                 h_site: Vec[i64].new(), h_state: Vec[i64].new(),
+                                 h_scope: Vec[i64].new(), next_handle: 0,
+                                 cur_scope: 0, scope_seq: 0, live_total: 0,
+                                 released_total: 0, refused_capability: 0,
+                                 refused_budget: 0 };
+        var i: i64 = 0;
+        while (i < RS_COUNT) {
+            var ignored = l.budgets.push(cap);
+            ignored = l.live_per_kind.push(0);
+            i += 1;
+        }
+        return l;
+    }
+
+    # One kind's budget. A budget below the current live count of that
+    # kind is refused: shrinking under live resources would make the next
+    # audit lie about what is allowed.
+    func set_budget(kind: i64, max: i64) -> i64 {
+        if (kind < 0 || kind >= RS_COUNT) { return -1; }
+        if (max < this.live_per_kind[kind]) { return -2; }
+        this.budgets[kind] = max;
+        return 0;
+    }
+
+    func budget(kind: i64) -> i64 {
+        if (kind < 0 || kind >= RS_COUNT) { return -1; }
+        return this.budgets[kind];
+    }
+
+    # Live handles of one kind; -1 out of range.
+    func used(kind: i64) -> i64 {
+        if (kind < 0 || kind >= RS_COUNT) { return -1; }
+        return this.live_per_kind[kind];
+    }
+
+    # Open a scope. Resources acquired from here on belong to it; the
+    # audit at scope exit lists the ones that were never released.
+    func enter_scope() -> i64 {
+        this.scope_seq += 1;
+        this.cur_scope = this.scope_seq;
+        return this.cur_scope;
+    }
+
+    # Take one resource. Returns the handle, or the negative refusal code:
+    # -1 bad kind, -2 capability, -3 kind budget, -4 global ceiling.
+    func acquire(kind: i64, owner: &str, site_line: i64) -> i64 {
+        if (kind < 0 || kind >= RS_COUNT) { return -1; }
+        var cap = rs_kind_cap(kind);
+        if (cap >= 0) {
+            if (platform_has(this.platform, cap) == false) {
+                this.refused_capability += 1;
+                return -2;
+            }
+        }
+        if (this.live_per_kind[kind] >= this.budgets[kind]) {
+            this.refused_budget += 1;
+            return -3;
+        }
+        if (this.live_total >= this.global_max) {
+            this.refused_budget += 1;
+            return -4;
+        }
+        var h = this.next_handle;
+        var ignored = this.h_kind.push(kind);
+        ignored = this.h_owner.push(owner);
+        ignored = this.h_site.push(site_line);
+        ignored = this.h_state.push(1);
+        ignored = this.h_scope.push(this.cur_scope);
+        this.next_handle += 1;
+        this.live_per_kind[kind] += 1;
+        this.live_total += 1;
+        return h;
+    }
+
+    # Give one back. Only the owner may; once only. Returns 0, or the
+    # negative refusal code: -5 unknown handle, -6 wrong owner, -7 double.
+    func release(handle: i64, owner: &str) -> i64 {
+        if (handle < 0 || handle >= this.h_kind.len) { return -5; }
+        if (this.h_state[handle] == 0) { return -7; }
+        if (this.h_owner[handle] != owner) { return -6; }
+        this.h_state[handle] = 0;
+        this.live_per_kind[this.h_kind[handle]] -= 1;
+        this.live_total -= 1;
+        this.released_total += 1;
+        return 0;
+    }
+
+    # Force-release everything a scope still holds. The count of leaked
+    # handles comes back; the rows keep their state history.
+    func release_scope(scope_id: i64) -> i64 {
+        var count: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.h_kind.len) {
+            if (this.h_state[i] == 1 && this.h_scope[i] == scope_id) {
+                this.h_state[i] = 0;
+                this.live_per_kind[this.h_kind[i]] -= 1;
+                this.live_total -= 1;
+                this.released_total += 1;
+                count += 1;
+            }
+            i += 1;
+        }
+        return count;
+    }
+}
+
+# The handles a scope still holds, in handle order. The audit list.
+func rs_leak_handles(l: &ResourceLedger, scope_id: i64) -> Vec[i64] {
+    var out = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < l.h_kind.len) {
+        if (l.h_state[i] == 1 && l.h_scope[i] == scope_id) {
+            var ignored = out.push(i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+func rs_leak_count(l: &ResourceLedger, scope_id: i64) -> i64 {
+    return rs_leak_handles(l, scope_id).len;
+}
+
+# What a leaked handle was: kind, owner, and the line that took it. An
+# unknown handle reads as kind -1, owner "", site -1 — the audit never
+# invents facts about a handle that does not exist.
+func rs_leak_kind(l: &ResourceLedger, handle: i64) -> i64 {
+    if (handle < 0 || handle >= l.h_kind.len) { return -1; }
+    return l.h_kind[handle];
+}
+
+func rs_leak_owner(l: &ResourceLedger, handle: i64) -> &str {
+    if (handle < 0 || handle >= l.h_kind.len) { return ""; }
+    return l.h_owner[handle];
+}
+
+func rs_leak_site(l: &ResourceLedger, handle: i64) -> i64 {
+    if (handle < 0 || handle >= l.h_kind.len) { return -1; }
+    return l.h_site[handle];
+}
+
+# The audit as text, one line per leaked handle, deterministic:
+#   leak registry owner=app.win line=12 handle=3
+# The same ledger always yields the same text.
+func rs_audit_text(l: &ResourceLedger, scope_id: i64) -> &str {
+    var out: &str = "";
+    var leaks = rs_leak_handles(l, scope_id);
+    var i: i64 = 0;
+    while (i < leaks.len) {
+        var h = leaks[i];
+        out = out + "leak " + rs_kind_name(l.h_kind[h])
+            + " owner=" + l.h_owner[h]
+            + " line=" + rs_itoa(l.h_site[h])
+            + " handle=" + rs_itoa(h) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+func test_resources_capability_gate() -> i64 {
+    var fails: i64 = 0;
+
+    # windows: registry, sockets and units granted; plists and mmio are not
+    var w = ResourceLedger.init(PL_WINDOWS, 64);
+    var h1 = w.acquire(RS_REGISTRY, "app.win", 12);
+    if (h1 != 0) { fails += 1; }
+    var h2 = w.acquire(RS_SOCKET, "app.win", 13);
+    if (h2 != 1) { fails += 1; }
+    var h3 = w.acquire(RS_UNIT, "app.win", 14);
+    if (h3 != 2) { fails += 1; }
+    if (w.acquire(RS_PLIST, "app.win", 15) != -2) { fails += 1; }
+    if (w.acquire(RS_MACH, "app.win", 16) != -2) { fails += 1; }
+    if (w.acquire(RS_MMIO, "app.win", 17) != -2) { fails += 1; }
+    if (w.acquire(RS_GPIO, "app.win", 18) != -2) { fails += 1; }
+    if (w.refused_capability != 4) { fails += 1; }
+    if (w.live_total != 3) { fails += 1; }
+
+    # files need no capability at all, on any platform
+    var hf = w.acquire(RS_FILE, "app.win", 19);
+    if (hf != 3) { fails += 1; }
+    var wasi = ResourceLedger.init(PL_WASI, 64);
+    if (wasi.acquire(RS_FILE, "w", 1) != 0) { fails += 1; }
+    if (wasi.acquire(RS_SOCKET, "w", 2) != -2) { fails += 1; }
+
+    # linux: mmio granted, registry refused
+    var lin = ResourceLedger.init(PL_LINUX, 64);
+    if (lin.acquire(RS_MMIO, "d", 1) != 0) { fails += 1; }
+    if (lin.acquire(RS_REGISTRY, "d", 2) != -2) { fails += 1; }
+    if (lin.acquire(RS_UNIT, "d", 3) != 1) { fails += 1; }
+
+    # macos: plist and mach granted, units refused
+    var mac = ResourceLedger.init(PL_MACOS, 64);
+    if (mac.acquire(RS_PLIST, "m", 1) != 0) { fails += 1; }
+    if (mac.acquire(RS_MACH, "m", 2) != 1) { fails += 1; }
+    if (mac.acquire(RS_UNIT, "m", 3) != -2) { fails += 1; }
+    if (mac.acquire(RS_REGISTRY, "m", 4) != -2) { fails += 1; }
+
+    # embedded: gpio granted, sockets refused
+    var emb = ResourceLedger.init(PL_EMBEDDED, 64);
+    if (emb.acquire(RS_GPIO, "f", 1) != 0) { fails += 1; }
+    if (emb.acquire(RS_IRQ, "f", 2) != 1) { fails += 1; }
+    if (emb.acquire(RS_SOCKET, "f", 3) != -2) { fails += 1; }
+    return fails;
+}
+
+func test_resources_budgets() -> i64 {
+    var fails: i64 = 0;
+    var l = ResourceLedger.init(PL_LINUX, 8);
+    if (l.set_budget(RS_FILE, 2) != 0) { fails += 1; }
+    if (l.budget(RS_FILE) != 2) { fails += 1; }
+
+    var a = l.acquire(RS_FILE, "mod.a", 1);
+    var b = l.acquire(RS_FILE, "mod.b", 2);
+    if (a != 0 || b != 1) { fails += 1; }
+    if (l.used(RS_FILE) != 2) { fails += 1; }
+    if (l.acquire(RS_FILE, "mod.c", 3) != -3) { fails += 1; }   # kind budget
+    if (l.refused_budget != 1) { fails += 1; }
+
+    # releasing frees the budget slot
+    if (l.release(b, "mod.b") != 0) { fails += 1; }
+    if (l.used(RS_FILE) != 1) { fails += 1; }
+    var c = l.acquire(RS_FILE, "mod.c", 3);
+    if (c != 2) { fails += 1; }
+
+    # the global ceiling: eight files is beyond it here
+    var i: i64 = 0;
+    while (i < 7) {
+        var ignored = l.acquire(RS_SOCKET, "net", i + 10);
+        i += 1;
+    }
+    # live now: 2 files + 6 sockets = 8; the ceiling stopped the seventh
+    # socket and will stop everything until a release frees a slot
+    if (l.live_total != 8) { fails += 1; }
+    if (l.acquire(RS_SOCKET, "net", 99) != -4) { fails += 1; }   # ceiling
+    if (l.release(c, "mod.c") != 0) { fails += 1; }
+    if (l.acquire(RS_SOCKET, "net", 100) != 9) { fails += 1; }   # slot freed
+
+    # shrinking a budget under its live count is refused
+    if (l.set_budget(RS_SOCKET, 3) != -2) { fails += 1; }
+    if (l.set_budget(99, 1) != -1) { fails += 1; }
+    if (l.budget(99) != -1) { fails += 1; }
+    if (l.used(99) != -1) { fails += 1; }
+
+    # a ceiling below one is raised to one, never zero
+    var tiny = ResourceLedger.init(PL_LINUX, 0);
+    if (tiny.global_max != 1) { fails += 1; }
+    if (tiny.acquire(RS_FILE, "x", 1) != 0) { fails += 1; }
+    if (tiny.acquire(RS_FILE, "x", 2) != -4) { fails += 1; }
+    return fails;
+}
+
+func test_resources_release_rules() -> i64 {
+    var fails: i64 = 0;
+    var l = ResourceLedger.init(PL_WINDOWS, 16);
+    var h = l.acquire(RS_REGISTRY, "app.win", 5);
+    if (h != 0) { fails += 1; }
+
+    # wrong owner: refused, the handle stays live
+    if (l.release(h, "other.mod") != -6) { fails += 1; }
+    if (l.live_total != 1) { fails += 1; }
+    if (l.used(RS_REGISTRY) != 1) { fails += 1; }
+
+    # unknown handles: negative and past the end
+    if (l.release(-1, "app.win") != -5) { fails += 1; }
+    if (l.release(4, "app.win") != -5) { fails += 1; }
+
+    # double release: the second one is refused
+    if (l.release(h, "app.win") != 0) { fails += 1; }
+    if (l.release(h, "app.win") != -7) { fails += 1; }
+    if (l.released_total != 1) { fails += 1; }
+    if (l.live_total != 0) { fails += 1; }
+
+    # a released handle's slot returns to the budget
+    var h2 = l.acquire(RS_REGISTRY, "app.win", 6);
+    if (h2 != 1) { fails += 1; }    # ids never shift: the next row
+    if (l.release(h2, "app.win") != 0) { fails += 1; }
+
+    # an empty string owner is still an owner: it can release its own
+    var h3 = l.acquire(RS_FILE, "", 7);
+    if (h3 != 2) { fails += 1; }
+    if (l.release(h3, "") != 0) { fails += 1; }
+    return fails;
+}
+
+func test_resources_leak_audit() -> i64 {
+    var fails: i64 = 0;
+    var l = ResourceLedger.init(PL_WINDOWS, 16);
+
+    # scope 1: two handles, one released, one leaked
+    var s1 = l.enter_scope();
+    if (s1 != 1) { fails += 1; }
+    var a = l.acquire(RS_REGISTRY, "app.win", 12);
+    var b = l.acquire(RS_SOCKET, "app.win", 13);
+    if (l.release(a, "app.win") != 0) { fails += 1; }
+
+    # scope 2: one clean handle
+    var s2 = l.enter_scope();
+    if (s2 != 2) { fails += 1; }
+    var c = l.acquire(RS_FILE, "app.core", 20);
+    if (l.release(c, "app.core") != 0) { fails += 1; }
+
+    # the audit of scope 1 names exactly the leaked handle, with the site
+    if (rs_leak_count(l, s1) != 1) { fails += 1; }
+    var leaks = rs_leak_handles(l, s1);
+    if (leaks.len == 1) {
+        if (leaks[0] != b) { fails += 1; }
+        if (rs_leak_kind(l, b) != RS_SOCKET) { fails += 1; }
+        if (rs_leak_owner(l, b) != "app.win") { fails += 1; }
+        if (rs_leak_site(l, b) != 13) { fails += 1; }
+    }
+    if (rs_leak_count(l, s2) != 0) { fails += 1; }
+
+    var text = rs_audit_text(l, s1);
+    var want = "leak socket owner=app.win line=13 handle=1\n";
+    if (text != want) { fails += 1; }
+
+    # unknown handles read as nothing, not as invented facts
+    if (rs_leak_kind(l, 99) != -1) { fails += 1; }
+    if (rs_leak_owner(l, 99) != "") { fails += 1; }
+    if (rs_leak_site(l, 99) != -1) { fails += 1; }
+
+    # release_scope force-closes what the audit found, exactly once
+    if (l.release_scope(s1) != 1) { fails += 1; }
+    if (l.release_scope(s1) != 0) { fails += 1; }
+    if (l.live_total != 0) { fails += 1; }
+    if (rs_leak_count(l, s1) != 0) { fails += 1; }
+    if (rs_audit_text(l, s1) != "") { fails += 1; }
+    if (l.released_total != 3) { fails += 1; }
+    return fails;
+}
+
+func test_resources_names_caps() -> i64 {
+    var fails: i64 = 0;
+    if (rs_kind_name(RS_REGISTRY) != "registry") { fails += 1; }
+    if (rs_kind_name(RS_MACH) != "mach-port") { fails += 1; }
+    if (rs_kind_name(99) != "unknown") { fails += 1; }
+
+    if (rs_kind_cap(RS_FILE) != -1) { fails += 1; }
+    if (rs_kind_cap(RS_SOCKET) != CAP_SOCKETS) { fails += 1; }
+    if (rs_kind_cap(RS_REGISTRY) != CAP_REGISTRY) { fails += 1; }
+    if (rs_kind_cap(RS_PLIST) != CAP_PLIST) { fails += 1; }
+    if (rs_kind_cap(RS_MACH) != CAP_MACH) { fails += 1; }
+    if (rs_kind_cap(RS_UNIT) != CAP_SERVICES) { fails += 1; }
+    if (rs_kind_cap(RS_GPIO) != CAP_MMIO) { fails += 1; }
+
+    # an unknown platform id falls back to UNKNOWN, which grants nothing
+    var u = ResourceLedger.init(99, 4);
+    if (u.platform != PL_UNKNOWN) { fails += 1; }
+    if (u.acquire(RS_SOCKET, "x", 1) != -2) { fails += 1; }
+    if (u.acquire(RS_FILE, "x", 1) != 0) { fails += 1; }
+
+    # the nine kinds cover every declared name, in order
+    var i: i64 = 0;
+    while (i < RS_COUNT) {
+        if (rs_kind_name(i) == "unknown") { fails += 1; }
+        i += 1;
+    }
+    return fails;
+}
+
+func test_resources_determinism() -> i64 {
+    var fails: i64 = 0;
+    var l1 = ResourceLedger.init(PL_LINUX, 16);
+    var l2 = ResourceLedger.init(PL_LINUX, 16);
+    var s1 = l1.enter_scope();
+    var s2 = l2.enter_scope();
+    var a1 = l1.acquire(RS_FILE, "mod", 7);
+    var a2 = l2.acquire(RS_FILE, "mod", 7);
+    var b1 = l1.acquire(RS_SOCKET, "net", 9);
+    var b2 = l2.acquire(RS_SOCKET, "net", 9);
+    if (l1.release(b1, "net") != 0) { fails += 1; }
+    if (l2.release(b2, "net") != 0) { fails += 1; }
+
+    if (a1 != a2) { fails += 1; }
+    if (s1 != s2) { fails += 1; }
+    if (rs_audit_text(l1, s1) != rs_audit_text(l2, s2)) { fails += 1; }
+    if (l1.live_total != l2.live_total) { fails += 1; }
+    if (l1.released_total != l2.released_total) { fails += 1; }
+    return fails;
+}
+
+func run_resources_tests() -> i64 {
+    var fails: i64 = 0;
+    fails += test_resources_capability_gate();
+    fails += test_resources_budgets();
+    fails += test_resources_release_rules();
+    fails += test_resources_leak_audit();
+    fails += test_resources_names_caps();
+    fails += test_resources_determinism();
+    return fails;
+}
