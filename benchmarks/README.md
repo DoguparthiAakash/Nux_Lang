@@ -20,6 +20,7 @@ nux run benchmarks/bench_sort.nux
 nux run benchmarks/bench_ring.nux
 nux run benchmarks/bench_heap.nux
 nux run benchmarks/bench_utf8.nux
+nux run benchmarks/bench_diff.nux
 ```
 
 Each harness prints one line per phase: elapsed ticks, and for the tape
@@ -44,6 +45,7 @@ wrapping subtraction (`-%`), which is how `std::hw` itself does it.
 | `bench_ring.nux` | `std::ring` | one-in-one-out push/pop cycles through the wrap (50,000), fill-to-full/drain-to-empty windows (2,500 windows of 8+8), pushes against a full ring (50,000 refusals) |
 | `bench_heap.nux` | `std::heap` | interleaved push/pop pairs (20,000), heapify build from shuffled values (20,000), the sorted drain over a heapified 20,000 |
 | `bench_utf8.nux` | `std::utf8` | encode a Lehmer-spread codepoint stream (20,000), decode_all over a pre-built mixed-width stream (20,000 codepoints), the validating scan over the same stream |
+| `bench_diff.nux` | `text::diff` | byte-level edit_distance over a fixed 64x64 pair (1,000 calls), diff_lines over a fixed generated 60x60-line pair (500 rounds), diff_render over the pre-built diff (500 rounds) |
 
 ## Recording results
 
@@ -57,7 +59,7 @@ definition.
 
 ## Scope
 
-These eleven harnesses cover the modules that are written in Nux syntax and
+These twelve harnesses cover the modules that are written in Nux syntax and
 therefore actually run. Modules still written in Rust syntax get benches
 when they are ported — benching a module the compiler cannot read would be
 a claim, not a measurement. `bench_os.nux` measures the OS resource models
@@ -66,7 +68,9 @@ runs an unmeasured correctness pass before its measured pass, so a broken
 module reports `bad=` next to its tick count instead of reporting a
 number alone. `bench_utf8.nux` measures the strict UTF-8 boundary as it
 leaves the Rust-syntax quarantine: the scan allocates nothing beyond the
-output vectors the caller already owns.
+output vectors the caller already owns. `bench_diff.nux` measures the
+edit distance and the line diff the same way: the rolling two-row table
+allocates once per call, and the diff walk allocates only its output.
 
 ## The resource budget
 
