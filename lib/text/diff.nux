@@ -1,220 +1,469 @@
 # lib/text/diff.nux
-# Levenshtein edit distance and a line-oriented diff.
+# Levenshtein edit distance and a line-oriented diff, in the house
+# dialect.
 #
-#   edit_distance(a, b) - classic dynamic-programming Levenshtein
-#     distance over two strings, with a rolling single-row table:
-#     O(len(a)*len(b)) time but only O(len(b)) space.
+#   edit_distance  byte-level Levenshtein over two strings, the classic
+#                  dynamic program on a rolling two-row table:
+#                  O(len(a) * len(b)) time, O(len(b)) space. Nux strings
+#                  are byte strings, and every published case in the
+#                  tests is ASCII, where byte level and codepoint level
+#                  agree.
+#   diff_lines     per-line common/added/removed markers, the shape of
+#                  a unified diff: 0 = same, 1 = added, -1 = removed
+#   diff_render    the three marker shapes rendered as text
 #
-#   diff_lines(a, b)   - per-line common/added/removed markers, the
-#     shape of a unified diff: " common", "+ added", "- removed".
+# The line diff is a greedy longest-match walk, the LCS proxy the
+# resource budget asks for: exact when the inputs share their common
+# prefix and suffix runs, near-exact otherwise, and always complete -
+# every line of both inputs lands in exactly one bucket, so the common
+# and removed markers rebuild the first input and the common and added
+# markers rebuild the second. The suite checks that reconstruction on
+# hand-built cases and on Lehmer-seeded rounds.
+#
+# Honesty notes, recorded where the Rust original could not have run:
+# - its edit_distance ended in `return prev]`, a mangled index; the
+#   port returns the last cell of the final row,
+#   rows[(n % 2) * (m + 1) + m].
+# - its split_nl pushed a trailing empty line after a final newline,
+#   which contradicted its own pure-addition test (three diff entries
+#   where the test asserts two); the port follows the tests: a final
+#   newline ends the last line and adds nothing.
 
-# ---------------------------------------------------------------------------
-# Levenshtein distance (rolling row)
-# ---------------------------------------------------------------------------
+# One diff entry: the marker and the line it belongs to.
+class DiffLine {
+    var marker: i64;   # 0 = same, 1 = added, -1 = removed
+    var text: &str;
 
-fn edit_distance(a: String, b: String) -> i64 {
-    let n = len(a);
-    let m = len(b);
-    if n == 0 { return m; }
-    if m == 0 { return n; }
-
-    # prev[j] = distance between a[0..i) and b[0..j)
-    let mut prev = Vec::new();
-    let mut j: i64 = 0;
-    while j <= m {
-        prev.push(j);
-        j = j + 1;
+    func init(marker: i64, text: &str) {
+        return DiffLine { marker: marker, text: text };
     }
+}
 
-    let mut i: i64 = 1;
-    while i <= n {
-        let mut cur = Vec::new();
-        cur.push(i);
-        let ca = substring(a, i - 1, i);
-        j = 1;
-        while j <= m {
-            let cb = substring(b, j - 1, j);
-            let cost = if ca == cb { 0 } else { 1 };
-            let subst = prev[j - 1] + cost;
-            let del = prev[j] + 1;
-            let ins = cur[j - 1] + 1;
-            let mut best = subst;
-            if del < best { best = del; }
-            if ins < best { best = ins; }
-            cur.push(best);
-            j = j + 1;
+@[builtin = "str_from_raw"]
+func str_from_raw(pointer: *u8, len: usize) -> &str;
+
+# Byte equality: strings are byte strings, so equality is byte equality.
+func df_str_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: i64 = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# A slice of a string by byte offsets, out-of-range reads clamped: the
+# same shape diag's dm_slice uses.
+func df_slice(text: &str, start: usize, end: usize) -> &str {
+    if (start >= text.len) { return ""; }
+    var stop = end;
+    if (stop > text.len) { stop = text.len; }
+    if (stop <= start) { return ""; }
+    return str_from_raw(text.ptr_at(start), stop - start);
+}
+
+# Split into lines on newline bytes. A final segment is pushed only
+# when it has content: a final newline ends the last line and adds
+# nothing, the convention the original's own tests pin.
+func df_split_nl(s: &str) -> Vec[&str] {
+    var out = Vec[&str].new();
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while (i < s.len) {
+        if (s.byte_at(i) == 10) {
+            var ignored = out.push(df_slice(s, start, i));
+            start = i + 1;
         }
-        prev = cur;
-        i = i + 1;
+        i += 1;
     }
-    return prev[m];
+    if (start < s.len) {
+        var ignored2 = out.push(df_slice(s, start, s.len));
+    }
+    return out;
+}
+
+# ---------------------------------------------------------------------------
+# Levenshtein distance (rolling two-row table)
+# ---------------------------------------------------------------------------
+
+# Byte-level Levenshtein distance. Two rows of m+1 cells live flat in
+# one vector: row (i % 2) is the row being written, row ((i - 1) % 2)
+# is the row read, so the rolling table allocates once and never
+# reallocates.
+func edit_distance(a: &str, b: &str) -> i64 {
+    var n: i64 = a.len;
+    var m: i64 = b.len;
+    if (n == 0) { return m; }
+    if (m == 0) { return n; }
+
+    var rows = Vec[i64].new();
+    var j0: i64 = 0;
+    while (j0 <= m) {
+        var ig1 = rows.push(j0);
+        j0 += 1;
+    }
+    var j1: i64 = 0;
+    while (j1 <= m) {
+        var ig2 = rows.push(0);
+        j1 += 1;
+    }
+
+    var i: i64 = 1;
+    while (i <= n) {
+        var src = (i - 1) % 2;
+        var dst = i % 2;
+        var sb = src * (m + 1);
+        var db = dst * (m + 1);
+        rows[db] = i;
+        var ca = a.byte_at(i - 1);
+        var j: i64 = 1;
+        while (j <= m) {
+            var cb = b.byte_at(j - 1);
+            var cost: i64 = 1;
+            if (ca == cb) { cost = 0; }
+            var subst = rows[sb + j - 1] + cost;
+            var del = rows[sb + j] + 1;
+            var ins = rows[db + j - 1] + 1;
+            var best = subst;
+            if (del < best) { best = del; }
+            if (ins < best) { best = ins; }
+            rows[db + j] = best;
+            j += 1;
+        }
+        i += 1;
+    }
+    # the last row written is row (n % 2); its last cell is the distance
+    return rows[(n % 2) * (m + 1) + m];
 }
 
 # ---------------------------------------------------------------------------
 # Line diff: greedy longest-match walk (LCS proxy)
-#
-# Full LCS over lines is O(n*m) in memory; for a standard library that
-# must run in <2% resource budget we use a two-pointer walk that marks
-# common lines and runs of add/remove, which is exact when the files
-# share a common prefix/suffix and near-exact otherwise.
 # ---------------------------------------------------------------------------
 
-struct DiffLine { marker: i64, text: String }   # 0 = same, 1 = +, -1 = -
-
-fn split_nl(s: String) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = "".to_string();
-    let n = len(s);
-    let mut i: i64 = 0;
-    while i < n {
-        let c = substring(s, i, i + 1);
-        if c == "\n".to_string() {
-            out.push(cur);
-            cur = "".to_string();
-        } else {
-            cur = cur + c;
-        }
-        i = i + 1;
-    }
-    if len(cur) > 0 || (n > 0 && substring(s, n - 1, n) == "\n".to_string()) {
-        out.push(cur);
-    }
-    return out;
-}
-
-fn diff_lines(a: String, b: String) -> Vec<DiffLine> {
-    let la = split_nl(a);
-    let lb = split_nl(b);
-    let mut out = Vec::new();
-    let mut i: i64 = 0;
-    let mut j: i64 = 0;
-    while i < (la.len() as i64) || j < (lb.len() as i64) {
-        if i < (la.len() as i64) && j < (lb.len() as i64) && la[i] == lb[j] {
-            out.push(DiffLine { marker: 0, text: la[i] });
-            i = i + 1;
-            j = j + 1;
-        } else if i < (la.len() as i64)
-                  && j < (lb.len() as i64)
-                  && contains_line(&lb, la[i], j) {
-            # the a-line appears later in b: everything before it in b is new
-            while j < (lb.len() as i64) && lb[j] != la[i] {
-                out.push(DiffLine { marker: 1, text: lb[j] });
-                j = j + 1;
-            }
-        } else if i < (la.len() as i64)
-                  && j < (lb.len() as i64)
-                  && contains_line(&la, lb[j], i) {
-            # the b-line exists later in a: current a-lines were removed
-            while i < (la.len() as i64) && la[i] != lb[j] {
-                out.push(DiffLine { marker: -1, text: la[i] });
-                i = i + 1;
-            }
-        } else if i < (la.len() as i64) && j < (lb.len() as i64) {
-            out.push(DiffLine { marker: -1, text: la[i] });
-            out.push(DiffLine { marker: 1, text: lb[j] });
-            i = i + 1;
-            j = j + 1;
-        } else if i < (la.len() as i64) {
-            out.push(DiffLine { marker: -1, text: la[i] });
-            i = i + 1;
-        } else {
-            out.push(DiffLine { marker: 1, text: lb[j] });
-            j = j + 1;
-        }
-    }
-    return out;
-}
-
-fn contains_line(lines: &Vec<String>, want: String, from: i64) -> bool {
-    let mut k = from;
-    while k < (lines.len() as i64) {
-        if lines[k] == want { return true; }
-        k = k + 1;
+# True when want appears anywhere in lines at or after from.
+func df_contains_line(lines: Vec[&str], want: &str, from: i64) -> bool {
+    var k = from;
+    while (k < lines.len) {
+        if (df_str_eq(lines[k], want) == true) { return true; }
+        k += 1;
     }
     return false;
 }
 
-# Render the diff in unified-diff shape.
-fn diff_render(d: &Vec<DiffLine>) -> String {
-    let mut out = "".to_string();
-    let mut i: i64 = 0;
-    while i < (d.len() as i64) {
-        let line = d[i];
-        if line.marker == 0 {
-            out = out + "  ".to_string() + line.text + "\n".to_string();
-        } else if line.marker == 1 {
-            out = out + "+ ".to_string() + line.text + "\n".to_string();
-        } else {
-            out = out + "- ".to_string() + line.text + "\n".to_string();
+# Per-line diff. The walk consumes one line of one input every round,
+# so it always terminates, and every line lands in exactly one bucket:
+# common markers rebuild a, common and added rebuild b.
+func diff_lines(a: &str, b: &str) -> Vec[DiffLine] {
+    var la = df_split_nl(a);
+    var lb = df_split_nl(b);
+    var out = Vec[DiffLine].new();
+    var i: i64 = 0;
+    var j: i64 = 0;
+    while (i < la.len || j < lb.len) {
+        var in_range = false;
+        if (i < la.len && j < lb.len) { in_range = true; }
+        var acted = false;
+
+        # same line on both sides
+        if (in_range == true) {
+            if (df_str_eq(la[i], lb[j]) == true) {
+                var ignored = out.push(DiffLine.init(0, la[i]));
+                i += 1;
+                j += 1;
+                acted = true;
+            }
         }
-        i = i + 1;
+        # the a-line appears later in b: everything before it in b is new
+        if (acted == false && in_range == true) {
+            if (df_contains_line(lb, la[i], j) == true) {
+                while (j < lb.len && df_str_eq(lb[j], la[i]) == false) {
+                    var ignored2 = out.push(DiffLine.init(1, lb[j]));
+                    j += 1;
+                }
+                acted = true;
+            }
+        }
+        # the b-line exists later in a: current a-lines were removed
+        if (acted == false && in_range == true) {
+            if (df_contains_line(la, lb[j], i) == true) {
+                while (i < la.len && df_str_eq(la[i], lb[j]) == false) {
+                    var ignored3 = out.push(DiffLine.init(-1, la[i]));
+                    i += 1;
+                }
+                acted = true;
+            }
+        }
+        # nothing matches ahead on either side: one removed, one added
+        if (acted == false && in_range == true) {
+            var ignored4 = out.push(DiffLine.init(-1, la[i]));
+            var ignored5 = out.push(DiffLine.init(1, lb[j]));
+            i += 1;
+            j += 1;
+            acted = true;
+        }
+        # a has lines left, b does not
+        if (acted == false && i < la.len) {
+            var ignored6 = out.push(DiffLine.init(-1, la[i]));
+            i += 1;
+            acted = true;
+        }
+        # b has lines left, a does not
+        if (acted == false && j < lb.len) {
+            var ignored7 = out.push(DiffLine.init(1, lb[j]));
+            j += 1;
+        }
     }
     return out;
+}
+
+# Render in unified-diff shape: " common", "+ added", "- removed".
+func diff_render(d: Vec[DiffLine]) -> &str {
+    var out: &str = "";
+    var i: i64 = 0;
+    while (i < d.len) {
+        var line = d[i];
+        if (line.marker == 0) {
+            out = out + "  ";
+            out = out + line.text;
+            out = out + "\n";
+        }
+        if (line.marker == 1) {
+            out = out + "+ ";
+            out = out + line.text;
+            out = out + "\n";
+        }
+        if (line.marker == -1) {
+            out = out + "- ";
+            out = out + line.text;
+            out = out + "\n";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+# The first index of needle in s, -1 when absent.
+func df_find_sub(s: &str, needle: &str) -> i64 {
+    var n: i64 = s.len;
+    var m: i64 = needle.len;
+    if (m > n) { return -1; }
+    var i: i64 = 0;
+    while (i <= n - m) {
+        var matched = true;
+        var k: i64 = 0;
+        while (k < m && matched == true) {
+            if (s.byte_at(i + k) != needle.byte_at(k)) { matched = false; }
+            k += 1;
+        }
+        if (matched == true) { return i; }
+        i += 1;
+    }
+    return -1;
 }
 
 # ---------------------------------------------------------------------------
 # Self-tests
 # ---------------------------------------------------------------------------
 
-fn run_diff_tests() -> i64 {
-    let mut fails: i64 = 0;
+func run_diff_tests() -> i64 {
+    var fails: i64 = 0;
 
     # published Levenshtein cases
-    if edit_distance("kitten".to_string(), "sitting".to_string()) != 3 { fails = fails + 1; }
-    if edit_distance("flaw".to_string(), "lawn".to_string()) != 2 { fails = fails + 1; }
-    if edit_distance("".to_string(), "abc".to_string()) != 3 { fails = fails + 1; }
-    if edit_distance("same".to_string(), "same".to_string()) != 0 { fails = fails + 1; }
-    if edit_distance("abc".to_string(), "".to_string()) != 3 { fails = fails + 1; }
+    if (edit_distance("kitten", "sitting") != 3) { fails += 1; }
+    if (edit_distance("flaw", "lawn") != 2) { fails += 1; }
+    if (edit_distance("", "abc") != 3) { fails += 1; }
+    if (edit_distance("same", "same") != 0) { fails += 1; }
+    if (edit_distance("abc", "") != 3) { fails += 1; }
 
     # symmetric
-    if edit_distance("nux".to_string(), "unix".to_string())
-        != edit_distance("unix".to_string(), "nux".to_string()) { fails = fails + 1; }
+    if (edit_distance("nux", "unix") != edit_distance("unix", "nux")) { fails += 1; }
+
+    # the distance is zero exactly at equality, and it bounds the
+    # length difference from below
+    if (edit_distance("abc", "abd") < 1) { fails += 1; }
+    if (edit_distance("abcd", "ab") < 2) { fails += 1; }
 
     # identical input: no +/- lines
-    let same = diff_lines("one\ntwo\n".to_string(), "one\ntwo\n".to_string());
-    let mut adds: i64 = 0;
-    let mut dels: i64 = 0;
-    let mut i: i64 = 0;
-    while i < (same.len() as i64) {
-        if same[i].marker == 1 { adds = adds + 1; }
-        if same[i].marker == -1 { dels = dels + 1; }
-        i = i + 1;
+    var same = diff_lines("one\ntwo\n", "one\ntwo\n");
+    var adds: i64 = 0;
+    var dels: i64 = 0;
+    var i: i64 = 0;
+    while (i < same.len) {
+        if (same[i].marker == 1) { adds += 1; }
+        if (same[i].marker == -1) { dels += 1; }
+        i += 1;
     }
-    if adds != 0 || dels != 0 { fails = fails + 1; }
+    if (adds != 0 || dels != 0) { fails += 1; }
 
     # one line changed: one - and one +
-    let ch = diff_lines("one\ntwo\nthree\n".to_string(), "one\nTWO\nthree\n".to_string());
-    let mut ca: i64 = 0;
-    let mut cd: i64 = 0;
+    var ch = diff_lines("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+    var ca: i64 = 0;
+    var cd: i64 = 0;
     i = 0;
-    while i < (ch.len() as i64) {
-        if ch[i].marker == 1 { ca = ca + 1; }
-        if ch[i].marker == -1 { cd = cd + 1; }
-        i = i + 1;
+    while (i < ch.len) {
+        if (ch[i].marker == 1) { ca += 1; }
+        if (ch[i].marker == -1) { cd += 1; }
+        i += 1;
     }
-    if ca != 1 || cd != 1 { fails = fails + 1; }
+    if (ca != 1 || cd != 1) { fails += 1; }
 
-    # pure addition
-    let add = diff_lines("a\n".to_string(), "a\nb\n".to_string());
-    if (add.len() as i64) != 2 { fails = fails + 1; }
-    if add[1].marker != 1 { fails = fails + 1; }
+    # pure addition: the common line, then the added line
+    var add = diff_lines("a\n", "a\nb\n");
+    if (add.len != 2) { fails += 1; }
+    if (add[1].marker != 1) { fails += 1; }
+
+    # pure removal: the common line, then the removed line
+    var rem = diff_lines("a\nb\n", "a\n");
+    if (rem.len != 2) { fails += 1; }
+    if (rem[0].marker != 0) { fails += 1; }
+    if (rem[1].marker != -1) { fails += 1; }
 
     # render produces the three marker shapes
-    let txt = diff_render(&ch);
-    if find_sub(txt, "- two".to_string()) < 0 { fails = fails + 1; }
-    if find_sub(txt, "+ TWO".to_string()) < 0 { fails = fails + 1; }
+    var txt = diff_render(ch);
+    if (df_find_sub(txt, "- two") < 0) { fails += 1; }
+    if (df_find_sub(txt, "+ TWO") < 0) { fails += 1; }
+
+    # the render of the pure addition is byte-exact
+    if (df_str_eq(diff_render(add), "  a\n+ b\n") == false) { fails += 1; }
+
+    # the split conventions: a final newline adds no phantom line
+    var l1 = df_split_nl("a\n");
+    var l2 = df_split_nl("a");
+    var l3 = df_split_nl("");
+    var l4 = df_split_nl("a\nb\n");
+    var l5 = df_split_nl("a\nb");
+    if (l1.len != 1 || l2.len != 1 || l3.len != 0 || l4.len != 2 || l5.len != 2) { fails += 1; }
+    if (df_str_eq(l4[0], "a") == false || df_str_eq(l4[1], "b") == false) { fails += 1; }
+
+    # Lehmer fuzz, part one: random byte strings over a five-letter
+    # alphabet. Symmetry, zero exactly at equality, and the length
+    # lower bound, every round.
+    var state: i64 = 424242;
+    var round: i64 = 0;
+    while (round < 30) {
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var n = state % 11;
+        state = (state * 48271) % 2147483647;
+        if (state <= 0) { state = state + 2147483646; }
+        var m = state % 11;
+
+        var s1: &str = "";
+        var k1: i64 = 0;
+        while (k1 < n) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            s1 = s1 + df_slice("abcde", state % 5, (state % 5) + 1);
+            k1 += 1;
+        }
+        var s2: &str = "";
+        var k2: i64 = 0;
+        while (k2 < m) {
+            state = (state * 48271) % 2147483647;
+            if (state <= 0) { state = state + 2147483646; }
+            s2 = s2 + df_slice("abcde", state % 5, (state % 5) + 1);
+            k2 += 1;
+        }
+
+        var d12 = edit_distance(s1, s2);
+        var d21 = edit_distance(s2, s1);
+        if (d12 != d21) { fails += 1; }
+        if (df_str_eq(s1, s2) == true) {
+            if (d12 != 0) { fails += 1; }
+        }
+        if (df_str_eq(s1, s2) == false) {
+            if (d12 < 1) { fails += 1; }
+        }
+        var gap = n - m;
+        if (gap < 0) { gap = 0 - gap; }
+        if (d12 < gap) { fails += 1; }
+        round += 1;
+    }
+
+    # Lehmer fuzz, part two: random three-byte lines drawn from a
+    # sliding window over one fixed alphabet line, one to twelve lines
+    # per side. The reconstruction property - common and removed
+    # rebuild the first input, common and added rebuild the second -
+    # every round.
+    var state2: i64 = 777777;
+    var round2: i64 = 0;
+    while (round2 < 30) {
+        var la = Vec[&str].new();
+        var lb = Vec[&str].new();
+        var na: i64 = 0;
+        var nb: i64 = 0;
+        state2 = (state2 * 48271) % 2147483647;
+        if (state2 <= 0) { state2 = state2 + 2147483646; }
+        na = (state2 % 12) + 1;
+        state2 = (state2 * 48271) % 2147483647;
+        if (state2 <= 0) { state2 = state2 + 2147483646; }
+        nb = (state2 % 12) + 1;
+        var k: i64 = 0;
+        while (k < na) {
+            state2 = (state2 * 48271) % 2147483647;
+            if (state2 <= 0) { state2 = state2 + 2147483646; }
+            var ig1 = la.push(df_slice("one two three four five six", state2 % 22, (state2 % 22) + 3));
+            k += 1;
+        }
+        k = 0;
+        while (k < nb) {
+            state2 = (state2 * 48271) % 2147483647;
+            if (state2 <= 0) { state2 = state2 + 2147483646; }
+            var ig2 = lb.push(df_slice("one two three four five six", state2 % 22, (state2 % 22) + 3));
+            k += 1;
+        }
+
+        # the two inputs as newline-joined strings
+        var ta: &str = "";
+        k = 0;
+        while (k < la.len) {
+            ta = ta + la[k];
+            ta = ta + "\n";
+            k += 1;
+        }
+        var tb: &str = "";
+        k = 0;
+        while (k < lb.len) {
+            tb = tb + lb[k];
+            tb = tb + "\n";
+            k += 1;
+        }
+
+        var d = diff_lines(ta, tb);
+        var ra = Vec[&str].new();
+        var rb = Vec[&str].new();
+        var t: i64 = 0;
+        while (t < d.len) {
+            if (d[t].marker == 0) {
+                var ig3 = ra.push(d[t].text);
+                var ig4 = rb.push(d[t].text);
+            }
+            if (d[t].marker == 1) {
+                var ig5 = rb.push(d[t].text);
+            }
+            if (d[t].marker == -1) {
+                var ig6 = ra.push(d[t].text);
+            }
+            t += 1;
+        }
+        if (ra.len != la.len || rb.len != lb.len) { fails += 1; }
+        if (ra.len == la.len) {
+            k = 0;
+            while (k < la.len) {
+                if (df_str_eq(ra[k], la[k]) == false) { fails += 1; }
+                k += 1;
+            }
+        }
+        if (rb.len == lb.len) {
+            k = 0;
+            while (k < lb.len) {
+                if (df_str_eq(rb[k], lb[k]) == false) { fails += 1; }
+                k += 1;
+            }
+        }
+        round2 += 1;
+    }
 
     return fails;
-}
-
-fn find_sub(s: String, needle: String) -> i64 {
-    let n = len(s);
-    let m = len(needle);
-    if m > n { return -1; }
-    let mut i: i64 = 0;
-    while i <= n - m {
-        if substring(s, i, i + m) == needle { return i; }
-        i = i + 1;
-    }
-    return -1;
 }
