@@ -145,7 +145,7 @@ func stft_spectrogram(samples: &[f32], frame_size: usize, hop_size: usize, out_b
 func mel_filterbank(out_bins: usize, n_mels: usize, fmin_hz: f32, fmax_hz: f32,
                     sample_rate: u32) -> Vec {
     var filters = Vec.new();
-    var hz_to_mel = fn(hz: f32) -> f32 { return 1127.0 * log_f32(1.0 + hz / 700.0); };
+    var hz_to_mel = func(hz: f32) -> f32 { return 1127.0 * log_f32(1.0 + hz / 700.0); };
     var mel_min = hz_to_mel(fmin_hz);
     var mel_max = hz_to_mel(fmax_hz);
     var m: usize = 0;

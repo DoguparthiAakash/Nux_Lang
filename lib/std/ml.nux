@@ -1,48 +1,71 @@
-// ============================================================================
-// Nux Standard Library: Machine Learning (Swami AI Core)
-// ============================================================================
+# std/ml — minimal dense linear algebra and activation functions
+# Pure Nux: no raw pointers, no extern malloc. A tensor is a Vec[f32]
+# backed rows x cols matrix the compiler reclaims with the rest of the
+# ownership graph. Float math uses the same built-in f32 intrinsics
+# (exp_f32) the ai/ stack uses, so results are reproducible per target.
 
-// A basic Tensor/Matrix struct for defining our data
-struct Tensor {
-    data: float*; // Pointer to underlying flat data array
-    rows: int;
-    cols: int;
+import "std/collections";
+
+# ---------- dense tensor ----------
+
+class Tensor {
+    var rows: usize;
+    var cols: usize;
+    var data: Vec[f32];
+
+    # Allocate a zeroed rows x cols tensor.
+    func new(rows: usize, cols: usize) -> @own Tensor {
+        var t = Tensor { };
+        t.rows = rows;
+        t.cols = cols;
+        t.data = Vec.new();
+        t.data.resize_f32(rows * cols, 0.0);
+        return t;
+    }
+
+    func get(&self, r: usize, c: usize) -> f32 {
+        return self.data[r * self.cols + c];
+    }
+
+    func set(&mut self, r: usize, c: usize, v: f32) {
+        self.data[r * self.cols + c] = v;
+    }
 }
 
-// Math and Activation Functions
-extern fn exp(x: float) -> float;
-extern fn malloc(size: int) -> float*;
-extern fn free(ptr: float*);
+# ---------- activation functions ----------
 
-// Activation Functions
-fn relu(x: float) -> float {
+# Rectified linear unit: max(0, x).
+func relu(x: f32) -> f32 {
     if (x > 0.0) {
         return x;
     }
     return 0.0;
 }
 
-fn relu_derivative(x: float) -> float {
+# Derivative of relu for backpropagation.
+func relu_derivative(x: f32) -> f32 {
     if (x > 0.0) {
         return 1.0;
     }
     return 0.0;
 }
 
-fn sigmoid(x: float) -> float {
-    return 1.0 / (1.0 + exp(-x));
+# Logistic sigmoid: 1 / (1 + e^-x).
+func sigmoid(x: f32) -> f32 {
+    return 1.0 / (1.0 + exp_f32(-x));
 }
 
-// Basic Matrix operations (simplified for initial implementation)
-fn tensor_create(rows: int, cols: int) -> Tensor {
-    var t: Tensor;
-    t.rows = rows;
-    t.cols = cols;
-    // Assuming size of float is 4
-    t.data = malloc(rows * cols * 4);
-    return t;
+# Derivative of sigmoid, expressed through the value itself.
+func sigmoid_derivative(x: f32) -> f32 {
+    var s = sigmoid(x);
+    return s * (1.0 - s);
 }
 
-fn tensor_free(t: Tensor) {
-    free(t.data);
+# Elementwise relu over a whole tensor, in place.
+func tensor_relu(t: &mut Tensor) {
+    var i: usize = 0;
+    while (i < t.data.len) {
+        t.data[i] = relu(t.data[i]);
+        i += 1;
+    }
 }

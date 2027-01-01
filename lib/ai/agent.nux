@@ -98,10 +98,16 @@ const NodeObservation: &str = "observation";
 # ensures: the loop performs at most max_steps tool executions and every
 # accepted step is durably recorded in the memory graph before the next
 # thought is generated.
+
+# Decoder callback: session/decision id + prompt -> structured decision JSON.
+type GenerateFn = func(usize, &str) -> Json;
+# Tool executor callback: handler id + args JSON -> tool result.
+type ExecFn = func(usize, &str) -> Result[String, String];
+
 func run_agent(registry: &ToolRegistry, memory: &mut GraphDb,
                session_id: u64, max_steps: usize,
-               generate_fn: fn(usize, &str) -> Json,
-               exec_fn: fn(usize, &str) -> Result[String, String]) -> Result[Vec, String]
+               generate_fn: GenerateFn,
+               exec_fn: ExecFn) -> Result[Vec, String]
     requires max_steps > 0 && max_steps <= 64
 {
     var trace = Vec.new();
